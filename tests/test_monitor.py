@@ -1,4 +1,5 @@
 from contextlib import closing, redirect_stdout
+import importlib.metadata
 import importlib.util
 from http.client import HTTPConnection
 import io

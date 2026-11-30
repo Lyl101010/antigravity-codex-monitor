@@ -1,0 +1,3 @@
+mcp>=1,<3
+tomli>=1.1; python_version < "3.11"
+backports.zstd; python_version < "3.14"

@@ -118,9 +118,9 @@ def install(args):
         if args.python is not None:
             raise RuntimeError(f'Explicit Python interpreter failed the mcp check: {args.python}')
         if not args.force:
-            raise RuntimeError('No Python with mcp found. Run: python -m pip install mcp')
+            raise RuntimeError('No Python with mcp found. Run: python -m pip install -r requirements.txt')
         py = {'path':os.path.abspath(sys.executable), 'mcp_version':None}
-        warning = 'Forced installation without a verified mcp interpreter; run python -m pip install mcp.'
+        warning = 'Forced installation without a verified mcp interpreter; run python -m pip install -r requirements.txt.'
     config_file = target / 'mcp_config.json'
     config = json.loads(config_file.read_text(encoding='utf-8-sig')) if config_file.is_file() else {}
     monitor = config.setdefault('mcpServers', {}).setdefault('monitor', {})

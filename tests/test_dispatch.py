@@ -76,9 +76,9 @@ class DispatchTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.cwd = folder.name
-        self.enter_context(patch.object(Path, "home", return_value=Path(folder.name)))
-        self.enter_context(patch.dict(os.environ, CODEX_HOME=folder.name))
+        self.cwd = str(Path(folder.name).resolve())
+        self.enter_context(patch.object(Path, "home", return_value=Path(self.cwd)))
+        self.enter_context(patch.dict(os.environ, CODEX_HOME=self.cwd))
         self.enter_context(patch.object(routing, "executable", side_effect=lambda ex: ex))
         self.spawn = self.enter_context(patch.object(subprocess, "Popen"))
         self.spawn.return_value.pid = os.getpid()

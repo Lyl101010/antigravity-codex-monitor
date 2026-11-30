@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -62,7 +63,7 @@ class DshEffortTests(unittest.TestCase):
             peer.efforts = []
             threading.Thread(target=peer.serve_forever, daemon=True).start()
             settings = dict(DSH_HOME=str(Path(tmp) / "dsh"), CODEX_HOME=str(Path(tmp) / "codex"),
-                            DEEPSEEK_BASE_URL=f"http://127.0.0.1:{peer.server_port}", DEEPSEEK_API_KEY="local-test",
+                            DEEPSEEK_BASE_URL=f"http://127.0.0.1:{peer.server_port}", DEEPSEEK_API_KEY=secrets.token_hex(16),
                             ANTIGRAVITY_MONITOR_DSH_STORED_AUTH="0", NO_PROXY="127.0.0.1,localhost")
             try:
                 with patch.dict(os.environ, settings), patch.object(dispatch_worker, "save"):

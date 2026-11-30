@@ -39,7 +39,7 @@ The following previews use synthetic tasks.
 ### Prerequisites
 - **Google Antigravity 2.x**
 - At least one configured executor: the official Codex CLI with an active login, or DeepSeek Harness with `dsh headless` and a configured model.
-- **Python 3.10+** with `mcp` 1.x or 2.x (`pip install mcp`). For compressed DSH history on Python 3.10–3.13, install `backports.zstd`. Python 3.14+ reads it natively.
+- **Python 3.10+**. Run `python3 -m pip install -r requirements.txt` in the project directory to install the MCP SDK and the dependencies your Python version needs to read Codex configuration and compressed DSH history.
 
 Codex uses its local CLI model selection. Set `ANTIGRAVITY_MONITOR_CODEX_MODEL` in the monitor server environment to pin a model for monitor dispatches only. DSH uses its own configured model. To use credentials saved in DSH Desktop, opt in with `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1`. Fresh installations use workspace-write for write tasks and a read-only sandbox for read tasks.
 
@@ -57,6 +57,7 @@ Paste this prompt into Antigravity:
 git clone https://github.com/Lyl101010/antigravity-codex-monitor.git
 cd antigravity-codex-monitor
 
+python3 -m pip install -r requirements.txt
 python3 install.py doctor
 python3 install.py install
 python3 install.py verify

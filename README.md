@@ -43,7 +43,7 @@
 ### 环境要求
 - **Google Antigravity 2.x** 桌面端
 - 至少配置一个执行器。Codex 用户安装官方 Codex CLI 并登录；DSH 用户安装并配置可运行 `dsh headless` 的 DeepSeek Harness。
-- **Python 3.10+** 且已安装 `mcp` 包（`pip install mcp`），支持 1.x 和 2.x。Python 3.10–3.13 可安装 `backports.zstd` 以读取 DSH 的压缩历史记录，Python 3.14+ 内置此支持。
+- **Python 3.10+**。在项目目录运行 `python -m pip install -r requirements.txt`，安装 MCP SDK 和当前 Python 版本读取 Codex 配置及 DSH 压缩历史所需的依赖。
 
 Codex 默认由自己的 CLI 选择模型。如需只为监控派单固定型号，可在该 MCP 服务的环境中设置 `ANTIGRAVITY_MONITOR_CODEX_MODEL`。DSH 使用自己的模型配置。若需要使用 DSH Desktop 已保存的凭据，可自行开启 `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1`。首次安装默认使用工作区写权限，只读任务使用只读沙箱。
 
@@ -59,6 +59,7 @@ Codex 默认由自己的 CLI 选择模型。如需只为监控派单固定型号
 ```bash
 git clone https://github.com/Lyl101010/antigravity-codex-monitor.git
 cd antigravity-codex-monitor
+python -m pip install -r requirements.txt
 
 # 1. 检查 Python（含 mcp）与 Codex CLI 环境
 python install.py doctor

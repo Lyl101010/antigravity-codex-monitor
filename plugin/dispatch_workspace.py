@@ -16,6 +16,9 @@ def workspace_path(value):
     # Codex can persist Win32 namespace paths. cmd.exe interprets even \\?\C:\ as UNC.
     path = os.fspath(value)
     if os.name == "nt":
+        # A single folder can appear under either its DOS short or long name in history.
+        if "~" in path and os.path.isabs(path):
+            path = os.path.realpath(path)
         if path[:8].upper() == "\\\\?\\UNC\\":
             path = "\\\\" + path[8:]
         elif re.match(r"^\\\\\?\\[A-Za-z]:\\", path):
