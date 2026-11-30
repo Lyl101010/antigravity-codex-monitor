@@ -10,3 +10,9 @@ build/
 .env
 .env.*
 *.log
+plugin/mcp_config.json
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.jsonl
+*.jsonl.zstd

@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-The `1.1.x` release series receives security fixes.
+The current release series is `2.x`.
 
 ## Reporting a Vulnerability
 

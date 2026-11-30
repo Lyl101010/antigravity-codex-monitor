@@ -23,8 +23,23 @@ const built = await esbuild.build({
 
 const js = built.outputFiles[0].text.replace(/<\/script>/gi, '<\\/script>');
 
+// DeepSeek Harness desktop artwork, apps/desktop/resources/icon-windows.svg at 841f76d3c51966375ebed9b25512ebce4ac02079.
+const dshIcon = fs.readFileSync(path.join(here, 'assets', 'dsh-windows.svg'), 'utf8');
+const dshLicense = fs.readFileSync(path.join(here, 'assets', 'dsh-windows.LICENSE'), 'utf8');
+const syntaxLicense = fs.readFileSync(path.join(here, 'node_modules/highlight.js/LICENSE'), 'utf8');
+const bolt = '<svg viewBox="0 0 20 20" aria-hidden="true"><path fill="currentColor" d="M11.8 1.8 4 11.2a.7.7 0 0 0 .54 1.15h4.02L7.8 18a.4.4 0 0 0 .7.32l7.62-9.55a.7.7 0 0 0-.55-1.14h-4.03l.95-5.48a.4.4 0 0 0-.69-.35Z"/></svg>';
+const dshSilhouette = dshIcon.match(/<path d="(M968\.002[^"]+)"/)?.[1];
+if (!dshSilhouette) throw new Error('Missing DSH routing icon');
+const arrow = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4"/></svg>';
+const fastTrack = (icon = '') => `<span class="fast-track" aria-hidden="true"><span class="fast-particles"><i></i><i></i><i></i><i></i><i></i><i></i></span><span class="fast-thumb">${icon}</span></span>`;
+const fastControl = (label) => `<span class="fast-group">
+  <button type="button" class="fast-switch" role="switch" aria-label="${label}" aria-checked="false" data-fast>
+    ${fastTrack(bolt)}<span class="fast-word">Fast</span>
+  </button><button type="button" class="speed-reset" data-reset-speed hidden title="随配置" aria-label="随配置">随配置</button>
+</span>`;
+
 const css = `
-:root, [data-theme="light"] {
+:root, [data-theme="light"], [data-theme="light"] [data-executor="codex"] {
   --canvas: #faf9f5;
   --surface: #ffffff;
   --surface-warm: #f3f1ea;
@@ -53,7 +68,7 @@ const css = `
   --mono: "Cascadia Code", "JetBrains Mono", ui-monospace, Consolas, monospace;
 }
 
-[data-theme="dark"] {
+[data-theme="dark"], [data-theme="dark"] [data-executor="codex"] {
   --canvas: #1c1b18;
   --surface: #252420;
   --surface-warm: #2c2a25;
@@ -79,6 +94,108 @@ const css = `
   --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.22);
 }
 
+[data-theme="light"][data-route="dsh"], [data-theme="light"] [data-executor="dsh"] {
+  --canvas: #f5f8fc; --surface: #fff; --surface-subtle: #eff4fa; --surface-warm: #e6eef8;
+  --code-bg: #edf2f8; --bubble-ag: #e6eef9; --bubble-ag-border: #c9daee;
+  --ink: #152033; --ink-2: #4b5d77; --ink-3: #566882; --border: #d5dfec; --border-soft: #e4ecf5;
+  --clay: #2563eb; --accent-text: #1d4ed8; --clay-soft: #dce9fc;
+  --sage: #1c6b4a; --crimson: #b1352f; --amber: #9a5b13; --ag-accent: #43599a;
+}
+[data-theme="dark"][data-route="dsh"], [data-theme="dark"] [data-executor="dsh"] {
+  --canvas: #0f1520; --surface: #161f2e; --surface-subtle: #131b28; --surface-warm: #1d283b;
+  --code-bg: #0b101a; --bubble-ag: #1b2639; --bubble-ag-border: #2c3e5c;
+  --ink: #e8eef7; --ink-2: #9fb0c7; --ink-3: #7b8fa9; --border: #263449; --border-soft: #1d2839;
+  --clay: #4d8bff; --accent-text: #79aaff; --clay-soft: #1d3152; --ag-accent: #8ca4e8;
+}
+[data-executor="codex"] { --accent-text: var(--clay); }
+[data-executor] { color: var(--ink); }
+[data-route="dsh"] .chat-header { box-shadow: inset 0 2px var(--clay); }
+[data-executor="dsh"] .reply-card { border-left: 2px solid var(--clay); }
+[data-executor="dsh"] .trace-drawer { background: var(--surface-subtle); }
+[data-executor="dsh"] .live-chip, [data-executor="dsh"] .avatar-cx, [data-executor="dsh"] .mini-dsh { color: var(--accent-text); }
+[hidden] { display: none !important; }
+.route-control, .route-options, .fast-group, .fast-switch { display: inline-flex; align-items: center; }
+.route-control { gap: 8px; font: 12px var(--sans); white-space: nowrap; color: var(--ink-2); }
+.route-options { gap: 2px; padding: 3px; border-radius: 999px; background: var(--surface-warm); box-shadow: inset 0 0 0 1px var(--border-soft); }
+.route-options button, .fast-switch, .speed-reset, .choice-later, .reopen-choice, .retry-detect { color: var(--ink-2); border: 0; background: transparent; font: inherit; cursor: pointer; border-radius: 999px; }
+.route-dsh-icon { width: 14px; height: 14px; vertical-align: -2px; margin-right: 3px; }
+.route-options button { padding: 5px 10px; transition: color .16s, background .16s, box-shadow .16s; }
+.route-options button[aria-pressed="true"] { background: var(--surface); color: var(--accent-text,var(--clay)); box-shadow: 0 1px 4px #0002; font-weight: 650; }
+.route-options button:hover:enabled, .choice-later:hover, .speed-reset:hover { background: var(--surface); color: var(--ink); }
+.fast-group { gap: 1px; }
+.fast-switch { gap: 5px; font: 600 12px var(--sans); padding: 3px; }
+.fast-track { --track-width: 46px; position: relative; display: flex; align-items: center; flex: none; width: var(--track-width); height: 21px; padding: 2px; border-radius: 99px; background: var(--surface-warm); box-shadow: inset 0 0 0 1px var(--border); transition: background .18s; }
+.fast-thumb { display: grid; place-items: center; width: 17px; height: 17px; border-radius: 50%; color: var(--ink-2); background: var(--surface); box-shadow: 0 1px 3px #0002; transition: transform .18s ease-out,color .18s; }
+.fast-thumb svg { width: 13px; height: 13px; }
+.fast-switch[aria-checked="true"] .fast-track { background: #bf603c; box-shadow: none; }
+.fast-switch[aria-checked="true"] .fast-thumb { transform: translateX(calc(var(--track-width) - 21px)); background: #fff8ec; color: #a34b28; }
+.fast-switch:hover:enabled .fast-track { outline: 2px solid var(--clay-soft); }
+.speed-reset { padding: 2px 4px; white-space: nowrap; font-size: 11px; }
+.choice { box-sizing: border-box; width: min(420px,calc(100% - 24px)); max-height: calc(100% - 24px); overflow-y: auto; padding: clamp(18px,4vw,28px); border-radius: 26px; border: 1px solid var(--border); color: var(--ink); background: radial-gradient(ellipse at 2% 0%,var(--clay-soft),transparent 44%),var(--surface); box-shadow: 0 20px 80px #16172138,0 4px 14px #1b151615; }
+.choice::backdrop { background: rgba(32,30,35,.28); backdrop-filter: blur(5px); }
+[data-theme="dark"] .choice::backdrop { background: rgba(8,10,15,.52); }
+.choice[open] { animation: arrive-choice .2s ease-out both; }
+@keyframes arrive-choice { from { opacity: 0; transform: translateY(6px) scale(.985); } to { opacity: 1; transform: none; } }
+.choice-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.choice-origin { display: inline-flex; align-items: center; gap: 8px; font: 600 12px var(--sans); color: var(--ink-2); }
+.choice-origin-icon { width: 27px; height: 27px; background: #fff; display: grid; place-items: center; border: 1px solid var(--border-soft); border-radius: 50%; }
+.choice-origin-icon svg { width: 17px; height: 17px; }
+.choice-later { padding: 5px 8px; font-size: 12px; }
+.choice h2 { margin: 18px 0 8px; font: 600 clamp(23px,4.5vw,28px)/1.22 var(--serif); letter-spacing: -.035em; outline: none !important; }
+.choice-summary { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; margin: 0 0 20px; color: var(--ink-2); font: 13px/1.65 var(--sans); }
+.choice-actions { display: grid; gap: 9px; }
+.choice-pick { --tone: #9f4d2c; --wash: #f8eee5; --rim: #e9cbb8; display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px 14px; text-align: left; color: var(--ink); background: linear-gradient(105deg,var(--wash),var(--surface)); border: 1px solid var(--rim); border-radius: 17px; cursor: pointer; transition: transform .16s, box-shadow .16s, border-color .16s; }
+.choice-pick[data-pick="dsh"] { --tone: #265bb6; --wash: #eaf2ff; --rim: #cadbf1; }
+[data-theme="dark"] .choice-pick { --tone: #eeaa89; --wash: #392d27; --rim: #554138; }
+[data-theme="dark"] .choice-pick[data-pick="dsh"] { --tone: #8ab5ff; --wash: #203049; --rim: #344963; }
+.pick-medal, .pick-arrow { border-radius: 50%; display: grid; place-items: center; color: var(--tone); }
+.pick-medal { width: 37px; height: 37px; background: var(--surface); box-shadow: 0 1px 4px #0001; }
+.pick-medal svg { width: 24px; height: 24px; }
+#choice-dsh { background: none; box-shadow: none; }
+#choice-dsh svg { width: 37px; height: 37px; }
+.pick-name { flex: 1; font: 600 16px var(--sans); }
+.pick-name small { display: block; font: 11px/1.5 var(--sans); color: var(--ink-2); }
+.pick-arrow { width: 27px; height: 27px; background: var(--wash); transition: transform .16s; }
+.pick-arrow svg { width: 16px; height: 16px; }
+.choice-pick:hover:enabled { transform: translateY(-1px); border-color: var(--tone); box-shadow: 0 4px 12px #0001; }
+.choice-pick:hover:enabled .pick-arrow { transform: translateX(2px); }
+.choice button:disabled, .route-control button:disabled { opacity: .55; cursor: default; }
+.choice-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 12px 2px 0; color: var(--ink-2); font: 12px var(--sans); }
+.choice-note { margin: 14px 0 0; color: var(--ink-2); font-size: 12px; }
+.choice-notice:not(:empty) { margin-top: 10px; color: var(--ink-2); font-size: 12px; }
+.reopen-choice { margin: 6px 12px; align-self: flex-start; padding: 6px 12px; background: var(--clay-soft); color: var(--ink); }
+.access-note { color: var(--ink-2); font-size: 11px; }
+@media (prefers-reduced-motion: reduce) {
+  .choice[open], .choice-pick, .pick-arrow, .fast-thumb, .fast-track, .route-options button { animation: none; transition: none; }
+}
+.run-fast { display: inline-flex; vertical-align: -2px; margin-inline-start: 4px; color: #111; border-radius: 4px; }
+.run-fast svg { width: 13px; height: 13px; }
+[data-theme="dark"] .run-fast { background: #eee9df; }
+.route-notice, .mixed-route { padding: 5px 12px; font: 12px/1.5 var(--sans); overflow-wrap: anywhere; }
+.route-notice { color: var(--ink-2); }
+.mixed-route { color: var(--accent-text,var(--clay)); background: var(--clay-soft); }
+.retry-detect { text-decoration: underline; color: var(--ink); }
+:focus-visible { outline: 2px solid var(--accent-text,var(--clay)) !important; outline-offset: 2px; }
+@media (max-width: 780px) {
+  .chat-header:has(.route-control:not([hidden])) .thread-meta { display: none; }
+}
+@media (max-width: 480px) {
+  .shell .chat-header { padding: 8px 10px; gap: 3px; }
+  .shell .header-controls { gap: 3px; }
+  .shell .chat-scroll { padding: 12px 12px 28px; }
+  .shell .exec-align-left { padding-left: 0; }
+  .shell .live-pill:not(.offline) #live-text, .follow-long { display: none; }
+  .route-control { gap: 3px; }
+  .route-options button { padding: 5px 7px; }
+  .route-control > .route-label, .route-control .fast-word, .access-note { display: none; }
+}
+@media (max-width: 380px) {
+  .shell .chat-header { padding-inline: 7px; }
+  .shell .live-pill { padding: 2px; }
+  .shell .live-pill #live-text { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  .shell .follow-toggle { padding: 4px; gap: 4px; }
+  .shell .header-controls .icon-btn { width: 25px; }
+}
 * { box-sizing: border-box; }
 html, body {
   margin: 0; height: 100%;
@@ -96,13 +213,36 @@ html, body {
 .compact-switcher { display: none; }
 @media (max-width: 780px) {
   .shell { grid-template-columns: 1fr; }
-  .sidebar { display: none; }
+  .shell > .sidebar { display: none; }
   .compact-switcher {
     display: flex; align-items: center; gap: 8px;
     padding: 8px 14px 4px; background: var(--canvas);
   }
 }
 
+.task-picker { width: 100%; min-width: 0; position: relative; z-index: 3; }
+.task-picker > summary { list-style: none; display: flex; align-items: center; gap: 9px; padding: 7px 11px; border-radius: 14px; background: var(--surface-warm); color: var(--ink); font: 12px/1.45 var(--sans); cursor: pointer; }
+.task-picker > summary::-webkit-details-marker { display: none; }
+.task-picker > summary::after { content: ''; width: 6px; height: 6px; margin: -3px 2px 0 0; border: solid var(--ink-2); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); flex: none; }
+.task-picker[open] > summary::after { transform: translateY(3px) rotate(225deg); }
+.task-trigger-title, .task-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-trigger-title { flex: 1; min-width: 0; }
+.task-count { color: var(--ink-2); white-space: nowrap; }
+.task-options { position: absolute; inset: calc(100% + 5px) 0 auto; max-height: min(55vh,390px); overflow: auto; overscroll-behavior: contain; padding: 6px; background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 17px; box-shadow: 0 10px 32px #17181f23; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+.task-group { display: flex; align-items: center; gap: 6px; padding: 7px 8px; border-radius: 9px; color: var(--ink-2); font: 600 12px/1.45 var(--sans); list-style: none; cursor: pointer; user-select: none; }
+.task-group::-webkit-details-marker { display: none; }
+.task-group:hover { background: var(--surface-warm); }
+.task-section[open] > .task-group .proj-chevron { transform: rotate(90deg); }
+.task-section + .task-section { margin-top: 2px; }
+.task-option { display: flex; align-items: center; width: 100%; gap: 9px; padding: 7px 9px; border: 0; border-radius: 11px; text-align: left; color: var(--ink); background: transparent; cursor: pointer; }
+.task-option:hover, .task-option:focus-visible { background: var(--surface-warm); }
+.task-option[aria-current="true"] { background: var(--clay-soft); }
+.task-copy { min-width: 0; flex: 1; }
+.task-title { display: block; font: 500 12px/1.4 var(--sans); }
+.task-copy small { color: var(--ink-2); font: 10px/1.4 var(--sans); }
+.task-avatar { width: 25px; height: 25px; flex: none; display: grid; place-items: center; border-radius: 9px; background: var(--surface-subtle); }
+.task-picker .mini-icon { width: 16px; height: 16px; flex: none; }
+.task-tick { width: 13px; color: var(--accent-text,var(--clay)); }
 /* Full-height Claude-style warm sidebar */
 .sidebar {
   background: var(--surface-subtle);
@@ -312,7 +452,7 @@ html, body {
 .codex-col { width: 100%; max-width: 94%; align-items: flex-start; }
 .exec-right-col { width: 100%; max-width: 94%; align-items: flex-end; }
 
-.speaker-line { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--ink-3); }
+.speaker-line { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-size: 11.5px; color: var(--ink-3); }
 .speaker-line.right { justify-content: flex-end; }
 .avatar {
   width: 32px; height: 32px; border-radius: 999px;
@@ -328,7 +468,7 @@ html, body {
   padding: 1px 7px; border-radius: 999px; font-size: 10.5px;
   background: var(--ag-soft); color: var(--ag-accent); font-weight: 500;
 }
-.model-tag { font-family: var(--mono); font-size: 11px; color: var(--ink-3); }
+.model-tag { min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 11px; color: var(--ink-2); }
 .speaker-time { font-family: var(--mono); font-size: 10.5px; color: var(--ink-3); }
 .live-chip {
   display: inline-flex; align-items: center; gap: 5px;
@@ -417,6 +557,13 @@ html, body {
   flex: 1; font-family: var(--mono); font-size: 11.5px; color: var(--ink);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+details[data-call][open] .cmd-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+  details[data-call][open] summary { flex-wrap: wrap; }
+  details[data-call][open] .cmd-preview { flex: 1 1 75%; }
+  details[data-call][open] .step-pill { margin-left: auto; }
+  .shell .codex-col { max-width: 100%; }
+}
 .step-pill {
   padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-family: var(--mono); flex-shrink: 0;
 }
@@ -429,6 +576,34 @@ html, body {
   background: var(--code-bg); font-family: var(--mono); font-size: 11px;
   white-space: pre-wrap; word-break: break-word; color: var(--ink-2);
   max-height: 220px; overflow-y: auto;
+}
+.command-progress { display: grid; grid-template-columns: minmax(0,1fr) 4ch; align-items: center; gap: 8px; padding: 6px 10px; color: var(--ink-2); background: var(--code-bg); font: 11px/14px var(--mono); min-height: 26px; }
+.turn-progress { flex: 0 1 32%; max-width: 220px; min-width: 65px; display: grid; grid-template-columns: minmax(0,1fr) 4ch; align-items: center; gap: 5px; font: 11px/14px var(--mono); color: var(--ink-2); }
+.turn-progress .command-track { height: 5px; }
+div.trace-summary { cursor: default; }
+@media (max-width: 500px) {
+  .trace-summary[data-progress-key] { flex-wrap: wrap; }
+  .turn-progress { order: 1; flex-basis: 100%; max-width: none; }
+}
+.command-track { height: 4px; overflow: hidden; border-radius: 10px; background: var(--border); }
+.command-track i { display: block; width: 100%; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--clay), var(--accent-text, var(--clay))); }
+.command-percent { text-align: right; font-variant-numeric: tabular-nums; }
+:is(.command-progress,.turn-progress).is-waiting .command-track i { animation: command-activity 1.5s ease-in-out var(--progress-offset, 0ms) infinite alternate; }
+@keyframes command-activity { from { clip-path: inset(0 64% 0 0 round 4px); } to { clip-path: inset(0 0 0 64% round 4px); } }
+@media (prefers-reduced-motion: no-preference) {
+  .is-settling { --finish-motion: 640ms var(--finish-offset, 0ms) both; }
+  .is-settling .command-track i { animation: command-fill var(--finish-motion) cubic-bezier(.34,.08,.25,1); }
+  .is-settling .command-percent { animation: command-confirm var(--finish-motion) ease-out; }
+  .is-settling > summary .step-pill { animation: command-badge var(--finish-motion) ease-out; }
+  .is-settling .command-output { display: grid; animation: command-reveal var(--finish-motion) ease-in-out; }
+  .is-settling .command-output > div { min-height: 0; overflow: hidden; }
+  @keyframes command-fill { from { clip-path: var(--activity-mask); } 85%, to { clip-path: inset(0 0 0 0 round 4px); } }
+  @keyframes command-confirm { 0%, 55% { opacity: 0; } to { opacity: 1; } }
+  @keyframes command-badge { from { background-color: var(--amber-soft); color: var(--amber); } }
+  @keyframes command-reveal { 0%, 18% { grid-template-rows: 0fr; opacity: 0; } to { grid-template-rows: 1fr; opacity: 1; } }
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(.command-progress,.turn-progress).is-waiting .command-track i { animation: none; background: repeating-linear-gradient(120deg, var(--clay) 0 4px, transparent 4px 10px); }
 }
 
 .file-kind {
@@ -564,14 +739,23 @@ html, body {
 const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+<!-- highlight.js
+${syntaxLicense}
+-->
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Codex Monitor</title>
-<style>${css}</style>
+<style>${css}
+${fs.readFileSync(path.join(here, 'dispatch.css'), 'utf8')}
+</style>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <defs>
+    <!-- DeepSeek Harness desktop icon
+${dshLicense}
+    -->
+    <symbol id="dsh-official" viewBox="0 0 1024 1024">${dshIcon}</symbol>
     <clipPath id="gemStarClip">
       <path d="M12 1.2C12 7.18 7.18 12 1.2 12C7.18 12 12 16.82 12 22.8C12 16.82 16.82 12 22.8 12C16.82 12 12 7.18 12 1.2Z"/>
     </clipPath>
@@ -612,14 +796,14 @@ const html = `<!DOCTYPE html>
             </g>
           </svg>
         </span>
-        <span class="medal medal-gpt">
+        <span class="medal medal-gpt" id="brand-medal">
           <svg viewBox="0 0 24 24" fill="currentColor">
             <path d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023l-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365l2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z"/>
           </svg>
         </span>
       </div>
       <div class="brand-copy">
-        <span class="brand-title">Antigravity<span class="brand-x">×</span>Codex</span>
+        <span class="brand-title">Antigravity<span class="brand-x">×</span><span id="brand-executor">Codex</span></span>
         <span class="brand-sub">单向实时监控</span>
       </div>
     </div>
@@ -634,12 +818,23 @@ const html = `<!DOCTYPE html>
 
   <section class="chat-pane">
     <header class="chat-header">
+      <div class="route-control" id="route-control" hidden>
+        <span class="route-label">下一个派发任务给</span><div class="route-options" role="group" aria-label="选择下一个派发任务的执行器">
+          <button type="button" data-route-pick="codex" aria-pressed="false"><span id="route-codex-icon" aria-hidden="true"></span>Codex</button><button type="button" data-route-pick="dsh" aria-pressed="false" title="DeepSeek Harness"><svg class="route-dsh-icon" viewBox="100 140 900 790" aria-hidden="true"><path fill="currentColor" d="${dshSilhouette}"/></svg>DSH</button>
+        </div>
+        <span id="route-fast" hidden><span class="fast-group">
+          <button type="button" class="fast-switch" role="switch" aria-label="派发给 Codex 的任务速度" aria-checked="false" data-fast>
+            <span class="fast-word">Codex Fast</span>${fastTrack()}
+          </button><button type="button" class="speed-reset" data-reset-speed hidden title="随配置">随配置</button>
+        </span></span>
+      </div>
       <div id="thread-meta" class="thread-meta"></div>
       <div class="header-controls">
+        <span id="full-access-note" class="access-note" hidden>写任务完全访问</span>
         <span id="live-pill" class="live-pill" title="每 0.8 秒自动同步"><span class="live-dot"></span><span id="live-text">实时同步</span></span>
-        <button id="follow-btn" class="follow-toggle is-on" type="button" aria-pressed="true" title="新派单出现时自动切换并滚动到底部">
+        <button aria-label="自动跟随" id="follow-btn" class="follow-toggle is-on" type="button" aria-pressed="true" title="新派单出现时自动切换并滚动到底部">
           <span class="toggle-track"><span class="toggle-thumb"></span></span>
-          <span>自动跟随</span>
+          <span><span class="follow-long">自动</span>跟随</span>
         </button>
         <button id="theme-btn" class="icon-btn" type="button" title="切换浅色 / 深色主题">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.2 12.1A6.5 6.5 0 0 1 7.9 3.8a6.5 6.5 0 1 0 8.3 8.3z"/></svg>
@@ -647,13 +842,44 @@ const html = `<!DOCTYPE html>
         <button id="refresh-btn" class="icon-btn" type="button" title="立即刷新">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.25"/><path d="M16.5 3.5v3.2h-3.2"/></svg>
         </button>
+        <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
+          <span id="more-menu" role="menu" aria-label="更多操作" hidden>
+            <small id="menu-access-note" hidden>写任务完全访问</small>
+            <button role="menuitem" id="menu-reset" hidden>随配置</button>
+            <button role="menuitem" data-target="theme-btn">切换浅色 / 深色主题</button>
+            <button role="menuitem" data-target="refresh-btn">刷新</button>
+          </span>
+        </span>
       </div>
     </header>
 
     <div class="compact-switcher">
-      <select id="sess-select" class="ctrl-select"></select>
+      <details id="task-picker" class="task-picker">
+        <summary id="task-trigger" aria-label="切换查看的任务"></summary>
+        <div id="task-options" class="task-options"></div>
+      </details>
     </div>
 
+    <div id="service-update" class="route-notice" role="status" hidden>监控服务仍在使用旧版。重启 Antigravity 后即可加载旧会话切换和模型强度。</div>
+    <div id="mixed-route" class="mixed-route" hidden></div>
+    <button type="button" id="reopen-choice" class="reopen-choice" hidden>待派任务 · 选择执行器</button>
+    <dialog id="first-choice" class="choice" aria-labelledby="choice-title" aria-describedby="choice-summary">
+      <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span>
+        <button type="button" class="choice-later" id="defer-choice">稍后</button></div>
+      <h2 id="choice-title" tabindex="-1" autofocus>这次任务派给谁？</h2>
+      <p id="choice-summary" class="choice-summary"></p>
+      <div class="choice-actions">
+        <button type="button" data-pick="codex" class="choice-pick" aria-label="派给 Codex"><span class="pick-medal" id="choice-codex" aria-hidden="true"></span><span class="pick-name">派给 Codex<small>Codex CLI</small></span><span class="pick-arrow">${arrow}</span></button>
+        <button type="button" data-pick="dsh" class="choice-pick" aria-label="派给 DSH"><span class="pick-medal" id="choice-dsh" aria-hidden="true"></span><span class="pick-name">派给 DSH<small>DeepSeek Harness</small></span><span class="pick-arrow">${arrow}</span></button>
+      </div>
+      <div class="choice-foot"><span>本单 Codex 加速</span>${fastControl("本单 Codex Fast")}</div>
+      <p class="choice-note">本对话会记住选择，之后可在顶栏改派。</p>
+      <div id="choice-notice" class="choice-notice" role="status"></div>
+      <button type="button" data-retry class="retry-detect" hidden>重试检测</button>
+    </dialog>
+    <div id="route-notice" class="route-notice" role="status" hidden><span id="route-message"></span>
+      <button type="button" data-retry class="retry-detect" hidden>重试检测</button>
+    </div>
     <div id="chat-scroll" class="chat-scroll">
       <div id="chat-feed" class="chat-feed"></div>
     </div>

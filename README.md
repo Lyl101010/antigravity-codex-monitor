@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![Version](https://img.shields.io/badge/version-1.1.2-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.0.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -11,17 +11,20 @@
 [![Antigravity Codex Monitor publisher badge](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dlyl101010%252Fantigravity-codex-monitor%26metric%3Dpublisher%26style%3Dflat)](https://hol.org/registry/plugins/lyl101010%2Fantigravity-codex-monitor)
 [![Antigravity Codex Monitor trust badge](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dlyl101010%252Fantigravity-codex-monitor%26metric%3Dtrust%26style%3Dflat)](https://hol.org/registry/plugins/lyl101010%2Fantigravity-codex-monitor)
 
-面向 **Google Antigravity** 的原生 **MCP Server / MCP App**（Model Context Protocol）实时协作监控面板与 `codex-worker` 派单套件。
+在 Antigravity 右侧面板把任务交给本机的 Codex CLI 或 DeepSeek Harness（DSH），跟踪命令、文件变更和最终回复。同一对话可切换后续任务的执行器，历史记录保留每一轮实际的执行器、模型和思考强度。
 
-当你让 Antigravity（Gemini）统筹规划并把编码、重构、写脚本、补单测等任务派发给本地官方 **OpenAI Codex CLI（`codex exec`）** 执行时，以往 `codex exec` 只能在后台黑盒运行、看不到中间过程。装上本插件后，Antigravity 右侧辅助栏会自动弹出 **Codex Monitor**，以 **0.8 秒** 实时流式展示每一次派单的执行命令、语法高亮文件 Diff、模型档位、Token 与缓存命中统计——**纯本地只读轮询，零额外 LLM 消耗，零 CDP 侵入，客户端升级不失效**。
+## 2.0 的主要变化
 
-> 供 AI Agent 读取的自动部署契约见 **[`INSTALL_SKILL.md`](./INSTALL_SKILL.md)**。
+- **按对话派单。** 首单在面板里选择 Codex 或 DSH。任务有固定编号，重复投递同一笔可取回原回执。Git 写任务使用隔离工作树。未选项目时，同一对话的两种执行器共用一个临时工作目录。
+- **实时查看执行。** 可展开正在运行的命令、工具输出、文件 Diff 和最终回复。PowerShell、代码和 Markdown 文件读取支持语法高亮，Diff 用红绿区分增删。浅色和深色都可使用，DSH 沿用蓝色标识。
+- **核对模型和用量。** 分别展示派单方和执行方的实际模型与强度。可用时展开 token 总数、输入、输出和缓存命中。面板注明最近一次调用、本轮合计或会话累计。
+- **下一笔 Codex 的速度。** 选择 Codex 时可将下一笔设为 Fast 或标准，或点「随配置」。开启时显示粒子动效，深色主题使用白色滑块和边框。选择 DSH 时收起速度控件，已保存的预设留给下一笔 Codex 任务。
 
----
+安装契约见 [INSTALL_SKILL.md](./INSTALL_SKILL.md)。
 
-## 实机预览
+## 界面预览
 
-### 15 秒实机动态演示
+下面的截图和动图使用示例任务。
 
 ![Antigravity Codex Monitor 实机动态演示](assets/demo.gif)
 
@@ -35,39 +38,16 @@
 
 ---
 
-## 核心特性
-
-- **告别 `codex exec` 黑盒**：派单瞬间自动弹出右侧栏面板，每 0.8s 实时流式呈现 Codex 正在执行的命令、退出码、语法高亮 Diff、推理模型与 Token / 缓存命中率，纯本地状态指纹轮询，**不消耗任何模型额度**。
-- **按任务难度自动匹配思考强度**：内置 `codex-worker` 调度策略，Antigravity（Gemini）会根据任务复杂度为每次派单自动传入单次 `model_reasoning_effort`（`low` / `medium` / `high` / `xhigh`），不改动你的全局 `config.toml`——简单机械活自动用 `low` 省额度提速，多文件重构或疑难排错自动拉高到 `high` / `xhigh`（也可随时在对话里手动指定覆盖），右侧面板实时标出本轮模型与档位。
-- **原生 MCP App，不惧客户端更新**：严格遵循 Antigravity 官方插件与 MCP Apps（SEP-1865）规范，**不修改 `.asar`、不依赖 CDP 注入、不破坏客户端签名**，官方更新后依然稳定可用。
-- **一个插件，开箱即用**：内置侧栏监控面板 + 跨平台派单脚本（Windows `run-codex.ps1` / macOS & Linux `run-codex.sh`）+ 内嵌 `codex-worker` Skill，前端已预编译为单文件 HTML，**最终用户安装无需 Node.js**。
-- **无工作区也能派单**。省略目标路径时，启动器会在 `~/.gemini/antigravity/scratch/codex-tasks/` 下创建独立任务目录。可用 `ANTIGRAVITY_SCRATCH_DIR` 自定义 scratch 根目录。
-- **默认隔离**。只读和写任务的默认沙箱分别为 `read-only` 和 `workspace-write`。可信写任务可显式指定 `-Sandbox full-access` / `--sandbox full-access`。Git 写任务默认使用 `--worktree`，支持按 `SESSION_ID` 续跑，最多两轮，合并与推送须由用户确认。
-- **自动思考强度分档策略**：
-
-| 思考档位 | 适用任务 | 效果 |
-| :--- | :--- | :--- |
-| `low` | 批量重命名、格式化、固定样板 | 最快最省额度 |
-| `medium`（默认） | 日常脚本、单元测试、单模块修 Bug | 速度与一次通过率平衡 |
-| `high` | 多文件重构、疑难排错、训练/评测流水线 | 减少返工轮次 |
-| `xhigh` | 核心算法、安全鉴权、复杂并发/高危逻辑 | 最高推理深度 |
-
-- **为什么用 `codex exec + Monitor` 而不是 `codex mcp-server`？**
-
-| 对比维度 | `antigravity-codex-monitor` (`codex exec`) | `codex mcp-server` |
-| :--- | :--- | :--- |
-| **执行过程可见性** | 右侧栏每 0.8s 实时直播命令、Diff 与 Token | 黑盒阻塞，任务执行期间看不到实时过程 |
-| **长任务稳定性** | 走 Antigravity 后台异步命令，5–10 分钟任务不断连 | 容易触发 MCP 单次 RPC 调用超时 |
-| **隔离与档位控制** | 自动 Git `--worktree` 隔离 + 按难度自动匹配 `low/medium/high/xhigh` 思考强度 | 仅暴露基础调用，无内置 worktree 封装 |
-
----
-
 ## 快速安装
 
 ### 环境要求
 - **Google Antigravity 2.x** 桌面端
-- **OpenAI Codex CLI**（官方版，已完成 `codex login`）
-- **Python 3.10+** 且已安装 `mcp` 包（`pip install mcp`），支持 1.x 和 2.x
+- 至少配置一个执行器。Codex 用户安装官方 Codex CLI 并登录；DSH 用户安装并配置可运行 `dsh headless` 的 DeepSeek Harness。
+- **Python 3.10+** 且已安装 `mcp` 包（`pip install mcp`），支持 1.x 和 2.x。Python 3.10–3.13 可安装 `backports.zstd` 以读取 DSH 的压缩历史记录，Python 3.14+ 内置此支持。
+
+Codex 默认由自己的 CLI 选择模型。如需只为监控派单固定型号，可在该 MCP 服务的环境中设置 `ANTIGRAVITY_MONITOR_CODEX_MODEL`。DSH 使用自己的模型配置。若需要使用 DSH Desktop 已保存的凭据，可自行开启 `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1`。首次安装默认使用工作区写权限，只读任务使用只读沙箱。
+
+已有安装可从新版目录运行 `python install.py install --force`，再运行 `python install.py verify` 并重新打开面板。安装器保留既有 MCP 服务环境和本地 HTTP 预览开关，派单记录保存在插件目录之外。
 
 ### 方式一：复制引导词发给你的 AI Agent 一键安装（推荐）
 
@@ -108,11 +88,12 @@ python install.py uninstall
 ```mermaid
 flowchart LR
   User["用户"] --> AG["Antigravity (架构规划 / 审阅 / 验收)"]
-  AG -- "1. 并行打开侧栏 (MCP App)" --> Server["plugin/server.py (MCP)"]
-  AG -- "2. 派发工单 (run-codex.ps1 / .sh)" --> Codex["官方 codex exec (worktree / 沙箱隔离)"]
-  Codex -- "写入本地状态与 JSONL 轨迹" --> Logs["~/.codex/sessions & dispatches.json"]
-  Server -- "0.8s 纯本地只读指纹轮询" --> Logs
-  Server -- "实时推送 Diff / 命令 / Token" --> UI["Antigravity 右侧栏 Codex Monitor"]
+  AG -- "带对话 ID 提交任务" --> Server["监控面板与派单服务"]
+  Server -- "选择 Codex" --> Codex["codex exec"]
+  Server -- "选择 DSH" --> DSH["DeepSeek Harness headless"]
+  Codex -- "本地会话记录" --> Server
+  DSH -- "工具调用与结果事件" --> Server
+  Server -- "每 0.8 秒同步" --> UI["Antigravity 右侧栏"]
 ```
 
 ---
@@ -144,11 +125,12 @@ antigravity-codex-monitor/
 
 ---
 
-## 安全与合规边界
+## 本地数据与权限
 
-- **严格单向调用**：仅支持 **Antigravity → 官方 `codex exec`**，不包含任何由 Codex 反向调用个人订阅版 Antigravity CLI（`agy`）的代码或脚本。
-- **不接触任何凭据**：绝不读取、导出或转发 `~/.codex/auth.json`、OAuth Token 或 Cookie；所有模型鉴权完全留存在官方原生 CLI 内部。
-- **纯本地、零遥测**：不连接任何第三方服务器，不收集匿名遥测，默认 MCP 模式下不额外监听外部网络端口。
+派单记录、会话选择、命令输出和用量统计存放在用户本机。MCP 面板通过本地服务读取这些记录，启用可选的 HTTP 预览时绑定到 127.0.0.1。执行任务的 CLI 使用用户已经配置的模型提供商和凭据。
+
+默认写任务使用工作区沙箱。需要在受控环境中为写任务开放完整文件访问时，可在监控服务的环境中设置 `ANTIGRAVITY_MONITOR_WRITE_SANDBOX=full-access`。只读派单继续使用只读沙箱。
+
 
 ---
 

@@ -1,0 +1,3 @@
+# Let the DSH provider read keys from its own managed store for this invocation.
+- id: credentials
+  disabled: false

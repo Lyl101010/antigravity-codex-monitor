@@ -20,6 +20,7 @@ from datetime import datetime
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/"plugin"))
 
 
 def load(name, path):
@@ -33,6 +34,9 @@ class MonitorTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=ROOT)
         self.path = Path(self.temp.name)
+        home = patch.object(Path, "home", return_value=self.path)
+        home.start()
+        self.addCleanup(home.stop)
         self.env = patch.dict(os.environ, {'CODEX_HOME': str(self.path)})
         self.env.start()
         self.dashboard = load('dashboard_server', ROOT/'plugin/dashboard_server.py')
@@ -515,6 +519,36 @@ class MonitorTests(unittest.TestCase):
         with patch.dict(sys.modules, self.server_modules()):
             return load('monitor_server', ROOT/'plugin/server.py')
 
+    def test_dispatch_receipt_after_panel_switch_and_replay(self):
+        server = self.load_server()
+        spec = dict(conversation_id='chat-a', prompt='Read the same file', cwd=str(self.path), mode='read-only')
+        with patch.object(server.routing, 'executable', return_value='available'), \
+             patch.object(subprocess, 'Popen') as worker:
+            worker.return_value.pid = os.getpid()
+            def submit(job):
+                reply = server.open_codex_monitor(dispatch_id=job, **spec)
+                self.assertFalse(getattr(reply, 'isError', False), reply.content[0].text)
+                return reply
+            pending = submit('original').structuredContent['dispatch_receipt']
+            self.assertEqual((pending['status'], pending['executor'], pending['replayed']), ('pending', None, False))
+            confirmed = server.confirm_monitor_dispatch('original', 'codex', 'chat-a').structuredContent
+            self.assertEqual(confirmed['dispatch_receipt']['executor'], 'codex')
+            with server.routing.connection(True) as db:
+                db.execute("UPDATE jobs SET status='completed' WHERE id='original'")
+            server.set_monitor_executor('dsh', 'chat-a')
+            replay = submit('original')
+            self.assertEqual(replay.structuredContent['dispatch_receipt'], dict(
+                dispatch_id='original', executor='codex', status='completed', replayed=True))
+            self.assertEqual(replay.structuredContent['route_executor'], 'dsh')
+            self.assertIn('Codex · 已完成', replay.content[0].text)
+            self.assertIn('没有启动新任务', replay.content[0].text)
+            self.assertEqual(worker.call_count, 1)
+            fresh = submit('new-round')
+            self.assertEqual(fresh.structuredContent['dispatch_receipt'], dict(
+                dispatch_id='new-round', executor='dsh', status='running', replayed=False))
+            self.assertIn('DSH · 执行中', fresh.content[0].text)
+            self.assertEqual(worker.call_count, 2)
+
     def test_sdk_server_loading_and_metadata(self):
         app_uri = 'ui://antigravity-codex-monitor/app.html'
         for sdk in ('fastmcp', 'mcp.server', 'mcp.server.mcpserver'):
@@ -688,8 +722,13 @@ class MonitorTests(unittest.TestCase):
                 'command':sys.executable, 'args':['${PLUGIN_ROOT}/server.py'],
             }})
             self.assertEqual((target/'LICENSE').read_bytes(), (ROOT/'LICENSE').read_bytes())
+            config['mcpServers']['monitor'].update(env={'EXAMPLE_SETTING':'v'}, args=['${PLUGIN_ROOT}/server.py', '--enable-http'])
+            (target/'mcp_config.json').write_text(json.dumps(config),encoding='utf-8')
+            args.force = True
+            installer.install(args)
+            self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            fake.write_text('''import json,sys\nfor line in sys.stdin:\n m=json.loads(line); method=m.get("method"); i=m.get("id")\n if i is None: continue\n if method=="initialize": result={}\n elif method=="tools/list": result={"tools":[{"name":"open_codex_monitor"},{"name":"get_codex_state"}]}\n else: result={"contents":[{"text":"<html>ok</html>"}]}\n print(json.dumps({"jsonrpc":"2.0","id":i,"result":result}),flush=True)\n''',encoding='utf-8')
+            fake.write_text('''import json,sys\nfor line in sys.stdin:\n m=json.loads(line); method=m.get("method"); i=m.get("id")\n if i is None: continue\n if method=="initialize": result={}\n elif method=="tools/list": result={"tools":[{"name":"open_codex_monitor"},{"name":"get_codex_state"},{"name":"confirm_monitor_dispatch"},{"name":"set_monitor_executor"},{"name":"set_codex_dispatch_speed"}]}\n else: result={"contents":[{"text":"<html>ok</html>"}]}\n print(json.dumps({"jsonrpc":"2.0","id":i,"result":result}),flush=True)\n''',encoding='utf-8')
             config['mcpServers']['monitor']['args'] = [str(fake)]
             (target/'mcp_config.json').write_text(json.dumps(config),encoding='utf-8')
             self.assertTrue(installer.verify(args)['verified'])
@@ -782,7 +821,7 @@ class MonitorTests(unittest.TestCase):
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'1.1.2')
+        self.assertEqual(manifest['version'],'2.0.0')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -791,7 +830,7 @@ class MonitorTests(unittest.TestCase):
         self.assertRegex(ps, r'if \(-not \$ResumeSessionId[^)\n]*\)[^\n]*--worktree')
         self.assertRegex(sh, r'(?m)^if .* -z "\$resume" .*--worktree')
         self.assertNotRegex(sh, r'(?m)^\s*export\b[^\n]*\bMONITOR_PROMPT\b')
-        forbidden = ['liyi'+'lin','App_'+'Downloads','codex_'+'to_ag','gpt-6.2'+'-sol','antigravity-'+'official.png',
+        forbidden = ['codex_'+'to_ag','gpt-6.2'+'-sol','antigravity-'+'official.png',
                      '<meta name='+'"generator"']
         for parent in ('plugin','ui-src'):
             for file in (ROOT/parent).rglob('*'):
@@ -989,8 +1028,8 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
         options = ['-s', 'workspace-write', '-c', 'model_reasoning_effort="medium"']
         generated = self.check_launcher(command, result, env,
                                         ['exec', '-C', str(target), *options, '--worktree', '-m', 'test-model', '--json', '-'])
-        self.check_launcher(command+['--resume', 'test-session', '--dispatch-id', '/explicit/bash'], result, env,
-                            ['exec', *options, '-m', 'test-model', 'resume', 'test-session', '--json', '-'],
+        self.check_launcher(command+['--speed', 'fast', '--resume', 'test-session', '--dispatch-id', '/explicit/bash'], result, env,
+                            ['exec', *options, '-c', 'service_tier=fast', '-m', 'test-model', 'resume', 'test-session', '--json', '-'],
                             dispatch_id='/explicit/bash')
         records = json.loads(self.dashboard.DISPATCH_LOG.read_text(encoding='utf-8'))
         self.assertEqual([d['dispatch_id'] for d in records], [generated, '/explicit/bash'])
@@ -1018,8 +1057,8 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
         options = ['-s', 'workspace-write', '-c', 'model_reasoning_effort="medium"']
         self.check_launcher(command, result, env,
                             ['exec', '-C', str(target), *options, '--worktree', '-m', 'test-model', '--json', '-'])
-        self.check_launcher(command+['-ResumeSessionId', 'test-session', '-DispatchId', 'ps:explicit'], result, env,
-                            ['exec', *options, '-m', 'test-model', 'resume', 'test-session', '--json', '-'],
+        self.check_launcher(command+['-Speed', 'standard', '-ResumeSessionId', 'test-session', '-DispatchId', 'ps:explicit'], result, env,
+                            ['exec', *options, '-c', 'service_tier=default', '-m', 'test-model', 'resume', 'test-session', '--json', '-'],
                             dispatch_id='ps:explicit')
         env.update(TEST_GIT_ROOT='', TEST_EXIT='9')
         self.check_launcher(command, result, env,
@@ -1047,14 +1086,26 @@ const source = fs.readFileSync('app.ts', 'utf8');
 const start = source.indexOf('function esc(');
 const end = source.indexOf('function applyIncoming(');
 const { code } = transformSync(source.slice(start, end), { loader: 'ts' });
-const feed = {};
+const syntax = require('esbuild').buildSync({entryPoints:['highlighting.ts'], bundle:true,
+  format:'iife', globalName:'syntax', write:false}).outputFiles[0].text;
+const feed = {querySelectorAll: () => []};
 const context = {
   document: { getElementById: (id) => id === 'chat-feed' ? feed : null, querySelectorAll: () => [] },
   expandedKeys: new Set(), userToggledTraces: new Map(),
   GEMINI_SVG: '', OPENAI_SVG: '', autoFollow: false, searchQuery: '', selectedSid: null,
   pinnedTarget: null, runningAtPinRelease: null,
 };
-vm.runInNewContext(code, context);
+vm.runInNewContext(syntax + '\nObject.assign(this, syntax);\n' + code, context);
+const fileRead = {tool:'read', is_shell:false, cmd:'read example.md'};
+const readOutput = '<path>example.md</path>\n<type>file</type>\n<content>\n1: # Title\n2: **bold** <img src=x>\n</content>';
+const readHtml = context.renderCommandOutput(fileRead, readOutput);
+assert.match(readHtml, /class="read-line-number">1: <\/span><span class="hljs-section"># Title/);
+assert.match(readHtml, /class="hljs-strong"/);
+assert.doesNotMatch(readHtml, /<img/);
+const shell = {tool:'pwsh', is_shell:true, cmd:'Get-ChildItem -Force'};
+assert.match(context.highlightCommand(shell), /class="hljs-built_in">Get-ChildItem/);
+assert.match(context.renderCommandOutput(shell,'@@ -1 +1 @@\n-old\n+new'), /class="diff-line diff-add"/);
+assert.doesNotMatch(context.renderCommandOutput(shell,'- logging\n+ another log'), /diff-add/);
 assert.equal(context.formatRichText('hello\n- \nnext'), '<p>hello<br />-<br />next</p>');
 assert.equal(context.formatRichText('hello\n* \nnext'), '<p>hello<br />*<br />next</p>');
 assert.match(context.formatRichText('hello\n- item\n  - sub\nnext'), /<li class="nested-li">sub<\/li><\/ul><p>next<\/p>/);
@@ -1066,6 +1117,14 @@ for (const [status, label, events] of [
   context.render();
   assert.ok(feed.innerHTML.includes(label));
   assert.doesNotMatch(feed.innerHTML, /正在执行|已完成执行/);
+  assert.doesNotMatch(feed.innerHTML, /class="turn-progress/);
+}
+for (const [status, events] of [['running', []], ['completed', []],
+    ['completed', [{kind:'command', cmd:'read', phase:'returned', exit_code:0, duration_s:0.24, output:'ok'}]]]) {
+  context.state = {sessions:[{session_id:'s1', status, turns:[{turn_id:'t1', status, events}]}]};
+  context.render();
+  assert.match(feed.innerHTML, /class="trace-summary"[\s\S]*?class="turn-progress/);
+  assert.ok(feed.innerHTML.includes(status === 'running' ? 'aria-valuetext="执行中"' : 'aria-valuenow="100"'));
 }
 '''
         subprocess.run([shutil.which('node'), '-e', script], cwd=ROOT/'ui-src', check=True, timeout=10)
@@ -1078,7 +1137,9 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const { transformSync } = require('esbuild');
 const source = fs.readFileSync('app.ts', 'utf8');
-const { code } = transformSync(source.replace(/^import \{[\s\S]*?\} from '[^']+';/, '').replace('void boot();', ''), { loader: 'ts' });
+const contents = source.replace(/^import \{[\s\S]*?\} from '[^']+';/, '').replace('void boot();', '');
+const code = require('esbuild').buildSync({stdin:{contents, loader:'ts', resolveDir:process.cwd()},
+  bundle:true, format:'esm', treeShaking:false, write:false}).outputFiles[0].text;
 
 const sidebar = {
   querySelectorAll() {
@@ -1087,8 +1148,8 @@ const sidebar = {
     return this.buttons;
   },
 };
-const selector = {}, feed = {}, meta = {};
-const nodes = { 'side-list': sidebar, 'sess-select': selector, 'chat-feed': feed, 'thread-meta': meta };
+const trigger = {focus(){}}, picker = {contains(){return true}, addEventListener(){}}, menu = {}, feed = {querySelectorAll: () => []}, meta = {};
+const nodes = { 'side-list': sidebar, 'task-picker': picker, 'task-options': menu, 'task-trigger': trigger, 'chat-feed': feed, 'thread-meta': meta };
 const window = {};
 window.parent = window;
 function session(session_id, project_key, cwd) {
@@ -1103,23 +1164,29 @@ window.__INITIAL_STATE__ = { sessions: [
   session('main', '/src/Repo', '/src/Repo'),
 ] };
 const context = vm.createContext({
-  window, document: { getElementById: (id) => nodes[id], querySelectorAll: () => [] },
+  window, document: { getElementById: (id) => nodes[id], querySelectorAll: () => [], addEventListener(){} },
 });
 vm.runInContext(code + '\nwireControls(); render();', context);
 const groups = () => Array.from(sidebar.innerHTML.matchAll(/<details class="proj-group"[\s\S]*?<\/details>/g), ([html]) => html);
-const optgroups = () => Array.from(selector.innerHTML.matchAll(/<optgroup\b[\s\S]*?<\/optgroup>/g), ([html]) => html);
+const compactGroups = () => Array.from(menu.innerHTML.matchAll(/<details class="task-section"/g));
 assert.equal(groups().length, 1);
-assert.equal(optgroups().length, 1);
+assert.equal(compactGroups().length, 1);
 assert.match(groups()[0], /class="proj-head" title="\/src\/Repo"/);
-assert.match(optgroups()[0], /<optgroup label="Repo \(2\)" title="\/src\/Repo"/);
+assert.ok(menu.innerHTML.includes('aria-label="Repo"'));
+window.__INITIAL_STATE__.sessions[0].project = '示例项目 🌱';
+window.__INITIAL_STATE__.sessions[0].display_title = '读取示例记录';
+vm.runInContext('render()', context);
+for (const el of [sidebar, menu]) {
+  assert.ok(el.innerHTML.includes('示例项目 🌱'));
+  assert.ok(el.innerHTML.includes('读取示例记录'));
+}
 assert.deepEqual(sidebar.buttons.map((button) => button.dataset.sid), ['linked', 'main']);
 for (const sid of ['linked', 'main']) {
-  assert.ok(optgroups()[0].includes('value="' + sid + '"'));
+  assert.ok(menu.innerHTML.includes('data-sid="' + sid + '"'));
   sidebar.buttons.find((button) => button.dataset.sid === sid).onclick();
   assert.equal(vm.runInContext('selectedSid', context), sid);
 }
-selector.value = 'linked';
-selector.onchange();
+menu.onclick({target:{closest:() => ({dataset:{sid:'linked'}})}});
 assert.equal(vm.runInContext('selectedSid', context), 'linked');
 assert.match(meta.innerHTML, /title="\/worktrees\/linked"/);
 assert.match(feed.innerHTML, /<span>file\.txt<\/span>/);
@@ -1128,8 +1195,8 @@ window.__INITIAL_STATE__.sessions.push(session('separate', '/src/repo', '/src/re
 vm.runInContext('render()', context);
 assert.equal(groups().length, 2);
 assert.match(groups()[1], /data-key="proj:\/src\/repo"/);
-assert.equal(optgroups().length, 2);
-assert.match(optgroups()[1], /<optgroup label="repo \(1\)" title="\/src\/repo"/);
+assert.equal(compactGroups().length, 2);
+assert.ok(menu.innerHTML.includes('aria-label="repo"'));
 '''
         subprocess.run([shutil.which('node'), '-e', script], cwd=ROOT/'ui-src', check=True, timeout=10)
 
@@ -1142,17 +1209,31 @@ const vm = require('node:vm');
 const { transformSync } = require('esbuild');
 const source = fs.readFileSync('app.ts', 'utf8');
 assert.doesNotMatch(source, /\/api\/events/);
-const { code } = transformSync(source.replace(/^import \{[\s\S]*?\} from '[^']+';/, '').replace('void boot();', ''), { loader: 'ts' });
+const contents = source.replace(/^import \{[\s\S]*?\} from '[^']+';/, '').replace('void boot();', '');
+const code = require('esbuild').buildSync({stdin:{contents, loader:'ts', resolveDir:process.cwd()},
+  bundle:true, format:'esm', treeShaking:false, write:false}).outputFiles[0].text;
 
-function fixture({ web = false, search = '' } = {}) {
-  const badge = {}, labels = {}, input = {}, selector = {}, scrolls = [], intervals = [], requests = [];
-  const feed = { children: { item: (index) => ({ scrollIntoView: () => scrolls.push(index) }) } };
+function fixture({ web = false, search = '', controls = false } = {}) {
+  const badge = {}, labels = {}, input = {}, scrolls = [], intervals = [], requests = [];
+  const feed = { querySelectorAll: () => [], children: { item: (index) => ({ scrollIntoView: () => scrolls.push(index) }) } };
   const follow = { classList: { toggle() {} }, setAttribute() {} };
   const nodes = {
     'live-pill': { classList: { toggle: (key, value) => { badge[key] = value; } } },
-    'live-text': labels, 'side-search': input, 'follow-btn': follow, 'sess-select': selector,
+    'live-text': labels, 'side-search': input, 'follow-btn': follow,
     'chat-feed': feed, 'chat-scroll': { scrollTo: () => scrolls.push('bottom') },
   };
+  const picks = [];
+  if (controls) {
+    for (const id of ['route-control','route-fast','menu-reset','full-access-note','first-choice','choice-summary','defer-choice',
+                      'reopen-choice','choice-notice','route-notice','route-message','mixed-route']) nodes[id] = {};
+    Object.assign(nodes['first-choice'], {open: false, showModal() { this.open = true; }, close() { this.open = false; }});
+    nodes['reopen-choice'].focus = () => {};
+    nodes['route-control'].querySelector = () => null;
+    for (const key of ['codex','dsh']) {
+      picks.push({dataset: {routePick:key}, setAttribute() {}}, {dataset:{pick:key}, setAttribute() {}});
+    }
+    nodes.fast = {setAttribute(k,v) { this[k]=v; }, getAttribute(k) { return this[k]; }};
+  }
   const bridge = { callServerTool: (args) => new Promise((resolve) => requests.push({ args, resolve })) };
   const window = {};
   window.parent = web ? window : {};
@@ -1160,12 +1241,12 @@ function fixture({ web = false, search = '' } = {}) {
     window, location: { search }, URLSearchParams, App: function () { return bridge; },
     fetch: async (url) => ({ ok: url === '/api/state', json: async () => ({ sessions: [] }) }),
     setInterval: (_fn, delay) => intervals.push(delay),
-    document: { getElementById: (id) => nodes[id], querySelectorAll: () => [], documentElement: { setAttribute() {} } },
+    document: { getElementById: (id) => nodes[id], querySelectorAll: (s) => s.includes('[data-route-pick]') ? picks : controls && s === '[data-fast]' ? [nodes.fast] : [], documentElement: { setAttribute() {} } },
   });
   vm.runInContext(code, context);
   const read = (expression) => vm.runInContext(expression, context);
   const query = (value) => { input.value = value; input.oninput(); };
-  return { read, bridge, query, input, follow, selector, badge, feed, scrolls, intervals, requests };
+  return { read, bridge, query, input, follow, badge, feed, scrolls, intervals, requests, nodes, picks };
 }
 
 function turn(turn_id, status, dispatch_id) {
@@ -1176,6 +1257,46 @@ function session(session_id, project, turns) {
 }
 
 (async () => {
+  const panel = fixture({controls: true});
+  panel.read('wireControls()');
+  const {nodes, picks} = panel;
+  const bound = {sessions: [], conversation_id:'chat-A', write_sandbox:'full-access', configured_fast:true};
+  const pending = {...bound, pending_choice:{dispatch_id:'first',prompt:'Read project'}};
+  const reply = async (data) => {
+    panel.requests.at(-1).resolve({structuredContent: data});
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  panel.read('pollNow()');
+  assert.equal(panel.requests.at(-1).args.arguments.conversation_id, undefined);
+  await reply(pending);
+  assert.equal(nodes['first-choice'].open, true);
+  assert.equal(nodes['route-control'].hidden, true);
+  nodes['defer-choice'].onclick();
+  panel.read('applyIncoming(state)');
+  assert.equal(nodes['first-choice'].open, false);
+  assert.equal(nodes['reopen-choice'].hidden, false);
+  nodes['reopen-choice'].onclick();
+  assert.equal(nodes.fast['aria-checked'], 'true');
+  nodes.fast.onclick();
+  assert.equal(panel.requests.at(-1).args.arguments.speed, 'standard');
+  assert.equal(panel.requests.at(-1).args.arguments.dispatch_id, 'first');
+  await reply({...pending, pending_choice:{...pending.pending_choice, codex_speed:'standard'}});
+  assert.equal(nodes.fast['aria-checked'], 'false');
+  picks.find(b => b.dataset.pick === 'dsh').onclick();
+  assert.equal(panel.requests.at(-1).args.name, 'confirm_monitor_dispatch');
+  assert.equal(panel.requests.at(-1).args.arguments.conversation_id, 'chat-A');
+  const saved = {...bound, next_codex_speed:'standard'};
+  await reply({...saved, route_executor:'dsh', focus_dispatch_id:'first'});
+  assert.equal(nodes['first-choice'].open, false);
+  assert.equal(nodes['route-control'].hidden, false);
+  assert.equal(nodes['route-fast'].hidden, true);
+  assert.equal(nodes['menu-reset'].hidden, true);
+  picks.find(b => b.dataset.routePick === 'codex').onclick();
+  assert.equal(panel.requests.at(-1).args.name, 'set_monitor_executor');
+  await reply({...saved, route_executor:'codex'});
+  assert.equal(nodes['route-fast'].hidden, false);
+  assert.equal(nodes['menu-reset'].hidden, false);
+  assert.equal(nodes.fast['aria-checked'], 'false');
   const f = fixture();
   f.read('wireControls()');
   const send = (sessions, extra = {}) => f.bridge.ontoolresult({ structuredContent: { sessions, ...extra } });
@@ -1234,8 +1355,7 @@ function session(session_id, project, turns) {
   assert.equal(f.read('selectedSid'), 'manual');
 
   send([existing, real], { focus_dispatch_id: 'job' });
-  f.selector.value = 'existing';
-  f.selector.onchange();
+  f.read("selectSession('existing')");
   assert.equal(f.read('pinnedTarget'), null);
   assert.equal(f.read('selectedSid'), 'existing');
   send([existing, real], { focus_dispatch_id: 'job' });

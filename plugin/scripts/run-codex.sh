@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-target='' prompt='' prompt_file='' resume='' mode=write effort=medium model='' in_place=0 sandbox=''
+target='' prompt='' prompt_file='' resume='' mode=write effort=medium model='' in_place=0 sandbox='' speed=inherit
 dispatch_id='' dispatch_supplied=0
 while (($#)); do
   case "$1" in
@@ -8,6 +8,7 @@ while (($#)); do
     --prompt-file) prompt_file=${2:?}; shift 2;; --resume) resume=${2:?}; shift 2;;
     --mode) mode=${2:?}; shift 2;; --effort) effort=${2:?}; shift 2;;
     --model) model=${2?}; shift 2;; --in-place) in_place=1; shift;;
+    --speed) speed=${2:?}; shift 2;;
     --sandbox) sandbox=${2?}; shift 2;;
     --dispatch-id) dispatch_id=${2?}; dispatch_supplied=1; shift 2;;
     *) printf 'Unknown argument: %s\n' "$1" >&2; exit 2;;
@@ -15,6 +16,7 @@ while (($#)); do
 done
 case "$mode" in read-only|write) ;; *) exit 2;; esac
 case "$effort" in low|medium|high|xhigh) ;; *) exit 2;; esac
+case "$speed" in inherit|fast|standard) ;; *) printf 'Invalid Codex speed: %s\n' "$speed" >&2; exit 2;; esac
 case "$sandbox" in
   '') if [[ "$mode" == write ]]; then sandbox=workspace-write; else sandbox=read-only; fi;;
   read-only|workspace-write|full-access) ;;
@@ -71,13 +73,20 @@ started=$("$python" -c 'from datetime import datetime,timezone; print(datetime.n
 is_git=0
 if (( ! scratch_task )); then
   root=$(git -C "$target" rev-parse --show-toplevel 2>/dev/null || true)
-  if [[ -n "$root" ]]; then is_git=1; target=$root; fi
+  if [[ -n "$root" ]]; then
+    is_git=1
+    if (( ! in_place )); then target=$root; fi
+  fi
 fi
 args=(exec)
 if [[ -z "$resume" ]]; then args+=(-C "$target"); fi
 if [[ "$sandbox" == full-access ]]; then args+=(--dangerously-bypass-approvals-and-sandbox); else args+=(-s "$sandbox"); fi
 args+=(-c "model_reasoning_effort=\"$effort\"")
 if (( ! is_git )); then args+=(--skip-git-repo-check); fi
+case "$speed" in
+  fast) args+=(-c 'service_tier=fast');;
+  standard) args+=(-c 'service_tier=default');;
+esac
 if (( is_git && ! in_place )) && [[ "$mode" == write && -z "$resume" ]]; then args+=(--worktree); fi
 if [[ -n "$model" ]]; then args+=(-m "$model"); fi
 if [[ -n "$resume" ]]; then args+=(resume "$resume"); fi
@@ -85,7 +94,7 @@ args+=(--json -)
 session=$resume
 update() {
   printf '%s\n%s' "$dispatch_id" "$prompt" | MONITOR_TARGET="$target" MONITOR_MODE="$mode" MONITOR_SANDBOX="$sandbox" \
-    MONITOR_MODEL="$model" MONITOR_EFFORT="$effort" MONITOR_STARTED="$started" MONITOR_SESSION="$session" \
+    MONITOR_MODEL="$model" MONITOR_SPEED="$speed" MONITOR_EFFORT="$effort" MONITOR_STARTED="$started" MONITOR_SESSION="$session" \
     MONITOR_STATUS="$1" MONITOR_EXIT="${2:-}" "$python" -c '
 import json, os, pathlib, sys, tempfile, time
 e = os.environ
@@ -94,7 +103,7 @@ dispatch_id = sys.stdin.buffer.readline().decode("utf-8").rstrip("\n")
 preview = sys.stdin.buffer.read().decode("utf-8", errors="replace")[:4000]
 entry = dict(dispatch_id=dispatch_id, direction="ag_to_codex", session_id=e["MONITOR_SESSION"],
              target_root=e["MONITOR_TARGET"], mode=e["MONITOR_MODE"], model=e["MONITOR_MODEL"],
-             sandbox=e["MONITOR_SANDBOX"],
+             sandbox=e["MONITOR_SANDBOX"], codex_speed=e["MONITOR_SPEED"],
              effort=e["MONITOR_EFFORT"], started_at=e["MONITOR_STARTED"], prompt_preview=preview,
              status=e["MONITOR_STATUS"], exit_code=e["MONITOR_EXIT"])
 lock = p.with_suffix(".json.lock")

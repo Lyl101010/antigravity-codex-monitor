@@ -1,0 +1,147 @@
+"""Check the actual DSH wire request and archived effort without an API account."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin"))
+import dispatch_worker
+import dsh_groups
+import routing
+import run_models
+
+
+class MessagesHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        reply = dict(id="test", type="message", role="assistant", model=request["model"], content=[],
+                     stop_reason=None, stop_sequence=None, usage=dict(input_tokens=5, output_tokens=0))
+        if self.path.endswith("/count_tokens"):
+            body = b'{"input_tokens":5}'
+            mime = "application/json"
+        elif request.get("stream"):
+            self.server.efforts.append((request["model"], request.get("output_config", {}).get("effort")))
+            events = [
+                ("message_start", dict(message=reply)),
+                ("content_block_start", dict(index=0, content_block=dict(type="text", text=""))),
+                ("content_block_delta", dict(index=0, delta=dict(type="text_delta", text="OK"))),
+                ("content_block_stop", dict(index=0)),
+                ("message_delta", dict(delta=dict(stop_reason="end_turn", stop_sequence=None), usage=dict(output_tokens=1))),
+                ("message_stop", {}),
+            ]
+            body = "".join(f"event: {name}\ndata: {json.dumps(dict(type=name, **data))}\n\n"
+                           for name, data in events).encode()
+            mime = "text/event-stream"
+        else:
+            reply.update(content=[dict(type="text", text="OK")], stop_reason="end_turn")
+            body = json.dumps(reply).encode()
+            mime = "application/json"
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@unittest.skipUnless(routing.executable("dsh"), "requires DeepSeek Harness")
+class DshEffortTests(unittest.TestCase):
+    def test_task_tier_reaches_provider_and_resumed_session(self):
+        with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), MessagesHandler) as peer:
+            project = Path(tmp) / "示例项目 🌱"
+            project.mkdir()
+            peer.efforts = []
+            threading.Thread(target=peer.serve_forever, daemon=True).start()
+            settings = dict(DSH_HOME=str(Path(tmp) / "dsh"), CODEX_HOME=str(Path(tmp) / "codex"),
+                            DEEPSEEK_BASE_URL=f"http://127.0.0.1:{peer.server_port}", DEEPSEEK_API_KEY="local-test",
+                            ANTIGRAVITY_MONITOR_DSH_STORED_AUTH="0", NO_PROXY="127.0.0.1,localhost")
+            try:
+                with patch.dict(os.environ, settings), patch.object(dispatch_worker, "save"):
+                    session = ""
+                    for tier, expected in [("low", "low"), ("xhigh", "max"), ("medium", "high"), ("high", "high")]:
+                        with self.subTest(tier=tier), tempfile.TemporaryFile() as diagnostics:
+                            trace = {"events": []}
+                            job = dict(conversation="test-chat", cwd=str(project), mode="read-only", resume=session, prompt="Reply OK.", effort=tier,
+                                       started=routing.now_ms(), status="running")
+                            peer.efforts.clear()
+                            status = dispatch_worker.run_dsh(job, trace, diagnostics)
+                            diagnostics.seek(0)
+                            self.assertEqual(status, "completed", diagnostics.read().decode("utf8", "replace"))
+                            self.assertIn(("deepseek-flash", expected), peer.efforts)
+                            if run_models.zstd is not None:
+                                self.assertEqual(run_models.dsh(job, trace)[1], expected)
+                            if session:
+                                self.assertEqual(trace["session_id"], session)
+                            session = trace["session_id"]
+                    # The sidebar needs both the Workspace membership and a nonblank SessionSummary.
+                    profile = dsh_groups.home() / "profiles/desktop"
+                    profile.mkdir(parents=True)
+                    overlay = profile / "cordis.patch.yml"
+                    observer = profile / "observer.mjs"
+                    observer.write_text("""import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+export function apply(ctx) {
+  ctx.on('api-session/added', row => appendFileSync('rows.jsonl', JSON.stringify(row) + '\\n'));
+  writeFileSync('ready', '');
+  setInterval(() => { if (existsSync('stop')) process.exit(0); }, 100).unref();
+}
+""", encoding="utf8")
+                    overlay.write_text("- insert:\n    - id: observer\n      name: ./observer.mjs\n", encoding="utf8")
+                    dsh_groups.configure_desktop(routing.ROOT)
+                    env = dict(os.environ)
+                    args = dispatch_worker.dsh_command(project, env) + ["web", "--patch", str(overlay), "--no-open", "--port", "0"]
+                    with subprocess.Popen(args, cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as host:
+                        try:
+                            deadline = time.monotonic() + 25
+                            while not (project / "ready").exists() and host.poll() is None and time.monotonic() < deadline:
+                                time.sleep(0.1)
+                            self.assertTrue((project / "ready").exists(), "DSH test host failed to start")
+                            new_trace = {"events": []}
+                            cwd = str(project)
+                            if os.name == "nt":
+                                cwd = "\\\\?\\" + cwd
+                            with tempfile.TemporaryFile() as diagnostics:
+                                status = dispatch_worker.run_dsh(dict(job, resume="", cwd=cwd), new_trace, diagnostics)
+                                diagnostics.seek(0)
+                                self.assertEqual(status, "completed", diagnostics.read().decode("utf8", "replace"))
+                            second = new_trace["session_id"]
+                            self.assertNotEqual(second, session)
+                            pending = dsh_groups.home() / "antigravity-monitor/pending"
+                            deadline = time.monotonic() + 20
+                            while (pending / (second + ".json")).exists() and time.monotonic() < deadline:
+                                time.sleep(0.2)
+                            state_file = dsh_groups.home() / "storages/workspace.json"
+                            def workspaces():
+                                return json.loads(state_file.read_text("utf8"))["tables"]["workspaces"]
+                            wid = next(key for key, group in workspaces().items() if second in group["sessionIds"])
+                            self.assertEqual(workspaces()[wid]["title"], project.name)
+                            dsh_groups.request_title(wid, project.name, "派单校验 🌲")
+                            deadline = time.monotonic() + 12
+                            while list(pending.glob("name-*.json")) and time.monotonic() < deadline:
+                                time.sleep(0.2)
+                        finally:
+                            (project / "stop").touch()
+                            try:
+                                _, stderr = host.communicate(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                host.terminate()
+                                _, stderr = host.communicate(timeout=5)
+                    self.assertEqual(host.returncode, 0, stderr.decode("utf8", "replace"))
+                    rows = [json.loads(line) for line in (project / "rows.jsonl").read_text("utf8").splitlines()]
+                    self.assertTrue(any(row["sessionId"] == second and not row["blank"] and Path(row["cwd"]) == project
+                                        for row in rows), stderr.decode("utf8", "replace"))
+                    registry = json.loads((dsh_groups.home() / "storages/workspace.json").read_text("utf8"))
+                    groups = [group for group in registry["tables"]["workspaces"].values() if session in group["sessionIds"]]
+                    self.assertEqual([(Path(g["path"]), g["title"]) for g in groups], [(project, "派单校验 🌲")])
+                    self.assertIn(second, groups[0]["sessionIds"], stderr.decode("utf8", "replace"))
+                    self.assertEqual(list(pending.glob("*.json")), [])
+            finally:
+                peer.shutdown()

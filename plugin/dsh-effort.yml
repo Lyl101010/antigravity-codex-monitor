@@ -1,0 +1,4 @@
+- insert:
+    - id: monitor-dispatch-effort
+      name: ./scripts/dsh-effort.mjs
+      inject: [llm]

@@ -5,3 +5,11 @@ ui-src/node_modules/
 .DS_Store
 Thumbs.db
 *.log
+plugin/mcp_config.json
+.env
+.env.*
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.jsonl
+*.jsonl.zstd

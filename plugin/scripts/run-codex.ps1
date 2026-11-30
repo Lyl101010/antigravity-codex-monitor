@@ -3,6 +3,7 @@ param(
     [string]$TargetPath='',
     [ValidateSet('read-only','write')][string]$Mode='write',
     [ValidateSet('low','medium','high','xhigh')][string]$Effort='medium',
+    [ValidateSet('inherit','fast','standard')][string]$Speed='inherit',
     [string]$Model='', [string]$Prompt='', [string]$PromptFile='',
     [string]$ResumeSessionId='', [switch]$InPlace, [string]$DispatchId='',
     [ValidateSet('','read-only','workspace-write','full-access',IgnoreCase=$false)][string]$Sandbox=''
@@ -77,7 +78,7 @@ if (-not $scratchTask -and (Get-Command git -ErrorAction SilentlyContinue)) {
         $isGit = ($LASTEXITCODE -eq 0 -and [bool]$root)
     } finally { $ErrorActionPreference = $old }
 }
-if ($isGit) { $target = $root.Trim() }
+if ($isGit -and -not $InPlace) { $target = $root.Trim() }
 $config = 'model_reasoning_effort="{0}"' -f $Effort
 if ($PSVersionTable.PSVersion -lt [version]'7.3' -or $PSNativeCommandArgumentPassing -eq 'Legacy' -or
     ($PSNativeCommandArgumentPassing -eq 'Windows' -and $codex.Source -match '\.(cmd|bat|ps1)$')) {
@@ -88,6 +89,8 @@ if (-not $ResumeSessionId) { $arguments += @('-C',$target) }
 if ($Sandbox -eq 'full-access') { $arguments += '--dangerously-bypass-approvals-and-sandbox' }
 else { $arguments += @('-s',$Sandbox) }
 $arguments += @('-c',$config)
+if ($Speed -eq 'fast') { $arguments += @('-c','service_tier=fast') }
+if ($Speed -eq 'standard') { $arguments += @('-c','service_tier=default') }
 if (-not $isGit) { $arguments += '--skip-git-repo-check' }
 if (-not $ResumeSessionId -and $isGit -and $Mode -eq 'write' -and -not $InPlace) { $arguments += '--worktree' }
 if ($Model) { $arguments += @('-m',$Model) }
@@ -96,7 +99,7 @@ $arguments += @('--json','-')
 $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $userHome '.codex' }
 [IO.Directory]::CreateDirectory($codexHome) | Out-Null
 $logPath = Join-Path $codexHome 'codex-worker-dispatches.json'
-$entry = @{dispatch_id=$DispatchId; direction='ag_to_codex'; session_id=$ResumeSessionId; target_root=$target; mode=$Mode; sandbox=$Sandbox; model=$Model; effort=$Effort; started_at=[DateTime]::UtcNow.ToString('o'); prompt_preview=$Prompt.Substring(0,[Math]::Min(4000,$Prompt.Length)); status='running'}
+$entry = @{codex_speed=$Speed; dispatch_id=$DispatchId; direction='ag_to_codex'; session_id=$ResumeSessionId; target_root=$target; mode=$Mode; sandbox=$Sandbox; model=$Model; effort=$Effort; started_at=[DateTime]::UtcNow.ToString('o'); prompt_preview=$Prompt.Substring(0,[Math]::Min(4000,$Prompt.Length)); status='running'}
 function Update-Dispatch {
     $lockPath = "$logPath.lock"
     $deadline = [DateTime]::UtcNow.AddSeconds(10)

@@ -1,3 +1,9 @@
+import routing
+import dispatch_workspace
+import workspace_names
+import legacy_dispatch
+import run_models
+
 import argparse
 import json
 import os
@@ -26,10 +32,7 @@ _SERVER_REF = None
 def clean_path(p):
     if not p:
         return ""
-    s = str(p)
-    if s.startswith("\\\\?\\"):
-        s = s[4:]
-    return s
+    return str(dispatch_workspace.workspace_path(p)) if os.name == "nt" and str(p).startswith("\\\\?\\") else str(p)
 
 
 def path_key(p):
@@ -223,15 +226,7 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
 
 
 def load_dispatches():
-    if not DISPATCH_LOG.is_file():
-        return []
-    try:
-        data = json.loads(DISPATCH_LOG.read_text(encoding="utf-8-sig"))
-        if isinstance(data, list):
-            return [d for d in data if isinstance(d, dict) and d.get("direction", "ag_to_codex") == "ag_to_codex"]
-    except Exception:
-        pass
-    return []
+    return dispatch_workspace.load_codex_dispatches(DISPATCH_LOG)
 
 
 def _dispatch_log_stat():
@@ -265,10 +260,11 @@ def parse_rollout(path_str):
     current = None
     last_model = ""
     last_effort = ""
+    next_tier = None
     last_cwd = ""
 
     def ensure_turn(turn_id, ts):
-        nonlocal current
+        nonlocal current, next_tier
         if current is None or (turn_id and current.get("turn_id") != turn_id):
             current = {
                 "turn_id": turn_id or f"turn-{len(turns) + 1}",
@@ -285,6 +281,9 @@ def parse_rollout(path_str):
                 "cmd_count": 0,
                 "tokens": None,
             }
+            if next_tier:
+                current["service_tier"] = next_tier
+                next_tier = None
             turns.append(current)
         return current
 
@@ -310,6 +309,8 @@ def parse_rollout(path_str):
             last_cwd = clean_path(pl.get("cwd") or last_cwd)
             tr = ensure_turn(pl.get("turn_id"), ts)
             tr["model"] = last_model
+            if isinstance(pl.get("service_tier"), str):
+                tr["service_tier"] = pl["service_tier"]
             tr["effort"] = last_effort
             tr["cwd"] = last_cwd
 
@@ -322,11 +323,21 @@ def parse_rollout(path_str):
             elif sub == "thread_settings_applied":
                 ts_obj = pl.get("thread_settings") or {}
                 last_model = ts_obj.get("model") or last_model
-                if current:
+                last_effort = ts_obj.get("reasoning_effort") or last_effort
+                tier = ts_obj.get("service_tier")
+                if isinstance(tier, str):
+                    if current and current["status"] == "running":
+                        current["service_tier"] = tier
+                    else:
+                        next_tier = tier
+                if current and current["status"] == "running":
                     current["model"] = last_model
-            elif sub == "item_completed":
-                tr = ensure_turn(pl.get("turn_id"), ts)
+                    current["effort"] = last_effort
+            elif sub in ("item_started", "item_completed"):
                 item = pl.get("item") or {}
+                if sub == "item_started" and (item.get("type") != "CommandExecution" or not item.get("id")):
+                    continue
+                tr = ensure_turn(pl.get("turn_id"), ts)
                 itype = item.get("type")
                 if itype == "UserMessage":
                     texts = [c.get("text", "") for c in (item.get("content") or []) if isinstance(c, dict)]
@@ -340,6 +351,7 @@ def parse_rollout(path_str):
                         if item.get("phase") == "commentary":
                             tr["events"].append({
                                 "kind": "commentary",
+                                "started_ms": to_epoch_ms(ts),
                                 "ts": fmt_ts(ts),
                                 "text": msg,
                             })
@@ -354,15 +366,19 @@ def parse_rollout(path_str):
                     out = str(item.get("aggregated_output") or "")
                     if len(out) > 4000:
                         out = out[:4000] + "\n... (truncated)"
-                    tr["cmd_count"] += 1
-                    tr["events"].append({
-                        "kind": "command",
-                        "ts": fmt_ts(ts),
-                        "cmd": cmd_str,
-                        "exit_code": item.get("exit_code"),
-                        "duration_s": dur_s,
-                        "output": out,
-                    })
+                    call_id = item.get("id")
+                    command = next((e for e in reversed(tr["events"]) if call_id and e.get("call_id") == call_id), None)
+                    if command is None:
+                        command = dict(kind="command", call_id=call_id, is_shell=True, ts=fmt_ts(ts),
+                                       started_ms=pl.get("started_at_ms") or to_epoch_ms(ts), cmd=cmd_str)
+                        tr["events"].append(command)
+                        tr["cmd_count"] += 1
+                    code = item.get("exit_code")
+                    status = str(item.get("status", "")).lower()
+                    phase = ("waiting" if sub == "item_started" else
+                             "interrupted" if status in ("cancelled", "interrupted", "aborted") else
+                             "error" if status in ("failed", "declined") or code not in (0, None) else "returned")
+                    command.update(phase=phase, exit_code=code, duration_s=dur_s, output=out)
                 elif itype == "FileChange":
                     changes = item.get("changes") or {}
                     file_items = []
@@ -392,6 +408,7 @@ def parse_rollout(path_str):
                     if file_items:
                         tr["events"].append({
                             "kind": "file_change",
+                            "started_ms": to_epoch_ms(ts),
                             "ts": fmt_ts(ts),
                             "changes": file_items,
                         })
@@ -405,6 +422,7 @@ def parse_rollout(path_str):
                     reas = usage.get("reasoning_output_tokens", 0) or 0
                     tot = usage.get("total_tokens", inp + out) or 0
                     current["tokens"] = {
+                        "scope": "request" if info.get("last_token_usage") else "session",
                         "input": inp,
                         "cached": cached,
                         "output": out,
@@ -426,6 +444,10 @@ def parse_rollout(path_str):
                     tr["final_message"] = pl["last_agent_message"]
 
     for tr in turns:
+        if tr["status"] != "running":
+            for event in tr["events"]:
+                if event.get("phase") == "waiting":
+                    event["phase"] = "interrupted"
         s_dt = parse_dt(tr["started_at"])
         e_dt = parse_dt(tr["ended_at"])
         tr["duration_s"] = round((e_dt - s_dt).total_seconds(), 1) if (s_dt and e_dt) else None
@@ -501,7 +523,10 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
     def attach(session, turn, dispatch, status):
         dispatch_id = dispatch.get("dispatch_id") or ""
         turn["dispatch_id"] = dispatch_id
-        turn["dispatcher_model"] = dispatch.get("dispatcher_model") or ""
+        if dispatch.get("codex_speed") in routing.CODEX_SPEEDS:
+            turn["codex_speed"] = dispatch["codex_speed"]
+        turn["dispatcher_model"], turn["dispatcher_effort"] = run_models.split_model(
+            dispatch.get("dispatcher_model"), dispatch.get("dispatcher_effort"))
         if dispatch_id and dispatch_id not in session["dispatch_ids"]:
             session["dispatch_ids"].append(dispatch_id)
         if status == "failed" and turn["status"] != "aborted":
@@ -576,6 +601,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
             continue
         session = by_sid.get(sid)
         cwd = clean_path(d.get("target_root", ""))
+        dispatcher_model, dispatcher_effort = run_models.split_model(d.get("dispatcher_model"), d.get("dispatcher_effort"))
         turn = {
             "turn_id": "pending-" + d["dispatch_id"] if session and d.get("dispatch_id") else "pending",
             "dispatch_id": d.get("dispatch_id") or "",
@@ -585,8 +611,10 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
             "duration_s": None,
             "status": status,
             "model": d.get("model") or "config default",
-            "dispatcher_model": d.get("dispatcher_model") or "",
-            "effort": d.get("effort") or "medium",
+            "dispatcher_model": dispatcher_model,
+            "dispatcher_effort": dispatcher_effort,
+            "effort": d.get("effort") or "",
+            "codex_speed": d.get("codex_speed"),
             "cwd": cwd,
             "prompt": strip_discipline_footer(d.get("prompt_preview") or ""),
             "final_message": "",
@@ -624,6 +652,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
         if sid:
             by_sid[sid] = session
 
+    routing.merge_sessions(sessions, limit, (include_session_id, include_dispatch_id), repo_identity, fmt_ts)
     sessions.sort(key=lambda s: (s.get("status") == "running", int(s.get("updated_ms") or 0)), reverse=True)
     visible = sessions[:limit]
     for session in sessions[limit:]:
@@ -632,7 +661,10 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
                                           include_dispatch_id in session["dispatch_ids"]))):
             visible.append(session)
 
+    legacy_dispatch.attach(visible)
+    workspace_names.apply_titles(visible)
     return {
+        "history_version": 2,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "server_time_ms": int(time.time() * 1000),
         "sessions": visible,
@@ -640,7 +672,10 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
 
 
 def compute_fingerprint(include_session_id="", include_dispatch_id=""):
-    parts = []
+    parts = [str(routing.fingerprint())]
+    summaries = workspace_names.summary_db()
+    for path in (summaries, summaries.with_name(summaries.name + "-wal"), workspace_names.dsh_groups.home() / "storages/workspace.json"):
+        parts.append(str(run_models.signature(path)))
     dispatch_stat = _dispatch_log_stat()
     if dispatch_stat is not None:
         mtime_ns, size = dispatch_stat

@@ -3,11 +3,15 @@ import json
 import os
 from pathlib import Path
 import queue
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+
+from plugin import dsh_groups
+from plugin.executables import executable
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_TARGET = Path.home() / '.gemini/config/plugins/antigravity-codex-monitor'
@@ -64,7 +68,7 @@ print(importlib.metadata.version("mcp"))
 
 def doctor(args):
     python = discover_python(args.python)
-    codex = shutil.which('codex')
+    codex = executable('codex')
     version = None
     if codex:
         try:
@@ -73,7 +77,7 @@ def doctor(args):
         except (OSError, subprocess.SubprocessError):
             pass
     conflict = Path.home()/'.gemini/config/skills/codex-worker'
-    return {'python':python, 'codex':codex, 'codex_version':version, 'installed':(args.target_dir/'plugin.json').is_file(), 'source_ui_exists':(ROOT/'plugin/ui/app.html').is_file(), 'installed_ui_exists':(args.target_dir/'ui/app.html').is_file(), 'standalone_skill_conflict':conflict.exists(), 'warning':'Standalone codex-worker skill exists; it will not be overwritten.' if conflict.exists() else None}
+    return {'python':python, 'codex':codex, 'codex_version':version, 'dsh':executable('dsh'), 'installed':(args.target_dir/'plugin.json').is_file(), 'source_ui_exists':(ROOT/'plugin/ui/app.html').is_file(), 'installed_ui_exists':(args.target_dir/'ui/app.html').is_file(), 'standalone_skill_conflict':conflict.exists(), 'warning':'Standalone codex-worker skill exists; it will not be overwritten.' if conflict.exists() else None}
 
 
 def check_target(target):
@@ -117,12 +121,22 @@ def install(args):
             raise RuntimeError('No Python with mcp found. Run: python -m pip install mcp')
         py = {'path':os.path.abspath(sys.executable), 'mcp_version':None}
         warning = 'Forced installation without a verified mcp interpreter; run python -m pip install mcp.'
-    config = {'mcpServers':{'monitor':{'command':py['path'], 'args':['${PLUGIN_ROOT}/server.py']}}}
+    config_file = target / 'mcp_config.json'
+    config = json.loads(config_file.read_text(encoding='utf-8-sig')) if config_file.is_file() else {}
+    monitor = config.setdefault('mcpServers', {}).setdefault('monitor', {})
+    flags = ['--enable-http'] if '--enable-http' in monitor.get('args', []) else []
+    monitor.update(command=py['path'], args=['${PLUGIN_ROOT}/server.py', *flags])
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=f'.{target.name}-') as staging:
         staged = Path(staging)/'plugin'
         shutil.copytree(ROOT/'plugin', staged, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
         (staged/'mcp_config.json').write_text(json.dumps(config, indent=2)+'\n',encoding='utf-8')
+        hooks_path = staged/'hooks.json'
+        hooks = json.loads(hooks_path.read_text(encoding='utf-8'))
+        command = [py['path'], './scripts/conversation.py']
+        hooks['monitor-conversation']['PreToolUse'][0]['hooks'][0]['command'] = (
+            subprocess.list2cmdline(command) if os.name == 'nt' else shlex.join(command))
+        hooks_path.write_text(json.dumps(hooks, indent=2)+'\n', encoding='utf-8')
         if os.name != 'nt':
             (staged/'scripts/run-codex.sh').chmod(0o755)
         backup = None
@@ -141,7 +155,10 @@ def install(args):
             raise
         if backup:
             shutil.rmtree(backup)
-    return {'installed':str(target), 'python':py, 'warning':warning, 'standalone_skill_conflict':info['standalone_skill_conflict']}
+    grouped = target == DEFAULT_TARGET.resolve() and dsh_groups.configure_desktop(target)
+    if grouped:
+        subprocess.run([py['path'], str(target / 'workspace_names.py')], check=True)
+    return {'installed':str(target), 'python':py, 'warning':warning, 'standalone_skill_conflict':info['standalone_skill_conflict'], 'dsh_desktop_groups':grouped}
 
 
 def verify(args):
@@ -181,7 +198,7 @@ def verify(args):
         send({'jsonrpc':'2.0','method':'notifications/initialized'})
         tools = request(2,'tools/list',{})
         names = {x['name'] for x in tools['tools']}
-        if not {'open_codex_monitor','get_codex_state'} <= names:
+        if not {'open_codex_monitor', 'get_codex_state', 'confirm_monitor_dispatch', 'set_monitor_executor', 'set_codex_dispatch_speed'} <= names:
             raise RuntimeError('Missing MCP tools')
         resource = request(3,'resources/read',{'uri':APP_URI})
         html = resource['contents'][0].get('text','')
@@ -202,6 +219,8 @@ def uninstall(args):
     target = check_target(args.target_dir)
     if target.exists():
         require_owned_plugin(target)
+        if target == DEFAULT_TARGET.resolve():
+            dsh_groups.configure_desktop(target, enable=False)
         shutil.rmtree(target)
     return {'uninstalled':str(target)}
 

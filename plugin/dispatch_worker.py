@@ -1,0 +1,250 @@
+"""Run one claimed dispatch outside the lifetime of its MCP panel."""
+import difflib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+import dispatch_workspace
+import workspace_names
+import dsh_groups
+import routing
+import run_models
+
+
+CODEX_MODEL = os.environ.get("ANTIGRAVITY_MONITOR_CODEX_MODEL", "").strip()
+
+
+def save(job, trace, status="running"):
+    with routing.connection(True) as db:
+        db.execute("UPDATE jobs SET status=?,updated=?,trace=? WHERE id=?",
+                   (status, routing.now_ms(), json.dumps(trace, ensure_ascii=False), job["id"]))
+
+
+def project_event(trace, record, stamp):
+    kind = record.get("type")
+    if kind == "session":
+        trace["session_id"] = record.get("sessionId", "")
+    elif kind == "tool_call":
+        call_id = record.get("callId")
+        if not call_id:
+            return False
+        args = record.get("input") or {}
+        tool = str(record.get("tool", "tool"))
+        args = args if isinstance(args, dict) else {}
+        command = args.get("command")
+        file_path = args.get("file_path")
+        if tool in ("edit", "write") and isinstance(file_path, str):
+            diff = ""
+            if tool == "edit" and not record.get("truncated") and all(isinstance(args.get(k), str) for k in ("old_string", "new_string")):
+                lines = difflib.unified_diff(args["old_string"].splitlines(), args["new_string"].splitlines(), lineterm="")
+                diff = "\n".join(list(lines)[2:])
+            trace.setdefault("pending_files", {})[call_id] = {"path": file_path, "kind": "update", "diff": diff}
+        trace["events"].append(dict(kind="command", call_id=call_id, tool=tool,
+                                    cmd=command or (f"{tool} {file_path}" if file_path else tool), is_shell=isinstance(command, str), started_ms=stamp, phase="waiting",
+                                    ts="", exit_code=None, duration_s=None, output=""))
+    elif kind == "tool_result":
+        event = next((e for e in reversed(trace["events"]) if e.get("call_id") == record.get("callId")
+                      and e.get("phase") == "waiting"), None)
+        if event is None:
+            return False
+        output = record.get("result") or ""
+        if not isinstance(output, str):
+            output = json.dumps(output, ensure_ascii=False)
+        code = record.get("exit_code")
+        if not isinstance(code, int) or isinstance(code, bool):
+            marker = re.search(r"(?:^|\n)\[exit code: (-?\d+)\]\s*$", output)
+            code = int(marker[1]) if marker else None
+        failed = record.get("status") == "error"
+        event.update(output=output or str((record.get("error") or {}).get("code", "")), exit_code=code,
+                     phase="error" if failed else "returned", duration_s=round((stamp-event["started_ms"])/1000, 1))
+        change = trace.get("pending_files", {}).pop(event["call_id"], None)
+        if change and not failed and code in (None, 0):
+            trace["events"].append({"kind": "file_change", "ts": "", "changes": [change]})
+            trace.setdefault("files", []).append({"path": change["path"], "kind": change["kind"]})
+    elif kind == "text" and record.get("text"):
+        trace["events"].append(dict(kind="commentary", ts="", text=str(record["text"])))
+    elif kind == "final":
+        trace["final_message"] = record.get("text") or ""
+        trace["reason"] = (record.get("reason") or {}).get("kind")
+        if trace["events"] and trace["events"][-1].get("text") == trace["final_message"]:
+            trace["events"].pop()
+    elif kind == "error":
+        trace["events"].append(dict(kind="commentary", ts="", text=record.get("message") or "DSH 执行失败"))
+    elif kind != "status":
+        return False
+    # Opening a Session alone is not an execution step.
+    if kind != "session":
+        trace["last_event_ms"] = stamp
+    return True
+
+
+def dsh_command(cwd, env):
+    cli = routing.executable("dsh")
+    if not cli:
+        raise ValueError("找不到 DSH 启动程序")
+    shim = Path(cli)
+    if os.name == "nt" and shim.suffix.lower() in (".cmd", ".bat"):
+        # Invoke the entry point of the bundled Windows shim without passing cwd through cmd.exe.
+        if shim.as_posix().lower().endswith("/resources/runtime/cli/bin/dsh.cmd"):
+            resources = shim.parents[3]
+            electron = resources.parent / "DeepSeek Harness.exe"
+            archive = resources / "app.asar"
+            if electron.is_file() and archive.is_file():
+                env["ELECTRON_RUN_AS_NODE"] = "1"
+                entry = archive / "dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js"
+                return [str(electron), "--expose-internals", str(entry)]
+        if str(cwd).startswith("\\\\"):
+            raise ValueError("当前 DSH 批处理启动器无法在 UNC 工作目录运行，请使用原生可执行文件")
+    return [cli]
+
+
+def run_dsh(job, trace, diagnostics):
+    cwd = dispatch_workspace.workspace_path(job["cwd"])
+    env = {**os.environ, "ANTIGRAVITY_MONITOR_DSH_EFFORT": job["effort"]}
+    sandbox = routing.dispatch_sandbox(job["mode"])
+    args = [*dsh_command(cwd, env), "headless"]
+    if os.environ.get("ANTIGRAVITY_MONITOR_DSH_STORED_AUTH") == "1":
+        args += ["--patch", str(routing.ROOT / "dsh-stored-auth.yml")]
+    args += ["--patch", str(routing.ROOT / "dsh-effort.yml")]
+    args += ["--json", "--permission-mode",
+             "danger-full-access" if sandbox == "full-access" else sandbox, "--approval-policy", "never"]
+    if job["resume"]:
+        args += ["--session-id", job["resume"]]
+    with tempfile.TemporaryFile() as task:
+        task.write(job["prompt"].encode("utf-8"))
+        task.seek(0)
+        with subprocess.Popen([*args, "-"], stdin=task, stdout=subprocess.PIPE, stderr=diagnostics, cwd=cwd,
+                              env=env,
+                              encoding="utf-8", errors="replace",
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
+            for line in child.stdout:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict) and record.get("type") == "session":
+                    actual = record.get("cwd")
+                    try:
+                        correct = isinstance(actual, str) and cwd.samefile(actual)
+                    except OSError:
+                        correct = False
+                    if not correct:
+                        child.terminate()
+                        raise ValueError(f"DSH 启动目录与派单不符：期望 {cwd}，实际 {actual}")
+                if isinstance(record, dict) and project_event(trace, record, routing.now_ms()):
+                    save(job, trace)
+                    if record.get("type") == "session" and job.get("conversation"):
+                        try:
+                            names = workspace_names.WorkspaceNames([job["conversation"]])
+                            title = names.for_dispatch(job["conversation"], cwd, job["prompt"])
+                            dsh_groups.enqueue(trace["session_id"], cwd, title)
+                            names.sync_title(cwd, title)
+                        except OSError as error:
+                            trace["events"].append(dict(kind="commentary", ts="", text=f"DSH 工作区登记失败：{error}"))
+            code = child.wait()
+    if trace.get("reason") in ("aborted", "cancelled"):
+        return "aborted"
+    return "completed" if code == 0 and trace.get("reason") == "completed" else "failed"
+
+
+def project_codex_command(trace, record, stamp):
+    kind = record.get("type")
+    item = record.get("item") or {}
+    if kind not in ("item.started", "item.updated", "item.completed") or not isinstance(item, dict) or item.get("type") != "command_execution":
+        return False
+    call_id = item.get("id")
+    if not call_id:
+        return False
+    events = trace["events"]
+    command = next((event for event in reversed(events) if event.get("call_id") == call_id), None)
+    saw_start = command is not None
+    if command is None:
+        command = dict(kind="command", call_id=call_id, is_shell=True, cmd=item.get("command") or "",
+                       ts="", started_ms=stamp, phase="waiting", exit_code=None, duration_s=None, output="")
+        events.append(command)
+    elif command["phase"] != "waiting":
+        return False
+    output = str(item.get("aggregated_output") or "")
+    if output:
+        command["output"] = output[:4000] + ("\n... (truncated)" if len(output) > 4000 else "")
+    if kind == "item.completed":
+        code = item.get("exit_code")
+        state = item.get("status")
+        phase = ("interrupted" if state in ("cancelled", "interrupted", "aborted") else
+                 "error" if state in ("failed", "declined") or code not in (0, None) else "returned")
+        command.update(phase=phase, exit_code=code, duration_s=(stamp-command["started_ms"])/1000 if saw_start else None)
+    return True
+
+
+def run_codex(job, trace, diagnostics):
+    windows = os.name == "nt"
+    script = routing.ROOT / "scripts" / ("run-codex.ps1" if windows else "run-codex.sh")
+    args = (["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+            if windows else ["bash", str(script)])
+    with tempfile.TemporaryDirectory() as folder:
+        prompt = Path(folder)/"prompt.txt"
+        prompt.write_text(job["prompt"], encoding="utf-8")
+        for win, unix, value in [("-DispatchId", "--dispatch-id", job["id"]), ("-TargetPath", "--target-path", job["cwd"]),
+                                 ("-Model", "--model", CODEX_MODEL), ("-Speed", "--speed", job["codex_speed"]),
+                                 ("-Sandbox", "--sandbox", routing.dispatch_sandbox(job["mode"])),
+                                 ("-Mode", "--mode", job["mode"]), ("-Effort", "--effort", job["effort"]),
+                                 ("-PromptFile", "--prompt-file", str(prompt)), ("-ResumeSessionId", "--resume", job["resume"])]:
+            if value:
+                args += [win if windows else unix, value]
+        args.append("-InPlace" if windows else "--in-place")
+        with subprocess.Popen(args, cwd=job["cwd"], stdout=subprocess.PIPE, stderr=diagnostics,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
+            for line in child.stdout:
+                if not line.startswith(b"{"):
+                    continue
+                try:
+                    record = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                stamp = routing.now_ms()
+                if isinstance(record, dict) and project_codex_command(trace, record, stamp):
+                    trace["last_event_ms"] = stamp
+                    save(job, trace)
+            code = child.wait()
+    return "completed" if code == 0 else "failed"
+
+
+def main(job_id):
+    with routing.connection(True) as db:
+        job = db.execute("SELECT * FROM jobs WHERE id=? AND status='running'", (job_id,)).fetchone()
+        if not job or json.loads(job["trace"]).get("launch_pid") != os.getpid():
+            return
+        db.execute("UPDATE jobs SET trace=? WHERE id=?", (json.dumps({"worker": os.getpid()}), job_id))
+    trace = {"events": [], "worker": os.getpid()}
+    with tempfile.TemporaryFile() as diagnostics:
+        try:
+            workdir = str(dispatch_workspace.working_directory(job))
+            trace["workdir"] = workdir
+            if job["executor"] == "codex" and CODEX_MODEL:
+                trace["model"] = CODEX_MODEL
+            save(job, trace)
+            job = dict(job, cwd=workdir)
+            status = run_dsh(job, trace, diagnostics) if job["executor"] == "dsh" else run_codex(job, trace, diagnostics)
+            if status == "failed":
+                diagnostics.seek(max(0, diagnostics.seek(0, 2)-1600))
+                message = diagnostics.read().decode("utf-8", errors="replace").strip()
+                if message:
+                    trace["events"].append(dict(kind="commentary", ts="", text=message))
+        except Exception as exc:
+            trace["events"].append(dict(kind="commentary", ts="", text=str(exc)))
+            status = "failed"
+        for event in trace["events"]:
+            if event.get("phase") == "waiting":
+                event["phase"] = "interrupted"
+        try:
+            trace.update(run_models.labels(job, trace))
+        finally:
+            save(job, trace, status)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

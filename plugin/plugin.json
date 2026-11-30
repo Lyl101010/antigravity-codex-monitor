@@ -1,17 +1,17 @@
 {
   "name": "antigravity-codex-monitor",
   "displayName": "antigravity-codex-monitor",
-  "version": "1.1.2",
-  "description": "Real-time Mission Control side-pane UI for monitoring Codex CLI (codex exec) tasks, live commands, syntax-colored diffs, and token telemetry inside Antigravity.",
+  "version": "2.0.0",
+  "description": "Choose Codex or DeepSeek Harness per conversation and watch tasks, commands and results in the Antigravity side pane.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the Codex Monitor side pane",
-    "Delegate a scoped refactor to Codex and watch it live",
+    "Choose Codex or DSH for a scoped task and watch it live",
     "Review the latest Codex execution diff and test results"
   ],
   "license": "MIT",
   "author": "Lyl101010",
   "homepage": "https://github.com/Lyl101010/antigravity-codex-monitor",
   "repository": "https://github.com/Lyl101010/antigravity-codex-monitor",
-  "keywords": ["antigravity", "codex", "mcp", "mcp-app", "codex-cli", "monitoring"]
+  "keywords": ["antigravity", "codex", "deepseek", "mcp", "mcp-app", "codex-cli", "monitoring"]
 }

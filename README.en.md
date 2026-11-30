@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English**
 
-[![Version](https://img.shields.io/badge/version-1.1.2-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.0.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -10,15 +10,20 @@
 [![Antigravity Codex Monitor publisher badge](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dlyl101010%252Fantigravity-codex-monitor%26metric%3Dpublisher%26style%3Dflat)](https://hol.org/registry/plugins/lyl101010%2Fantigravity-codex-monitor)
 [![Antigravity Codex Monitor trust badge](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dlyl101010%252Fantigravity-codex-monitor%26metric%3Dtrust%26style%3Dflat)](https://hol.org/registry/plugins/lyl101010%2Fantigravity-codex-monitor)
 
-A native **MCP App** side-pane Mission Control UI and cross-platform `codex-worker` delegation bundle for **Google Antigravity**.
+Dispatch tasks from Antigravity to a local Codex CLI or DeepSeek Harness (DSH). The side pane shows commands as they run, highlighted file reads and diffs, and the final reply. Each conversation remembers the executor for future tasks.
 
-When Antigravity (Gemini) delegates scoped coding, refactoring, scripting, or unit-test work to the local official **OpenAI Codex CLI (`codex exec`)**, this plugin pops open a live right-side monitor inside Antigravity streaming commands, syntax-colored diffs, model tiers, and token/cache telemetry every **0.8 seconds**—using pure local file polling with **zero extra LLM cost**, **zero CDP patching**, and full resilience across Antigravity updates.
+## What's new in 2.0
 
-> Agent deployment contract: **[`INSTALL_SKILL.md`](./INSTALL_SKILL.md)**
+- Choose Codex or DSH for the first dispatch, then switch future tasks from the header. Task IDs let a retry recover the original receipt. Git write tasks use isolated worktrees. When no project is selected, both executors share a directory for that conversation.
+- Read PowerShell commands, Markdown and source files with syntax highlighting. Additions and deletions are marked in both themes. DSH retains its blue theme.
+- See the recorded dispatcher and executor model and reasoning effort for each turn. Expand token totals, input, output and cache hits where available. The panel labels request, turn and session totals.
+- Select Fast, standard or the configured speed for the next Codex task. The Fast switch has a particle animation and a white thumb and border in dark mode. Selecting DSH hides the control and preserves the next Codex preset.
 
----
+The [installation guide](./INSTALL_SKILL.md) also covers agent-assisted installation.
 
 ## Previews
+
+The following previews use synthetic tasks.
 
 ![Antigravity Codex Monitor live demo](assets/demo.gif)
 
@@ -29,30 +34,16 @@ When Antigravity (Gemini) delegates scoped coding, refactoring, scripting, or un
 
 ---
 
-## Highlights
-
-- **Live visibility for `codex exec`**: Streams active commands, exit codes, syntax-colored file diffs, and token/cache metrics every 0.8s at zero model cost.
-- **Difficulty-aware reasoning effort**: The bundled `codex-worker` skill lets Antigravity (Gemini) automatically choose per-task `model_reasoning_effort` (`low` / `medium` / `high` / `xhigh`) without modifying your global `config.toml`—fast and quota-friendly on mechanical edits, deep reasoning on multi-file refactors or hard bugs (with manual override anytime), displayed live in the monitor.
-- **Native MCP App (Zero Patch)**: Uses Antigravity's official plugin & MCP Apps (SEP-1865) API—no `.asar` edits, no CDP injection, no breakage on updates.
-- **Cross-platform & self-contained**: Ships Windows (`run-codex.ps1`), macOS/Linux (`run-codex.sh`), a bundled `codex-worker` skill, and a prebuilt single-file HTML UI (**no Node.js required for end users**).
-- **Dispatch from any chat**. Omit the target path to create a fresh task directory under `~/.gemini/antigravity/scratch/codex-tasks/`. Set `ANTIGRAVITY_SCRATCH_DIR` to override the scratch root.
-- **Safe defaults**. Read-only and write tasks default to `read-only` and `workspace-write`, respectively. Trusted write tasks can opt into `-Sandbox full-access` / `--sandbox full-access`. Git write tasks default to `--worktree` isolation. Delegation has a two-round cap and requires user confirmation before merges or pushes.
-
-| Effort Tier | Typical Tasks | Goal |
-| :--- | :--- | :--- |
-| `low` | Batch renames, formatting, mechanical boilerplate | Fastest & lowest quota cost |
-| `medium` (default) | Daily scripts, unit tests, single-module fixes | Balanced speed & first-pass quality |
-| `high` | Multi-file refactors, tricky debugging, pipelines | Fewer retry rounds |
-| `xhigh` | Core algorithms, security/auth, complex concurrency | Maximum reasoning depth |
-
----
-
 ## Quick Install
 
 ### Prerequisites
 - **Google Antigravity 2.x**
-- **OpenAI Codex CLI** (official CLI, signed in via `codex login`)
-- **Python 3.10+** with `mcp` 1.x or 2.x (`pip install mcp`)
+- At least one configured executor: the official Codex CLI with an active login, or DeepSeek Harness with `dsh headless` and a configured model.
+- **Python 3.10+** with `mcp` 1.x or 2.x (`pip install mcp`). For compressed DSH history on Python 3.10–3.13, install `backports.zstd`. Python 3.14+ reads it natively.
+
+Codex uses its local CLI model selection. Set `ANTIGRAVITY_MONITOR_CODEX_MODEL` in the monitor server environment to pin a model for monitor dispatches only. DSH uses its own configured model. To use credentials saved in DSH Desktop, opt in with `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1`. Fresh installations use workspace-write for write tasks and a read-only sandbox for read tasks.
+
+To upgrade an existing installation, run `python install.py install --force` from the new version, then `python install.py verify` and reopen the pane. The installer retains the server environment and optional local HTTP preview setting. Dispatch history lives outside the installed plugin directory.
 
 ### Option 1: One-Prompt Agent Install (Recommended)
 
@@ -79,11 +70,12 @@ python3 install.py uninstall
 
 ---
 
-## Security & Compliance
+## Local data and permissions
 
-- **Single-direction only**: `Antigravity -> official codex exec`. No reverse calls to personal Antigravity CLI (`agy`).
-- **Zero credential access**: Never reads, exports, or proxies `~/.codex/auth.json`, OAuth tokens, or cookies.
-- **Local monitoring**. The monitor reads local Codex dispatch and session logs and sends no telemetry.
+Dispatch history, route preferences, command output and usage counters stay on the user's machine. The MCP pane reads those records locally. The optional HTTP preview binds to 127.0.0.1. Each executor contacts the model provider configured in its own CLI.
+
+Write tasks default to a workspace sandbox. To allow full filesystem access for write tasks in a controlled environment, set `ANTIGRAVITY_MONITOR_WRITE_SANDBOX=full-access` in the monitor server environment. Read-only dispatches keep the read-only sandbox.
+
 
 ## License
 

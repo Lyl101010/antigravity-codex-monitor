@@ -1,0 +1,412 @@
+from contextlib import closing
+import concurrent.futures
+import json
+import sqlite3
+import shutil
+import os
+import re
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
+sys.path.insert(0, str(PLUGIN))
+import dashboard_server
+import dispatch_worker
+import dispatch_workspace
+import workspace_names
+import legacy_dispatch
+import routing
+import run_models
+
+
+class DispatchTests(unittest.TestCase):
+    def test_monitor_hook_binds_direct_and_wrapped_calls(self):
+        import runpy
+        bind = runpy.run_path(str(PLUGIN / 'scripts/conversation.py'))['bind']
+        hook = json.loads((PLUGIN / 'hooks.json').read_text())['monitor-conversation']['PreToolUse'][0]
+        for tool in ('open_codex_monitor', 'set_monitor_executor'):
+            direct = 'mcp_antigravity-codex-monitor_monitor_' + tool
+            self.assertIsNotNone(re.search(hook['matcher'], direct))
+            event = dict(conversationId='chat-a', toolCall=dict(name=direct, args={}))
+            self.assertEqual(bind(event)['overwrite'], {'conversation_id': 'chat-a'})
+            self.assertIsNotNone(re.search(hook['matcher'], 'call_mcp_tool'))
+            for encoded in (True, False):
+                params = dict(dispatch_id='job', prompt='只读测试', conversation_id='stale')
+                args = dict(ServerName='antigravity-codex-monitor_monitor', ToolName=tool, Arguments=params)
+                if encoded:
+                    args = {key: json.dumps(value, ensure_ascii=False) for key, value in args.items()}
+                event['toolCall'] = dict(name='call_mcp_tool', args=args)
+                result = bind(event)['overwrite']['Arguments']
+                self.assertEqual(json.loads(result) if encoded else result, dict(params, conversation_id='chat-a'))
+                args['ServerName'] = 'other-monitor'
+                self.assertEqual(bind(event), {'decision': 'allow'})
+
+    def test_names_use_host_title_then_first_task_and_respect_native_rename(self):
+        root = Path(self.cwd) / "scratch"
+        self.enter_context(patch.dict(os.environ, ANTIGRAVITY_SCRATCH_DIR=str(root), DSH_HOME=self.cwd))
+        host = Path(self.cwd) / "titles.db"
+        self.enter_context(patch.object(workspace_names, "summary_db", return_value=host))
+        title = "示例项目 🌱"
+        with closing(sqlite3.connect(host)) as db:
+            db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT)")
+            db.execute("INSERT INTO conversation_summaries VALUES ('A', ?)", (title,))
+            db.commit()
+        routing.prepare("A", "first", "整理实验笔记", self.cwd, "read-only")
+        cwd = root / "conversations/chat-1234567890abcdef"
+        names = workspace_names.WorkspaceNames(["A"])
+        self.assertEqual(names.for_dispatch("A", cwd), title)
+        with closing(sqlite3.connect(host)) as db:
+            db.execute("UPDATE conversation_summaries SET title='���'")
+            db.commit()
+        names = workspace_names.WorkspaceNames(["A"])
+        self.assertEqual(names.for_dispatch("A", cwd, "later task"), "整理实验笔记")
+        folder = Path(self.cwd) / "storages"
+        folder.mkdir()
+        native = {"tables": {"workspaces": {"custom": {"path": str(cwd), "title": "我起的名字"}}}}
+        (folder / "workspace.json").write_text(json.dumps(native, ensure_ascii=False), encoding="utf8")
+        names = workspace_names.WorkspaceNames(["A"])
+        self.assertEqual(names.for_dispatch("A", cwd), "我起的名字")
+        self.assertEqual(workspace_names.readable("中文项目".encode("utf8").decode("latin1")), "中文项目")
+        self.assertEqual(names.for_dispatch("A", Path(self.cwd) / "Données été"), "Données été")
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.cwd = folder.name
+        self.enter_context(patch.object(Path, "home", return_value=Path(folder.name)))
+        self.enter_context(patch.dict(os.environ, CODEX_HOME=folder.name))
+        self.enter_context(patch.object(routing, "executable", side_effect=lambda ex: ex))
+        self.spawn = self.enter_context(patch.object(subprocess, "Popen"))
+        self.spawn.return_value.pid = os.getpid()
+
+    def enter_context(self, manager):
+        value = manager.__enter__()
+        self.addCleanup(manager.__exit__, None, None, None)
+        return value
+
+    def prepare(self, conversation, dispatch):
+        routing.prepare(conversation, dispatch, "test task", self.cwd, "read-only")
+
+    def test_scratch_reuse_across_executors_and_legacy_groups(self):
+        root = Path(self.cwd) / "scratch"
+        self.enter_context(patch.dict(os.environ, ANTIGRAVITY_SCRATCH_DIR=str(root)))
+        job = dict(id="one", executor="codex", cwd="", conversation="same", mode="read-only", resume="")
+        path = dispatch_workspace.working_directory(job)
+        (path / "first.txt").touch()
+        next_job = dict(job, id="two", executor="dsh")
+        self.assertTrue((dispatch_workspace.working_directory(next_job) / "first.txt").exists())
+        self.assertNotEqual(path, dispatch_workspace.working_directory(dict(job, conversation="other")))
+        old = root / "codex-tasks/task-previous"
+        old.mkdir(parents=True)
+        self.prepare("legacy", "old-job")
+        routing.choose("legacy", "codex", "old-job")
+        log = routing.database().with_name("codex-worker-dispatches.json")
+        log.write_text(json.dumps([dict(dispatch_id="old-job", session_id="old-sid", target_root=str(old))]))
+        self.assertEqual(dispatch_workspace.working_directory(dict(next_job, conversation="legacy")), old)
+        external = Path(self.cwd) / "task-external"
+        external.mkdir()
+        with patch.object(dispatch_workspace, "git_root", return_value=None):
+            self.assertEqual(dispatch_workspace.working_directory(dict(next_job, cwd=str(external))), external)
+        sessions = [dict(cwd=p, conversation_id="same", project_key=str(p)) for p in (path, old, external)]
+        workspace_names.apply_titles(sessions)
+        self.assertEqual(sessions[0]["project_key"], sessions[1]["project_key"])
+        self.assertNotEqual(sessions[1]["project_key"], sessions[2]["project_key"])
+
+    def test_conversation_selection_and_concurrent_replay(self):
+        self.prepare("A", "one")
+        self.prepare("B", "two")
+        self.assertEqual(routing.context_state("A")["pending_choice"]["dispatch_id"], "one")
+        self.assertEqual(self.spawn.call_count, 0)
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            list(pool.map(lambda _: routing.choose("A", "codex", "one"), range(4)))
+        routing.choose("B", "dsh", "two")
+        self.prepare("A", "one")
+        self.prepare("A", "three")
+        self.prepare("B", "four")
+        self.assertEqual(self.spawn.call_count, 4)
+        routing.choose("A", "dsh")
+        self.prepare("A", "five")
+        old = dashboard_server.build_state()["sessions"]
+        by_id = {s["session_id"]: s for s in old}
+        self.assertEqual(by_id["one"]["turns"][0]["executor"], "codex")
+        self.assertEqual(by_id["five"]["turns"][0]["executor"], "dsh")
+        self.assertEqual(by_id["two"]["conversation_id"], "B")
+        self.assertEqual(routing.context_state("A")["route_executor"], "dsh")
+        self.assertIsNone(routing.context_state("B")["pending_choice"])
+        with self.assertRaises(ValueError):
+            routing.choose("B", "dsh", "one")
+        with self.assertRaises(ValueError):
+            routing.prepare("A", "five", "changed payload", self.cwd)
+
+    def test_unavailable_executor_and_spawn_failure_preserve_pending(self):
+        self.prepare("A", "one")
+        with patch.object(routing, "executable", return_value=None):
+            with self.assertRaises(ValueError):
+                routing.choose("A", "dsh", "one")
+            self.assertFalse(routing.context_state("A")["executors"]["dsh"]["available"])
+        self.spawn.side_effect = OSError("start failed")
+        with self.assertRaises(OSError):
+            routing.choose("A", "codex", "one")
+        state = routing.context_state("A")
+        self.assertIsNone(state["route_executor"])
+        self.assertEqual(state["pending_choice"]["dispatch_id"], "one")
+
+    def test_first_choice_is_dispatch_scoped_and_recovered_without_a_chat_picker(self):
+        self.assertEqual(routing.overview_conversation(), "")
+        with self.assertRaises(ValueError):
+            routing.choose("A", "dsh")
+        with routing.connection(True) as db:
+            db.execute("INSERT OR REPLACE INTO routes VALUES ('A','codex')")  # Previous UI preselection
+        self.prepare("A", "first")
+        self.prepare("A", "second")
+        self.prepare("B", "other")
+        self.assertEqual(self.spawn.call_count, 0)
+        self.assertEqual(routing.overview_conversation(), "A")
+        routing.choose("A", "dsh", "first")
+        routing.choose("A", "dsh", "first")
+        self.assertEqual(self.spawn.call_count, 2)
+        self.assertIsNone(routing.context_state("A")["pending_choice"])
+        self.assertEqual(routing.overview_conversation(), "B")
+        routing.choose("B", "codex", "other")
+        self.prepare("A", "later")
+        self.assertEqual(self.spawn.call_count, 4)
+        self.assertEqual(routing.overview_conversation(), "A")
+        self.assertEqual(routing.context_state("A")["route_executor"], "dsh")
+        self.assertEqual(routing.context_state("B")["route_executor"], "codex")
+
+    def test_fast_switch_reads_the_configured_tier_and_per_task_override(self):
+        config = Path(self.cwd) / "config.toml"
+        config.write_text('service_tier = "priority"\n', encoding="utf8")
+        self.prepare("A", "first")
+        self.assertTrue(routing.context_state("A")["configured_fast"])
+        routing.set_speed("A", "standard", "first")
+        self.assertEqual(routing.context_state("A")["pending_choice"]["codex_speed"], "standard")
+
+    def test_pre_router_sessions_restore_original_conversation_and_next_executor(self):
+        for i, conversation in enumerate(("chat-A", "chat-B")):
+            path = Path(self.cwd) / ".gemini/antigravity/brain" / conversation / ".system_generated/logs"
+            path.mkdir(parents=True)
+            did, sid = f"job-{i}", f"session-{i}"
+            command = f'bash run-codex.sh --dispatch-id "{did}"'
+            records = [
+                dict(source="MODEL", model="gemini-4-neon-high", created_at="2026-11-28T04:00:00Z",
+                     tool_calls=[dict(name="run_command", args=dict(CommandLine=json.dumps(command)))]),
+                dict(type="SYSTEM_MESSAGE", content=f"=== CODEX-WORKER DISPATCH ===\nDISPATCH_ID: {did}\n=== CODEX-WORKER RESULT ===\nSESSION_ID: {sid}\n"),
+            ]
+            (path / "transcript.jsonl").write_text("\n".join(map(json.dumps, records)), encoding="utf8")
+        sessions = [dict(session_id=f"session-{i}", dispatch_ids=[], turns=[dict(prompt="same", started_ms=4)])
+                    for i in range(3)]
+        legacy_dispatch.attach(sessions)
+        self.assertEqual([s.get("conversation_id") for s in sessions], ["chat-A", "chat-B", None])
+        self.assertEqual(sessions[0]["turns"][0]["dispatcher_effort"], "high")
+        self.assertEqual(routing.context_state("chat-A")["route_executor"], "codex")
+        routing.choose("chat-A", "dsh")
+        self.assertEqual(self.spawn.call_count, 0)
+        self.assertEqual(routing.context_state("chat-A")["route_executor"], "dsh")
+        self.assertEqual(routing.context_state("chat-B")["route_executor"], "codex")
+        self.prepare("chat-A", "next-A")
+        self.prepare("chat-B", "next-B")
+        self.prepare("new-chat", "first-new")
+        with routing.connection() as db:
+            jobs = {row[0]: row[1] for row in db.execute("select id,executor from jobs")}
+        self.assertEqual(jobs, {"next-A": "dsh", "next-B": "codex", "first-new": None})
+
+    def test_turn_metadata_uses_dispatch_id_and_native_request_header(self):
+        home = Path(self.cwd)
+        logs = home / ".gemini/antigravity/brain/A/.system_generated/logs"
+        logs.mkdir(parents=True)
+        def call(did, model):
+            args = {"dispatch_id": did, "prompt": "a task"}
+            return {"model": model, "created_at": "2026-01-01T00:00:00Z", "tool_calls": [
+                {"name": "call_mcp_tool", "args": {"ToolName": "open_codex_monitor",
+                 "ServerName": "antigravity-codex-monitor_monitor", "Arguments": json.dumps(args)}}]}
+        (logs / "transcript.jsonl").write_text("\n".join(json.dumps(x) for x in (
+            call("first", "gemini-4-hydrogen-medium"), call("second", "gemini-4-hydrogen-xhigh"))), encoding="utf8")
+        session = home / "sessions/workspace/session-local"
+        session.mkdir(parents=True)
+        records = []
+        for stamp, model, effort in [(10, "deepseek-flash", "high"), (20, "deepseek-v4-pro", "max")]:
+            records.extend([
+                {"type": "turn/start", "time": stamp},
+                {"type": "request/header", "data": {"header": {"config": {
+                    "provider": "deepseek-official", "model": model, "reasoningEffort": effort}}}},
+                {"type": "session/title-llm-request", "data": {"reasoningEffort": "off"}},
+                {"type": "assistant/message", "data": {"usage": {"inputTokens": stamp, "cacheReadTokens": 70,
+                    "cacheWriteTokens": 20, "outputTokens": 5, "totalTokens": stamp + 95}}},
+                {"type": "assistant/message", "data": {"usage": {"inputTokens": 8, "cacheReadTokens": 2,
+                    "outputTokens": 4, "totalTokens": 14}}}])
+        (session / "session.v4.jsonl").write_text("\n".join(map(json.dumps, records)), encoding="utf8")
+        job = dict(id="first", conversation="A", created=0, executor="dsh", started=9, updated=19, status="completed")
+        with patch.object(Path, "home", return_value=home), patch.dict(os.environ, DSH_HOME=str(home)):
+            result = run_models.labels(job, {"session_id": "session-local"})
+            self.assertEqual((result["dispatcher_model"], result["dispatcher_effort"]), ("gemini-4-hydrogen", "medium"))
+            self.assertEqual((result["model_display"], result["effort"]), ("DeepSeek-V4.1-Flash", "high"))
+            self.assertEqual(result["tokens"], {"scope":"turn", "input":110, "cached":72, "output":9, "total":119})
+            job.update(id="second", started=20, updated=25)
+            result = run_models.labels(job, {"session_id": "session-local"})
+            self.assertEqual((result["model_display"], result["effort"], result["dispatcher_effort"]),
+                             ("DeepSeek-V4-Pro", "max", "xhigh"))
+            self.assertEqual(result["tokens"]["total"], 129)
+
+    def test_history_keeps_executor_after_switch(self):
+        self.prepare("A", "first")
+        routing.choose("A", "codex", "first")
+        routing.choose("A", "dsh")
+        self.prepare("A", "second")
+        turns = [{"dispatch_id": did, "events": []} for did in ("first", "second")]
+        session = {"dispatch_ids": ["first", "second"], "turns": turns}
+        routing.merge_sessions([session], 0, (), None, None)
+        self.assertEqual([turn["executor"] for turn in turns], ["codex", "dsh"])
+
+    def test_live_codex_commands_survive_rollout_attachment(self):
+        self.prepare("A", "job")
+        routing.choose("A", "codex", "job")
+        trace = {"events": []}
+        def record(kind, key, stamp, **fields):
+            item = dict(type="command_execution", id=key, command="python check.py", **fields)
+            self.assertTrue(dispatch_worker.project_codex_command(trace, dict(type=kind, item=item), stamp))
+            dispatch_worker.save({"id": "job"}, trace)
+        def merged(native):
+            turn = dict(dispatch_id="job", events=native)
+            session = dict(turns=[turn], dispatch_ids=["job"])
+            routing.merge_sessions([session], 5, (), None, None)
+            return turn
+        record("item.started", "a", 10)
+        record("item.started", "b", 12)
+        turn = merged([])
+        self.assertEqual([e["phase"] for e in turn["events"]], ["waiting", "waiting"])
+        record("item.completed", "b", 1012, exit_code=3, status="failed", aggregated_output="bad")
+        record("item.completed", "a", 4010, exit_code=0, status="completed", aggregated_output="ok")
+        turn = merged([dict(kind="commentary", started_ms=11), dict(kind="command", call_id="rollout-id")])
+        self.assertEqual(turn["cmd_count"], 2)
+        first, note, second = turn["events"]
+        self.assertEqual((first["phase"], first["duration_s"], first["output"]), ("returned", 4.0, "ok"))
+        self.assertEqual((note["kind"], second["phase"], second["exit_code"]), ("commentary", "error", 3))
+
+    def test_private_write_sandbox_reaches_both_launchers_and_resumes(self):
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_WRITE_SANDBOX="full-access"):
+            for mode, expected in [("write", "full-access"), ("read-only", "read-only")]:
+                job = dict(id="job", prompt="task", cwd=self.cwd, mode=mode, effort="low", codex_speed="fast", resume="prior")
+                with patch.object(dispatch_worker, "CODEX_MODEL", ""), patch.object(subprocess, "Popen") as launcher:
+                    dispatch_worker.run_codex(job, {"events": []}, None)
+                    args = launcher.call_args.args[0]
+                    self.assertEqual(args[args.index("-Sandbox" if os.name == "nt" else "--sandbox") + 1], expected)
+                    self.assertNotIn("-Model" if os.name == "nt" else "--model", args)
+                    self.assertEqual(launcher.call_args.kwargs["cwd"], self.cwd)
+                with patch.object(dispatch_worker, "save"):
+                    dispatch_worker.run_dsh(job, {}, None)
+                    args = self.spawn.call_args.args[0]
+                    self.assertEqual(args[args.index("--permission-mode") + 1],
+                                     "danger-full-access" if mode == "write" else "read-only")
+
+    def test_dsh_stored_auth_only_applies_when_enabled_for_monitor(self):
+        job = dict(id="job", prompt="task", cwd=self.cwd, mode="read-only", resume="", effort="medium")
+        for opt_in in ("", "1"):
+            with patch.dict(os.environ, ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=opt_in), patch.object(dispatch_worker, "save"):
+                dispatch_worker.run_dsh(job, {}, None)
+                args = self.spawn.call_args.args[0]
+                if opt_in:
+                    self.assertEqual(args[2:4], ["--patch", str(PLUGIN / "dsh-stored-auth.yml")])
+                    self.assertTrue(Path(args[3]).is_file())
+                else:
+                    self.assertNotIn(str(PLUGIN / "dsh-stored-auth.yml"), args)
+                self.assertIn(str(PLUGIN / "dsh-effort.yml"), args)
+                self.assertEqual(self.spawn.call_args.kwargs["env"]["ANTIGRAVITY_MONITOR_DSH_EFFORT"], "medium")
+
+    def test_codex_speed_is_per_dispatch_and_consumed_once(self):
+        self.prepare("A", "first")
+        routing.set_speed("A", "fast", "first")
+        routing.choose("A", "codex", "first")
+        routing.choose("A", "dsh")
+        routing.set_speed("A", "standard")
+        self.prepare("A", "deep")
+        self.assertEqual(routing.context_state("A")["next_codex_speed"], "standard")
+        self.assertEqual(routing.context_state("B")["next_codex_speed"], "inherit")
+        routing.choose("A", "codex")
+        self.prepare("A", "normal")
+        routing.set_speed("A", "fast")
+        self.prepare("A", "normal")  # replay of a launched job leaves the next choice untouched
+        routing.prepare("A", "resumed", "task", self.cwd, resume="prior", codex_speed="standard")
+        self.prepare("A", "default")
+        routing.set_speed("A", "fast")
+        self.prepare("A", "quick")
+        turns = {s["session_id"]: s["turns"][0] for s in dashboard_server.build_state()["sessions"]}
+        for did, speed in [("first","fast"), ("normal","standard"), ("resumed","standard"),
+                           ("default","inherit"), ("quick","fast")]:
+            self.assertEqual(turns[did]["codex_speed"], speed)
+        self.assertNotIn("codex_speed", turns["deep"])
+        with self.assertRaises(ValueError):
+            routing.set_speed("A", "fast", "normal")
+
+    def test_legacy_db_reads_before_migration_and_speed_survives_restart(self):
+        with closing(sqlite3.connect(routing.database())) as db, db:
+            db.execute("CREATE TABLE routes (conversation TEXT PRIMARY KEY, executor TEXT NOT NULL)")
+            db.execute("""CREATE TABLE jobs (id TEXT PRIMARY KEY,conversation TEXT,prompt TEXT,cwd TEXT,
+                mode TEXT,effort TEXT,resume TEXT,executor TEXT,status TEXT,created INTEGER,started INTEGER,
+                updated INTEGER,trace TEXT NOT NULL DEFAULT '{}')""")
+            db.execute("INSERT INTO jobs (id,conversation,prompt,cwd,status,created) VALUES ('job','A','task',?,'pending',1)",
+                       (self.cwd,))
+        self.assertEqual(routing.context_state("A")["pending_choice"]["dispatch_id"], "job")
+        routing.set_speed("A", "fast", "job")
+        self.assertEqual(routing.context_state("A")["pending_choice"]["codex_speed"], "fast")
+        routing.choose("A", "codex", "job")
+        self.assertEqual(dashboard_server.build_state()["sessions"][0]["turns"][0]["codex_speed"], "fast")
+
+    def test_rollout_tiers_stay_with_the_correct_turn(self):
+        stream = [
+            ("turn_context", {"turn_id": "old"}),
+            ("event_msg", {"type": "task_complete", "turn_id": "old"}),
+            ("event_msg", {"type": "thread_settings_applied", "thread_settings": {"service_tier": "priority"}}),
+            ("turn_context", {"turn_id": "fast"}),
+            ("event_msg", {"type": "task_complete", "turn_id": "fast"}),
+            ("turn_context", {"turn_id": "standard", "service_tier": "default"}),
+        ]
+        rollout = Path(self.cwd) / "example.jsonl"
+        rollout.write_text("\n".join(json.dumps({"type": t, "payload": p}) for t, p in stream), encoding="utf8")
+        turns = dashboard_server.parse_rollout(str(rollout))
+        self.assertEqual([t.get("service_tier") for t in turns], [None, "priority", "default"])
+
+    def test_dsh_events_pair_by_call_id_and_preserve_observed_exit(self):
+        trace = {"events": []}
+        for i in ("a", "b"):
+            dispatch_worker.project_event(trace, {"type": "tool_call", "tool": "pwsh", "callId": i,
+                                                  "input": {"command": i}}, 1000)
+        dispatch_worker.project_event(trace, {"type": "tool_result", "callId": "b", "result": "ok"}, 2000)
+        self.assertEqual(trace["events"][0]["phase"], "waiting")
+        self.assertIsNone(trace["events"][1]["exit_code"])
+        dispatch_worker.project_event(trace, {"type": "tool_result", "callId": "a",
+                                              "result": "failed\n[exit code: 17]"}, 9000)
+        self.assertEqual(trace["events"][0]["exit_code"], 17)
+        self.assertEqual(trace["events"][0]["duration_s"], 8)
+        dispatch_worker.project_event(trace, {"type": "tool_call", "tool": "edit", "callId": "edit",
+             "input": {"file_path": "a.py", "old_string": "before", "new_string": "after"}}, 9100)
+        dispatch_worker.project_event(trace, {"type": "tool_result", "callId": "edit", "result": "ok"}, 9200)
+        self.assertIn("+after", trace["events"][-1]["changes"][0]["diff"])
+        self.assertEqual(trace["files"][0]["path"], "a.py")
+
+
+@unittest.skipUnless(shutil.which("git"), "requires Git")
+class GitWorkspaceTests(unittest.TestCase):
+    def test_concurrent_writes_and_followup_read_share_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
+                ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+            repo = Path(tmp) / "repo"
+            sub = repo / "src"
+            sub.mkdir(parents=True)
+            (sub / "tracked").touch()
+            for args in (["init", "-q"], ["add", "."],
+                         ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init"]):
+                init = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
+                self.assertEqual(init.returncode, 0, init.stderr.decode("utf8", "replace"))
+            job = dict(id="one", conversation="same", mode="write", cwd=str(sub), resume="")
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                first, second = pool.map(dispatch_workspace.working_directory, [job, dict(job, id="two")])
+            self.assertEqual(first, second)
+            self.assertNotEqual(first, sub)
+            (first / "result.txt").touch()
+            self.assertTrue((dispatch_workspace.working_directory(dict(job, mode="read-only")) / "result.txt").is_file())
+            self.assertFalse((sub / "result.txt").exists())

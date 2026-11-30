@@ -5,7 +5,7 @@ description: Automated deployment, verification, and uninstallation contract for
 
 # Antigravity Codex Monitor — AI Agent 部署契约
 
-本文件面向执行自动安装的 AI Agent（Antigravity / Claude Code / Codex / Cursor 等）。仓库内已预编译单文件前端 `plugin/ui/app.html`，**最终用户安装全程无需 Node.js / npm**，只需 Python 3.10+（含 `mcp` 包）与本机已安装的官方 OpenAI Codex CLI。
+本文件面向执行自动安装的 AI Agent（Antigravity / Claude Code / Codex / Cursor 等）。仓库内已预编译单文件前端 `plugin/ui/app.html`，**最终用户安装全程无需 Node.js / npm**，只需 Python 3.10+（含 `mcp` 包）与至少一个可用的本机执行器（Codex CLI 或 DeepSeek Harness）。
 
 ## Step 1：前置环境诊断
 
@@ -20,8 +20,7 @@ python install.py doctor --json
 重点检查输出字段：
 1. `python`：探测可用的 Python 解释器及 `mcp` 版本，支持 `mcp` 1.x（`FastMCP`）和 2.x（`MCPServer`）。
    - 若为 `null`：引导用户在目标 Python 环境中执行 `pip install mcp`（或指定已装好 `mcp` 的解释器路径 `--python "<path>"`），不要强行写入不可用的解释器。
-2. `codex`：是否检测到本机官方 `codex` CLI。
-   - 若为 `null`：提示用户先安装官方 OpenAI Codex CLI 并完成登录（`codex login`）。
+2. `codex` 和 `dsh` 分别表示检测到的可执行文件路径。安装并配置要使用的执行器。首次派单可在面板中选择。
 3. `standalone_skill_conflict`：若为 `true`，说明用户本机已存在独立的 `~/.gemini/config/skills/codex-worker`。安装器不会覆盖它；告知用户如有需要可自行移除旧的独立目录以统一使用插件内嵌版本。
 
 ## Step 2：安装插件
@@ -31,6 +30,8 @@ python install.py install --json
 # 如需显式指定 Python 解释器或目标目录：
 python install.py install --python "<PYTHON_EXE_PATH>" --json
 ```
+
+升级已有安装时使用 `python install.py install --force`。已有 MCP 服务环境和可选的本地 HTTP 预览设置会沿用。
 
 安装器会：
 - 将自包含插件目录 `plugin/` 安装至 `~/.gemini/config/plugins/antigravity-codex-monitor/`；
@@ -46,7 +47,7 @@ python install.py verify --json
 确认返回：
 - `"verified": true`
 - `"html_bytes"` > 0 且小于 10 MiB
-- `"tools"` 包含 `"open_codex_monitor"` 与 `"get_codex_state"`
+- `"tools"` 包含 `open_codex_monitor`、`get_codex_state`、`confirm_monitor_dispatch`、`set_monitor_executor` 与 `set_codex_dispatch_speed`
 
 ## Step 4：启用与交付指引
 

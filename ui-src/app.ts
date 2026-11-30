@@ -2,16 +2,26 @@ import {
   App,
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
+import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from './highlighting';
 
+type Executor = 'codex' | 'dsh';
+type CodexSpeed = 'inherit' | 'standard' | 'fast';
+type Availability = Record<Executor, { available: boolean; reason?: string }>;
 type FileSummary = { path: string; kind: string };
 type DiffChange = { path: string; kind: string; diff: string };
 type TurnEvent =
   | { kind: 'commentary'; ts: string; text: string }
-  | { kind: 'command'; ts: string; cmd: string; exit_code: number | null; duration_s: number | null; output: string }
+  | { kind: 'command'; call_id?: string; tool?: string; is_shell?: boolean; phase?: 'waiting' | 'returned' | 'error' | 'interrupted'; started_ms?: number; ts: string; cmd: string; exit_code: number | null; duration_s: number | null; output: string }
   | { kind: 'file_change'; ts: string; changes: DiffChange[] };
-type TokenStats = { input: number; cached: number; output: number; reasoning: number; total: number };
+type TokenStats = { input?: number; cached?: number; output?: number; reasoning?: number; total: number; scope?: 'request' | 'session' | 'turn' };
 type Turn = {
+  round_number?: number | null;
+  conversation_id?: string;
   turn_id: string;
+  executor?: Executor;
+  last_event_ms?: number | null;
+  codex_speed?: CodexSpeed;
+  service_tier?: string;
   dispatch_id?: string;
   started_ms: number | null;
   started_fmt: string;
@@ -19,7 +29,9 @@ type Turn = {
   duration_s: number | null;
   status: string;
   model: string;
+  model_display?: string;
   dispatcher_model?: string;
+  dispatcher_effort?: string;
   effort: string;
   cwd: string;
   prompt: string;
@@ -31,10 +43,13 @@ type Turn = {
 };
 type Session = {
   session_id: string;
+  executor?: Executor;
+  conversation_id?: string;
   dispatch_ids?: string[];
-  direction?: 'ag_to_codex';
+  direction?: 'ag_to_codex' | 'ag_to_dsh';
   cwd: string;
   project: string;
+  display_title?: string;
   project_key?: string;
   project_root?: string;
   model: string;
@@ -47,6 +62,14 @@ type Session = {
   turns: Turn[];
 };
 type DashboardState = {
+  history_version?: number;
+  write_sandbox?: string;
+  configured_fast?: boolean | null;
+  conversation_id?: string;
+  route_executor?: Executor | null;
+  next_codex_speed?: CodexSpeed;
+  pending_choice?: { dispatch_id: string; prompt: string; codex_speed?: CodexSpeed | null } | null;
+  executors?: Availability;
   generated_at?: string;
   server_time_ms?: number;
   fingerprint?: string;
@@ -56,6 +79,7 @@ type DashboardState = {
   changed?: boolean;
   sessions?: Session[];
 };
+export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
@@ -74,9 +98,19 @@ let pinResolved = false;
 let runningAtPinRelease: Set<string> | null = null;
 let expandedKeys = new Set<string>();
 let userToggledTraces = new Map<string, boolean>();
+let compactListHtml: string | null = null;
+let wideListHtml: string | null = null;
 let userToggledGroups = new Map<string, boolean>();
+let choiceBusy = false;
+let choiceError = '';
+let hostConversation = '';
+let viewedConversation: string | null = null;
+let deferredDispatch = '';
+const commandExpansion = new Map<string, boolean>();
 let lastSessionTurnKey = '';
 let lastRunningJumpKey = '';
+let followedStart = -1;
+let observedRounds = new Set<string>();
 let userPinnedTheme: string | null = null;
 
 const MOON_SVG = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.2 12.1A6.5 6.5 0 0 1 7.9 3.8a6.5 6.5 0 1 0 8.3 8.3z"/></svg>';
@@ -96,7 +130,12 @@ const OPENAI_SVG = `<svg class="avatar-svg" viewBox="0 0 24 24" fill="currentCol
 
 const MINI_GEMINI_SVG = `<svg class="mini-icon" viewBox="0 0 24 24" aria-hidden="true"><g clip-path="url(#gemStarClip)"><rect width="24" height="24" fill="#4285F4"/><circle cx="4" cy="4" r="14" fill="url(#gemRed)"/><circle cx="4" cy="20" r="14" fill="url(#gemYellow)"/><circle cx="20" cy="20" r="13.5" fill="url(#gemGreen)"/><circle cx="20" cy="4" r="14" fill="url(#gemBlue)"/></g></svg>`;
 const MINI_OPENAI_SVG = `<svg class="mini-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023l-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365l2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z"/></svg>`;
+const DSH_SVG = '<svg class="avatar-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#dsh-official"/></svg>';
+const MINI_DSH_SVG = DSH_SVG.replace('avatar-svg', 'mini-icon mini-dsh');
 const MINI_ARROW_SVG = `<svg class="mini-arrow" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6h7M6.8 3.2L9.5 6 6.8 8.8"/></svg>`;
+
+const PROJECT_ICONS = `<svg class="proj-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+  <svg class="proj-folder" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 4.2a1.2 1.2 0 0 1 1.2-1.2h3.1l1.3 1.4H13a1.2 1.2 0 0 1 1.2 1.2v6.2A1.2 1.2 0 0 1 13 13H3a1.2 1.2 0 0 1-1.2-1.2V4.2z"/></svg>`;
 
 function esc(s: unknown): string {
   return String(s == null ? '' : s)
@@ -104,6 +143,78 @@ function esc(s: unknown): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function executorLabel(executor?: Executor): string {
+  return executor === 'dsh' ? 'DSH' : 'Codex';
+}
+
+function taskTitle(session: Session): string {
+  if (session.display_title) return session.display_title;
+  const firstLine = (session.turns[0]?.prompt || '').trim().split('\n', 1)[0].trim();
+  const shortened = firstLine.replace(/^请(?=.{2})/u, '')
+    .replace(/^在当前工作目录中[，,]\s*(?=(?:读取|检查|定位)(?:文件|README))/u, '');
+  return shortened || firstLine || executorLabel(session.executor) + ' 任务';
+}
+
+function sessionMeta(session: Session): string {
+  const started = session.turns[0]?.started_ms;
+  const title = taskTitle(session);
+  const project = (s: Session) => s.project_key || s.cwd || s.project;
+  const matching = started == null ? [] : (state.sessions || []).filter(s => {
+    const time = s.turns[0]?.started_ms;
+    return time != null && Math.floor(time / 60000) === Math.floor(started / 60000)
+      && project(s) === project(session) && taskTitle(s) === title;
+  });
+  const ties = matching.filter(s => Math.floor(s.turns[0].started_ms! / 1000) === Math.floor(started! / 1000));
+  let suffix = '';
+  if (ties.length > 1) {
+    let width = 4;
+    const id = session.session_id;
+    while (width < id.length && ties.some(s => s !== session && s.session_id.slice(-width) === id.slice(-width))) width++;
+    suffix = ' · ID ' + id.slice(-width);
+  }
+  let time = '—';
+  if (started != null) {
+    const date = new Date(started);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const prefix = date.toDateString() === new Date().toDateString() ? '' : pad(date.getMonth()+1) + '-' + pad(date.getDate()) + ' ';
+    time = prefix + pad(date.getHours()) + ':' + pad(date.getMinutes())
+      + (matching.length > 1 ? ':' + pad(date.getSeconds()) : '');
+  }
+  const last = session.turns.at(-1);
+  const model = last?.model_display || last?.model || session.model || '';
+  const rounds = session.turns.length + ' 轮';
+  const modelHtml = model ? '<span class="model"><span class="long-model"> · ' + esc(model)
+    + '</span><span class="short-model"> · ' + esc(model.replace(/^DeepSeek-/, 'DS-')) + '</span></span>' : '';
+  return '<span class="session-fields' + (suffix ? ' same-second' : '') + '" title="'
+    + esc([time + suffix, model, rounds].filter(Boolean).join(' · ')) + '"><span class="when">'
+    + esc(time + suffix) + '</span>' + modelHtml + '<span class="rounds"> · ' + rounds + '</span></span>';
+}
+
+function speedHint(speed: CodexSpeed, enabled: boolean): string {
+  const value = enabled ? 'Fast' : '标准';
+  const target = enabled ? '标准' : 'Fast';
+  const description = speed === 'inherit' ? '的速度随配置，当前为 ' : '已设为 ';
+  return '下一个派发给 Codex 的任务' + description + value + '。点击后将设为 ' + target + '。';
+}
+
+
+function updateQuietTimes(): void {
+  document.querySelectorAll<HTMLElement>('.quiet-time').forEach((el) => {
+    const seconds = (Date.now() - Number(el.dataset.since)) / 1000;
+    el.textContent = seconds >= 15 ? ' · ' + (el.dataset.first === 'true' ? '已等待 ' : '距上次更新 ') + fmtDur(seconds) : '';
+  });
+}
+
+function runLabel(model: string | undefined, effort: string | undefined, status: string, fast = false): string {
+  const waiting = status === 'running';
+  const knownModel = model && !['unknown', 'config default'].includes(model);
+  if (waiting && !knownModel && !effort && !fast) return '<span class="model-tag">等待读取模型与强度…</span>';
+  const name = knownModel ? model : waiting ? '模型待确认' : '模型未记录';
+  const level = effort ? effort.replace(/^./, c => c.toUpperCase()) : waiting ? '强度待确认' : '强度未记录';
+  const bolt = fast ? '<span class="run-fast" role="img" aria-label="Codex Fast" title="Codex Fast"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="m9.8 1-7 8.4h4.5l-1.1 5.7 7.1-9H8.9z"/></svg></span>' : '';
+  return `<span class="model-tag" title="${esc(name)} · ${esc(level)}">${esc(name)} · ${esc(level)}${bolt}</span>`;
 }
 
 function relPath(full: string, cwd: string): string {
@@ -196,7 +307,10 @@ function formatRichText(text: string): string {
         i += 1;
       }
       if (i < lines.length) i += 1;
-      out.push(`<pre class="md-code"><code>${esc(buf.join('\n'))}</code></pre>`);
+      const code = buf.join('\n'), language = fence[1].toLowerCase();
+      out.push(['diff', 'patch'].includes(language)
+        ? `<pre class="diff-view md-code"><code>${diffRows(code)}</code></pre>`
+        : `<pre class="md-code"><code>${highlightCode(code, language)}</code></pre>`);
       continue;
     }
 
@@ -288,32 +402,54 @@ function formatRichText(text: string): string {
   return out.join('');
 }
 
-function renderDiff(diff: string): string {
-  if (!diff) return '<div class="diff-line muted">(无 diff)</div>';
-  return diff
-    .split('\n')
-    .map((ln) => {
-      let cls = 'diff-line';
-      if (ln.startsWith('@@')) cls += ' diff-hunk';
-      else if (ln.startsWith('+') && !ln.startsWith('+++')) cls += ' diff-add';
-      else if (ln.startsWith('-') && !ln.startsWith('---')) cls += ' diff-del';
-      return `<div class="${cls}">${esc(ln)}</div>`;
-    })
-    .join('');
-}
-
 function captureExpanded(): void {
   expandedKeys.clear();
   document.querySelectorAll<HTMLDetailsElement>('details[data-key]').forEach((el) => {
     const k = el.dataset.key;
     if (!k) return;
     if (el.open) expandedKeys.add(k);
-    if (el.classList.contains('trace-drawer')) {
-      userToggledTraces.set(k, el.open);
-    } else if (el.classList.contains('proj-group')) {
-      userToggledGroups.set(k, el.open);
+    if (el.dataset.call) commandExpansion.set(k, el.open);
+  });
+}
+
+// Polling replaces the feed. Carry the last painted mask (or an in-flight
+// finish) across that replacement only for the same visible tool call.
+function replaceCommandFeed(feed: HTMLElement, html: string): void {
+  const motion = new Map<string, { mask: string; start: number }>();
+  const selector = '.trace-summary[data-progress-key], .trace-drawer[open] .step-box[open][data-call]';
+  const now = Date.now();
+  feed.querySelectorAll<HTMLElement>(selector).forEach(box => {
+    const key = box.dataset.progressKey || box.dataset.key;
+    if (!key) return;
+    const fill = box.querySelector('.is-waiting .command-track i');
+    if (fill) {
+      motion.set(key, { mask: getComputedStyle(fill).clipPath, start: now });
+    } else if (box.dataset.finishStart) {
+      const start = Number(box.dataset.finishStart);
+      if (now - start < 640) motion.set(key, { mask: box.style.getPropertyValue('--activity-mask'), start });
     }
   });
+  feed.innerHTML = html;
+  if (!motion.size) return;
+  feed.querySelectorAll<HTMLElement>(selector).forEach(box => {
+    const previous = motion.get(box.dataset.progressKey || box.dataset.key || '');
+    if (!previous || !box.querySelector('[role="progressbar"][aria-valuenow="100"]')) return;
+    box.dataset.finishStart = String(previous.start);
+    box.style.setProperty('--activity-mask', previous.mask);
+    box.style.setProperty('--finish-offset', (previous.start - Date.now()) + 'ms');
+    box.classList.add('is-settling');
+    if (box.hasAttribute('data-complete')) {
+      window.setTimeout(() => box.classList.remove('is-settling'), Math.max(0, 640 - (Date.now() - previous.start)));
+    }
+  });
+}
+
+function progressRail(scope: 'turn' | 'command', waiting: boolean, started?: number | null): string {
+  const label = scope === 'turn' ? 'Codex 任务进度' : '命令执行进度';
+  const phase = Math.max(0, Date.now() - (started ?? 0)) % 3000;
+  return `<span class="${scope}-progress${waiting ? ' is-waiting' : ''}" role="progressbar" aria-label="${label}"
+    ${waiting ? `aria-valuetext="${scope === 'turn' ? '执行中' : '等待结果'}" style="--progress-offset:-${phase}ms"` : 'aria-valuenow="100"'}>
+    <span class="command-track"><i></i></span>${waiting ? '' : '<span class="command-percent" aria-hidden="true">100%</span>'}</span>`;
 }
 
 function setLiveBadge(live: boolean, label: string): void {
@@ -325,9 +461,34 @@ function setLiveBadge(live: boolean, label: string): void {
 }
 
 function fmtCompactTok(n: number): string {
-  if (!n) return '';
+  if (n === 0) return '0';
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
   return String(n);
+}
+
+function usageSummary(tokens: TokenStats): string {
+  const percent = typeof tokens.input === 'number' && tokens.input > 0 && typeof tokens.cached === 'number'
+    ? ' · 缓存 ' + Math.round(tokens.cached / tokens.input * 100) + '%' : '';
+  return fmtCompactTok(tokens.total) + ' tokens' + percent;
+}
+
+function usageDetails(tokens: TokenStats | null, sessionTotal: number | undefined, key: string): string {
+  if ((!tokens || typeof tokens.total !== 'number') && !(sessionTotal && sessionTotal > 0)) return '';
+  const counts: [string, number | undefined][] = [];
+  let summary: string;
+  if (tokens && typeof tokens.total === 'number') {
+    const scope = {request: '最近一次调用', turn: '本轮合计', session: '会话累计'}[tokens.scope!] || '已记录用量';
+    summary = scope + ' · ' + usageSummary(tokens);
+    counts.push(['总计', tokens.total], ['输入', tokens.input], ['其中缓存命中', tokens.cached],
+      ['输出', tokens.output], ['其中推理', tokens.reasoning]);
+    if (sessionTotal && tokens.scope !== 'session') counts.push(['会话累计', sessionTotal]);
+  } else {
+    summary = '会话累计 · ' + fmtCompactTok(sessionTotal!) + ' tokens';
+    counts.push(['会话累计', sessionTotal]);
+  }
+  const values = counts.filter(([, n]) => typeof n === 'number').map(([name, n]) =>
+    `<div><dt>${name}</dt><dd>${n!.toLocaleString('en-US')}</dd></div>`).join('');
+  return `<details class="usage-details" data-key="${esc(key)}" ${expandedKeys.has(key) ? 'open' : ''}><summary>${summary}</summary><dl>${values}</dl></details>`;
 }
 
 function applyTheme(theme: string | undefined): void {
@@ -350,7 +511,7 @@ function applyTheme(theme: string | undefined): void {
 function matchesSearch(s: Session): boolean {
   const q = searchQuery.trim().toLowerCase();
   if (!q) return true;
-  const blob = s.project + ' ' + s.cwd + ' ' + s.model + ' ' + s.turns.map((t) => t.prompt + ' ' + t.final_message).join(' ');
+  const blob = s.project + ' ' + (s.display_title || '') + ' ' + s.cwd + ' ' + s.model + ' ' + s.turns.map((t) => t.prompt + ' ' + t.final_message).join(' ');
   return blob.toLowerCase().includes(q);
 }
 
@@ -384,7 +545,120 @@ function selectSession(sessionId: string | null): void {
   const running = state.sessions?.find((s) => s.status === 'running' && matchesSearch(s));
   lastRunningJumpKey = running ? runningKey(running) : '';
   selectedSid = sessionId;
+  if (app && !hostConversation) {
+    viewedConversation = state.sessions?.find((s) => s.session_id === sessionId)?.conversation_id || '';
+    stateEpoch++;
+    choiceBusy = false;
+    choiceError = '';
+    lastFingerprint = '';
+    void pollNow();
+  }
   render();
+}
+
+function syncRouteUi(executor?: Executor, status?: string): void {
+  const control = document.getElementById('route-control');
+  if (!control) return;
+  const pending = state.pending_choice;
+  const bound = !!app && !!state.conversation_id && (!hostConversation && viewedConversation === null
+    || state.conversation_id === (hostConversation || viewedConversation) || !!pending && !hostConversation);
+  const route = bound ? state.route_executor : null;
+  document.documentElement.setAttribute('data-route', route || 'neutral');
+  const brand = document.getElementById('brand-executor');
+  const medal = document.getElementById('brand-medal');
+  if (brand && medal && brand.textContent !== executorLabel(route || undefined)) {
+    brand.textContent = executorLabel(route || undefined);
+    medal.innerHTML = route === 'dsh' ? DSH_SVG : OPENAI_SVG;
+  }
+  control.hidden = !bound || !route || !!pending;
+  const showCodexSpeed = !control.hidden && route === 'codex';
+  document.getElementById('route-fast')!.hidden = !showCodexSpeed;
+  const fast = pending?.codex_speed || state.next_codex_speed || 'inherit';
+  const enabled = fast === 'fast' || (fast === 'inherit' && state.configured_fast === true);
+  const speedDescription = fast === 'inherit' ? '随 Codex 配置' : '仅用于这笔 Codex 任务';
+  document.querySelectorAll<HTMLButtonElement>('[data-fast]').forEach((btn) => {
+    btn.disabled = !bound || choiceBusy || state.executors?.codex.available === false;
+    btn.setAttribute('aria-checked', String(enabled));
+    btn.title = `Codex Fast · ${enabled ? '开' : '关'}（${speedDescription}）`;
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-reset-speed]').forEach((btn) => {
+    btn.hidden = fast === 'inherit';
+    btn.disabled = choiceBusy;
+  });
+  const toolbarFast = control.querySelector?.<HTMLButtonElement>('#route-fast [data-fast]');
+  if (toolbarFast) {
+    toolbarFast.dataset.source = fast;
+    toolbarFast.title = speedHint(fast, enabled);
+    toolbarFast.setAttribute('aria-label', toolbarFast.title);
+  }
+  const menuReset = document.getElementById('menu-reset') as HTMLButtonElement | null;
+  if (menuReset) {
+    menuReset.hidden = !showCodexSpeed || fast === 'inherit';
+    menuReset.disabled = choiceBusy || !bound || state.executors?.codex.available === false;
+  }
+  const hideAccess = !app || state.write_sandbox !== 'full-access';
+  document.getElementById('full-access-note')!.hidden = hideAccess;
+  const menuAccess = document.getElementById('menu-access-note');
+  if (menuAccess) menuAccess.hidden = hideAccess;
+  const dialog = document.getElementById('first-choice') as HTMLDialogElement;
+  const reopen = document.getElementById('reopen-choice') as HTMLButtonElement;
+  const waiting = !!pending && bound;
+  if (!pending) deferredDispatch = '';
+  const show = waiting && deferredDispatch !== pending!.dispatch_id;
+  reopen.hidden = !waiting || show;
+  document.getElementById('choice-summary')!.textContent = pending?.prompt || '';
+  document.querySelectorAll<HTMLButtonElement>('[data-route-pick], [data-pick]').forEach((btn) => {
+    const key = (btn.dataset.pick || btn.dataset.routePick) as Executor;
+    const info = state.executors?.[key];
+    btn.disabled = !bound || choiceBusy || info?.available === false;
+    if (btn.dataset.routePick) btn.setAttribute('aria-pressed', String(route === key));
+    const destination = btn.dataset.routePick ? '下一个派发任务给 ' + executorLabel(key) : executorLabel(key);
+    btn.title = info?.available === false ? info.reason || '不可用' : destination;
+    if (btn.dataset.routePick) btn.setAttribute('aria-label', destination);
+  });
+  const reason = bound && state.executors?.dsh.available === false ? state.executors.dsh.reason : '';
+  const message = [choiceBusy ? '正在保存…' : choiceError, reason].filter(Boolean).join(' · ');
+  document.getElementById('choice-notice')!.textContent = message;
+  document.getElementById('route-notice')!.hidden = waiting || !message;
+  document.getElementById('route-message')!.textContent = message;
+  document.querySelectorAll<HTMLButtonElement>('[data-retry]').forEach((btn) => { btn.hidden = !reason; });
+  if (show && !dialog.open) {
+    dialog.showModal();
+  } else if (!show && dialog.open) {
+    dialog.close();
+    const focusTarget = waiting ? reopen : control.querySelector<HTMLButtonElement>('[aria-pressed="true"]');
+    focusTarget?.focus({ preventScroll: true });
+  }
+  const mixed = document.getElementById('mixed-route')!;
+  mixed.hidden = !route || !executor || route === executor;
+  mixed.textContent = mixed.hidden ? '' : `下一个派发任务给 ${executorLabel(route)} · ${status === 'running'
+    ? '当前由 ' + executorLabel(executor) + ' 执行' : '正在查看 ' + executorLabel(executor) + ' 历史任务'}`;
+}
+
+async function submitSetting(name: string, args: Record<string, string>): Promise<void> {
+  if (!app || choiceBusy || !state.conversation_id) return;
+  const conversation = state.conversation_id;
+  const epoch = ++stateEpoch;
+  choiceBusy = true;
+  choiceError = '';
+  render();
+  try {
+    const res = await app.callServerTool({
+      name, arguments: { ...args, conversation_id: conversation },
+    });
+    if (epoch !== stateEpoch) return;
+    if (res.isError || !isDashboardState(res.structuredContent)) {
+      throw new Error(String(res.structuredContent?.error || '保存失败，请重试'));
+    }
+    applyIncoming(res.structuredContent);
+  } catch (error) {
+    if (epoch === stateEpoch) choiceError = error instanceof Error ? error.message : '保存失败，请重试';
+  } finally {
+    if (epoch === stateEpoch) {
+      choiceBusy = false;
+      render();
+    }
+  }
 }
 
 function render(focusedTurn?: Turn): void {
@@ -392,13 +666,13 @@ function render(focusedTurn?: Turn): void {
   const sessions = state.sessions || [];
   const list = sessions.filter(matchesSearch);
   const pinned = findPinnedSession(sessions);
-  const running = list.find((s) => s.status === 'running' && !runningAtPinRelease?.has(runningKey(s)));
+  const running = list.find((s) => s.status === 'running' && (!state.conversation_id || !s.conversation_id || s.conversation_id === state.conversation_id) && !runningAtPinRelease?.has(runningKey(s)));
   const nextRunningKey = running ? runningKey(running) : '';
 
   if (pinned && matchesSearch(pinned)) {
     selectedSid = pinned.session_id;
   } else if (autoFollow && !pinnedTarget && !focusedTurn) {
-    if (running && nextRunningKey !== lastRunningJumpKey) {
+    if (!state.conversation_id && running && nextRunningKey !== lastRunningJumpKey) {
       runningAtPinRelease = null;
       lastRunningJumpKey = nextRunningKey;
       selectedSid = running.session_id;
@@ -425,47 +699,55 @@ function render(focusedTurn?: Turn): void {
     g.sessions.push(s);
   }
 
-  // Session switcher (compact bar) grouped with optgroup
-  const sessSel = document.getElementById('sess-select') as HTMLSelectElement | null;
-  if (sessSel) {
-    sessSel.innerHTML = groups.length
-      ? groups
-          .map(
-            (g) =>
-              `<optgroup label="${esc(g.name)} (${g.sessions.length})" title="${esc(g.root)}">${g.sessions
-                .map((s) => {
-                  const mark = s.status === 'running' ? '● ' : '';
-                  const firstLine = ((s.turns[0]?.prompt || '').split('\n')[0] || 'Codex 会话').slice(0, 32);
-                  return `<option value="${esc(s.session_id)}"${s.session_id === selectedSid ? ' selected' : ''}>${mark}${esc(firstLine)} · ${s.turns.length}轮</option>`;
-                })
-                .join('')}</optgroup>`
-          )
-          .join('')
-      : '<option value="">暂无对话</option>';
+  const groupOpen = (g: ProjectGroup, index: number) => userToggledGroups.get('proj:' + g.key)
+    ?? (g.hasRunning || index === 0 || g.sessions.some(s => s.session_id === selectedSid));
+  const picker = document.getElementById('task-picker') as HTMLDetailsElement | null;
+  if (picker) {
+    const active = list.find(s => s.session_id === selectedSid);
+    const avatar = (s: Session) => s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG;
+    const trigger = document.getElementById('task-trigger')!;
+    trigger.innerHTML = active ? `${avatar(active)}<span class="task-trigger-title">${esc(taskTitle(active))}</span><span class="task-count">${active.turns.length}轮</span>`
+      : '<span class="task-trigger-title">暂无历史任务</span>';
+    const menu = document.getElementById('task-options')!;
+    const html = groups.map((g, i) => `<details class="task-section" data-key="proj:${esc(g.key)}" ${groupOpen(g, i) ? 'open' : ''}>
+      <summary class="task-group" aria-label="${esc(g.name)}" title="${esc(g.root)}">${PROJECT_ICONS}<span class="proj-name">${esc(g.name)}</span><span class="proj-count">${g.sessions.length}</span></summary>
+      ${g.sessions.map(s => `<button type="button" class="task-option" data-sid="${esc(s.session_id)}" aria-current="${s.session_id === selectedSid}" title="${esc(taskTitle(s))}">
+        <span class="task-avatar">${avatar(s)}</span><span class="task-copy"><span class="task-title">${esc(taskTitle(s))}</span>
+        <small>${sessionMeta(s)}</small></span>
+        <span class="task-tick" aria-hidden="true">${s.session_id === selectedSid ? '✓' : ''}</span></button>`).join('')}</details>`).join('');
+    if (html !== compactListHtml) {
+      const previous = document.activeElement as HTMLElement | null;
+      const focused = previous?.closest<HTMLButtonElement>('.task-option')?.dataset.sid;
+      const folder = previous?.closest('.task-group')?.parentElement?.dataset.key;
+      menu.innerHTML = html || '<div class="empty-side">暂无历史任务</div>';
+      compactListHtml = html;
+      if (picker.open && (focused || folder)) {
+        const target = [...menu.querySelectorAll<HTMLElement>('.task-option,.task-group')].find(el =>
+          focused ? el.dataset.sid === focused : el.parentElement?.dataset.key === folder);
+        target?.focus({preventScroll:true});
+      }
+    }
   }
 
   // Wide sidebar: collapsible project groups
   const sideEl = document.getElementById('side-list');
   if (sideEl) {
-    sideEl.innerHTML = groups.length
+    const sideHtml = groups.length
       ? groups
           .map((g, gi) => {
             const dKey = `proj:${g.key}`;
-            const containsSelected = g.sessions.some((s) => s.session_id === selectedSid);
-            const isOpen = userToggledGroups.has(dKey)
-              ? Boolean(userToggledGroups.get(dKey))
-              : containsSelected || g.hasRunning || gi === 0;
+            const isOpen = groupOpen(g, gi);
             const itemsHtml = g.sessions
               .map((s) => {
-                const firstPrompt = ((s.turns[0]?.prompt || '').split('\n')[0] || '协作会话').trim();
-                const dirIcons = `<span class="dir-icons" title="Antigravity → Codex">${MINI_GEMINI_SVG}${MINI_ARROW_SVG}${MINI_OPENAI_SVG}</span>`;
+                const firstPrompt = taskTitle(s);
+                const dirIcons = `<span class="dir-icons" title="Antigravity → ${executorLabel(s.executor)}">${MINI_GEMINI_SVG}${MINI_ARROW_SVG}${s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}</span>`;
                 return `
-                  <button class="side-item ${s.session_id === selectedSid ? 'active' : ''}" data-sid="${esc(s.session_id)}">
+                  <button class="side-item ${s.session_id === selectedSid ? 'active' : ''}" data-executor="${s.executor || 'codex'}" data-sid="${esc(s.session_id)}">
                     <div class="side-item-head">
                       <span class="side-title">${esc(firstPrompt)}</span>
                       ${s.status === 'running' ? '<span class="status-dot running"></span>' : '<span class="status-dot done"></span>'}
                     </div>
-                    <div class="side-meta">${dirIcons}<span class="side-meta-txt">${esc(s.model)} · ${s.turns.length}轮 · ${esc(fmtClock(s.updated_fmt))}</span></div>
+                    <div class="side-meta">${dirIcons}<span class="side-meta-txt">${sessionMeta(s)}</span></div>
                   </button>`;
               })
               .join('');
@@ -473,8 +755,7 @@ function render(focusedTurn?: Turn): void {
             return `
               <details class="proj-group" data-key="${esc(dKey)}" ${isOpen ? 'open' : ''}>
                 <summary class="proj-head" title="${esc(g.root)}">
-                  <svg class="proj-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-                  <svg class="proj-folder" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 4.2a1.2 1.2 0 0 1 1.2-1.2h3.1l1.3 1.4H13a1.2 1.2 0 0 1 1.2 1.2v6.2A1.2 1.2 0 0 1 13 13H3a1.2 1.2 0 0 1-1.2-1.2V4.2z"/></svg>
+                  ${PROJECT_ICONS}
                   <span class="proj-name">${esc(g.name)}</span>
                   ${g.hasRunning ? '<span class="status-dot running"></span>' : ''}
                   <span class="proj-count">${g.sessions.length}</span>
@@ -485,9 +766,20 @@ function render(focusedTurn?: Turn): void {
           .join('')
       : '<div class="empty-side">暂无历史派单</div>';
 
-    sideEl.querySelectorAll<HTMLButtonElement>('.side-item').forEach((btn) => {
-      btn.onclick = () => selectSession(btn.dataset.sid || null);
-    });
+    if (sideHtml !== wideListHtml) {
+      const previous = document.activeElement as HTMLElement | null;
+      const folder = previous?.closest('.proj-head')?.parentElement?.dataset.key;
+      const task = previous?.closest<HTMLElement>('.side-item')?.dataset.sid;
+      sideEl.innerHTML = sideHtml;
+      wideListHtml = sideHtml;
+      sideEl.querySelectorAll<HTMLButtonElement>('.side-item').forEach((btn) => {
+        btn.onclick = () => selectSession(btn.dataset.sid || null);
+      });
+      if (folder || task) {
+        [...sideEl.querySelectorAll<HTMLElement>('.proj-head,.side-item')].find(el =>
+          task ? el.dataset.sid === task : el.parentElement?.dataset.key === folder)?.focus({preventScroll:true});
+      }
+    }
   }
 
   const sess = list.find((s) => s.session_id === selectedSid);
@@ -496,12 +788,13 @@ function render(focusedTurn?: Turn): void {
   if (!feedEl) return;
 
   if (!sess) {
+    syncRouteUi();
     if (metaEl) metaEl.innerHTML = '';
     feedEl.innerHTML = `
       <div class="empty-chat">
         <div class="empty-emblem">✦</div>
-        <div class="empty-title">还没有派发任务给 Codex</div>
-        <div class="empty-sub">当 Antigravity 给 Codex 派单时，这里会以双人对话形式实时呈现指令、执行过程与回复。</div>
+        <div class="empty-title">暂无执行记录</div>
+        <div class="empty-sub">任务启动后，这里会显示执行过程和回复。</div>
       </div>`;
     return;
   }
@@ -509,32 +802,33 @@ function render(focusedTurn?: Turn): void {
   const latest = sess.turns[sess.turns.length - 1];
   const dispatchId = pinnedTarget?.dispatchId;
   const activeTurn = focusedTurn || (pinned === sess ? findPinnedTurn(sess, dispatchId) : undefined) || latest;
-  const tok = latest?.tokens;
-  const cachedPct = tok && tok.input ? Math.round((tok.cached / tok.input) * 100) : 0;
+  const activeExecutor = activeTurn?.executor || sess.executor || 'codex';
+  syncRouteUi(activeExecutor, activeTurn?.status || sess.status);
+  const tok = activeTurn?.tokens;
 
   if (metaEl) {
-    const dirLabel = 'Antigravity → Codex';
+    metaEl.setAttribute?.('data-executor', activeExecutor);
+    const dirLabel = executorLabel(activeExecutor);
     const subBits = [
       dirLabel,
-      `${sess.model}${sess.effort ? ' · ' + sess.effort : ''}`,
+      `${activeTurn?.model_display || activeTurn?.model || sess.model}${activeTurn?.effort || sess.effort ? ' · ' + (activeTurn?.effort || sess.effort) : ''}`,
       `${sess.turns.length} 轮`,
     ];
-    if (tok && tok.total) {
-      subBits.push(`${fmtCompactTok(tok.total)} tokens · ${cachedPct}% 缓存`);
-    }
+    if (tok && typeof tok.total === 'number') subBits.push(usageSummary(tok));
+    else if (sess.tokens_used > 0) subBits.push('会话累计 ' + fmtCompactTok(sess.tokens_used) + ' tokens');
     metaEl.innerHTML = `
       <div class="thread-title-group" title="${esc(sess.cwd)}">
         <div class="thread-title-row">
           <span class="thread-name">${esc(sess.project)}</span>
           ${sess.status === 'running' ? '<span class="header-run-dot" title="执行中"></span>' : ''}
         </div>
-        <div class="thread-sub">${esc(subBits.join('  ·  '))}</div>
+        <div class="thread-sub"><span class="who">${activeExecutor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}${esc(dirLabel)}</span><span class="info"> · ${esc(subBits.slice(1).join(' · '))}</span></div>
       </div>`;
   }
 
   const blocks = sess.turns
     .map((t, idx) => {
-      const tKey = `${sess.session_id}:${t.turn_id}`;
+      const tKey = t.dispatch_id ? `dispatch:${t.dispatch_id}` : `${sess.session_id}:${t.turn_id}`;
       const isRun = t.status === 'running';
 
       // Fixed speaker positions: Codex is ALWAYS on the LEFT, Antigravity is ALWAYS on the RIGHT
@@ -543,8 +837,11 @@ function render(focusedTurn?: Turn): void {
       const dispatcherAvatarCls = 'avatar-ag';
       const dispatcherOnLeft = false;
 
-      const executorName = 'Codex';
-      const executorAvatar = OPENAI_SVG;
+      const executor = t.executor || sess.executor || 'codex';
+      const executorName = executorLabel(executor);
+      const dispatcherLabel = runLabel(t.dispatcher_model, t.dispatcher_effort, t.status);
+      const execLabel = runLabel(t.model_display || t.model || (sess.turns.length === 1 ? sess.model : ''), t.effort || (sess.turns.length === 1 ? sess.effort : ''), t.status, executor === 'codex' && ['priority', 'fast'].includes(t.service_tier || ''));
+      const executorAvatar = executor === 'dsh' ? DSH_SVG : OPENAI_SVG;
       const executorAvatarCls = 'avatar-cx';
       const executorOnRight = false;
 
@@ -559,14 +856,14 @@ function render(focusedTurn?: Turn): void {
         ? `<div class="speaker-line">
              <span class="avatar ${dispatcherAvatarCls}" title="${dispatcherName}">${dispatcherAvatar}</span>
              <span class="speaker-name">${dispatcherName}</span>
-             ${t.dispatcher_model ? `<span class="model-tag">${esc(t.dispatcher_model)}</span>` : ''}
+             ${dispatcherLabel}
              <span class="round-tag">第 ${idx + 1} 轮派单</span>
              <span class="speaker-time">${esc(fmtClock(t.started_fmt))}</span>
            </div>`
         : `<div class="speaker-line right">
+             ${dispatcherLabel}
              <span class="speaker-time">${esc(fmtClock(t.started_fmt))}</span>
              <span class="round-tag">第 ${idx + 1} 轮派单</span>
-             ${t.dispatcher_model ? `<span class="model-tag">${esc(t.dispatcher_model)}</span>` : ''}
              <span class="speaker-name">${dispatcherName}</span>
              <span class="avatar ${dispatcherAvatarCls}" title="${dispatcherName}">${dispatcherAvatar}</span>
            </div>`;
@@ -613,14 +910,29 @@ function render(focusedTurn?: Turn): void {
         : t.status === 'aborted'
           ? '<span class="step-pill st-run">已中止</span>'
           : '';
-      const summaryBits = [terminalBadge || (isRun ? '正在执行' : '已完成执行')];
+      const waitingCall = t.events.some((ev) => ev.kind === 'command' && ev.phase === 'waiting');
+      const waitingFirst = executor === 'dsh' && !t.events.length && !t.last_event_ms;
+      const progress = waitingFirst ? '已派出，等待执行记录' : waitingCall ? '等待命令结果' : '正在执行';
+      const summaryBits = [terminalBadge || (isRun ? progress : '已完成执行')];
+      const lastUpdate = t.last_event_ms || t.started_ms;
+      const quiet = isRun && executor === 'dsh' && lastUpdate
+        ? `<span class="quiet-time" data-since="${lastUpdate}" data-first="${!!waitingFirst}"></span>` : '';
       if (t.cmd_count > 0) summaryBits.push(`${t.cmd_count} 条命令`);
       if (dedupFiles.length > 0) summaryBits.push(`${dedupFiles.length} 个文件`);
       if (durHtml) summaryBits.push(durHtml);
+      const turnRail = executor === 'codex' && (isRun || t.status === 'completed')
+        ? progressRail('turn', isRun, t.started_ms) : '';
+      const hasSteps = isRun || t.events.length > 0;
+      const summaryTag = hasSteps ? 'summary' : 'div';
+      const traceSummary = `<${summaryTag} class="trace-summary"${t.status === 'completed' ? ' data-complete' : ''}${turnRail ? ` data-progress-key="${esc(tKey)}:task-progress"` : ''}>
+          <span class="trace-icon">${isRun ? '<span class="spinner"></span>' : '✦'}</span>
+          <span class="trace-label">${summaryBits.join(' · ')}${quiet}</span>
+          ${turnRail}${t.status === 'completed' ? '<svg class="success-tick" viewBox="0 0 16 16" aria-label="已完成"><path d="m3 8.5 3 3 7-8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>' : ''}${hasSteps ? '<span class="trace-chevron">▾</span>' : ''}
+        </${summaryTag}>`;
 
       const stepsHtml = (t.events || [])
         .map((ev, eIdx) => {
-          const eKey = `${tKey}:ev:${eIdx}`;
+          const eKey = ev.kind === 'command' && ev.call_id ? `${tKey}:call:${ev.call_id}` : `${tKey}:ev:${eIdx}`;
           if (ev.kind === 'commentary') {
             return `
               <div class="step step-note">
@@ -629,18 +941,32 @@ function render(focusedTurn?: Turn): void {
               </div>`;
           }
           if (ev.kind === 'command') {
-            const ok = ev.exit_code === 0;
-            const stCls = ev.exit_code == null ? 'st-run' : ok ? 'st-ok' : 'st-err';
-            const stText = ev.exit_code == null ? '运行中' : ok ? '通过' : `退出 ${ev.exit_code}`;
+            const pending = ev.phase === 'waiting' || (!ev.phase && ev.exit_code == null);
+            const failed = ev.phase === 'error' || (ev.exit_code != null && ev.exit_code !== 0);
+            const stCls = pending ? 'st-run' : failed ? 'st-err' : ev.exit_code === 0 ? 'st-ok' : '';
+            const stText = pending ? (ev.call_id ? '等待结果' : '运行中') : ev.phase === 'interrupted' ? '未收到结果'
+              : failed ? (ev.exit_code != null ? `退出 ${ev.exit_code}` : '调用失败') : ev.exit_code === 0 ? '通过' : '已返回';
+            const open = ev.call_id ? (commandExpansion.get(eKey) ?? pending) : expandedKeys.has(eKey);
+            const time = pending && ev.started_ms ? ` <span class="live-timer" data-start="${ev.started_ms}">${fmtDur((Date.now()-ev.started_ms)/1000)}</span>`
+              : ev.duration_s != null ? ' · ' + fmtDur(ev.duration_s) : '';
+            let commandProgress = '';
+            if (ev.is_shell !== false && !failed && ev.phase !== 'interrupted') {
+              if (pending && isRun) {
+                commandProgress = progressRail('command', true, ev.started_ms);
+              } else if (ev.phase === 'returned' || ev.exit_code === 0) {
+                commandProgress = progressRail('command', false);
+              }
+            }
             return `
               <div class="step">
-                <details class="step-box" data-key="${esc(eKey)}" ${expandedKeys.has(eKey) ? 'open' : ''}>
+                <details class="step-box" data-key="${esc(eKey)}" ${ev.call_id ? 'data-call="1"' : ''} ${open ? 'open' : ''}>
                   <summary>
                     <span class="step-icon mono">$</span>
-                    <span class="cmd-preview">${esc(ev.cmd)}</span>
-                    <span class="step-pill ${stCls}">${stText}${ev.duration_s != null ? ' · ' + ev.duration_s + 's' : ''}</span>
+                    <span class="cmd-preview">${ev.call_id ? '已调用 ' : ''}${highlightCommand(ev)}</span>
+                    <span class="step-pill ${stCls}">${stText}${time}</span>
                   </summary>
-                  <pre class="step-out">${esc(ev.output || '(无终端输出)')}</pre>
+                  ${commandProgress}
+                  ${pending && !ev.output ? '' : `<div class="command-output"><div>${renderCommandOutput(ev, ev.output || '(无终端输出)')}</div></div>`}
                 </details>
               </div>`;
           }
@@ -656,9 +982,9 @@ function render(focusedTurn?: Turn): void {
                       <summary>
                         <span class="file-kind ${kCls}">${kLabel}</span>
                         <span class="file-name">${esc(relPath(ch.path, sess.cwd))}</span>
-                        <span class="diff-hint">查看变更 ▾</span>
+                        <span class="diff-hint">${ch.diff ? '查看变更 ▾' : '文件已更新'}</span>
                       </summary>
-                      <div class="diff-view">${renderDiff(ch.diff)}</div>
+                      ${ch.diff ? `<pre class="diff-view"><code>${diffRows(ch.diff, ch.path)}</code></pre>` : '<div class="diff-view">本次工具记录未附逐行差异。</div>'}
                     </details>
                   </div>`;
               })
@@ -688,14 +1014,14 @@ function render(focusedTurn?: Turn): void {
       const execSpeaker = executorOnRight
         ? `<div class="speaker-line right">
              ${isRun ? '<span class="live-chip"><span class="pulse-dot"></span>执行中</span>' : ''}
-             <span class="model-tag">${esc(t.model || sess.model)}${t.effort ? ' · ' + esc(t.effort) : ''}</span>
+             ${execLabel}
              <span class="speaker-name">${executorName}</span>
              <span class="avatar ${executorAvatarCls}" title="${executorName}">${executorAvatar}</span>
            </div>`
         : `<div class="speaker-line">
              <span class="avatar ${executorAvatarCls}" title="${executorName}">${executorAvatar}</span>
              <span class="speaker-name">${executorName}</span>
-             <span class="model-tag">${esc(t.model || sess.model)}${t.effort ? ' · ' + esc(t.effort) : ''}</span>
+             ${execLabel}
              ${isRun ? '<span class="live-chip"><span class="pulse-dot"></span>执行中</span>' : ''}
            </div>`;
 
@@ -705,19 +1031,16 @@ function render(focusedTurn?: Turn): void {
             ${execSpeaker}
 
             <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
+              ${usageDetails(t.tokens, t === latest ? sess.tokens_used : undefined, tKey + ':usage')}
               ${
-                (t.events && t.events.length > 0) || isRun
+                hasSteps
                   ? `<details class="trace-drawer ${isRun ? 'is-running' : ''}" data-key="${esc(traceKey)}" ${traceOpen ? 'open' : ''}>
-                      <summary class="trace-summary">
-                        <span class="trace-icon">${isRun ? '<span class="spinner"></span>' : '✦'}</span>
-                        <span class="trace-label">${summaryBits.join(' · ')}</span>
-                        <span class="trace-chevron">▾</span>
-                      </summary>
+                      ${traceSummary}
                       <div class="trace-body">
-                        ${stepsHtml || '<div class="step-wait">正在等待返回第一步动作...</div>'}
+                        ${stepsHtml || `<div class="step-wait">${waitingFirst ? '已派给 DSH，等待第一条执行记录…' : executor === 'dsh' ? '等待 DSH 下一步' : '正在等待返回第一步动作...'}</div>`}
                       </div>
                     </details>`
-                  : terminalBadge
+                  : (turnRail || t.status === 'completed') ? `<div class="trace-drawer">${traceSummary}</div>` : terminalBadge
               }
 
               ${
@@ -732,19 +1055,20 @@ function render(focusedTurn?: Turn): void {
                       <div class="rich-body">${formatRichText(t.final_message)}</div>
                       ${fileChipsHtml}
                     </div>`
-                  : isRun
-                    ? `<div class="thinking-line"><span class="typing-dots"><span></span><span></span><span></span></span><span>${executorName} 正在整理执行结果...</span></div>`
+                  : isRun && (executor !== 'dsh' || (!waitingCall && t.events.length > 0))
+                    ? `<div class="thinking-line"><span class="typing-dots"><span></span><span></span><span></span></span><span>${executor === 'dsh' ? '等待 DSH 下一步' : 'Codex 正在整理执行结果...'}</span></div>`
                     : fileChipsHtml
               }
             </div>
           </div>
         </div>`;
 
-      return `<div class="round-pair">${agBubble}${codexBubble}</div>`;
+      return `<div class="round-pair" data-executor="${executor}">${agBubble}${codexBubble}</div>`;
     })
     .join('');
 
-  feedEl.innerHTML = blocks;
+  replaceCommandFeed(feedEl, blocks);
+  updateQuietTimes();
 
   // Scroll gently to bottom when a new turn arrives or while running in autoFollow
   const turnKey = `${sess.session_id}:${activeTurn?.turn_id || ''}:${activeTurn?.events?.length || 0}:${activeTurn?.status || ''}`;
@@ -766,10 +1090,15 @@ function isDashboardState(value: unknown): value is DashboardState {
   const data = value as DashboardState;
   if (data.changed === false) return typeof data.fingerprint === 'string' && !!data.fingerprint;
   if ([data.fingerprint, data.focus_session_id, data.focus_dispatch_id].some((id) => id !== undefined && typeof id !== 'string')) return false;
+  const validExecutor = (value: unknown) => value === 'codex' || value === 'dsh';
+  if (data.conversation_id !== undefined && typeof data.conversation_id !== 'string') return false;
+  if (data.route_executor != null && !validExecutor(data.route_executor)) return false;
+  if (data.pending_choice != null && (typeof data.pending_choice.dispatch_id !== 'string' || typeof data.pending_choice.prompt !== 'string')) return false;
+  if (data.executors && [data.executors.codex, data.executors.dsh].some((e) => typeof e?.available !== 'boolean')) return false;
   return Array.isArray(data.sessions) && data.sessions.every((session) =>
-    session && typeof session.session_id === 'string' && Array.isArray(session.turns)
+    session && (session.executor === undefined || validExecutor(session.executor)) && typeof session.session_id === 'string' && Array.isArray(session.turns)
     && (session.dispatch_ids === undefined || (Array.isArray(session.dispatch_ids) && session.dispatch_ids.every((id) => typeof id === 'string')))
-    && session.turns.every((turn) => turn && typeof turn.turn_id === 'string' && typeof turn.status === 'string'
+    && session.turns.every((turn) => turn && (turn.executor === undefined || validExecutor(turn.executor)) && typeof turn.turn_id === 'string' && typeof turn.status === 'string'
       && typeof turn.prompt === 'string' && typeof turn.final_message === 'string'
       && Array.isArray(turn.files) && turn.files.every((file) => file && typeof file.path === 'string')
       && Array.isArray(turn.events) && turn.events.every((event) => event && typeof event.kind === 'string'
@@ -781,6 +1110,27 @@ function isDashboardState(value: unknown): value is DashboardState {
 function applyIncoming(next: DashboardState): void {
   if (next.fingerprint) lastFingerprint = next.fingerprint;
   if (next.changed === false) return;
+  const updateNotice = document.getElementById('service-update');
+  if (updateNotice) updateNotice.hidden = (next.history_version || 0) >= 2 || !next.sessions?.length;
+  if (state.conversation_id !== next.conversation_id) choiceError = '';
+  if (next.conversation_id && next.conversation_id !== state.conversation_id) {
+    try { autoFollow = localStorage.getItem('ag_monitor_follow:' + next.conversation_id) !== 'off'; } catch { /* embedded storage may be disabled */ }
+    syncFollowUi();
+  }
+  if (next.conversation_id) {
+    const reset = next.conversation_id !== state.conversation_id;
+    if (reset) {
+      followedStart = -1;
+      observedRounds.clear();
+    }
+    const scoped = (next.sessions || []).filter((s) => s.conversation_id === next.conversation_id && matchesSearch(s));
+    const ordered = scoped.map((s) => ({ s, key: runningKey(s), started: s.turns.at(-1)?.started_ms || 0 }))
+      .sort((a, b) => b.started - a.started);
+    const newest = ordered.find((r) => !observedRounds.has(r.key) && r.started >= followedStart);
+    if (autoFollow && newest && !pinnedTarget && (!reset || newest.s.status === 'running' && !viewedConversation)) selectedSid = newest.s.session_id;
+    if (ordered.length) followedStart = Math.max(followedStart, ordered[0].started);
+    observedRounds = new Set(ordered.map((r) => r.key));
+  }
   state = next;
   const explicitFocus = !!(next.focus_session_id || next.focus_dispatch_id);
   if (explicitFocus) {
@@ -813,7 +1163,7 @@ function applyIncoming(next: DashboardState): void {
 
 async function pollNow(): Promise<void> {
   const epoch = stateEpoch;
-  if (pollInFlight === epoch) return;
+  if (choiceBusy || pollInFlight === epoch) return;
   pollInFlight = epoch;
   try {
     let data: unknown;
@@ -825,6 +1175,7 @@ async function pollNow(): Promise<void> {
       const res = await app.callServerTool({
         name: 'get_codex_state',
         arguments: {
+          ...(hostConversation || viewedConversation ? { conversation_id: hostConversation || viewedConversation } : {}),
           last_fingerprint: lastFingerprint,
           limit: 15,
           session_id: pinnedTarget?.sessionId || (runningAtPinRelease ? selectedSid || '' : ''),
@@ -852,7 +1203,110 @@ function syncFollowUi(): void {
   btn.setAttribute('aria-pressed', String(autoFollow));
 }
 
+function wireOverflowMenu(): void {
+  const toggle = document.getElementById('more-btn') as HTMLButtonElement | null;
+  const menu = document.getElementById('more-menu');
+  if (!toggle || !menu) return;
+  const items = () => Array.from(menu.querySelectorAll<HTMLButtonElement>('button:not([hidden]):not(:disabled)'));
+  function close(returnFocus = false) {
+    menu!.hidden = true;
+    toggle!.setAttribute('aria-expanded', 'false');
+    if (returnFocus) toggle!.focus();
+  }
+  function open() {
+    menu!.hidden = false;
+    toggle!.setAttribute('aria-expanded', 'true');
+    items()[0]?.focus();
+  }
+  toggle.onclick = () => menu.hidden ? open() : close(true);
+  toggle.onkeydown = event => {
+    if (event.key === 'ArrowDown') { event.preventDefault(); open(); }
+  };
+  menu.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { event.preventDefault(); close(true); return; }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const buttons = items();
+    if (!buttons.length) return;
+    const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length-1
+      : (index + (event.key === 'ArrowUp' ? -1 : 1) + buttons.length) % buttons.length;
+    buttons[next].focus();
+  });
+  menu.addEventListener('click', event => {
+    const button = (event.target as Element).closest<HTMLButtonElement>('button');
+    if (!button || button.disabled || button.hidden) return;
+    if (button.id === 'menu-reset') {
+      document.getElementById('route-fast')?.querySelector<HTMLButtonElement>('[data-reset-speed]')?.click();
+    } else {
+      document.getElementById(button.dataset.target || '')?.click();
+    }
+    close(true);
+  });
+  const clickedOutside = (event: Event) => {
+    if (!menu.hidden && !menu.contains(event.target as Node) && !toggle.contains(event.target as Node)) close();
+  };
+  document.addEventListener('pointerdown', clickedOutside);
+  document.addEventListener('focusin', clickedOutside);
+  matchMedia('(max-width: 780px)').addEventListener('change', () => close());
+}
+
+
 function wireControls(): void {
+  wireOverflowMenu();
+  const codexIcon = document.getElementById('route-codex-icon');
+  if (codexIcon) codexIcon.innerHTML = MINI_OPENAI_SVG;
+  document.addEventListener?.('click', event => {
+    const trace = (event.target as Element).closest('summary.trace-summary')?.parentElement as HTMLDetailsElement | null;
+    if (trace?.dataset.key) userToggledTraces.set(trace.dataset.key, !trace.open);
+    const header = (event.target as Element).closest<HTMLElement>('.task-group,.proj-head');
+    const group = header?.parentElement as HTMLDetailsElement | null;
+    if (!group?.dataset.key) return;
+    event.preventDefault();
+    const open = !group.open;
+    userToggledGroups.set(group.dataset.key, open);
+    document.querySelectorAll<HTMLDetailsElement>('.task-section,.proj-group').forEach(el => {
+      if (el.dataset.key === group.dataset.key) el.open = open;
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-route-pick], [data-pick]').forEach((btn) => {
+    btn.onclick = () => {
+      const executor = (btn.dataset.pick || btn.dataset.routePick) as Executor;
+      if (btn.dataset.pick && state.pending_choice) {
+        void submitSetting('confirm_monitor_dispatch', { executor, dispatch_id: state.pending_choice.dispatch_id });
+      } else if (btn.dataset.routePick) {
+        void submitSetting('set_monitor_executor', { executor });
+      }
+    };
+  });
+  function saveSpeed(speed: CodexSpeed): void {
+    void submitSetting('set_codex_dispatch_speed', { speed,
+      ...(state.pending_choice ? { dispatch_id: state.pending_choice.dispatch_id } : {}) });
+  }
+  document.querySelectorAll<HTMLButtonElement>('[data-fast]').forEach((btn) => {
+    btn.onclick = () => saveSpeed(btn.getAttribute('aria-checked') === 'true' ? 'standard' : 'fast');
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-reset-speed]').forEach((btn) => {
+    btn.onclick = () => saveSpeed('inherit');
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-retry]').forEach((btn) => {
+    btn.onclick = () => { lastFingerprint = ''; choiceError = ''; void pollNow(); };
+  });
+  const dialog = document.getElementById('first-choice') as HTMLDialogElement | null;
+  if (dialog) {
+    const later = () => {
+      if (choiceBusy || !state.pending_choice) return;
+      deferredDispatch = state.pending_choice.dispatch_id;
+      render();
+    };
+    dialog.oncancel = (event) => { event.preventDefault(); later(); };
+    document.getElementById('defer-choice')!.onclick = later;
+    document.getElementById('reopen-choice')!.onclick = () => { deferredDispatch = ''; render(); };
+  }
+  for (const [id, icon] of [['choice-source', GEMINI_SVG], ['choice-codex', OPENAI_SVG], ['choice-dsh', DSH_SVG]]) {
+    const node = document.getElementById(id);
+    if (node) node.innerHTML = icon;
+  }
   const followBtn = document.getElementById('follow-btn');
   if (followBtn) {
     syncFollowUi();
@@ -860,13 +1314,43 @@ function wireControls(): void {
       pinnedTarget = null;
       runningAtPinRelease = null;
       autoFollow = !autoFollow;
+      if (state.conversation_id) {
+        try { localStorage.setItem('ag_monitor_follow:' + state.conversation_id, autoFollow ? 'on' : 'off'); } catch { /* optional */ }
+      }
       syncFollowUi();
       render();
     };
   }
-  const sessSel = document.getElementById('sess-select') as HTMLSelectElement | null;
-  if (sessSel) {
-    sessSel.onchange = () => selectSession(sessSel.value || null);
+  const picker = document.getElementById('task-picker') as HTMLDetailsElement | null;
+  if (picker) {
+    const trigger = document.getElementById('task-trigger')!;
+    const menu = document.getElementById('task-options')!;
+    const close = () => { picker.open = false; trigger.focus({preventScroll:true}); };
+    menu.onclick = event => {
+      const item = (event.target as Element).closest<HTMLButtonElement>('button[data-sid]');
+      if (item?.dataset.sid) { close(); selectSession(item.dataset.sid); }
+    };
+    picker.onkeydown = event => {
+      if (event.key === 'Escape' && picker.open) { event.preventDefault(); close(); return; }
+      if (!['ArrowDown','ArrowUp','Home','End'].includes(event.key)) return;
+      const items = [...menu.querySelectorAll<HTMLElement>('.task-group, .task-section[open] > .task-option')];
+      if (!items.length) return;
+      event.preventDefault();
+      const wasOpen = picker.open;
+      picker.open = true;
+      const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+      const active = items.findIndex(b => b.getAttribute('aria-current') === 'true');
+      if (event.key === 'Home') items[0].focus();
+      else if (event.key === 'End') items[items.length - 1].focus();
+      else if (!wasOpen || idx < 0) items[Math.max(0, active)].focus();
+      else items[(idx + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
+    };
+    picker.addEventListener('focusout', event => {
+      if (event.relatedTarget && !picker.contains(event.relatedTarget as Node)) picker.open = false;
+    });
+    document.addEventListener('pointerdown', event => {
+      if (picker.open && !picker.contains(event.target as Node)) picker.open = false;
+    });
   }
   const searchEl = document.getElementById('side-search') as HTMLInputElement | null;
   if (searchEl) {
@@ -909,7 +1393,23 @@ if (app) {
       setLiveBadge(false, '重连中');
       return;
     }
-    autoFollow = true;
+    hostConversation = result.structuredContent.conversation_id || '';
+    viewedConversation = null;
+    if (!hostConversation) {
+      const {sessions, focus_session_id, focus_dispatch_id} = result.structuredContent;
+      const target = sessions?.find(s => focus_dispatch_id && matchesDispatch(s, focus_dispatch_id))
+        || sessions?.find(s => s.session_id === focus_session_id);
+      viewedConversation = target?.conversation_id || null;
+    }
+    const sameConversation = !!state.conversation_id && state.conversation_id === result.structuredContent.conversation_id;
+    choiceBusy = false;
+    choiceError = '';
+    if (sameConversation && !result.structuredContent.focus_dispatch_id && !result.structuredContent.focus_session_id) {
+      applyIncoming(result.structuredContent);
+      setLiveBadge(true, '实时同步');
+      return;
+    }
+    if (!sameConversation) autoFollow = true;
     pinnedTarget = null;
     runningAtPinRelease = null;
     lastSessionTurnKey = '';
@@ -1038,6 +1538,7 @@ async function boot(): Promise<void> {
   }
 
   setInterval(() => {
+    updateQuietTimes();
     document.querySelectorAll<HTMLElement>('.live-timer').forEach((el) => {
       const start = Number(el.dataset.start);
       if (start) el.textContent = fmtDur((Date.now() - start) / 1000);
