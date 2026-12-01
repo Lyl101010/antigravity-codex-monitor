@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![Version](https://img.shields.io/badge/version-2.1.1-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.1.2-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -54,6 +54,7 @@
   面板默认只看当前对话的任务，哪怕多个对话复用了同一条 Codex 会话也不会混在一起。想跨项目翻旧账，或者看终端里单独跑的 Codex，切到「全部历史」就行，宽栏窄栏都能搜，长任务按需往前翻。
 - **写任务自动开安全副本，本地未提交改动也带走（v2.1）**  
   Git 项目的写任务会自动建隔离工作副本，**而且第一次建副本时会把你本地没 commit 的修改、删除和未忽略的新文件一并带进去**，不用为了派单先凑一个临时提交（还没做过首次 commit 的仓库需 Git 2.42+）。没选项目时，同一对话的 Codex 和 DSH 共用一个临时工作目录。
+  如果 Antigravity 找不到 Git，或 Git 无法读取仓库，写任务会在启动前停下。恢复 Git 后可用同一派单编号重试。普通文件夹和只读任务可以在未安装 Git 的机器上使用。
 - **确认不误触，跑偏了随时「中止本单」（v2.1）**  
   弹窗确认一次只启动眼前这一单，其他待选任务继续排队，重复确认只返原回执。任务跑偏了直接在明细里点「中止本单」叫停，外部强关也会自动收尾更新状态，不再永远卡在“执行中”。
 
