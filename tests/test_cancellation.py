@@ -1,3 +1,4 @@
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -24,6 +26,7 @@ class CancellationTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.log = self.root / "codex-worker-dispatches.json"
+        self.stderr_tails = {}
         self.env = dict(os.environ, CODEX_HOME=str(self.root), ANTIGRAVITY_MONITOR_PYTHON=sys.executable)
         self.stub = self.root / "sleeping.py"
         self.stub.write_text("import json, time, os, pathlib\n"
@@ -51,8 +54,8 @@ class CancellationTests(unittest.TestCase):
         return next((r for r in dispatch_log.read(self.log) if r["dispatch_id"] == did), {})
 
     def diagnostics(self, did):
-        output = (self.root / (did + ".stderr")).read_text(encoding="utf-8", errors="replace")
-        return f"{did} status={self.row(did).get('status')}, launcher stderr={output[-2000:]}"
+        output = bytes(self.stderr_tails[did]).decode("utf-8", errors="replace")
+        return f"{did} status={self.row(did).get('status')}, launcher stderr={output}"
 
     def launch(self, did):
         if os.name == "nt":
@@ -63,14 +66,27 @@ class CancellationTests(unittest.TestCase):
             command = ["bash", str(PLUGIN/"scripts/run-codex.sh"), "--codex-path", str(self.cli), "--target-path",
                        str(self.root), "--in-place", "--mode", "read-only", "--prompt", "fixture", "--dispatch-id", did]
         marker = self.root / (did + ".pid")
-        with (self.root / (did + ".stderr")).open("wb") as diagnostics:
-            proc = subprocess.Popen(command, env=dict(self.env, CHILD_MARK=str(marker), TEST_PYTHON=sys.executable,
-                                                     TEST_CLI=str(self.stub)), stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.DEVNULL, stderr=diagnostics)
+        proc = subprocess.Popen(command, env=dict(self.env, CHILD_MARK=str(marker), TEST_PYTHON=sys.executable,
+                                                 TEST_CLI=str(self.stub)), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        tail = self.stderr_tails[did] = deque(maxlen=2000)
+
+        def capture_stderr():
+            with proc.stderr as stream:
+                while chunk := stream.read1(4096):
+                    tail.extend(chunk)
+
+        reader = threading.Thread(target=capture_stderr, daemon=True)
+        reader.start()
+
         def cleanup():
             if proc.poll() is None:
                 proc.terminate()
             proc.wait(timeout=12)
+            # A killed launcher can leave its relay holding stderr briefly. EOF covers all writers.
+            reader.join(timeout=12)
+            self.assertFalse(reader.is_alive(), f"{did}: launcher descendants still hold stderr open")
+
         self.addCleanup(cleanup)
         self.wait_for(lambda: self.row(did).get("session_id") == "native-test", did=did)
         return proc, int(marker.read_text()), self.row(did)
