@@ -155,6 +155,41 @@ class DispatchTests(unittest.TestCase):
         self.assertIsNone(state["route_executor"])
         self.assertEqual(state["pending_choice"]["dispatch_id"], "one")
 
+    def test_only_prelaunch_failures_can_replay_the_same_dispatch(self):
+        self.prepare("A", "one")
+        routing.choose("A", "codex", "one")
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET status='failed',trace=? WHERE id='one'",
+                       (json.dumps({"failure_stage": "workspace"}),))
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            receipts = list(pool.map(lambda _: routing.prepare("A", "one", "test task", self.cwd, "read-only"), range(2)))
+        self.assertEqual(self.spawn.call_count, 2)
+        self.assertEqual(sorted(r["replayed"] for r in receipts), [False, True])
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET status='failed',trace=? WHERE id='one'", ('{"workdir":"project"}',))
+        receipt = routing.prepare("A", "one", "test task", self.cwd, "read-only")
+        self.assertEqual(receipt["status"], "failed")
+        self.assertEqual(self.spawn.call_count, 2)
+
+    def test_v2_workspace_failure_retries_with_the_original_codex_speed(self):
+        self.prepare("A", "one")
+        routing.set_speed("A", "fast", "one")
+        routing.choose("A", "codex", "one")
+        routing.set_speed("A", "standard")
+        command = ["git", "-C", self.cwd, "worktree", "add", "--detach", "checkout", "HEAD"]
+        message = str(subprocess.CalledProcessError(128, command))
+        trace = {"events": [{"kind": "commentary", "text": message}]}
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET status='failed',trace=? WHERE id='one'", (json.dumps(trace),))
+
+        receipt = routing.prepare("A", "one", "test task", self.cwd, "read-only")
+        self.assertFalse(receipt["replayed"])
+        self.assertEqual(receipt["status"], "running")
+        self.assertEqual(self.spawn.call_count, 2)
+        with routing.connection() as db:
+            self.assertEqual(db.execute("SELECT codex_speed FROM jobs WHERE id='one'").fetchone()[0], "fast")
+            self.assertEqual(db.execute("SELECT speed FROM next_codex_speed WHERE conversation='A'").fetchone()[0], "standard")
+
     def test_first_choice_is_dispatch_scoped_and_recovered_without_a_chat_picker(self):
         self.assertEqual(routing.overview_conversation(), "")
         with self.assertRaises(ValueError):
@@ -391,6 +426,77 @@ class DispatchTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("git"), "requires Git")
 class GitWorkspaceTests(unittest.TestCase):
+    def test_copied_asset_link_resolves_to_the_isolated_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "project"
+            repo.mkdir()
+            (repo / "frames").mkdir()
+            (repo / "frames/input").write_bytes(b"frame")
+            try:
+                (repo / "preview").symlink_to("frames/input")
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    self.skipTest("Windows requires permission to create symbolic links")
+                raise
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            copy = repo.parent / "copy"
+            dispatch_workspace.copy_project_files(repo, copy, Path("."))
+            self.assertTrue((copy / "preview").is_symlink())
+            self.assertEqual((copy / "preview").resolve(), copy / "frames/input")
+
+    def test_unborn_project_files_and_empty_folders_are_isolated(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GIT_CONFIG_COUNT="0",
+                ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+            repo = Path(tmp) / "未提交项目"
+            sub = repo / "子目录"
+            sub.mkdir(parents=True)
+            (repo / ".gitignore").write_text("ignore.me\n", encoding="utf-8")
+            (repo / "ignore.me").touch()
+            (sub / "input").write_bytes(b"initial")
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            job = dict(id="one", conversation="test", mode="write", cwd=str(sub), resume="")
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                first, second = pool.map(dispatch_workspace.working_directory, [job, dict(job, id="two")])
+            self.assertEqual(first, second)
+            self.assertEqual((first / "input").read_bytes(), b"initial")
+            self.assertFalse((first.parent / "ignore.me").exists())
+            (first / "input").write_bytes(b"edited")
+            self.assertEqual((sub / "input").read_bytes(), b"initial")
+            self.assertNotEqual(subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", "HEAD"]).returncode, 0)
+            empty = repo / "新建目录"
+            empty.mkdir()
+            checkout = dispatch_workspace.working_directory(dict(job, cwd=str(empty)))
+            self.assertEqual(checkout, first.parent / empty.name)
+            self.assertTrue(checkout.is_dir())
+
+    def test_selected_untracked_subdirectory_of_committed_repo_is_seeded(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
+                ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+            repo = Path(tmp) / "project"
+            repo.mkdir()
+
+            def git(*args):
+                subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=True)
+
+            git("init", "-q")
+            (repo / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+            git("add", ".gitignore")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init")
+            sub = repo / "new [assets]"
+            sub.mkdir()
+            (sub / "frame.png").write_bytes(b"source")
+            (sub / "preview.tmp").touch()
+            (repo / "other.txt").touch()
+            job = dict(id="one", conversation="test", mode="write", cwd=str(sub), resume="")
+            checkout = dispatch_workspace.working_directory(job)
+            self.assertEqual((checkout / "frame.png").read_bytes(), b"source")
+            self.assertFalse((checkout / "preview.tmp").exists())
+            self.assertFalse((checkout.parent / "other.txt").exists())
+            (checkout / "frame.png").write_bytes(b"edited")
+            followup = dispatch_workspace.working_directory(dict(job, id="two", mode="read-only"))
+            self.assertEqual((followup / "frame.png").read_bytes(), b"edited")
+            self.assertEqual((sub / "frame.png").read_bytes(), b"source")
+
     def test_concurrent_writes_and_followup_read_share_checkout(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
                 ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):

@@ -83,7 +83,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const app = isWebMode ? null : new App({ name: 'Codex Monitor', version: '2.0.0' }, {});
+const app = isWebMode ? null : new App({ name: 'Codex Monitor', version: '2.0.1' }, {});
 
 let state: DashboardState =
   (window as unknown as { __INITIAL_STATE__?: DashboardState }).__INITIAL_STATE__ || { sessions: [] };
@@ -889,7 +889,7 @@ function render(focusedTurn?: Turn): void {
       // --- 2. Codex (left-side Claude-style editorial response + collapsible execution drawer) ---
       const traceKey = `${tKey}:trace`;
       // Default open while running, cleanly collapsed when completed (unless user explicitly toggled)
-      const traceOpen = userToggledTraces.has(traceKey) ? Boolean(userToggledTraces.get(traceKey)) : isRun;
+      const traceOpen = userToggledTraces.has(traceKey) ? Boolean(userToggledTraces.get(traceKey)) : isRun || t.status === 'failed';
 
       const durHtml =
         isRun && t.started_ms

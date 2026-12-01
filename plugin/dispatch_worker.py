@@ -198,6 +198,7 @@ def run_codex(job, trace, diagnostics):
         args.append("-InPlace" if windows else "--in-place")
         with subprocess.Popen(args, cwd=job["cwd"], stdout=subprocess.PIPE, stderr=diagnostics,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
+            error_message = ""
             for line in child.stdout:
                 if not line.startswith(b"{"):
                     continue
@@ -205,11 +206,19 @@ def run_codex(job, trace, diagnostics):
                     record = json.loads(line)
                 except (ValueError, UnicodeError):
                     continue
+                if isinstance(record, dict) and record.get("type") in ("turn.failed", "error"):
+                    error = record.get("error") or record
+                    message = error.get("message") if isinstance(error, dict) else error
+                    if isinstance(message, str) and message.strip():
+                        error_message = message.strip()[-1600:]
                 stamp = routing.now_ms()
                 if isinstance(record, dict) and project_codex_command(trace, record, stamp):
                     trace["last_event_ms"] = stamp
                     save(job, trace)
             code = child.wait()
+            if code:
+                trace["events"].append(dict(kind="commentary", ts="",
+                    text=error_message or f"Codex CLI 退出，状态码 {code}。"))
     return "completed" if code == 0 else "failed"
 
 
@@ -235,6 +244,8 @@ def main(job_id):
                 if message:
                     trace["events"].append(dict(kind="commentary", ts="", text=message))
         except Exception as exc:
+            if "workdir" not in trace:
+                trace["failure_stage"] = "workspace"
             trace["events"].append(dict(kind="commentary", ts="", text=str(exc)))
             status = "failed"
         for event in trace["events"]:

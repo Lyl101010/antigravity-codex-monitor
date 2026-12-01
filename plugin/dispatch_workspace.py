@@ -7,7 +7,9 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
+import tempfile
 
 import routing
 
@@ -102,6 +104,71 @@ def git_root(cwd):
     return Path(probe.stdout.strip()).resolve() if probe.returncode == 0 else None
 
 
+def git(repo, *args, check=True):
+    result = subprocess.run(["git", "-C", str(repo), *map(str, args)], capture_output=True)
+    if check and result.returncode:
+        raise ValueError(result.stderr.decode("utf-8", "replace").strip() or f"Git 退出码 {result.returncode}")
+    return result
+
+
+def copy_project_files(repo, destination, scope):
+    # Git supplies literal paths, including non-ASCII names. Never traverse a
+    # linked directory or copy another repository's metadata.
+    entries = git(repo, "--literal-pathspecs", "ls-files", "-z", "--cached", "--others",
+                  "--exclude-standard", "--", scope).stdout
+    for entry in set(entries.split(b"\0")) - {b""}:
+        relative = Path(entry.decode("utf-8", "surrogateescape"))
+        source = repo / relative
+        if relative.is_absolute() or ".." in relative.parts or ".git" in relative.parts:
+            raise ValueError(f"Git 返回了无效的项目路径：{relative}")
+        if source.parent.resolve() != source.parent or not os.path.lexists(source):
+            continue
+        mode = source.lstat().st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            continue
+        dest = destination / relative.relative_to(scope)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if stat.S_ISLNK(mode):
+            if os.path.isabs(os.readlink(source)):
+                continue
+            try:
+                endpoint = source.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+            copied_scope = repo / scope
+            if endpoint.is_relative_to(copied_scope):
+                within_scope = endpoint.relative_to(copied_scope)
+                if ".git" not in (part.lower() for part in within_scope.parts):
+                    # Rebase the validated endpoint into the new tree before publishing it.
+                    dest.symlink_to(os.path.relpath(destination / within_scope, dest.parent),
+                                    target_is_directory=endpoint.is_dir())
+        else:
+            shutil.copy2(source, dest)
+
+
+def create_checkout(repo, target):
+    head = git(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", check=False)
+    if head.returncode == 0:
+        # The path can have been deleted while Git still has its unlocked registration.
+        git(repo, "worktree", "add", "--force", "--detach", target, "HEAD")
+        return
+    ref = git(repo, "symbolic-ref", "--quiet", "HEAD").stdout.decode("utf-8").strip()
+    if git(repo, "show-ref", "--verify", "--quiet", ref, check=False).returncode != 1:
+        raise ValueError("Git HEAD 无法解析，请检查仓库引用。")
+    # Publish only a fully seeded tree. A failed copy leaves the real project,
+    # its branch, its index and any previously used worktrees untouched.
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".dispatch-") as staging:
+        stage = Path(staging) / "checkout"
+        branch = "codex/dispatch-" + Path(staging).name.removeprefix(".dispatch-")
+        git(repo, "worktree", "add", "--orphan", "-b", branch, stage)
+        try:
+            copy_project_files(repo, stage, Path("."))
+            git(repo, "worktree", "move", stage, target)
+        finally:
+            if stage.exists():
+                git(repo, "worktree", "remove", "--force", stage)
+
+
 def working_directory(job):
     root = scratch_root()
     conversation = job["conversation"]
@@ -128,7 +195,19 @@ def working_directory(job):
     with closing(sqlite3.connect(parent / "worktrees.sqlite", timeout=120)) as lock:
         lock.execute("BEGIN IMMEDIATE")
         if not target.exists():
-            subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", str(target), "HEAD"], check=True)
+            create_checkout(repo, target)
         elif git_root(target) != target or not (target / ".git").is_file():
             raise ValueError(f"会话的 Git 工作树不可用：{target}")
-    return target / cwd.relative_to(repo)
+        relative = cwd.relative_to(repo)
+        workdir = target / relative
+        if not workdir.resolve().is_relative_to(target):
+            raise ValueError(f"任务路径超出会话工作树：{relative}")
+        # A selected empty or untracked subdirectory may not exist in HEAD.
+        if not workdir.exists():
+            workdir.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=workdir.parent) as staging:
+                seed = Path(staging) / "files"
+                seed.mkdir()
+                copy_project_files(repo, seed, relative)
+                seed.rename(workdir)
+    return workdir

@@ -91,10 +91,10 @@ def identity(value):
     return value
 
 
-def start_job(db, job_id, executor):
+def start_job(db, job_id, executor, *, retry=False):
     if executor not in EXECUTORS or not executable(executor):
         raise ValueError(f"未找到 {executor} 命令，请重试检测或改选执行器")
-    if executor == "codex":
+    if executor == "codex" and not retry:
         conversation, requested = db.execute(
             "SELECT conversation,requested_speed FROM jobs WHERE id=?", (job_id,)).fetchone()
         queued = db.execute("SELECT speed FROM next_codex_speed WHERE conversation=?", (conversation,)).fetchone()
@@ -118,6 +118,19 @@ def _dispatch_receipt(db, conversation, job_id, *, replayed):
     return {**dict(row), "replayed": replayed}
 
 
+def failed_before_launch(raw_trace):
+    trace = json.loads(raw_trace)
+    if trace.get("failure_stage") == "workspace":
+        return True
+    # Older workers recorded only Python's worktree-add exception. Restrict
+    # recovery to that exact pre-launch signature; a CLI may already have written files.
+    events = trace.get("events", [])
+    if "workdir" in trace or len(events) != 1 or events[0].get("kind") != "commentary":
+        return False
+    message = events[0].get("text", "")
+    return message.startswith("Command '['git', '-C', ") and "'worktree', 'add', '--detach'" in message
+
+
 def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", resume="", codex_speed=None):
     identity(conversation)
     identity(job_id)
@@ -136,10 +149,14 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
     cwd = str(pathlib.Path(cwd).resolve()) if cwd else ""
     with connection(True) as db:
         spec = (conversation, prompt, cwd, mode, effort, resume)
-        old = db.execute("SELECT conversation,prompt,cwd,mode,effort,resume FROM jobs WHERE id=?", (job_id,)).fetchone()
+        old = db.execute("SELECT conversation,prompt,cwd,mode,effort,resume,status,executor,trace FROM jobs WHERE id=?",
+                         (job_id,)).fetchone()
         if old:
-            if tuple(old) != spec:
+            if tuple(old[:6]) != spec:
                 raise ValueError("该派单 ID 已用于其他任务；提交新一轮时请生成新的 dispatch_id")
+            if old["status"] == "failed" and failed_before_launch(old["trace"]):
+                start_job(db, job_id, old["executor"], retry=True)
+                return _dispatch_receipt(db, conversation, job_id, replayed=False)
             return _dispatch_receipt(db, conversation, job_id, replayed=True)
         stamp = now_ms()
         db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,status,created,updated,requested_speed)

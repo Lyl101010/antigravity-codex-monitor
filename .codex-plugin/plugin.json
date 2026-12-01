@@ -1,6 +1,6 @@
 {
   "name": "antigravity-codex-monitor",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Dispatch local tasks to Codex or DeepSeek Harness and monitor their commands, diffs, and usage inside Antigravity.",
   "license": "MIT",
   "author": "Lyl101010",

@@ -31,7 +31,7 @@ python install.py install --json
 python install.py install --python "<PYTHON_EXE_PATH>" --json
 ```
 
-升级已有安装时使用 `python install.py install --force`。已有 MCP 服务环境和可选的本地 HTTP 预览设置会沿用。
+升级已有安装时从新版目录运行 `python install.py install --force`，再运行 `python install.py verify`。沿用可用的原 Python、MCP 设置和工作区命名设置。等当前任务完成后重新加载 Monitor MCP 或重启 Antigravity。
 
 安装器会：
 - 将自包含插件目录 `plugin/` 安装至 `~/.gemini/config/plugins/antigravity-codex-monitor/`；
