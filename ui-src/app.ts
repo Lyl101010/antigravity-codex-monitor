@@ -2,6 +2,7 @@ import {
   App,
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
+import { wireUpdates, type UpdateAction, type UpdateState } from './updates';
 import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from './highlighting';
 
 type Executor = 'codex' | 'dsh';
@@ -89,8 +90,30 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.1.0' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.1.1' }, {});
 let app = isWebMode ? null : newApp();
+let releasePanel: ReturnType<typeof wireUpdates> | undefined;
+
+async function updateRequest(action: UpdateAction, args: Record<string, string>): Promise<UpdateState> {
+  let result: UpdateState | undefined;
+  if (isWebMode) {
+    const read = action === 'check';
+    const response = await fetch(read ? '/api/update' : '/api/update/' + action, read ? {cache: 'no-store'} : {
+      method: 'POST', headers: {'Content-Type': 'application/json', 'X-Monitor-Action': 'update'},
+      body: JSON.stringify(args),
+    });
+    result = await response.json();
+    if (!response.ok && !result?.error) throw Error('Monitor 更新服务暂时不可用');
+  } else if (app && connected) {
+    const names = {check:'check_monitor_update', install:'install_monitor_update', dismiss:'dismiss_monitor_upgrade'};
+    const response = await app.callServerTool({name:names[action], arguments:args}, {timeout: 180000});
+    result = response.structuredContent as UpdateState | undefined;
+    if (response.isError && !result?.error) throw Error('Monitor 更新服务暂时不可用');
+  }
+  if (result?.error) throw Error(result.error);
+  if (!result?.installed_version) throw Error('请重新加载 Monitor MCP 后再试');
+  return result;
+}
 let connected = false;
 let connecting = false;
 let retryAfter = 0;
@@ -1355,6 +1378,7 @@ async function connectHost(): Promise<void> {
   try {
     await current.connect(undefined, {timeout: 5000});
     connected = true;
+    releasePanel?.opened();
     retryDelay = 500;
     applyTheme(current.getHostContext()?.theme);
   } catch {
@@ -1635,10 +1659,12 @@ function wireControls(): void {
 }
 
 function bindHost(app: App): void {
+  app.onteardown = () => { releasePanel?.cancelWaiting(); return {}; };
   app.ontoolinput = () => {
     setLiveBadge(true, '同步中');
   };
   app.ontoolresult = (result) => {
+    if (connected) releasePanel?.opened();
     stateEpoch += 1;
     if (result.isError || !isDashboardState(result.structuredContent) || result.structuredContent.changed === false) {
       setLiveBadge(false, '重连中');
@@ -1770,8 +1796,10 @@ async function boot(): Promise<void> {
     return;
   }
   render();
+  releasePanel = wireUpdates(updateRequest);
 
   if (isWebMode) {
+    releasePanel.opened();
     let saved = 'light';
     try {
       saved = localStorage.getItem('ag_cx_theme') || 'light';

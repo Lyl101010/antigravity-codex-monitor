@@ -20,6 +20,8 @@ python install.py doctor --json
 重点检查输出字段：
 1. `python`：探测可用的 Python 解释器及 `mcp` 版本，支持 `mcp` 1.x（`FastMCP`）和 2.x（`MCPServer`）。
    - 若为 `null`：引导用户在目标 Python 环境中在仓库目录执行 `python -m pip install -r requirements.txt`（或指定已装好 `mcp` 的解释器路径 `--python "<path>"`），不要强行写入不可用的解释器。
+若 `major_upgrade` 有值，单独向用户说明当前版本、目标版本以及 DSH 是 2.x 新增的可选执行器。只使用 Codex 的用户可以照常升级。首次安装和 2.x 内的小更新不显示这个跨版提醒。
+
 2. `codex` 和 `dsh` 分别表示检测到的可执行文件路径。安装并配置要使用的执行器。首次派单会直接使用唯一检测到的执行器，两者都可用时才弹出选择框。
    自定义安装会按系统安装记录和 npm 全局前缀检测。若便携版仍未找到，可在 Monitor MCP 环境中设置对应的 `ANTIGRAVITY_MONITOR_CODEX_PATH` 或 `ANTIGRAVITY_MONITOR_DSH_PATH`，值为 CLI 文件的绝对路径。
 3. `standalone_skill_conflict`：若为 `true`，说明用户本机已存在独立的 `~/.gemini/config/skills/codex-worker`。安装器不会覆盖它；告知用户如有需要可自行移除旧的独立目录以统一使用插件内嵌版本。
@@ -32,7 +34,7 @@ python install.py install --json
 python install.py install --python "<PYTHON_EXE_PATH>" --json
 ```
 
-升级已有安装时从新版目录运行 `python install.py install --force`，再运行 `python install.py verify`。验收会加载已安装插件的环境设置并确认至少一个执行器可以启动。只验收面板可用 `python install.py verify --panel-only`。沿用可用的原 Python、MCP 设置和工作区命名设置。等当前任务完成后重新加载 Monitor MCP 或重启 Antigravity。
+v2.1.1 起可直接在面板点「更新到 v…」。较早的版本用安装器升级一次即可启用。升级已有安装时从新版目录运行 `python install.py install --force`，再运行 `python install.py verify`。验收会加载已安装插件的环境设置并确认至少一个执行器可以启动。只验收面板可用 `python install.py verify --panel-only`。沿用可用的原 Python、MCP 设置和工作区命名设置。等当前任务完成后重新加载 Monitor MCP 或重启 Antigravity。
 
 安装器会：
 - 将自包含插件目录 `plugin/` 安装至 `~/.gemini/config/plugins/antigravity-codex-monitor/`；

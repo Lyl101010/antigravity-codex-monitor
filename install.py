@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 
-from plugin import dsh_groups
+from plugin import dsh_groups, updates
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_TARGET = Path.home() / '.gemini/config/plugins/antigravity-codex-monitor'
@@ -85,7 +85,10 @@ def doctor(args):
         python = discover_python()
     report = executor_report(args.target_dir, entry, ROOT / 'plugin/executables.py', sys.executable)
     conflict = Path.home()/'.gemini/config/skills/codex-worker'
-    return {'python':python, 'codex':report['codex']['path'], 'codex_version':report['codex'].get('version'), 'dsh':report['dsh']['path'], 'executors':report, 'installed':(args.target_dir/'plugin.json').is_file(), 'source_ui_exists':(ROOT/'plugin/ui/app.html').is_file(), 'installed_ui_exists':(args.target_dir/'ui/app.html').is_file(), 'standalone_skill_conflict':conflict.exists(), 'warning':'Standalone codex-worker skill exists; it will not be overwritten.' if conflict.exists() else None}
+    previous = updates.installed_version(args.target_dir)
+    package = updates.installed_version(ROOT / 'plugin')
+    return {'installed_version': previous, 'package_version': package,
+            'major_upgrade': updates.major_notice(previous, package), 'python':python, 'codex':report['codex']['path'], 'codex_version':report['codex'].get('version'), 'dsh':report['dsh']['path'], 'executors':report, 'installed':(args.target_dir/'plugin.json').is_file(), 'source_ui_exists':(ROOT/'plugin/ui/app.html').is_file(), 'installed_ui_exists':(args.target_dir/'ui/app.html').is_file(), 'standalone_skill_conflict':conflict.exists(), 'warning':'Standalone codex-worker skill exists; it will not be overwritten.' if conflict.exists() else None}
 
 
 def check_target(target):
@@ -149,10 +152,25 @@ def replace_locked_install(staged, target, finish=None):
 
 def install(args):
     target = check_target(args.target_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with updates.install_lock(target):
+        return install_locked(args, target)
+
+
+def install_locked(args, target):
+    previous = updates.installed_version(target)
+    version = updates.installed_version(ROOT / 'plugin')
+    expected = getattr(args, 'update_from', None)
+    if expected and (previous != expected or not updates.version_number(previous)
+                     or updates.version_number(version) <= updates.version_number(previous)):
+        raise ValueError('本机版本已变化，请重新检查更新')
+    notice = updates.major_notice(previous, version)
     if target.exists():
         require_owned_plugin(target)
         if not args.force:
             raise FileExistsError('Target exists; use --force to replace it')
+    if notice:
+        print(f"大版本更新 v{previous} → v{version}。{notice['message']}", file=sys.stderr, flush=True)
     config_file = target / 'mcp_config.json'
     config = json.loads(config_file.read_text(encoding='utf-8-sig')) if config_file.is_file() else {}
     monitor = config.setdefault('mcpServers', {}).setdefault('monitor', {})
@@ -176,10 +194,17 @@ def install(args):
         launch_args = [server_script] + [flag for flag in launch_args if flag == '--enable-http']
     monitor.update(command=py['path'], args=launch_args)
     change = dsh_groups.desktop_change(target) if target == DEFAULT_TARGET.resolve() else None
-    target.parent.mkdir(parents=True, exist_ok=True)
+    def finish():
+        if expected:
+            verify(argparse.Namespace(target_dir=target, python=py['path'], panel_only=True))
+        dsh_groups.publish_desktop(change)
+
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=f'.{target.name}-') as staging:
         staged = Path(staging)/'plugin'
         shutil.copytree(ROOT/'plugin', staged, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        migration = notice or updates.read_notice(target)
+        if migration:
+            (staged / updates.NOTICE_FILE).write_text(json.dumps(migration, ensure_ascii=False), encoding='utf-8')
         policy = target / 'workspace-names.json'
         if policy.is_file() and not policy.is_symlink():
             shutil.copy2(policy, staged / policy.name)
@@ -206,12 +231,12 @@ def install(args):
                 except OSError as exc:
                     if os.name != 'nt' or getattr(exc, 'winerror', None) not in (5, 32, 33):
                         raise
-                    replace_locked_install(staged, target, lambda: dsh_groups.publish_desktop(change))
+                    replace_locked_install(staged, target, finish)
                     backup = None
             if not target.exists():
                 staged.rename(target)
                 published = True
-                dsh_groups.publish_desktop(change)
+                finish()
         except BaseException:
             if published:
                 target.rename(staged)
@@ -226,7 +251,7 @@ def install(args):
             subprocess.run([py['path'], str(target / 'workspace_names.py')], check=True, env=monitor_env(monitor, target))
         except (OSError, subprocess.SubprocessError) as exc:
             warning = f"插件已安装，已有工作区名称同步失败：{exc}"
-    return {'installed':str(target), 'python':py, 'warning':warning, 'standalone_skill_conflict':info['standalone_skill_conflict'], 'dsh_desktop_groups':grouped}
+    return {'installed':str(target), 'version':version, 'major_upgrade':notice, 'python':py, 'warning':warning, 'standalone_skill_conflict':info['standalone_skill_conflict'], 'dsh_desktop_groups':grouped}
 
 
 def verify(args):
@@ -266,7 +291,10 @@ def verify(args):
         send({'jsonrpc':'2.0','method':'notifications/initialized'})
         tools = request(2,'tools/list',{})
         names = {x['name'] for x in tools['tools']}
-        if not {'open_codex_monitor', 'get_codex_state', 'get_monitor_events', 'cancel_monitor_dispatch', 'confirm_monitor_dispatch', 'set_monitor_executor', 'set_codex_dispatch_speed'} <= names:
+        required = {'open_codex_monitor', 'get_codex_state', 'get_monitor_events', 'cancel_monitor_dispatch',
+                    'confirm_monitor_dispatch', 'set_monitor_executor', 'set_codex_dispatch_speed',
+                    'check_monitor_update', 'install_monitor_update', 'dismiss_monitor_upgrade'}
+        if not required <= names:
             raise RuntimeError('Missing MCP tools')
         resource = request(3,'resources/read',{'uri':APP_URI})
         html = resource['contents'][0].get('text','')
@@ -293,6 +321,13 @@ def verify(args):
 
 def uninstall(args):
     target = check_target(args.target_dir)
+    if not target.exists():
+        return {'uninstalled':str(target), 'warning':None}
+    with updates.install_lock(target):
+        return uninstall_locked(target)
+
+
+def uninstall_locked(target):
     warning = None
     if target.exists():
         require_owned_plugin(target)
@@ -312,6 +347,7 @@ def main(argv=None):
     common.add_argument('--json', action='store_true')
     common.add_argument('--panel-only', action='store_true', help='Verify just the MCP tools and panel (no executors required)')
     common.add_argument('--force', action='store_true')
+    common.add_argument('--update-from', help='Apply a panel update only to this installed version and verify before committing')
     parser = argparse.ArgumentParser(parents=[common])
     subs = parser.add_subparsers(dest='command', required=True)
     for name in ('doctor','install','verify','uninstall'):

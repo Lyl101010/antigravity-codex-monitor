@@ -1,0 +1,269 @@
+"""Discover and install stable Monitor releases from the project's public GitHub repository."""
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib import request
+from urllib.parse import urlsplit
+import zipfile
+
+if __package__:
+    from .dispatch_log import locked
+else:
+    from dispatch_log import locked
+
+
+def install_lock(root):
+    return locked(root.parent / f".{root.name}.install.lock")
+
+
+NAME = "antigravity-codex-monitor"
+REPO = "Lyl101010/" + NAME
+LATEST_API = f"https://api.github.com/repos/{REPO}/releases/latest"
+NOTICE_FILE = "major-upgrade.json"
+MAX_ZIP = 32 * 1024 * 1024
+MAX_UNPACKED = 128 * 1024 * 1024
+MAJOR_MESSAGE = "2.x 新增 DeepSeek Harness（DSH）。你可以继续只用 Codex，也可以安装 DSH 后在每个对话中选择执行器。"
+
+
+def version_number(value):
+    if isinstance(value, str) and re.fullmatch(r"(?:0|[1-9]\d{0,7})(?:\.(?:0|[1-9]\d{0,7})){2}", value, re.ASCII):
+        return tuple(map(int, value.split(".")))
+    return ()
+
+
+def installed_version(root):
+    try:
+        manifest = json.loads((root / "plugin.json").read_text(encoding="utf-8-sig"))
+    except (ValueError, OSError):
+        return ""
+    return manifest.get("version", "") if isinstance(manifest, dict) and manifest.get("name") == NAME else ""
+
+
+def major_notice(old, new):
+    previous, target = version_number(old), version_number(new)
+    if previous and target and previous[0] == 1 and target[0] >= 2:
+        return {"from_version": old, "to_version": new, "message": MAJOR_MESSAGE}
+    return None
+
+
+def read_notice(root):
+    try:
+        record = json.loads((root / NOTICE_FILE).read_text(encoding="utf-8"))
+        if isinstance(record, dict):
+            return major_notice(record.get("from_version"), record.get("to_version"))
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+class ReleaseRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        dest = urlsplit(newurl)
+        if dest.scheme != "https" or dest.netloc not in {
+            "api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"
+        }:
+            raise ValueError("GitHub 下载地址异常")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_github(url, accept):
+    req = request.Request(url, headers={"Accept": accept, "User-Agent": NAME})
+    return request.build_opener(ReleaseRedirect()).open(req, timeout=10)
+
+
+def latest_release():
+    with open_github(LATEST_API, "application/vnd.github+json") as response:
+        raw = response.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("GitHub 版本信息过大")
+    release = json.loads(raw)
+    if not isinstance(release, dict) or release.get("draft") is not False or release.get("prerelease") is not False:
+        raise ValueError("GitHub 暂无可用的正式版")
+    tag = release.get("tag_name")
+    if not isinstance(tag, str) or not tag.startswith("v") or not version_number(tag[1:]):
+        raise ValueError("GitHub 正式版的版本号无效")
+    asset_name = f"{NAME}-{tag}.zip"
+    url = f"https://github.com/{REPO}/releases/download/{tag}/{asset_name}"
+    for asset in release.get("assets") or []:
+        if not isinstance(asset, dict) or asset.get("name") != asset_name or asset.get("state") != "uploaded":
+            continue
+        size = asset.get("size")
+        digest = asset.get("digest") or ""
+        if (asset.get("browser_download_url") == url and type(size) is int and 0 < size <= MAX_ZIP
+                and isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)):
+            return {"version": tag[1:], "url": url, "size": size, "digest": digest[7:]}
+    raise ValueError("GitHub 正式版安装包尚未就绪，请稍后再试")
+
+
+def fetch_package(release, destination):
+    digest = hashlib.sha256()
+    actual = 0
+    with open_github(release["url"], "application/octet-stream") as response, destination.open("xb") as target:
+        while chunk := response.read(128 * 1024):
+            actual += len(chunk)
+            if actual > release["size"]:
+                raise ValueError("安装包大小与正式发布记录不一致")
+            digest.update(chunk)
+            target.write(chunk)
+    if actual != release["size"] or digest.hexdigest() != release["digest"]:
+        raise ValueError("安装包校验失败，已停止更新")
+
+
+def extract_package(archive, dest, version):
+    # Only unpack an installer and its plugin into this new temporary directory.
+    # Other release assets (e.g. screenshots) are not needed to install the update.
+    with zipfile.ZipFile(archive) as bundle:
+        infos = bundle.infolist()
+        if len(infos) > 2048 or sum(i.file_size for i in infos) > MAX_UNPACKED:
+            raise ValueError("安装包超出大小限制")
+        prefix = f"{NAME}-v{version}/" if f"{NAME}-v{version}/install.py" in bundle.namelist() else ""
+        seen = set()
+        for info in infos:
+            if info.is_dir() or not info.filename.startswith(prefix):
+                continue
+            rel = info.filename[len(prefix):]
+            if rel not in {"install.py", "requirements.txt"} and not rel.startswith("plugin/"):
+                continue
+            parts = rel.split("/")
+            if (any(not part or part in {".", ".."} or part.endswith((".", " "))
+                    or re.fullmatch(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])(?:\..*)?", part, re.I)
+                    or re.search(r'[\\:<>"|?*\x00-\x1f]', part) for part in parts)
+                    or stat.S_IFMT(info.external_attr >> 16) not in {0, stat.S_IFREG}
+                    or rel.casefold() in seen):
+                raise ValueError("安装包包含无效路径")
+            seen.add(rel.casefold())
+            path = dest.joinpath(*parts)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.open(info) as src, path.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+    if not (dest / "install.py").is_file() or installed_version(dest / "plugin") != version:
+        raise ValueError("安装包中的插件名称或版本不匹配")
+
+
+def active_jobs():
+    # Running workers keep using their installed scripts until the job finishes.
+    import dispatch_log
+    import routing
+    routing.reap_interrupted()
+    with routing.connection() as db:
+        if db is not None:
+            for row in db.execute("SELECT updated,trace FROM jobs WHERE status='running'"):
+                trace = json.loads(row["trace"])
+                pid = trace.get("worker") or trace.get("launch_pid")
+                if (pid and routing.worker_alive(pid)) or routing.now_ms() - row["updated"] < 15000:
+                    return True
+    log = dispatch_log.log_path()
+    return any(dispatch_log.active(log, row) is True for row in dispatch_log.running(log))
+
+
+class MonitorUpdates:
+    def __init__(self, root):
+        self.root = root
+        self.loaded_version = installed_version(root)
+        self.check_lock = threading.Lock()
+        self.apply_lock = threading.Lock()
+        self.checked_at = float("-inf")
+        self.latest = None
+        self.check_error = ""
+
+    def local_state(self):
+        installed = installed_version(self.root)
+        return {"installed_version": installed, "reload_required": bool(installed and installed != self.loaded_version),
+                "upgrade_notice": read_notice(self.root)}
+
+    def check(self):
+        state = self.local_state()
+        with self.check_lock:
+            # Several panels can open at once. Coalesce that burst without putting GitHub on the live poll.
+            if time.monotonic() - self.checked_at >= 60:
+                try:
+                    self.latest = latest_release()
+                    self.check_error = ""
+                except (ValueError, OSError, http.client.HTTPException) as exc:
+                    self.check_error = str(exc)
+                self.checked_at = time.monotonic()
+            version = self.latest["version"] if self.latest else ""
+            if self.check_error:
+                state["check_error"] = "暂时无法检查 GitHub 版本"
+            if version_number(state["installed_version"]) and version_number(version) > version_number(state["installed_version"]):
+                state.update(available_version=version, major_update=major_notice(state["installed_version"], version))
+        return state
+
+    def acknowledge(self, from_version, to_version):
+        with install_lock(self.root):
+            notice = read_notice(self.root)
+            if notice and (notice["from_version"], notice["to_version"]) == (from_version, to_version):
+                (self.root / NOTICE_FILE).unlink(missing_ok=True)
+        return self.local_state()
+
+    def install(self, version):
+        if not version_number(version):
+            raise ValueError("无效的更新版本")
+        if not self.apply_lock.acquire(blocking=False):
+            raise ValueError("另一个面板正在更新，请稍后刷新")
+        try:
+            current = installed_version(self.root)
+            if not version_number(current) or not (self.root / "mcp_config.json").is_file():
+                raise ValueError("请从已安装的 Monitor 面板更新")
+            if current == version:
+                return self.local_state()
+            if version_number(version) <= version_number(current) or current != self.loaded_version:
+                raise ValueError("本机版本已变化，请重新加载 Monitor MCP")
+            if active_jobs():
+                return {**self.local_state(), "waiting_for_tasks": True}
+            release = latest_release()
+            if release["version"] != version:
+                # The user approved exactly the version shown on the button.
+                with self.check_lock:
+                    self.latest, self.check_error, self.checked_at = release, "", time.monotonic()
+                raise ValueError("GitHub 正式版已变化，请重新检查后选择新版")
+            with tempfile.TemporaryDirectory(prefix="ag-monitor-update-") as tmp:
+                work = Path(tmp)
+                fetch_package(release, work / "release.zip")
+                package = work / "source"
+                package.mkdir()
+                extract_package(work / "release.zip", package, version)
+                if active_jobs():
+                    return {**self.local_state(), "waiting_for_tasks": True}
+                cmd = [sys.executable, "-B", str(package / "install.py"), "install", "--force",
+                       "--target-dir", str(self.root), "--update-from", current, "--json"]
+                result = subprocess.run(cmd, cwd=package, stdin=subprocess.DEVNULL, capture_output=True,
+                                        encoding="utf-8", errors="replace", env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+                if result.returncode:
+                    # A second host can finish the same update while this one downloads.
+                    with install_lock(self.root):
+                        if installed_version(self.root) == version:
+                            return self.local_state()
+                    lines = result.stderr.strip().splitlines()
+                    reason = "安装器未能完成更新"
+                    if lines:
+                        try:
+                            reason = json.loads(lines[-1]).get("error") or reason
+                        except (ValueError, AttributeError):
+                            pass
+                    raise ValueError(str(reason)[:400])
+            if installed_version(self.root) != version:
+                raise ValueError("更新后的版本验收失败")
+            return self.local_state()
+        finally:
+            self.apply_lock.release()
+
+
+monitor = MonitorUpdates(Path(__file__).resolve().parent)
+
+
+def update_result(action, *args):
+    try:
+        return action(*args)
+    except (ValueError, OSError, RuntimeError, http.client.HTTPException, zipfile.BadZipFile) as exc:
+        return {"error": str(exc)[:400]}

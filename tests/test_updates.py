@@ -1,0 +1,177 @@
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
+import hashlib
+from http.client import HTTPConnection
+import importlib.util
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "plugin"))
+import dashboard_server
+import updates
+
+
+def release_json(version, data=b"fixture"):
+    name = f"{updates.NAME}-v{version}.zip"
+    return {"tag_name": "v" + version, "draft": False, "prerelease": False, "assets": [{
+        "name": name, "state": "uploaded", "size": len(data),
+        "browser_download_url": f"https://github.com/{updates.REPO}/releases/download/v{version}/{name}",
+        "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+    }]}
+
+
+class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.target = self.base / "installed"
+        self.target.mkdir()
+        (self.target / "plugin.json").write_text(json.dumps({"name": updates.NAME, "version": "1.1.2"}))
+        self.config = {"mcpServers": {"monitor": {"command": sys.executable, "args": ["${PLUGIN_ROOT}/server.py"],
+                                                   "env": {"CUSTOM_SETTING": "keep"}}}}
+        (self.target / "mcp_config.json").write_text(json.dumps(self.config))
+        self.manager = updates.MonitorUpdates(self.target)
+
+    def test_checks_share_metadata_and_keep_migration_visible_offline(self):
+        latest = {"version": "2.10.0"}
+        with patch.object(updates, "latest_release", return_value=latest) as api, patch.object(updates, "fetch_package") as download:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                results = list(pool.map(lambda _: self.manager.check(), range(12)))
+            self.assertTrue(all(r["major_update"]["from_version"] == "1.1.2" for r in results))
+            self.assertIn("DSH", results[0]["major_update"]["message"])
+            api.assert_called_once()
+            download.assert_not_called()
+            self.assertGreater(updates.version_number("2.10.0"), updates.version_number("2.9.9"))
+            self.assertIsNone(updates.major_notice("2.0.0", "2.10.0"))
+        (self.target / updates.NOTICE_FILE).write_text(json.dumps(updates.major_notice("1.1.0", "2.1.1")))
+        self.manager.checked_at = float("-inf")
+        with patch.object(updates, "latest_release", side_effect=OSError("offline")):
+            status = self.manager.check()
+        self.assertEqual(status["upgrade_notice"]["from_version"], "1.1.0")
+        self.assertTrue(status["check_error"])
+
+    def test_latest_accepts_only_the_projects_stable_release_asset(self):
+        for change in ("stable", "draft", "prerelease", "wrong_url", "missing_asset", "missing_digest", "beta"):
+            with self.subTest(change=change):
+                data = release_json("2.11.0")
+                if change in {"draft", "prerelease"}:
+                    data[change] = True
+                elif change == "wrong_url":
+                    data["assets"][0]["browser_download_url"] = "https://example.org/unrelated.zip"
+                elif change == "missing_asset":
+                    data["assets"] = []
+                elif change == "missing_digest":
+                    data["assets"][0].pop("digest")
+                elif change == "beta":
+                    data["tag_name"] += "-beta.1"
+                with patch.object(updates, "open_github", return_value=io.BytesIO(json.dumps(data).encode())):
+                    if change == "stable":
+                        self.assertEqual(updates.latest_release()["version"], "2.11.0")
+                    else:
+                        with self.assertRaises(ValueError):
+                            updates.latest_release()
+
+    def test_clicked_version_does_not_follow_a_newer_tag_or_start_during_a_task(self):
+        with patch.object(updates, "active_jobs", return_value=True), patch.object(updates, "latest_release") as api:
+            self.assertTrue(self.manager.install("2.1.1")["waiting_for_tasks"])
+            api.assert_not_called()
+        with patch.object(updates, "active_jobs", return_value=False), patch.object(updates, "fetch_package") as download:
+            with patch.object(updates, "latest_release", return_value={"version": "2.2.0"}):
+                with self.assertRaisesRegex(ValueError, "正式版已变化"):
+                    self.manager.install("2.1.1")
+            download.assert_not_called()
+        release = {"size": 3, "digest": hashlib.sha256(b"abc").hexdigest(), "url": "fixture"}
+        with patch.object(updates, "open_github", return_value=io.BytesIO(b"bad")):
+            with self.assertRaisesRegex(ValueError, "校验失败"):
+                updates.fetch_package(release, self.base / "bad.zip")
+        self.assertEqual(updates.installed_version(self.target), "1.1.2")
+
+    @unittest.skipUnless(importlib.util.find_spec("mcp"), "installed MCP SDK required")
+    def test_click_installs_verified_bundle_once_and_notice_can_be_dismissed(self):
+        version = updates.installed_version(ROOT / "plugin")
+        prefix = f"{updates.NAME}-v{version}/"
+        content = io.BytesIO()
+        with zipfile.ZipFile(content, "w", zipfile.ZIP_DEFLATED) as bundle:
+            bundle.write(ROOT / "install.py", prefix + "install.py")
+            for path in (ROOT / "plugin").rglob("*"):
+                if path.is_file() and "__pycache__" not in path.parts and path.name != "mcp_config.json":
+                    bundle.write(path, prefix + path.relative_to(ROOT).as_posix())
+        archive = content.getvalue()
+        metadata = json.dumps(release_json(version, archive)).encode()
+        policy = b'{"custom": true}'
+        (self.target / "workspace-names.json").write_bytes(policy)
+        def github(url, _accept):
+            return io.BytesIO(metadata if url == updates.LATEST_API else archive)
+        with patch.object(updates, "open_github", side_effect=github) as api, patch.object(updates, "active_jobs", return_value=False):
+            self.assertEqual(self.manager.check()["available_version"], version)
+            self.assertEqual(api.call_count, 1)
+            response = self.manager.install(version)
+            self.assertTrue(response["reload_required"])
+            self.assertEqual(response["installed_version"], version)
+            self.assertEqual(response["upgrade_notice"]["from_version"], "1.1.2")
+            self.manager.install(version)
+            self.assertEqual(api.call_count, 3)
+        self.assertEqual(json.loads((self.target / "mcp_config.json").read_text()), self.config)
+        self.assertEqual((self.target / "workspace-names.json").read_bytes(), policy)
+        reopened = updates.MonitorUpdates(self.target)
+        self.assertFalse(reopened.local_state()["reload_required"])
+        self.assertTrue(reopened.acknowledge("1.0.0", version)["upgrade_notice"])
+        self.assertIsNone(reopened.acknowledge("1.1.2", version)["upgrade_notice"])
+        self.assertIsNone(updates.read_notice(self.target))
+
+    def test_failed_update_verification_restores_original_installation(self):
+        spec = importlib.util.spec_from_file_location("monitor_installer_test", ROOT / "install.py")
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        args = argparse.Namespace(target_dir=self.target, force=True, python=sys.executable, update_from="1.1.2")
+        before = {p.name: p.read_bytes() for p in self.target.iterdir()}
+        info = {"python": {"path": sys.executable}, "standalone_skill_conflict": False}
+        stream = io.StringIO()
+        with patch.object(installer, "doctor", return_value=info), redirect_stderr(stream):
+            with patch.object(installer, "verify", side_effect=RuntimeError("bad MCP")):
+                with self.assertRaisesRegex(RuntimeError, "bad MCP"):
+                    installer.install(args)
+        self.assertIn("大版本更新", stream.getvalue())
+        self.assertIn("DSH", stream.getvalue())
+        self.assertEqual({p.name: p.read_bytes() for p in self.target.iterdir()}, before)
+
+    def test_preview_check_is_read_only_and_install_requires_a_same_origin_post(self):
+        class Quiet(dashboard_server.DashboardHandler):
+            def log_message(self, *args):
+                pass
+        with dashboard_server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_port
+                conn = HTTPConnection("127.0.0.1", port, timeout=5)
+                headers = {"Content-Type": "application/json", "X-Monitor-Action": "update"}
+                with patch.object(updates.monitor, "check", return_value={"available_version": "2.1.1"}), \
+                     patch.object(updates.monitor, "install", return_value={"installed_version": "2.1.1"}) as install:
+                    conn.request("GET", "/api/update")
+                    response = conn.getresponse()
+                    self.assertEqual(json.load(response)["available_version"], "2.1.1")
+                    conn.request("POST", "/api/update/install", '{"version":"2.1.1"}', headers)
+                    response = conn.getresponse()
+                    response.read()
+                    self.assertEqual(response.status, 403)
+                    install.assert_not_called()
+                    headers["Origin"] = f"http://127.0.0.1:{port}"
+                    conn.request("POST", "/api/update/install", '{"version":"2.1.1"}', headers)
+                    response = conn.getresponse()
+                    self.assertEqual(json.load(response)["installed_version"], "2.1.1")
+                    install.assert_called_once_with("2.1.1")
+                conn.close()
+            finally:
+                server.shutdown()
+                thread.join()

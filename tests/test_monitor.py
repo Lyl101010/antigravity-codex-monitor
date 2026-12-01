@@ -849,7 +849,7 @@ class MonitorTests(unittest.TestCase):
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            fake.write_text('''import json,sys\nfor line in sys.stdin:\n m=json.loads(line); method=m.get("method"); i=m.get("id")\n if i is None: continue\n if method=="initialize": result={}\n elif method=="tools/list": result={"tools":[{"name":"open_codex_monitor"},{"name":"get_codex_state"},{"name":"get_monitor_events"},{"name":"cancel_monitor_dispatch"},{"name":"confirm_monitor_dispatch"},{"name":"set_monitor_executor"},{"name":"set_codex_dispatch_speed"}]}\n else: result={"contents":[{"text":"<html>ok</html>"}]}\n print(json.dumps({"jsonrpc":"2.0","id":i,"result":result}),flush=True)\n''',encoding='utf-8')
+            fake.write_text('''import json,sys\nfor line in sys.stdin:\n m=json.loads(line); method=m.get("method"); i=m.get("id")\n if i is None: continue\n if method=="initialize": result={}\n elif method=="tools/list": result={"tools":[{"name":"open_codex_monitor"},{"name":"get_codex_state"},{"name":"get_monitor_events"},{"name":"cancel_monitor_dispatch"},{"name":"check_monitor_update"},{"name":"install_monitor_update"},{"name":"dismiss_monitor_upgrade"},{"name":"confirm_monitor_dispatch"},{"name":"set_monitor_executor"},{"name":"set_codex_dispatch_speed"}]}\n else: result={"contents":[{"text":"<html>ok</html>"}]}\n print(json.dumps({"jsonrpc":"2.0","id":i,"result":result}),flush=True)\n''',encoding='utf-8')
             config['mcpServers']['monitor']['args'] = [str(fake)]
             (target/'mcp_config.json').write_text(json.dumps(config),encoding='utf-8')
             args.panel_only = True  # The fake server supplies panel resources only.
@@ -980,11 +980,14 @@ class MonitorTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, 'publish failed'):
                 installer.install(args)
         self.assertEqual(marker.read_text(encoding='utf-8'), 'previous install')
-        self.assertEqual(list(self.path.iterdir()), [target])
+        # The stable OS lock must remain at the same path for concurrent installers.
+        self.assertEqual(set(self.path.iterdir()), {target, target.parent / ".installed.install.lock"})
+        with installer.updates.install_lock(target):
+            self.assertTrue(marker.is_file())
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.1.0')
+        self.assertEqual(manifest['version'],'2.1.1')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1427,13 +1430,14 @@ function fixture({ web = false, search = '', controls = false } = {}) {
     nodes.fast = {setAttribute(k,v) { this[k]=v; }, getAttribute(k) { return this[k]; }};
   }
   const bridge = { connect: async () => {}, close: async () => {}, getHostContext: () => ({}), callServerTool: (args) => new Promise((resolve) => requests.push({ args, resolve })) };
-  const window = {clearTimeout(){}, setTimeout(){return 0}};
+  for (const id of ['release-update','release-message','release-action','major-upgrade','major-title','major-message','major-dismiss','menu-check-update']) nodes[id] = {};
+  const window = {addEventListener(){}, clearTimeout(){}, setTimeout(){return 0}, setInterval: (_fn, delay) => intervals.push(delay)};
   window.parent = web ? window : {};
   const context = vm.createContext({
     window, location: { search }, URLSearchParams, App: function () { return bridge; },
     fetch: async (url) => ({ ok: url.startsWith('/api/state?'), json: async () => ({ sessions: [] }) }),
     setInterval: (_fn, delay) => intervals.push(delay),
-    document: { getElementById: (id) => nodes[id], querySelectorAll: (s) => s.includes('#side-search') ? [input] : s.includes('[data-route-pick]') ? picks : controls && s === '[data-fast]' ? [nodes.fast] : [], documentElement: { setAttribute() {} } },
+    document: { addEventListener() {}, getElementById: (id) => nodes[id], querySelectorAll: (s) => s.includes('#side-search') ? [input] : s.includes('[data-route-pick]') ? picks : controls && s === '[data-fast]' ? [nodes.fast] : [], documentElement: { setAttribute() {} } },
   });
   vm.runInContext(code + '\nif(app){bindHost(app);connected=true;}', context);
   const read = (expression) => vm.runInContext(expression, context);
@@ -1575,6 +1579,7 @@ function session(session_id, project, turns) {
   const web = fixture({ web: true });
   await web.read('boot()');
   assert.ok(web.intervals.includes(800));
+  assert.ok(web.intervals.includes(6 * 60 * 60 * 1000));
   assert.equal(web.badge.offline, false);
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 '''

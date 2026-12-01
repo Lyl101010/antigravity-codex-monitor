@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -7,6 +8,7 @@ import threading
 import time
 
 import routing
+import updates
 from state_payload import _fit_state, _payload_size, event_page, MAX_PAYLOAD_BYTES
 import dashboard_server as dashboard_server_loader
 from mcp.types import CallToolResult, TextContent
@@ -146,6 +148,30 @@ def get_codex_state(last_fingerprint: str = "", limit: int = 15, session_id: str
         content=[TextContent(type="text", text="updated")],
         structuredContent=state,
     )
+
+
+async def _update_call(action, *args):
+    result = await asyncio.to_thread(updates.update_result, action, *args)
+    return CallToolResult(content=[TextContent(type="text", text=result.get("error") or "Monitor update status")],
+                          structuredContent=result, isError=bool(result.get("error")))
+
+
+@mcp.tool(name="check_monitor_update", title="检查 Monitor 正式版", meta=APP_ONLY_META,
+          description="Read update and migration notices without downloading or installing a package.")
+async def check_monitor_update() -> CallToolResult:
+    return await _update_call(updates.monitor.check)
+
+
+@mcp.tool(name="install_monitor_update", title="安装所选 Monitor 正式版", meta=APP_ONLY_META,
+          description="Install the exact release version selected by the user in the panel.")
+async def install_monitor_update(version: str) -> CallToolResult:
+    return await _update_call(updates.monitor.install, version)
+
+
+@mcp.tool(name="dismiss_monitor_upgrade", title="关闭大版本升级提醒", meta=APP_ONLY_META,
+          description="Acknowledge the installed major-version migration notice.")
+async def dismiss_monitor_upgrade(from_version: str, to_version: str) -> CallToolResult:
+    return await _update_call(updates.monitor.acknowledge, from_version, to_version)
 
 
 @mcp.tool(name="cancel_monitor_dispatch", title="中止本单 Codex 任务", meta=APP_ONLY_META,

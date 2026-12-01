@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English**
 
-[![Version](https://img.shields.io/badge/version-2.1.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.1.1-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -14,7 +14,7 @@
 > **Stop guessing what your background CLI agent is doing.**  
 > Dispatch coding, refactoring, and test tasks straight from **Google Antigravity** to your local **Codex CLI** or **DeepSeek Harness (DSH)**—and watch commands, syntax-highlighted diffs, adaptive progress bars, and token usage live in the side pane.
 
-Pure local polling every 0.8s with **zero extra LLM cost**, built as a native **MCP App** with **no `.asar` patching and no CDP injection**, so Antigravity updates won't break it.
+Task history is polled locally every 0.8s with **zero extra LLM cost**, built as a native **MCP App** with **no `.asar` patching and no CDP injection**, so Antigravity updates won't break it.
 
 > 🤖 Want your AI agent to install it for you? See [`INSTALL_SKILL.md`](./INSTALL_SKILL.md) or jump to [One-Prompt Agent Install](#option-1-let-antigravity-install-it-for-you-recommended).
 
@@ -94,7 +94,15 @@ Once verified, **reload the Monitor MCP service** in Antigravity (or restart Ant
 
 ---
 
-## Upgrading from v1.x or v2.0.x to v2.1.0
+## Updating Monitor
+
+Starting in v2.1.1, opening the panel checks this project's latest stable GitHub release. An open panel checks again every six hours. Checks close together share a result. Select **更新到 v… (Update)** to download and install the exact version shown. If a task is active, the panel waits. Close the panel or select **取消等待 (Cancel waiting)** to cancel the wait. Reload Monitor MCP or restart Antigravity after installation. Your local task history remains available offline.
+
+### First upgrade from v1.x or v2.0.0–v2.1.0
+
+**Upgrading from 1.x crosses a major version.** Version 2 adds DeepSeek Harness (DSH) as an optional executor. Codex-only setups continue to work, and users with both executors can choose one per conversation. The installer announces this change before replacing version 1. The upgraded panel also shows a notice you can dismiss.
+
+Use the existing installation method once to reach v2.1.1 or later. Future updates appear in the panel.
 
 **In-place upgrades are safe:** your dispatch history, per-conversation executor choices, working Python interpreter, MCP environment variables, and workspace naming preferences are all preserved. Wait for active tasks to finish before reloading the panel.
 

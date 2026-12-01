@@ -173,6 +173,12 @@ const css = `
 [data-theme="dark"] .run-fast { background: #eee9df; }
 .route-notice, .mixed-route { padding: 5px 12px; font: 12px/1.5 var(--sans); overflow-wrap: anywhere; }
 .route-notice { color: var(--ink-2); }
+.update-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 12px; padding: 7px 12px; color: var(--ink); background: var(--surface-subtle); border-bottom: 1px solid var(--border); font: 12px/1.55 var(--sans); }
+.update-bar > :first-child { flex: 1 1 150px; min-width: 0; overflow-wrap: anywhere; }
+.update-bar button { font: 600 12px/1.4 var(--sans); color: var(--ag-accent); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 4px 9px; cursor: pointer; }
+.update-bar button:focus-visible { outline: 2px solid var(--ag-accent); outline-offset: 2px; }
+.major-upgrade { background: var(--ag-soft); }
+.major-upgrade strong { display: block; }
 .mixed-route { color: var(--accent-text,var(--clay)); background: var(--clay-soft); }
 .retry-detect { text-decoration: underline; color: var(--ink); }
 :focus-visible { outline: 2px solid var(--accent-text,var(--clay)) !important; outline-offset: 2px; }
@@ -847,6 +853,7 @@ ${dshLicense}
         <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
           <span id="more-menu" role="menu" aria-label="更多操作" hidden>
             <small id="menu-access-note" hidden>写任务完全访问</small>
+            <button role="menuitem" id="menu-check-update" hidden>检查版本更新</button>
             <button role="menuitem" id="menu-detect" hidden>重新检测执行器</button>
             <button role="menuitem" id="menu-reset" hidden>随配置</button>
             <button role="menuitem" data-target="theme-btn">切换浅色 / 深色主题</button>
@@ -863,6 +870,13 @@ ${dshLicense}
       </details>
     </div>
 
+    <section id="major-upgrade" class="update-bar major-upgrade" aria-labelledby="major-title" hidden>
+      <div><strong id="major-title"></strong><span id="major-message"></span></div>
+      <button type="button" id="major-dismiss">知道了</button>
+    </section>
+    <div id="release-update" class="update-bar" role="status" hidden>
+      <span id="release-message"></span><button type="button" id="release-action" hidden></button>
+    </div>
     <div id="service-update" class="route-notice" role="status" hidden>监控服务仍在使用旧版。重新加载 Monitor MCP 或重启 Antigravity 即可启用对话隔离和历史搜索。</div>
     <div id="mixed-route" class="mixed-route" hidden></div>
     <button type="button" id="reopen-choice" class="reopen-choice" hidden>待派任务 · 选择执行器</button>

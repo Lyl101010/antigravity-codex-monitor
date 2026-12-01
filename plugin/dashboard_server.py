@@ -1,4 +1,5 @@
 import routing
+import updates
 import dispatch_workspace
 import dispatch_log
 import workspace_names
@@ -899,8 +900,43 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
+    def update_json(self, result):
+        body = json.dumps(result, ensure_ascii=False).encode("utf-8")
+        self.send_response(400 if "error" in result else 200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path not in ("/api/update/install", "/api/update/dismiss"):
+            self.send_error(404)
+            return
+        if (self.headers.get("Origin") != "http://" + self.headers["Host"]
+                or self.headers.get("X-Monitor-Action") != "update"
+                or self.headers.get_content_type() != "application/json"):
+            self.send_error(403)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 1024:
+                raise ValueError("请求大小无效")
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict):
+                raise ValueError("无效的更新请求")
+            if self.path.endswith("/install"):
+                result = updates.update_result(updates.monitor.install, data.get("version"))
+            else:
+                result = updates.update_result(updates.monitor.acknowledge, data.get("from_version"), data.get("to_version"))
+        except ValueError as exc:
+            result = {"error": str(exc)}
+        self.update_json(result)
+
     def do_GET(self):
         url = urlsplit(self.path)
+        if url.path == "/api/update":
+            self.update_json(updates.update_result(updates.monitor.check))
+            return
         if url.path in ("/api/state", "/api/history"):
             opts = parse_qs(url.query)
             get = lambda key: opts.get(key, [""])[0]

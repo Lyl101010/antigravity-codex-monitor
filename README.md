@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![Version](https://img.shields.io/badge/version-2.1.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.1.1-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -14,7 +14,7 @@
 > **别再盲猜后台 CLI 在干嘛了。**  
 > 在 **Google Antigravity** 右侧栏里，把编码、重构、跑测试的活直接派给本机 **Codex CLI** 或 **DeepSeek Harness（DSH）**，像看直播一样盯着它敲命令、改 Diff、跑进度条和算 Token。
 
-纯本地只读轮询（0.8 秒同步），**不额外消耗模型额度**；走原生 MCP App 规范，**不改 `.asar`、不搞 CDP 注入**，Antigravity 客户端怎么升级都照样稳。
+任务状态从本机只读获取（0.8 秒同步），**不额外消耗模型额度**；走原生 MCP App 规范，**不改 `.asar`、不搞 CDP 注入**，Antigravity 客户端怎么升级都照样稳。
 
 > 🤖 想让 AI 直接帮你装？看 [`INSTALL_SKILL.md`](./INSTALL_SKILL.md) 或直接跳到下方 [复制一句话一键安装](#方式一让-antigravity-帮你一键装推荐)。
 
@@ -112,7 +112,15 @@ python install.py verify
 
 ---
 
-## 老用户无痛升级（v1.x / v2.0.x → v2.1.0）
+## 更新 Monitor
+
+从 v2.1.1 起，打开面板时会自动向本项目的 GitHub Releases 查询最新正式版。面板持续打开时每 6 小时再查一次，短时间内重复打开会合并查询。发现新版后，点「更新到 v…」才会下载安装包。有任务在跑时会等待，关闭面板或点「取消等待」可取消这次等待。安装成功后重新加载 Monitor MCP，或重启 Antigravity 使用新版。断网时仍可照常查看本机任务。
+
+### 从 v1.x 或 v2.0.0–v2.1.0 首次升级
+
+**从 1.x 升级是一次大版本更新。** 2.x 新增 DeepSeek Harness（DSH），仍然可以继续只用 Codex。装了两个执行器时，可按对话选择执行器。新版安装器会在替换旧版前单独提醒，升级后的面板也会显示这项变化，点「知道了」即可关闭。
+
+旧版用户用下方任一种方式升到 v2.1.1 或更新版本，之后即可在面板中更新。
 
 **放心覆盖升级，不用删旧版：** 你的派单历史、对话记住的执行器、原来配好的 Python 环境、MCP 环境变量和工作区命名都会自动保留。建议等手里正在跑的任务完成后再重启面板。
 
