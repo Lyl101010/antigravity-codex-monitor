@@ -447,6 +447,9 @@ html, body {
   color: var(--ink-2); display: grid; place-items: center;
   cursor: pointer; transition: background .15s, color .15s;
 }
+#check-update-btn { width: auto; padding-inline: 8px; font: 12px var(--sans); white-space: nowrap; border-color: var(--border); }
+#check-update-btn:focus-visible { outline: 2px solid var(--ag-accent); outline-offset: 2px; }
+#check-update-btn:disabled { opacity: .6; cursor: default; }
 .icon-btn:hover { background: var(--surface-warm); color: var(--ink); }
 .icon-btn svg { width: 14px; height: 14px; transition: transform .5s ease; }
 .icon-btn.spinning svg { transform: rotate(360deg); }
@@ -844,6 +847,7 @@ ${dshLicense}
           <span class="toggle-track"><span class="toggle-thumb"></span></span>
           <span><span class="follow-long">自动</span>跟随</span>
         </button>
+        <button id="check-update-btn" class="icon-btn" type="button" hidden>检查更新</button>
         <button id="theme-btn" class="icon-btn" type="button" title="切换浅色 / 深色主题">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.2 12.1A6.5 6.5 0 0 1 7.9 3.8a6.5 6.5 0 1 0 8.3 8.3z"/></svg>
         </button>

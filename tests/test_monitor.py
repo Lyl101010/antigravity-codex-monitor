@@ -90,6 +90,99 @@ class MonitorTests(unittest.TestCase):
         ), encoding='utf-8')
         return transcript
 
+    def test_completed_launcher_stops_partial_rollout_and_uses_recorded_end(self):
+        start, end = '2026-11-26T10:00:00Z', '2026-11-26T10:00:20Z'
+        prompt = dict(type='UserMessage', content=[{'text': 'sample'}])
+        command = dict(type='CommandExecution', id='cmd', command=['sample'])
+        reply = dict(type='AgentMessage', phase='final_answer', content=[{'text': 'Done'}])
+        self.write_rollout(
+            'direct', (start, 'turn_context', {'turn_id': 'turn'}),
+            (start, 'event_msg', dict(type='item_completed', turn_id='turn', item=prompt)),
+            (start, 'event_msg', dict(type='item_started', turn_id='turn', item=command)),
+            (end, 'event_msg', dict(type='item_completed', turn_id='turn', item=reply)),
+        )
+        entry = dict(dispatch_id='job', session_id='direct', prompt_preview='sample', started_at=start, status='running')
+        server = self.load_server()
+        log = self.dashboard.DISPATCH_LOG
+        log.write_text(json.dumps([entry]))
+        live = server.get_codex_state(all_history=True).structuredContent
+        self.assertEqual(live['sessions'][0]['status'], 'running')  # A final message alone is not a process exit.
+        entry.update(status='completed', exit_code=0, ended_at=end)
+        log.write_text(json.dumps([entry]))
+        result = server.get_codex_state(all_history=True, last_fingerprint=live['fingerprint']).structuredContent
+        self.assertTrue(result['changed'])
+        for state in (result, self.dashboard.build_state(query='sample')):
+            session, = state['sessions']
+            turn, = session['turns']
+            self.assertEqual((session['status'], turn['status'], turn['dispatch_id']), ('completed', 'completed', 'job'))
+            self.assertEqual((turn['ended_at'], turn['ended_fmt'], turn['duration_s']), (end, self.dashboard.fmt_ts(end), 20))
+            self.assertEqual(turn['final_message'], 'Done')
+            self.assertEqual(turn['events'][0]['phase'], 'interrupted')
+        # Old launchers recorded a successful exit but often had no finish timestamp.
+        del entry['ended_at']
+        log.write_text(json.dumps([entry]))
+        recovered = self.dashboard.build_state()['sessions'][0]['turns'][0]
+        self.assertEqual(recovered['status'], 'completed')
+        self.assertIsNone(recovered['duration_s'])
+
+    def test_completed_launcher_never_closes_a_different_resumed_turn(self):
+        launched, ended, resumed = '2026-11-26T10:00:00Z', '2026-11-26T10:00:20Z', '2026-11-26T10:00:25Z'
+        def turn(stamp, tid, text):
+            message = dict(type='UserMessage', content=[{'text': text}])
+            return [(stamp, 'turn_context', {'turn_id': tid}),
+                    (stamp, 'event_msg', dict(type='item_completed', turn_id=tid, item=message))]
+
+        first = turn(launched, 'first', 'same request')
+        second = turn(resumed, 'second', 'same request')
+        row = dict(dispatch_id='old', session_id='shared', status='completed', exit_code='0',
+                   started_at=launched, ended_at=ended, prompt_preview='same request')
+        self.dashboard.DISPATCH_LOG.write_text(json.dumps([row]))
+        self.write_rollout('shared', *first, *second)
+        session, = self.dashboard.build_state()['sessions']
+        self.assertEqual(session['status'], 'running')
+        self.assertEqual([(t['turn_id'], t['status']) for t in session['turns']], [('first', 'completed'), ('second', 'running')])
+        # Only the later native turn is available, and even the prompts are identical.
+        self.write_rollout('shared', *second)
+        self.assertEqual(self.dashboard.build_state()['sessions'][0]['turns'][0]['status'], 'running')
+        # The older format has no end timestamp. A conflicting prompt or two indistinguishable turns is not a match.
+        del row['ended_at']
+        self.dashboard.DISPATCH_LOG.write_text(json.dumps([row]))
+        self.write_rollout('shared', *turn(resumed, 'other', 'different request'))
+        self.assertEqual(self.dashboard.build_state()['sessions'][0]['turns'][0]['status'], 'running')
+        del row['started_at']
+        self.dashboard.DISPATCH_LOG.write_text(json.dumps([row]))
+        self.write_rollout('shared', *first, *second)
+        self.assertEqual([t['status'] for t in self.dashboard.build_state()['sessions'][0]['turns']], ['running', 'running'])
+
+    def test_completed_launcher_preserves_native_terminal_status_and_timestamps(self):
+        start, native_end, exit_time = '2026-11-26T10:00:00Z', '2026-11-26T10:00:05Z', '2026-11-26T10:00:20Z'
+        self.dashboard.DISPATCH_LOG.write_text(json.dumps([dict(dispatch_id='job', session_id='terminal', started_at=start,
+                                                               ended_at=exit_time, status='completed', exit_code=0)]))
+        for expected, event in [('aborted', {'type': 'turn_aborted'}), ('failed', {'type': 'task_complete', 'status': 'failed'}),
+                                ('completed', {'type': 'task_complete'})]:
+            with self.subTest(expected=expected):
+                self.write_rollout('terminal', (start, 'turn_context', {'turn_id': 't'}),
+                                   (native_end, 'event_msg', dict(event, turn_id='t')))
+                turn = self.dashboard.build_state()['sessions'][0]['turns'][0]
+                self.assertEqual((turn['status'], turn['ended_at'], turn['duration_s']), (expected, native_end, 5))
+
+    def test_completed_launcher_preserves_durable_job_result(self):
+        start = '2026-11-26T10:00:00Z'
+        start_ms = self.dashboard.to_epoch_ms(start)
+        self.write_rollout('native', (start, 'turn_context', {'turn_id': 't'}))
+        entry = dict(dispatch_id='job', session_id='native', started_at=start, status='completed', exit_code=0)
+        self.dashboard.DISPATCH_LOG.write_text(json.dumps([entry]))
+        for status in ('completed', 'failed', 'aborted'):
+            with self.subTest(status=status):
+                with self.dashboard.routing.connection(write=True) as db:
+                    db.execute("""INSERT OR REPLACE INTO jobs
+                        (id, conversation, prompt, cwd, mode, effort, resume, executor, status, created, started, updated)
+                        VALUES ('job', 'chat', 'sample', '', 'read-only', 'low', '', 'codex', ?, ?, ?, ?)""",
+                        (status, start_ms, start_ms, start_ms + 9000))
+                session, = self.dashboard.build_state(conversation='chat')['sessions']
+                turn, = session['turns']
+                self.assertEqual((session['status'], turn['status'], turn['duration_s']), (status, status, 9))
+
     def test_aborted_and_errored_rollouts_are_terminal(self):
         start, end = '2026-11-26T10:00:00Z', '2026-11-26T10:00:25Z'
         outcomes = (
@@ -1430,7 +1523,7 @@ function fixture({ web = false, search = '', controls = false } = {}) {
     nodes.fast = {setAttribute(k,v) { this[k]=v; }, getAttribute(k) { return this[k]; }};
   }
   const bridge = { connect: async () => {}, close: async () => {}, getHostContext: () => ({}), callServerTool: (args) => new Promise((resolve) => requests.push({ args, resolve })) };
-  for (const id of ['release-update','release-message','release-action','major-upgrade','major-title','major-message','major-dismiss','menu-check-update']) nodes[id] = {};
+  for (const id of ['release-update','release-message','release-action','major-upgrade','major-title','major-message','major-dismiss','check-update-btn','menu-check-update']) nodes[id] = {};
   const window = {addEventListener(){}, clearTimeout(){}, setTimeout(){return 0}, setInterval: (_fn, delay) => intervals.push(delay)};
   window.parent = web ? window : {};
   const context = vm.createContext({
@@ -1572,6 +1665,26 @@ function session(session_id, project, turns) {
   assert.notEqual(f.read('lastFingerprint'), 'malformed');
   assert.equal(f.badge.offline, true);
 
+  const updates = fixture();
+  updates.read('wireUpdates(updateRequest)');
+  const wide = updates.nodes['check-update-btn'], narrow = updates.nodes['menu-check-update'];
+  for (const button of [wide, narrow]) {
+    const before = updates.requests.length;
+    assert.equal(button.hidden, false);
+    button.onclick();
+    assert.equal(updates.requests.length, before + 1);
+    const request = updates.requests.at(-1);
+    assert.equal(request.args.name, 'check_monitor_update');
+    assert.equal(wide.disabled, true);
+    assert.equal(narrow.disabled, true);
+    wide.onclick();
+    assert.equal(updates.requests.length, before + 1);
+    request.resolve({structuredContent: {installed_version: '2.1.1'}});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(updates.nodes['release-message'].textContent, '已是最新正式版 v2.1.1');
+    assert.equal(wide.disabled, false);
+    assert.equal(narrow.disabled, false);
+  }
   const demo = fixture({ web: true, search: '?demo=1' });
   await demo.read('boot()');
   assert.equal(demo.read('state.sessions.length'), 2);

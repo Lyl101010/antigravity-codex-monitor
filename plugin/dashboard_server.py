@@ -505,6 +505,40 @@ def parse_rollout(path_str, *, summary_only=False):
     return turns
 
 
+def match_launcher_turn(turns, dispatch, started_ms, claimed, *, completed, scoped):
+    """A successful exit belongs to one turn, even when the native session was resumed."""
+    if not started_ms and not completed:
+        return turns[-1] if turns else None
+    sid = dispatch.get("session_id")
+    preview = strip_discipline_footer(dispatch.get("prompt_preview") or "")
+    end_ms = to_epoch_ms(dispatch.get("ended_at")) if completed else None
+    if completed and not (started_ms or preview):
+        return None
+    candidates = []
+    for turn in turns:
+        native_start = turn["started_ms"]
+        if native_start is None or (sid, turn["turn_id"]) in claimed:
+            continue
+        if started_ms and (native_start < started_ms - 5000 or (to_epoch_ms(turn["ended_at"]) or started_ms) < started_ms):
+            continue
+        if end_ms is not None:
+            if native_start > end_ms:
+                continue
+        elif started_ms and native_start - started_ms >= 120_000:
+            continue
+        candidates.append(turn)
+    if preview:
+        exact = [t for t in candidates if t["prompt"] == preview or
+                 (len(preview) >= 4000 and t["prompt"].startswith(preview))]
+        if exact or scoped:
+            candidates = exact
+        elif completed:
+            candidates = [t for t in candidates if started_ms and not t["prompt"]]
+    if completed:
+        return candidates[0] if len(candidates) == 1 else None
+    return min(candidates, key=lambda t: (abs(t["started_ms"] - started_ms), t["started_ms"] < started_ms), default=None)
+
+
 def dispatch_session_ids(dispatches, session_id, dispatch_id):
     ids = {session_id} if session_id else set()
     if dispatch_id:
@@ -597,6 +631,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
             add_rollout_sessions(added_threads)
 
     matched_turns = set()
+    completed_launchers = []
     pending = []
     restored_projects = set()
     historical_results = {}
@@ -649,25 +684,13 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
                     session.update(project_key=key, project_root=project_root, project=project)
                     restored_projects.add(sid)
             rollout_turns = session["turns"]
-            if d_ms:
-                candidates = [
-                    t for t in rollout_turns
-                    if t["started_ms"] is not None and -5000 <= t["started_ms"] - d_ms < 120_000
-                    and (to_epoch_ms(t["ended_at"]) or d_ms) >= d_ms
-                    and (sid, t["turn_id"]) not in matched_turns
-                ]
-                preview = strip_discipline_footer(d.get("prompt_preview") or "")
-                if preview:
-                    exact = [t for t in candidates if t["prompt"] == preview or
-                             (len(preview) >= 4000 and t["prompt"].startswith(preview))]
-                    if exact or conversation:
-                        candidates = exact
-                turn = min(candidates, key=lambda t: (abs(t["started_ms"] - d_ms), t["started_ms"] < d_ms), default=None)
-            else:
-                turn = rollout_turns[-1] if rollout_turns else None
+            completed = status == "completed" and not d.get("from_job")
+            turn = match_launcher_turn(rollout_turns, d, d_ms, matched_turns, completed=completed, scoped=bool(conversation))
             if turn is not None and (sid, turn["turn_id"]) not in matched_turns:
                 matched_turns.add((sid, turn["turn_id"]))
                 attach(session, turn, d, status)
+                if completed and turn["status"] == "running":
+                    completed_launchers.append((session, turn, d.get("ended_at")))
                 session["status"] = rollout_turns[-1]["status"]
                 continue
         if status in ("running", "failed", "aborted") and not d.get("from_job"):
@@ -764,6 +787,20 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
     requested = ([*selection[1], include_dispatch_id] if selection is not None else (include_session_id, include_dispatch_id))
     routing.merge_sessions(sessions, 0 if selection is not None else job_limit, requested, repo_identity, fmt_ts,
                            conversation, summary_only=bool(query))
+    # Native terminal events and durable job results take precedence over launcher exits.
+    for session, turn, ended_at in completed_launchers:
+        if turn["status"] != "running":
+            continue
+        turn["status"] = "completed"
+        end_ms = to_epoch_ms(ended_at)
+        if end_ms is not None:
+            turn.update(ended_at=ended_at, ended_fmt=fmt_ts(ended_at),
+                        duration_s=round((end_ms - turn["started_ms"]) / 1000, 1))
+        for event in turn["events"]:
+            if event.get("phase") == "waiting":
+                event["phase"] = "interrupted"
+        if turn is session["turns"][-1]:
+            session["status"] = "completed"
     if not conversation:
         legacy_dispatch.attach(sessions)
     old_running = {r.get("dispatch_id") for r in dispatches if r.get("status") == "running" and not r.get("run_token")}

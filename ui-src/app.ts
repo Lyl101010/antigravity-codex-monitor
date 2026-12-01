@@ -1051,7 +1051,7 @@ function render(focusedTurn?: Turn): void {
       const traceOpen = userToggledTraces.has(traceKey) ? Boolean(userToggledTraces.get(traceKey)) : isRun || t.status === 'failed';
 
       const durHtml =
-        finishing ? fmtDur(received.duration_s ?? (t.started_ms ? (finishAt - t.started_ms) / 1000 : null)) : isRun && t.started_ms
+        finishing ? fmtDur(received.duration_s) : isRun && t.started_ms
           ? `<span class="live-timer" data-start="${t.started_ms}">${fmtDur((Date.now() - t.started_ms) / 1000)}</span>`
           : fmtDur(t.duration_s);
 
@@ -1106,10 +1106,11 @@ function render(focusedTurn?: Turn): void {
               </div>`;
           }
           if (ev.kind === 'command') {
-            const pending = ev.phase === 'waiting' || (!ev.phase && ev.exit_code == null);
+            const missingResult = ev.phase === 'waiting' || (!ev.phase && ev.exit_code == null);
+            const pending = received.status === 'running' && missingResult;
             const failed = ev.phase === 'error' || (ev.exit_code != null && ev.exit_code !== 0);
             const stCls = pending ? 'st-run' : failed ? 'st-err' : ev.exit_code === 0 ? 'st-ok' : '';
-            const stText = pending ? (ev.call_id ? '等待结果' : '运行中') : ev.phase === 'interrupted' ? '未收到结果'
+            const stText = pending ? (ev.call_id ? '等待结果' : '运行中') : ev.phase === 'interrupted' || missingResult ? '未收到结果'
               : failed ? (ev.exit_code != null ? `退出 ${ev.exit_code}` : '调用失败') : ev.exit_code === 0 ? '通过' : '已返回';
             const open = ev.call_id ? (commandExpansion.get(eKey) ?? pending) : expandedKeys.has(eKey);
             const time = pending && ev.started_ms ? ` <span class="live-timer" data-start="${ev.started_ms}">${fmtDur((Date.now()-ev.started_ms)/1000)}</span>`
@@ -1472,7 +1473,10 @@ function wireOverflowMenu(): void {
   });
   menu.addEventListener('click', event => {
     const button = (event.target as Element).closest<HTMLButtonElement>('button');
-    if (!button || button.disabled || button.hidden) return;
+    if (!button || button.hidden) return;
+    close(true);
+    // A check can disable its own button before this click bubbles up.
+    if (button.disabled) return;
     if (button.id === 'menu-detect') {
       refreshExecutors = true; lastFingerprint = ''; void pollNow();
     } else if (button.id === 'menu-reset') {
@@ -1480,7 +1484,6 @@ function wireOverflowMenu(): void {
     } else {
       document.getElementById(button.dataset.target || '')?.click();
     }
-    close(true);
   });
   const clickedOutside = (event: Event) => {
     if (!menu.hidden && !menu.contains(event.target as Node) && !toggle.contains(event.target as Node)) close();

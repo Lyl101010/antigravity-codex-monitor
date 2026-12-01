@@ -96,7 +96,7 @@ Once verified, **reload the Monitor MCP service** in Antigravity (or restart Ant
 
 ## Updating Monitor
 
-Starting in v2.1.1, opening the panel checks this project's latest stable GitHub release. An open panel checks again every six hours. Checks close together share a result. Select **更新到 v… (Update)** to download and install the exact version shown. If a task is active, the panel waits. Close the panel or select **取消等待 (Cancel waiting)** to cancel the wait. Reload Monitor MCP or restart Antigravity after installation. Your local task history remains available offline.
+Starting in v2.1.1, opening the panel checks this project's latest stable GitHub release. An open panel checks again every six hours. Checks close together share a result. To check manually, select **检查更新 (Check for updates)** in the wide toolbar or **⋯ → 检查版本更新** in the narrow panel. Select **更新到 v… (Update)** to download and install the exact version shown. If a task is active, the panel waits. Close the panel or select **取消等待 (Cancel waiting)** to cancel the wait. Reload Monitor MCP or restart Antigravity after installation. Your local task history remains available offline.
 
 ### First upgrade from v1.x or v2.0.0–v2.1.0
 

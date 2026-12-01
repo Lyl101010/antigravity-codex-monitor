@@ -21,7 +21,7 @@ export function wireUpdates(call: Call) {
   const migrationTitle = document.getElementById('major-title')!;
   const migrationBody = document.getElementById('major-message')!;
   const dismiss = document.getElementById('major-dismiss') as HTMLButtonElement;
-  const checkButton = document.getElementById('menu-check-update') as HTMLButtonElement;
+  const checkButtons = ['check-update-btn', 'menu-check-update'].map(id => document.getElementById(id) as HTMLButtonElement);
   let state: UpdateState = {installed_version: ''};
   let feedback = '';
   let installing = false;
@@ -40,6 +40,7 @@ export function wireUpdates(call: Call) {
   let revision = 0;
 
   function draw(): void {
+    for (const control of checkButtons) control.disabled = checking || installing || !!waiting;
     const notice = state.upgrade_notice;
     migration.hidden = !notice;
     if (notice) {
@@ -63,9 +64,9 @@ export function wireUpdates(call: Call) {
     if (checking || installing || waiting) return;
     checking = true;
     const snapshot = revision;
-    checkButton.disabled = true;
     lastCheck = Date.now();
-    if (manual) { feedback = '正在检查 GitHub 正式版…'; draw(); }
+    if (manual) feedback = '正在检查 GitHub 正式版…';
+    draw();
     try {
       const next = await call('check', {});
       if (snapshot !== revision) return;
@@ -75,7 +76,6 @@ export function wireUpdates(call: Call) {
       if (manual) feedback = '检查失败，请稍后再试。刚完成升级时，请先重新加载 Monitor MCP。';
     } finally {
       checking = false;
-      checkButton.disabled = false;
       draw();
     }
   }
@@ -127,8 +127,10 @@ export function wireUpdates(call: Call) {
       feedback = '提醒暂未关闭，请稍后再试。';
     } finally { dismiss.disabled = false; draw(); }
   };
-  checkButton.hidden = false;
-  checkButton.onclick = () => void check(true);
+  for (const control of checkButtons) {
+    control.hidden = false;
+    control.onclick = () => void check(true);
+  }
   window.setInterval(() => void check(), SIX_HOURS);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && Date.now() - lastCheck >= SIX_HOURS) void check();
