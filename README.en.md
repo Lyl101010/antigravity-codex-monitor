@@ -68,22 +68,25 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
 3. **At least one local executor**: official **Codex CLI** (logged in) or **DeepSeek Harness** (`dsh headless` configured)
 
 > 💡 **Codex Desktop & Login FAQ**:
-> - **Windows users**: The official/Microsoft Store Codex Desktop app does **not** expose `codex.exe` to the CLI—install the standalone Codex CLI (`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` or `npm install -g @openai/codex`).
+> - **Windows users**: Run `python install.py doctor` first. If no usable Codex CLI is detected (for example, if you only installed the desktop app), install the standalone Codex CLI (`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` or `npm install -g @openai/codex`).
 > - **macOS users**: Official `Codex.app` bundles an internal `codex` binary that the monitor auto-detects.
-> - **Where do I sign in?** The plugin never handles login itself—it reuses your local `~/.codex/` credentials (shared with the desktop app). Check with `codex login status`, or sign in via `codex login`.
+> - **Where do I sign in?** The plugin never handles login itself—it reuses your local Codex login session (shared with the desktop app). Check with `codex login status`, or sign in via `codex login`.
 > - **Custom installs**: The monitor checks standard install paths, npm global prefixes, Windows registry/PATH, macOS app locations, and Linux XDG entries. For unregistered portable binaries, see Advanced Configuration below.
 
 ### DeepSeek Harness (DSH) Credentials & Setup
 
-- **Case A: `dsh headless` already runs in your terminal** (API key and model already configured via environment variables or CLI config)  
+- **Case A: `dsh headless` already works via system environment variables or global CLI config** (not only in a `.gitignore`'d project `.env` file)  
   No extra setup needed—install the plugin and start dispatching.
 
 - **Case B: Your API key is only saved inside DSH Desktop**  
-  Stored desktop credentials are opt-in. Open `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`, add the following entry under `mcpServers.monitor.env`, and reload the Monitor MCP service (or restart Antigravity):
+  Stored desktop credentials are opt-in. After installing the plugin, open `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`. If `env` already exists under `monitor`, add `"ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"` inside it; otherwise create `env` under `monitor` as shown below, then reload Monitor MCP (or restart Antigravity):
 
   ```json
-  "env": {
-    "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"
+  "monitor": {
+    "...": "...",
+    "env": {
+      "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"
+    }
   }
   ```
 
@@ -189,7 +192,7 @@ flowchart LR
   Server -- "0.8s sync" --> UI["Antigravity Side Pane"]
 ```
 
-Dispatch history, executor choices, command output, and usage counters stay on your machine. The optional HTTP preview binds strictly to `127.0.0.1`, and each executor talks only to the model provider configured in its own CLI.
+Monitor stores its own dispatch history, executor choices, command output, and usage counters locally (the optional HTTP preview binds strictly to `127.0.0.1`). Each executor communicates with its configured model service according to its own settings.
 
 ---
 

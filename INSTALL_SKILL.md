@@ -26,7 +26,7 @@ python install.py doctor --json
 
 2. `codex` 和 `dsh` 分别表示检测到的可执行文件路径。安装并配置要使用的执行器。首次派单会直接使用唯一检测到的执行器，两者都可用时才弹出选择框。
    自定义安装会按系统安装记录和 npm 全局前缀检测。若便携版仍未找到，可在 Monitor MCP 环境中设置对应的 `ANTIGRAVITY_MONITOR_CODEX_PATH` 或 `ANTIGRAVITY_MONITOR_DSH_PATH`，值为 CLI 文件的绝对路径。
-   - **Windows 找不到 `codex` 时提醒**：Windows 版 Codex 桌面端（官网版 / 微软商店版）不提供命令行 `codex.exe`，需另装官方 Codex CLI（`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` 或 `npm install -g @openai/codex`）；插件复用本机 `~/.codex/` 登录态，未登录时引导运行 `codex login`。
+   - **Windows 找不到 `codex` 时提醒**：若 `doctor` 未检测到可用 Codex（例如只安装了桌面端），引导安装独立 Codex CLI（`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` 或 `npm install -g @openai/codex`）；插件复用本机 Codex 登录态，可用 `codex login status` 检查，未登录时引导运行 `codex login`。
 3. `standalone_skill_conflict`：若为 `true`，说明用户本机已存在独立的 `~/.gemini/config/skills/codex-worker`。安装器不会覆盖它；告知用户如有需要可自行移除旧的独立目录以统一使用插件内嵌版本。
 
 ## Step 2：安装插件

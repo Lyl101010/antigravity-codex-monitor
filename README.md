@@ -79,24 +79,27 @@
 3. **至少装好一个执行器**：官方 **Codex CLI**（已登录）或 **DeepSeek Harness**（已配置好可运行 `dsh headless`）
 
 > 💡 **Codex 桌面端 & 登录常见疑问**：
-> - **Windows 用户**：无论从官网还是微软商店装的 Codex 桌面端，都**不会提供命令行 `codex.exe`**，需要额外装一份官方 Codex CLI（二选一）：
+> - **Windows 用户**：先运行 `python install.py doctor`。如果没有检测到可用的 Codex（例如只装了桌面端），再安装一份独立 Codex CLI（二选一）：
 >   - 免 Node.js 官方脚本：`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"`
 >   - 或用 npm：`npm install -g @openai/codex`
 > - **macOS 用户**：官方 `Codex.app` 通常自带内置 CLI，插件会自动扫到。
-> - **在哪里登录？** 插件本身**不用登录**，直接复用本机 `~/.codex/` 登录态（与桌面端共用）。终端跑 `codex login status` 可查状态；未登录时跑 `codex login` 完成浏览器登录即可。
+> - **在哪里登录？** 插件本身**不用登录**，直接复用本机 Codex 登录态（与桌面端共用）。终端跑 `codex login status` 可查状态；未登录时跑 `codex login` 完成登录即可。
 > - **自定义路径**：插件会自动扫描 Codex 官方目录、npm 全局目录、Windows 安装记录与最新 PATH、macOS 应用位置和 Linux XDG 启动项；手动解压的便携版见下方「进阶配置」。
 
 ### DSH（DeepSeek Harness）凭据与环境配置（按你的使用方式选一种）
 
-- **情况 A：本机 `dsh headless` 已经能跑任务**（已通过环境变量或 CLI 配置好模型与 Key）  
+- **情况 A：本机已通过系统环境变量或全局配置跑通 `dsh headless`**（不是仅写在被 Git 忽略的项目 `.env` 里）  
   无需任何额外设置，装好插件即可直接派单。
 
 - **情况 B：只在 DSH 桌面端里保存过 API Key**  
-  默认不会读取桌面端凭据。打开 `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`，在 `mcpServers.monitor.env` 中添加以下字段，保存后重载 Monitor MCP（或重启 Antigravity）即可：
+  默认不会读取桌面端凭据。先安装插件，再打开 `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`：已有 `env` 就在里面加一行 `"ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"`；没有就在 `monitor` 下新建 `env`（如下方结构），保存后重载 Monitor MCP（或重启 Antigravity）即可：
 
   ```json
-  "env": {
-    "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"
+  "monitor": {
+    "...": "...",
+    "env": {
+      "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"
+    }
   }
   ```
 
@@ -216,7 +219,7 @@ flowchart LR
   Server -- "每 0.8 秒同步" --> UI["Antigravity 右侧监控面板"]
 ```
 
-- **数据只留本机**：派单记录、执行器选择、命令输出与用量统计全部存在本地；启用可选本地网页预览时仅绑定 `127.0.0.1`。执行任务的 CLI 直接使用你自己配置好的模型提供商与凭据。
+- **Monitor 仅在本机保存监控记录**：派单记录、执行器选择、命令输出与用量统计全部存在本地；启用可选本地网页预览时仅绑定 `127.0.0.1`。执行器按自身设置与模型服务通信。
 
 <details>
 <summary><strong>📂 仓库目录结构（点击展开）</strong></summary>
