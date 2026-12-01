@@ -11,7 +11,6 @@ import tempfile
 import threading
 
 from plugin import dsh_groups
-from plugin.executables import executable
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_TARGET = Path.home() / '.gemini/config/plugins/antigravity-codex-monitor'
@@ -66,18 +65,27 @@ print(importlib.metadata.version("mcp"))
     return None
 
 
+def monitor_env(entry, target):
+    return {**os.environ, **{k: str(v).replace('${PLUGIN_ROOT}', str(target))
+                             for k, v in entry.get('env', {}).items()}}
+
+
+def executor_report(target, entry, script, python):
+    result = subprocess.run([python, str(script)], env=monitor_env(entry, target), capture_output=True,
+                            stdin=subprocess.DEVNULL, timeout=25, check=True)
+    return json.loads(result.stdout)
+
+
 def doctor(args):
-    python = discover_python(args.python)
-    codex = executable('codex')
-    version = None
-    if codex:
-        try:
-            result = run_checked([codex, '--version'])
-            version = result.stdout.strip() or result.stderr.strip()
-        except (OSError, subprocess.SubprocessError):
-            pass
+    config = args.target_dir / 'mcp_config.json'
+    entry = (json.loads(config.read_text(encoding='utf-8-sig')).get('mcpServers', {}).get('monitor', {})
+             if config.is_file() else {})
+    python = discover_python(args.python or entry.get('command'))
+    if not python and not args.python and entry.get('command'):
+        python = discover_python()
+    report = executor_report(args.target_dir, entry, ROOT / 'plugin/executables.py', sys.executable)
     conflict = Path.home()/'.gemini/config/skills/codex-worker'
-    return {'python':python, 'codex':codex, 'codex_version':version, 'dsh':executable('dsh'), 'installed':(args.target_dir/'plugin.json').is_file(), 'source_ui_exists':(ROOT/'plugin/ui/app.html').is_file(), 'installed_ui_exists':(args.target_dir/'ui/app.html').is_file(), 'standalone_skill_conflict':conflict.exists(), 'warning':'Standalone codex-worker skill exists; it will not be overwritten.' if conflict.exists() else None}
+    return {'python':python, 'codex':report['codex']['path'], 'codex_version':report['codex'].get('version'), 'dsh':report['dsh']['path'], 'executors':report, 'installed':(args.target_dir/'plugin.json').is_file(), 'source_ui_exists':(ROOT/'plugin/ui/app.html').is_file(), 'installed_ui_exists':(args.target_dir/'ui/app.html').is_file(), 'standalone_skill_conflict':conflict.exists(), 'warning':'Standalone codex-worker skill exists; it will not be overwritten.' if conflict.exists() else None}
 
 
 def check_target(target):
@@ -105,7 +113,7 @@ def require_owned_plugin(target):
     raise ValueError(f'Refusing to modify a directory without an owned {PLUGIN_NAME} manifest')
 
 
-def replace_locked_install(staged, target):
+def replace_locked_install(staged, target, finish=None):
     # Windows hosts can hold the plugin directory as their working directory.
     # In that case its files can still be replaced atomically, one at a time.
     saved = staged.parent / 'rollback'
@@ -128,6 +136,8 @@ def replace_locked_install(staged, target):
             dest.parent.mkdir(parents=True, exist_ok=True)
             src.replace(dest)
             changed.append((dest, original))
+        if finish:
+            finish()
     except BaseException:
         for dest, original in reversed(changed):
             if original is None:
@@ -165,6 +175,7 @@ def install(args):
     if server_script not in launch_args:
         launch_args = [server_script] + [flag for flag in launch_args if flag == '--enable-http']
     monitor.update(command=py['path'], args=launch_args)
+    change = dsh_groups.desktop_change(target) if target == DEFAULT_TARGET.resolve() else None
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=f'.{target.name}-') as staging:
         staged = Path(staging)/'plugin'
@@ -187,6 +198,7 @@ def install(args):
             if not args.force:
                 raise FileExistsError('Target exists; use --force to replace it')
             backup = Path(staging + '.backup')
+        published = False
         try:
             if backup:
                 try:
@@ -194,19 +206,26 @@ def install(args):
                 except OSError as exc:
                     if os.name != 'nt' or getattr(exc, 'winerror', None) not in (5, 32, 33):
                         raise
-                    replace_locked_install(staged, target)
+                    replace_locked_install(staged, target, lambda: dsh_groups.publish_desktop(change))
                     backup = None
             if not target.exists():
                 staged.rename(target)
+                published = True
+                dsh_groups.publish_desktop(change)
         except BaseException:
+            if published:
+                target.rename(staged)
             if backup and backup.exists() and not target.exists():
                 backup.rename(target)
             raise
         if backup:
             shutil.rmtree(backup)
-    grouped = target == DEFAULT_TARGET.resolve() and dsh_groups.configure_desktop(target)
+    grouped = bool(change)
     if grouped:
-        subprocess.run([py['path'], str(target / 'workspace_names.py')], check=True)
+        try:
+            subprocess.run([py['path'], str(target / 'workspace_names.py')], check=True, env=monitor_env(monitor, target))
+        except (OSError, subprocess.SubprocessError) as exc:
+            warning = f"插件已安装，已有工作区名称同步失败：{exc}"
     return {'installed':str(target), 'python':py, 'warning':warning, 'standalone_skill_conflict':info['standalone_skill_conflict'], 'dsh_desktop_groups':grouped}
 
 
@@ -216,7 +235,7 @@ def verify(args):
     entry = config['mcpServers']['monitor']
     command = args.python or entry['command']
     cmd = [command] + [x.replace('${PLUGIN_ROOT}', str(target)) for x in entry['args']]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding='utf-8', bufsize=1)
+    proc = subprocess.Popen(cmd, env=monitor_env(entry, target), cwd=target, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding='utf-8', bufsize=1)
     responses = queue.Queue()
     def read():
         for line in proc.stdout:
@@ -247,14 +266,22 @@ def verify(args):
         send({'jsonrpc':'2.0','method':'notifications/initialized'})
         tools = request(2,'tools/list',{})
         names = {x['name'] for x in tools['tools']}
-        if not {'open_codex_monitor', 'get_codex_state', 'confirm_monitor_dispatch', 'set_monitor_executor', 'set_codex_dispatch_speed'} <= names:
+        if not {'open_codex_monitor', 'get_codex_state', 'get_monitor_events', 'confirm_monitor_dispatch', 'set_monitor_executor', 'set_codex_dispatch_speed'} <= names:
             raise RuntimeError('Missing MCP tools')
         resource = request(3,'resources/read',{'uri':APP_URI})
         html = resource['contents'][0].get('text','')
         size = len(html.encode('utf-8'))
         if not 0 < size < 10*1024*1024 or '<html' not in html.lower():
             raise RuntimeError('Invalid UI resource')
-        return {'verified':True, 'html_bytes':size, 'tools':sorted(names)}
+        panel_only = getattr(args, 'panel_only', False)
+        facts = {'verified': True, 'panel_verified': True, 'html_bytes': size, 'tools': sorted(names)}
+        if not panel_only:
+            executors = executor_report(target, entry, target / 'executables.py', command)
+            if not any(item['available'] for item in executors.values()):
+                reasons = ', '.join(f"{name}: {info['reason']}" for name, info in executors.items())
+                raise RuntimeError(f'MCP 面板正常，两个执行器均未通过启动检测。{reasons}')
+            facts['executors'] = executors
+        return facts
     finally:
         proc.terminate()
         try:
@@ -266,12 +293,16 @@ def verify(args):
 
 def uninstall(args):
     target = check_target(args.target_dir)
+    warning = None
     if target.exists():
         require_owned_plugin(target)
         if target == DEFAULT_TARGET.resolve():
-            dsh_groups.configure_desktop(target, enable=False)
+            try:
+                dsh_groups.configure_desktop(target, enable=False)
+            except ValueError as exc:
+                warning = f"已保留原 DSH 配置，请手动移除 antigravity-monitor workspace groups 分组段。{exc}"
         shutil.rmtree(target)
-    return {'uninstalled':str(target)}
+    return {'uninstalled':str(target), 'warning':warning}
 
 
 def main(argv=None):
@@ -279,6 +310,7 @@ def main(argv=None):
     common.add_argument('--target-dir', type=Path, default=DEFAULT_TARGET)
     common.add_argument('--python')
     common.add_argument('--json', action='store_true')
+    common.add_argument('--panel-only', action='store_true', help='Verify just the MCP tools and panel (no executors required)')
     common.add_argument('--force', action='store_true')
     parser = argparse.ArgumentParser(parents=[common])
     subs = parser.add_subparsers(dest='command', required=True)

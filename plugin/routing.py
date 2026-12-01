@@ -9,7 +9,7 @@ import sys
 import time
 from contextlib import contextmanager
 from functools import lru_cache
-from executables import executable
+from executables import ready_executable as executable
 import legacy_dispatch
 import run_models
 
@@ -37,7 +37,7 @@ def database():
 
 def availability():
     return {key: ({"available": True} if executable(key) else
-                  {"available": False, "reason": f"未找到 {key} 命令，请安装后重试检测"})
+                  {"available": False, "reason": f"{key} 未通过启动检测，请检查安装或自定义路径"})
             for key in EXECUTORS}
 
 
@@ -73,6 +73,10 @@ def connection(write=False):
                 db.execute("ALTER TABLE jobs ADD COLUMN requested_speed TEXT")
                 db.execute("CREATE TABLE next_codex_speed (conversation TEXT PRIMARY KEY, speed TEXT NOT NULL)")
                 db.execute("PRAGMA user_version=1")
+            if db.execute("PRAGMA user_version").fetchone()[0] < 2:
+                db.execute("""CREATE TABLE IF NOT EXISTS job_events (
+                    job_id TEXT NOT NULL, seq INTEGER NOT NULL, event TEXT NOT NULL, PRIMARY KEY(job_id,seq))""")
+                db.execute("PRAGMA user_version=2")
             db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
         else:
             db.execute("BEGIN")
@@ -91,9 +95,33 @@ def identity(value):
     return value
 
 
+def check_resume(db, conversation, session, executor):
+    if not session:
+        return
+    # Keep workspace lookup local to avoid the routing/workspace module import cycle.
+    import dispatch_workspace
+    launches = dispatch_workspace.load_codex_dispatches(database().with_name("codex-worker-dispatches.json"))
+    old_ids = {entry.get("dispatch_id") for entry in launches if entry.get("session_id") == session}
+    owners = set()
+    for row in db.execute("SELECT id,executor,resume,trace FROM jobs WHERE conversation=? AND started IS NOT NULL",
+                          (conversation,)):
+        trace = json.loads(row["trace"])
+        if (session in (trace.get("session_id"), trace.get("resume_session_id"), row["resume"]) or
+                (row["executor"] == "codex" and row["id"] in old_ids)):
+            owners.add(row["executor"])
+    if any(item.session == session or item.dispatch in old_ids for item in legacy_dispatch.conversation_launches(conversation)):
+        owners.add("codex")
+    if executor not in owners:
+        expected = "、".join(sorted(owners))
+        raise ValueError(f"续接原会话需要 {expected}，请切回原执行器或新开任务" if expected
+                         else "当前对话找不到该原生会话，请核对会话编号或新开任务")
+
+
 def start_job(db, job_id, executor, *, retry=False):
     if executor not in EXECUTORS or not executable(executor):
         raise ValueError(f"未找到 {executor} 命令，请重试检测或改选执行器")
+    job = db.execute("SELECT conversation,resume FROM jobs WHERE id=?", (job_id,)).fetchone()
+    check_resume(db, job["conversation"], job["resume"], executor)
     if executor == "codex" and not retry:
         conversation, requested = db.execute(
             "SELECT conversation,requested_speed FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -167,13 +195,12 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
         available = [key for key in EXECUTORS if executable(key)]
         if not available:
             raise ValueError("未检测到 Codex 或 DSH，请安装并配置其中一个执行器后重试派单")
+        if old and len(available) > 1:
+            return _dispatch_receipt(db, conversation, job_id, replayed=True)
         if route in available:
             start_job(db, job_id, route)
         elif len(available) == 1:
-            if route and db.execute("SELECT 1 FROM jobs WHERE conversation=? AND status='pending' AND resume!='' LIMIT 1",
-                                    (conversation,)).fetchone():
-                raise ValueError(f"续接原会话需要 {route}，请恢复该执行器后重试")
-            start_pending(db, conversation, available[0])
+            start_selected(db, conversation, available[0], job_id)
         else:
             return _dispatch_receipt(db, conversation, job_id, replayed=old is not None)
         return _dispatch_receipt(db, conversation, job_id, replayed=False)
@@ -191,12 +218,9 @@ def saved_executor(db, conversation):
     return "codex" if legacy_dispatch.conversation_launches(conversation) else None
 
 
-def start_pending(db, conversation, executor, first_job=""):
+def start_selected(db, conversation, executor, job_id):
+    start_job(db, job_id, executor)
     db.execute("INSERT OR REPLACE INTO routes VALUES (?,?)", (conversation, executor))
-    queued = db.execute("""SELECT id FROM jobs WHERE conversation=? AND status='pending'
-                           ORDER BY (id=?) DESC, created, rowid""", (conversation, first_job)).fetchall()
-    for item in queued:
-        start_job(db, item["id"], executor)
 
 
 def choose(conversation, executor, job_id=""):
@@ -220,7 +244,7 @@ def choose(conversation, executor, job_id=""):
         if not executable(executor):
             raise ValueError(f"未找到 {executor} 命令，请安装后重试检测")
         if job_id:
-            start_pending(db, conversation, executor, job_id)
+            start_selected(db, conversation, executor, job_id)
             return _dispatch_receipt(db, conversation, job_id, replayed=False)
         db.execute("INSERT OR REPLACE INTO routes VALUES (?,?)", (conversation, executor))
 
@@ -289,7 +313,7 @@ def context_state(conversation):
                 queued = db.execute("SELECT speed FROM next_codex_speed WHERE conversation=?", (conversation,)).fetchone()
                 next_speed = queued[0] if queued else "inherit"
                 speed_field = "requested_speed"
-            pending = db.execute(f"""SELECT id AS dispatch_id, substr(prompt,1,480) AS prompt, {speed_field} AS codex_speed FROM jobs
+            pending = db.execute(f"""SELECT id AS dispatch_id, substr(prompt,1,480) AS prompt, mode, {speed_field} AS codex_speed FROM jobs
                  WHERE conversation=? AND status='pending' ORDER BY created,rowid LIMIT 1""", (conversation,)).fetchone()
     return {"conversation_id": conversation, "next_codex_speed": next_speed, "configured_fast": configured_fast(),
             "route_executor": route,
@@ -333,8 +357,11 @@ def reap_interrupted():
                 if event.get("phase") == "waiting":
                     event["phase"] = "interrupted"
             with connection(True) as db:
-                db.execute("UPDATE jobs SET status='aborted',updated=?,trace=? WHERE id=? AND status='running' AND trace=?",
+                updated = db.execute("UPDATE jobs SET status='aborted',updated=?,trace=? WHERE id=? AND status='running' AND trace=?",
                            (now_ms(), json.dumps(trace, ensure_ascii=False), row["id"], row["trace"]))
+                if updated.rowcount and trace.get("event_store"):
+                    db.execute("""UPDATE job_events SET event=json_set(event,'$.phase','interrupted')
+                                  WHERE job_id=? AND json_extract(event,'$.phase')='waiting'""", (row["id"],))
 
 
 def fingerprint():
@@ -356,25 +383,78 @@ def fingerprint():
         return (0, 0)
 
 
-def merge_sessions(sessions, limit, requested, repo_identity, format_time):
+def job_trace(db, row):
+    trace = json.loads(row["trace"])
+    if trace.get("event_store"):
+        events = [json.loads(r[0]) for r in db.execute(
+            "SELECT event FROM job_events WHERE job_id=? ORDER BY seq", (row["id"],))]
+        trace["events"] = events
+        trace["files"] = [{k: change[k] for k in ("path", "kind")} for event in events
+                          if event["kind"] == "file_change" for change in event["changes"]]
+    return trace
+
+
+def native_launches(conversation, requested, limit):
+    with connection() as db:
+        if db is None:
+            return []
+        params = []
+        where = "executor='codex' AND started IS NOT NULL"
+        if conversation:
+            where += " AND conversation=?"
+            params.append(conversation)
+        if requested:
+            where += " AND id=?"
+            params.append(requested)
+        rows = db.execute(f"""SELECT id,resume,prompt,cwd,started,status,trace FROM jobs WHERE {where}
+                              ORDER BY started DESC LIMIT ?""", (*params, limit))
+        result = []
+        for row in rows:
+            trace = json.loads(row["trace"])
+            sid = trace.get("session_id") or trace.get("resume_session_id") or row["resume"]
+            if sid:
+                result.append(dict(from_job=True, dispatch_id=row["id"], session_id=sid, started_at=row["started"]/1000,
+                                   status=row["status"], target_root=trace.get("workdir") or row["cwd"],
+                                   prompt_preview=row["prompt"][:4000]))
+        return result
+
+
+def merge_sessions(sessions, limit, requested, repo_identity, format_time, conversation="", *, summary_only=False):
     with connection() as db:
         if db is None:
             return
         ids = {did for s in sessions for did in s.get("dispatch_ids", [])}
         lookup = ids | {value for value in requested if value}
-        rows = {r["id"]: r for r in db.execute("""SELECT * FROM jobs WHERE status!='pending'
-                ORDER BY (status='running') DESC, started DESC LIMIT ?""", (limit,))}
-        for did in lookup:
-            row = db.execute("SELECT * FROM jobs WHERE id=? AND status!='pending'", (did,)).fetchone()
+        where = "status!='pending'" + (" AND conversation=?" if conversation else "")
+        params = (conversation,) if conversation else ()
+        columns = "*"
+        if summary_only:
+            columns = ("id,conversation,prompt,cwd,mode,effort,resume,executor,status,created,started,updated,"
+                       "json_remove(trace,'$.events','$.files','$.pending_files') AS trace")
+        rows = {r["id"]: r for r in db.execute(f"""SELECT {columns} FROM jobs WHERE {where}
+                ORDER BY (status='running') DESC, started DESC LIMIT ?""", (*params, limit))}
+        for did in lookup - rows.keys():
+            row = db.execute(f"SELECT {columns} FROM jobs WHERE {where} AND id=?", (*params, did)).fetchone()
             if row:
                 rows[did] = row
+        traces = {did: (json.loads(row["trace"]) if summary_only else job_trace(db, row)) for did, row in rows.items()}
     for s in sessions:
         for t in s["turns"]:
             row = rows.get(t.get("dispatch_id"))
             if row:
                 t.update(executor=row["executor"], conversation_id=row["conversation"])
-                trace = json.loads(row["trace"])
+                trace = traces[row["id"]]
                 t.update(run_models.labels(row, trace))
+                if trace.get("workspace_kind"):
+                    t["workspace_kind"] = trace["workspace_kind"]
+                if row["status"] in ("failed", "aborted") or (row["status"] == "completed" and t.get("status") == "running"):
+                    t.update(status=row["status"], ended_fmt=format_time(row["updated"]))
+                    if t.get("started_ms"):
+                        t["duration_s"] = max(0, row["updated"] - t["started_ms"]) / 1000
+                    for event in t.get("events", []):
+                        if event.get("phase") == "waiting":
+                            event["phase"] = "interrupted"
+
                 if row["executor"] == "codex" and "codex_speed" in row.keys():
                     t.setdefault("codex_speed", row["codex_speed"])
                     # CLI item IDs cover the full command lifecycle. Rollouts also
@@ -386,17 +466,19 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time):
                         t["cmd_count"] = len(commands)
         if s["turns"] and s["turns"][-1].get("conversation_id"):
             s["conversation_id"] = s["turns"][-1]["conversation_id"]
+            if "status" in s["turns"][-1]:
+                s["status"] = s["turns"][-1]["status"]
     for did, row in rows.items():
         if did in ids:
             continue
-        trace = json.loads(row["trace"])
+        trace = traces[row["id"]]
         cwd = trace.get("workdir") or row["cwd"]
         project_key, project_root, project, _ = repo_identity(cwd)
         started, updated, status = row["started"], row["updated"], row["status"]
         events = trace.get("events", [])
         turn = dict(turn_id=did, dispatch_id=did, conversation_id=row["conversation"], executor=row["executor"],
                     native_session_id=trace.get("resume_session_id") or trace.get("session_id", ""), model=trace.get("model", ""), effort=row["effort"] if row["executor"] == "codex" else "",
-                    cwd=cwd, prompt=row["prompt"], final_message=trace.get("final_message", ""), status=status,
+                    cwd=cwd, workspace_kind=trace.get("workspace_kind"), prompt=row["prompt"], final_message=trace.get("final_message", ""), status=status,
                     started_ms=started, started_fmt=format_time(started), ended_fmt=format_time(updated) if status != "running" else "",
                     last_event_ms=trace.get("last_event_ms"), duration_s=(updated-started)/1000 if status != "running" else None,
                     events=events, files=trace.get("files", []), cmd_count=sum(e["kind"] == "command" and e.get("is_shell", True) for e in events), tokens=None)

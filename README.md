@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![Version](https://img.shields.io/badge/version-2.0.3-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.1.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -16,7 +16,7 @@
 ## 2.0 的主要变化
 
 - **执行进度。** Codex 用橙金色、DSH 用蓝色显示任务进度。面板根据任务描述、同类任务耗时和已执行的工作量调整节奏。开启自动跟随时，长命令列表的进度条会停在消息区顶部。任务完成后，进度条走满并短暂高亮，再显示结束总结。
-- **按对话派单。** 新对话首次派单时，只检测到一个执行器就直接使用它；两个都可用时，在面板里选一次。同一对话后续沿用该选择。任务有固定编号，重复投递同一笔可取回原回执。Git 写任务使用隔离工作树。未选项目时，同一对话的两种执行器共用一个临时工作目录。
+- **按对话派单。** 新对话首次派单时，只检测到一个执行器就直接使用它；两个都可用时，在面板里选一次。同一对话后续沿用该选择。任务有固定编号，重复投递同一笔可取回原回执。每次确认只启动眼前这一笔。Git 写任务第一次建工作副本时，会带上所选目录中已修改、删除和新建的非忽略文件。后续派单沿用这份副本。未选项目时，同一对话的两种执行器共用一个临时工作目录。
 - **实时查看执行。** 可展开正在运行的命令、工具输出、文件 Diff 和最终回复。PowerShell、代码和 Markdown 文件读取支持语法高亮，Diff 用红绿区分增删。浅色和深色都可使用，DSH 沿用蓝色标识。
 - **核对模型和用量。** 分别展示派单方和执行方的实际模型与强度。可用时展开 token 总数、输入、输出和缓存命中。面板注明最近一次调用、本轮合计或会话累计。
 - **下一笔 Codex 的速度。** 选择 Codex 时可将下一笔设为 Fast 或标准，或点「随配置」。开启时显示粒子动效，深色主题使用白色滑块和边框。选择 DSH 时收起速度控件，已保存的预设留给下一笔 Codex 任务。
@@ -52,7 +52,9 @@
 
 Codex 默认由自己的 CLI 选择模型。如需只为监控派单固定型号，可在该 MCP 服务的环境中设置 `ANTIGRAVITY_MONITOR_CODEX_MODEL`。DSH 使用自己的模型配置。若需要使用 DSH Desktop 已保存的凭据，可自行开启 `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1`。首次安装默认使用工作区写权限，只读任务使用只读沙箱。
 
-已有安装可从新版目录运行 `python install.py install --force`，再运行 `python install.py verify`。等当前任务完成后，重新加载 Antigravity 的 Monitor MCP 服务或重启 Antigravity。安装器沿用可用的原 Python 环境、MCP 设置和工作区命名设置。派单历史和每个对话的执行器选择保存在插件目录之外。
+面板默认显示当前对话。选择“全部历史”可查其他项目及独立运行的 Codex。宽栏、窄栏都支持搜索旧任务，长任务可以按需展开更早记录。
+
+已有安装可从新版目录运行 `python install.py install --force`，再运行 `python install.py verify`。等当前任务完成后，重新加载 Antigravity 的 Monitor MCP 服务或重启 Antigravity。安装器沿用可用的原 Python 环境、MCP 设置和工作区命名设置。派单历史和每个对话的执行器选择保存在插件目录之外。验收会用实际 MCP 配置检查面板，并确认至少一个执行器能返回版本。只验收面板可用 `python install.py verify --panel-only`。
 
 在尚无首次提交的 Git 仓库里派发写任务需要 Git 2.42 或更高版本。插件把已跟踪的文件和未被 Git 忽略的素材复制到独立工作树。
 

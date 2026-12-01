@@ -107,17 +107,16 @@ entry = dict(dispatch_id=dispatch_id, direction="ag_to_codex", session_id=e["MON
              sandbox=e["MONITOR_SANDBOX"], codex_speed=e["MONITOR_SPEED"],
              effort=e["MONITOR_EFFORT"], started_at=e["MONITOR_STARTED"], prompt_preview=preview,
              status=e["MONITOR_STATUS"], exit_code=e["MONITOR_EXIT"])
-lock = p.with_suffix(".json.lock")
-deadline = time.monotonic() + 10
-while True:
-    try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        break
-    except FileExistsError:
-        if time.monotonic() >= deadline:
-            raise
-        time.sleep(0.025)
+# The OS releases this lock even if the writer is killed mid-update.
+lock = open(p.with_suffix(".json.os-lock"), "a+b")
 try:
+    if os.name == "nt":
+        import msvcrt
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX)
     try:
         entries = json.loads(p.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
@@ -141,8 +140,7 @@ try:
         if os.path.exists(tmp):
             os.unlink(tmp)
 finally:
-    os.close(fd)
-    lock.unlink()
+    lock.close()
 '
 }
 update running

@@ -51,7 +51,7 @@ def _dispatch_id(call):
         return None
     name = call.get("name", "")
     if name == "call_mcp_tool":
-        if args.get("ToolName") != "open_codex_monitor":
+        if str(args.get("ToolName", "")).strip('"') != "open_codex_monitor":
             return None
         if "codex-monitor" not in str(args.get("ServerName", "")).replace("_", "-"):
             return None
@@ -96,8 +96,13 @@ def _transcript(path, stamp):
 def transcript_paths(cid):
     if not re.fullmatch(r"[\w.-]+", cid) or cid in (".", ".."):
         return ()
-    logs = Path.home() / ".gemini/antigravity/brain" / cid / ".system_generated/logs"
-    return logs / "transcript.jsonl", logs / "transcript_full.jsonl"
+    return tuple(root / cid / ".system_generated/logs" / filename for root in brain_roots()
+                 for filename in ("transcript_full.jsonl", "transcript.jsonl"))
+
+
+def brain_roots():
+    base = Path.home() / ".gemini"
+    return base / "antigravity/brain", base / "antigravity-cli/brain"
 
 
 def dispatcher(job):

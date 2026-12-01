@@ -111,10 +111,10 @@ def git(repo, *args, check=True):
     return result
 
 
-def copy_project_files(repo, destination, scope):
+def copy_project_files(repo, destination, scope, *, untracked_only=False):
     # Git supplies literal paths, including non-ASCII names. Never traverse a
     # linked directory or copy another repository's metadata.
-    entries = git(repo, "--literal-pathspecs", "ls-files", "-z", "--cached", "--others",
+    entries = git(repo, "--literal-pathspecs", "ls-files", "-z", *([] if untracked_only else ["--cached"]), "--others",
                   "--exclude-standard", "--", scope).stdout
     for entry in set(entries.split(b"\0")) - {b""}:
         relative = Path(entry.decode("utf-8", "surrogateescape"))
@@ -127,6 +127,8 @@ def copy_project_files(repo, destination, scope):
         if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
             continue
         dest = destination / relative.relative_to(scope)
+        if dest.parent.resolve() != dest.parent or dest.is_symlink():
+            raise ValueError(f"工作副本中的路径已重定向：{relative}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         if stat.S_ISLNK(mode):
             if os.path.isabs(os.readlink(source)):
@@ -146,11 +148,32 @@ def copy_project_files(repo, destination, scope):
             shutil.copy2(source, dest)
 
 
-def create_checkout(repo, target):
+def create_checkout(repo, target, scope=Path(".")):
     head = git(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", check=False)
     if head.returncode == 0:
-        # The path can have been deleted while Git still has its unlocked registration.
-        git(repo, "worktree", "add", "--force", "--detach", target, "HEAD")
+        revision = head.stdout.decode("ascii").strip()
+        # Apply the working-tree version (index + unstaged edits) to this exact revision.
+        # Stage and publish under the checkout lock so a failed snapshot can be retried.
+        with tempfile.TemporaryDirectory(dir=target.parent, prefix=".dispatch-") as staging:
+            stage = Path(staging) / "checkout"
+            git(repo, "worktree", "add", "--detach", stage, revision)
+            try:
+                changes = git(repo, "--literal-pathspecs", "diff", "--binary", "--no-ext-diff", "--no-textconv",
+                              "--no-renames", revision, "--", scope).stdout
+                if changes:
+                    applied = subprocess.run(["git", "-C", str(stage), "apply", "--whitespace=nowarn", "-"],
+                                             input=changes, capture_output=True)
+                    if applied.returncode:
+                        raise ValueError(applied.stderr.decode("utf-8", "replace").strip())
+                selected = stage / scope
+                if selected.resolve() != selected:
+                    raise ValueError(f"无效的工作副本目录：{scope}")
+                selected.mkdir(parents=True, exist_ok=True)
+                copy_project_files(repo, selected, scope, untracked_only=True)
+                git(repo, "worktree", "move", "--force", stage, target)
+            finally:
+                if stage.exists():
+                    git(repo, "worktree", "remove", "--force", stage)
         return
     ref = git(repo, "symbolic-ref", "--quiet", "HEAD").stdout.decode("utf-8").strip()
     if git(repo, "show-ref", "--verify", "--quiet", ref, check=False).returncode != 1:
@@ -195,7 +218,7 @@ def working_directory(job):
     with closing(sqlite3.connect(parent / "worktrees.sqlite", timeout=120)) as lock:
         lock.execute("BEGIN IMMEDIATE")
         if not target.exists():
-            create_checkout(repo, target)
+            create_checkout(repo, target, cwd.relative_to(repo))
         elif git_root(target) != target or not (target / ".git").is_file():
             raise ValueError(f"会话的 Git 工作树不可用：{target}")
         relative = cwd.relative_to(repo)

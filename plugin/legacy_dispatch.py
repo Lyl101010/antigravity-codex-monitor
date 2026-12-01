@@ -6,7 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
-from run_models import signature, split_model, transcript_paths
+from run_models import brain_roots, signature, split_model, transcript_paths
 
 
 class Launch(NamedTuple):
@@ -86,28 +86,31 @@ def _read(path, stamp):
 
 
 def conversation_launches(conversation):
-    for path in reversed(transcript_paths(conversation)):
+    launches = {}
+    for path in transcript_paths(conversation):
         stamp = signature(path)
         if stamp:
-            return _read(path, stamp)
-    return ()
+            for item in _read(path, stamp):
+                if item.dispatch not in launches or (item.session and not launches[item.dispatch].session):
+                    launches[item.dispatch] = item
+    return tuple(launches.values())
 
 
 def history():
-    root = Path.home() / ".gemini/antigravity/brain"
-    if not root.is_dir():
-        return ()
-    try:
-        return tuple(launch for folder in root.iterdir() if folder.is_dir()
-                     for launch in conversation_launches(folder.name))
-    except OSError:
-        return ()
+    conversations = set()
+    for root in brain_roots():
+        try:
+            conversations.update(folder.name for folder in root.iterdir() if folder.is_dir())
+        except OSError:
+            continue
+    return tuple(item for cid in conversations for item in conversation_launches(cid))
 
 
-def attach(sessions):
+def attach(sessions, launches=None):
     if not any(not turn.get("conversation_id") for session in sessions for turn in session["turns"]):
         return
-    launches = history()
+    if launches is None:
+        launches = history()
     if not launches:
         return
     for session in sessions:

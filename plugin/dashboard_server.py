@@ -3,8 +3,11 @@ import dispatch_workspace
 import workspace_names
 import legacy_dispatch
 import run_models
+from state_payload import _fit_state, event_page, MAX_PAYLOAD_BYTES
 
 import argparse
+import hashlib
+from urllib.parse import parse_qs, urlsplit
 import json
 import os
 import pathlib
@@ -19,7 +22,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 CODEX_HOME = pathlib.Path(os.path.abspath(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")))
-STATE_DB = max(CODEX_HOME.glob("state_*.sqlite"), key=lambda p: p.stat().st_mtime, default=CODEX_HOME / "state_missing.sqlite")
+STATE_DB = CODEX_HOME / "state_missing.sqlite"
+
+
+def state_database():
+    if STATE_DB.is_file():  # also supports an explicitly selected database
+        return STATE_DB
+    candidates = ((run_models.signature(p), p) for p in CODEX_HOME.glob("state_*.sqlite"))
+    return max(((stamp[1], p) for stamp, p in candidates if stamp), default=(0, STATE_DB))[1]
+
+
 SESSIONS_DIR = CODEX_HOME / "sessions"
 DISPATCH_LOG = CODEX_HOME / "codex-worker-dispatches.json"
 DEFAULT_PORT = 18423
@@ -141,9 +153,10 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
     by_sid = {}
     latest_omitted_ms = float("-inf")
 
-    if STATE_DB.is_file():
+    state_db = state_database()
+    if state_db.is_file():
         try:
-            uri = STATE_DB.as_uri()
+            uri = state_db.as_uri()
             if uri.startswith("file://") and not uri.startswith("file:///"):
                 uri = "file:////" + uri.removeprefix("file://")
             with closing(sqlite3.connect(f"{uri}?mode=ro", uri=True)) as con:
@@ -152,15 +165,18 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
                     FROM threads
                     WHERE source = 'exec'
                 """
-                db_limit = limit + db_lookahead
-                rows = con.execute(query + " ORDER BY updated_at DESC LIMIT ?", (db_limit + 1,)).fetchall()
-                if len(rows) > db_limit:
+                db_limit = limit + db_lookahead if limit >= 0 else -1
+                rows = con.execute(query + " ORDER BY updated_at DESC LIMIT ?", (db_limit + 1 if db_limit >= 0 else -1,)).fetchall()
+                if db_limit >= 0 and len(rows) > db_limit:
                     omitted_ms = to_epoch_ms(rows.pop()[4])
                     # SQLite's updated_at is stored in whole seconds.
                     latest_omitted_ms = omitted_ms + 999 if omitted_ms is not None else float("inf")
                 if include_session_ids:
-                    placeholders = ",".join("?" for _ in include_session_ids)
-                    rows += con.execute(query + f" AND id IN ({placeholders})", tuple(include_session_ids)).fetchall()
+                    ids = tuple(include_session_ids)
+                    for start in range(0, len(ids), 500):
+                        batch = ids[start:start + 500]
+                        placeholders = ",".join("?" for _ in batch)
+                        rows += con.execute(query + f" AND id IN ({placeholders})", batch).fetchall()
             for r in rows:
                 rp = clean_path(r[1])
                 mtime = pathlib.Path(rp).stat().st_mtime if rp and pathlib.Path(rp).is_file() else (r[4] or 0)
@@ -182,7 +198,7 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
     now = datetime.now()
     if not scan_sessions:
         day_dirs = []
-    elif STATE_DB.is_file():
+    elif state_db.is_file() and limit >= 0:
         day_dirs = [SESSIONS_DIR / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}" for day in (now - timedelta(days=delta) for delta in range(3))]
     else:
         day_dirs = [p for p in SESSIONS_DIR.glob("*/*/*") if p.is_dir()]
@@ -217,6 +233,8 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
                 }
 
     ordered = sorted(by_sid.values(), key=lambda x: float(x.get("updated_at") or 0), reverse=True)
+    if limit < 0:
+        return ordered, latest_omitted_ms
     overflow = ordered[limit:]
     first_omitted = next((th for th in overflow if th["session_id"] not in include_session_ids), None)
     if first_omitted is not None:
@@ -251,7 +269,19 @@ def format_cmd(item):
     return str(cmd or "")
 
 
-def parse_rollout(path_str):
+def rollout_lines(path, summary_only):
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if not summary_only or any(marker in line for marker in (
+                        '"turn_context"', '"task_started"', '"task_complete"', '"turn_aborted"',
+                        '"thread_settings_applied"', '"UserMessage"', '"AgentMessage"')):
+                    yield line
+    except OSError:
+        return
+
+
+def parse_rollout(path_str, *, summary_only=False):
     p = pathlib.Path(path_str)
     if not p.is_file():
         return []
@@ -287,21 +317,18 @@ def parse_rollout(path_str):
             turns.append(current)
         return current
 
-    try:
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
-
-    for raw in lines:
+    for raw in rollout_lines(p, summary_only):
         if not raw.strip():
             continue
         try:
             obj = json.loads(raw)
         except Exception:
             continue
+        if not isinstance(obj, dict) or not isinstance(obj.get("payload"), dict):
+            continue
         t = obj.get("type")
         ts = obj.get("timestamp")
-        pl = obj.get("payload") or {}
+        pl = obj["payload"]
 
         if t == "turn_context":
             last_model = pl.get("model") or last_model
@@ -349,6 +376,8 @@ def parse_rollout(path_str):
                     msg = "\n".join(x for x in texts if x).strip()
                     if msg:
                         if item.get("phase") == "commentary":
+                            if summary_only:
+                                continue
                             tr["events"].append({
                                 "kind": "commentary",
                                 "started_ms": to_epoch_ms(ts),
@@ -465,11 +494,41 @@ def dispatch_session_ids(dispatches, session_id, dispatch_id):
     return ids
 
 
-def build_state(limit=25, include_session_id="", include_dispatch_id=""):
+def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conversation="", query="", selection=None):
+    routing.reap_interrupted()
+    query = query.strip().casefold()[:240]
     dispatch_stat = _dispatch_log_stat()
-    dispatches = load_dispatches()
+    dispatches = list(selection[2]) if selection is not None else load_dispatches()
+    # The launcher JSON is a rolling buffer. Keep the durable native ID for older jobs.
+    job_limit = -1 if query else max(limit, 1)
+    recent = [] if selection is not None else routing.native_launches(conversation, "", job_limit)
+    if include_dispatch_id and selection is None:
+        recent += routing.native_launches(conversation, include_dispatch_id, 1)
+    known = {d["dispatch_id"]: d for d in dispatches if d.get("dispatch_id")}
+    for record in recent:
+        if record["dispatch_id"] not in known:
+            known[record["dispatch_id"]] = record
+            dispatches.append(record)
+        elif not known[record["dispatch_id"]].get("session_id"):
+            known[record["dispatch_id"]]["session_id"] = record["session_id"]
     target_sids = dispatch_session_ids(dispatches, include_session_id, include_dispatch_id)
-    threads, latest_omitted_ms = _collect_exec_threads(limit, target_sids, db_lookahead=1)
+    legacy = legacy_dispatch.conversation_launches(conversation) if conversation else None
+    if conversation:
+        with routing.connection() as db:
+            own_ids = {row[0] for row in db.execute("SELECT id FROM jobs WHERE conversation=?", (conversation,))} if db else set()
+        own_ids.update(item.dispatch for item in legacy)
+        target_sids.update(item.session for item in legacy if item.session)
+        target_sids.update(d["session_id"] for d in dispatches if d.get("dispatch_id") in own_ids and d.get("session_id"))
+    else:
+        own_ids = set()
+    if selection is not None:
+        target_sids = selection[0]
+        native_limit = 0
+    elif conversation and not any(not item.session for item in legacy):
+        native_limit = 0
+    else:
+        native_limit = -1 if query else limit
+    threads, latest_omitted_ms = _collect_exec_threads(native_limit, target_sids, db_lookahead=1)
 
     sessions = []
     by_sid = {}
@@ -477,7 +536,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
 
     def add_rollout_sessions(rollout_threads):
         for th in rollout_threads:
-            turns = parse_rollout(th["rollout_path"])
+            turns = parse_rollout(th["rollout_path"], summary_only=True) if query else parse_rollout(th["rollout_path"])
             if not turns:
                 continue
             for tr in turns:
@@ -506,9 +565,10 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
             by_sid[th["session_id"]] = item
 
     add_rollout_sessions(threads)
-    if _dispatch_log_stat() != dispatch_stat:
+    if selection is None and _dispatch_log_stat() != dispatch_stat:
         previous_sids = {d.get("session_id") for d in dispatches}
-        dispatches = load_dispatches()
+        fresh = {d["dispatch_id"]: d for d in load_dispatches() if d.get("dispatch_id")}
+        dispatches = list((known | fresh).values())
         published_sids = {d["session_id"] for d in dispatches if d.get("session_id")} - previous_sids
         target_sids = dispatch_session_ids(dispatches, include_session_id, include_dispatch_id)
         missing_sids = (target_sids | published_sids) - by_sid.keys()
@@ -522,6 +582,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
 
     def attach(session, turn, dispatch, status):
         dispatch_id = dispatch.get("dispatch_id") or ""
+        turn["direction"] = "ag_to_codex"
         turn["dispatch_id"] = dispatch_id
         if dispatch.get("codex_speed") in routing.CODEX_SPEEDS:
             turn["codex_speed"] = dispatch["codex_speed"]
@@ -561,6 +622,12 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
                     and (to_epoch_ms(t["ended_at"]) or d_ms) >= d_ms
                     and (sid, t["turn_id"]) not in matched_turns
                 ]
+                preview = strip_discipline_footer(d.get("prompt_preview") or "")
+                if preview:
+                    exact = [t for t in candidates if t["prompt"] == preview or
+                             (len(preview) >= 4000 and t["prompt"].startswith(preview))]
+                    if exact or conversation:
+                        candidates = exact
                 turn = min(candidates, key=lambda t: (abs(t["started_ms"] - d_ms), t["started_ms"] < d_ms), default=None)
             else:
                 turn = rollout_turns[-1] if rollout_turns else None
@@ -569,7 +636,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
                 attach(session, turn, d, status)
                 session["status"] = rollout_turns[-1]["status"]
                 continue
-        if status in ("running", "failed"):
+        if status in ("running", "failed") and not d.get("from_job"):
             pending.append((d, status, sid, d_ms))
 
     # Before thread.started, require a unique new rollout with the dispatch's prompt and project.
@@ -652,7 +719,47 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
         if sid:
             by_sid[sid] = session
 
-    routing.merge_sessions(sessions, limit, (include_session_id, include_dispatch_id), repo_identity, fmt_ts)
+    if conversation:
+        legacy_dispatch.attach(sessions, legacy)
+    requested = ([*selection[1], include_dispatch_id] if selection is not None else (include_session_id, include_dispatch_id))
+    routing.merge_sessions(sessions, 0 if selection is not None else job_limit, requested, repo_identity, fmt_ts,
+                           conversation, summary_only=bool(query))
+    if not conversation:
+        legacy_dispatch.attach(sessions)
+    visible_sessions = []
+    for session in sessions:
+        turns = session["turns"]
+        for turn in turns:
+            turn["direction"] = ("ag_to_" + (turn.get("executor") or "codex")
+                                 if turn.get("dispatch_id") or turn.get("conversation_id") else turn.get("direction", "local_codex"))
+        if conversation:
+            owned = [t for t in turns if t.get("conversation_id") == conversation]
+            if not owned:
+                continue
+            last = owned[-1]
+            if len(owned) != len(turns):
+                cwd = last.get("cwd") or ""
+                key, root, project, _ = repo_identity(cwd)
+                stamp = to_epoch_ms(last.get("ended_at")) or last.get("last_event_ms") or last.get("started_ms")
+                session.update(cwd=cwd, project_key=key, project_root=root, project=project,
+                               tokens_used=0, model=last.get("model", ""), effort=last.get("effort", ""),
+                               updated_ms=stamp, updated_fmt=fmt_ts(stamp))
+                # Native cumulative usage may also include the removed turns.
+                for t in owned:
+                    if (t.get("tokens") or {}).get("scope") == "session":
+                        t["tokens"] = None
+            session.update(turns=owned, conversation_id=conversation, status=last["status"],
+                           dispatch_ids=[t["dispatch_id"] for t in owned if t.get("dispatch_id")])
+        session["direction"] = session["turns"][-1]["direction"]
+        visible_sessions.append(session)
+    sessions = visible_sessions
+    if query:
+        workspace_names.apply_titles(sessions, sync=False)
+        def matches(s):
+            fields = [s.get(k) for k in ("session_id", "project", "display_title", "cwd", "model")]
+            fields.extend(t.get(k) for t in s["turns"] for k in ("prompt", "final_message", "dispatch_id", "model"))
+            return any(query in str(v).casefold() for v in fields if v)
+        sessions = [s for s in sessions if matches(s)]
     sessions.sort(key=lambda s: (s.get("status") == "running", int(s.get("updated_ms") or 0)), reverse=True)
     visible = sessions[:limit]
     for session in sessions[limit:]:
@@ -661,10 +768,16 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
                                           include_dispatch_id in session["dispatch_ids"]))):
             visible.append(session)
 
-    legacy_dispatch.attach(visible)
+    if query and visible:
+        # Only hydrate command output and diffs for the hits that will be shown.
+        sids = {s["session_id"] for s in visible}
+        dids = {did for s in visible for did in s["dispatch_ids"]}
+        relevant = [d for d in dispatches if d.get("session_id") in sids or d.get("dispatch_id") in dids]
+        return build_state(limit, include_session_id, include_dispatch_id, conversation=conversation,
+                           selection=(sids, dids, relevant))
     workspace_names.apply_titles(visible)
     return {
-        "history_version": 2,
+        "history_version": 3,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "server_time_ms": int(time.time() * 1000),
         "sessions": visible,
@@ -680,8 +793,9 @@ def compute_fingerprint(include_session_id="", include_dispatch_id=""):
     if dispatch_stat is not None:
         mtime_ns, size = dispatch_stat
         parts.append(f"d:{mtime_ns}:{size}")
-    if STATE_DB.is_file():
-        for path in (STATE_DB, STATE_DB.with_name(STATE_DB.name + "-wal")):
+    state_db = state_database()
+    if state_db.is_file():
+        for path in (state_db, state_db.with_name(state_db.name + "-wal")):
             try:
                 st = path.stat()
                 parts.append(f"{path.name}:{st.st_mtime_ns}:{st.st_size}")
@@ -700,7 +814,7 @@ def compute_fingerprint(include_session_id="", include_dispatch_id=""):
                 except OSError:
                     pass
     now = datetime.now()
-    if STATE_DB.is_file():
+    if state_db.is_file():
         day_dirs = [SESSIONS_DIR / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}" for day in (now - timedelta(days=delta) for delta in range(2))]
     else:
         day_dirs = [p for p in SESSIONS_DIR.glob("*/*/*") if p.is_dir()]
@@ -733,8 +847,28 @@ class DashboardHandler(BaseHTTPRequestHandler):
         super().end_headers()
 
     def do_GET(self):
-        if self.path.startswith("/api/state"):
-            body = json.dumps(build_state(), ensure_ascii=False).encode("utf-8")
+        url = urlsplit(self.path)
+        if url.path in ("/api/state", "/api/history"):
+            opts = parse_qs(url.query)
+            get = lambda key: opts.get(key, [""])[0]
+            query = get("query")[:240]
+            sid, did = get("session_id")[:128], get("dispatch_id")[:128]
+            if url.path == "/api/history":
+                try:
+                    before = int(get("before"))
+                    data = event_page(build_state(1, sid, did), sid, get("turn_id"), before, MAX_PAYLOAD_BYTES)
+                except ValueError:
+                    self.send_error(400)
+                    return
+            else:
+                fp = hashlib.sha256(json.dumps([query, sid, did, compute_fingerprint(sid, did)]).encode()).hexdigest()
+                if fp == get("last_fingerprint"):
+                    data = {"changed": False, "fingerprint": fp, "server_time_ms": routing.now_ms()}
+                else:
+                    data = build_state(25, sid, did, query=query)
+                    data.update(changed=True, fingerprint=fp, history_query=query)
+                    data = _fit_state(data, MAX_PAYLOAD_BYTES, sid, did)
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             content_type = "application/json; charset=utf-8"
         elif self.path == "/":
             body = (pathlib.Path(__file__).parent / "ui" / "app.html").read_bytes()

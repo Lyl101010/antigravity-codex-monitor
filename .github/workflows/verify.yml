@@ -51,5 +51,5 @@ jobs:
         run: |
           target="$(python -c 'import tempfile; print(tempfile.mkdtemp())')/monitor"
           python install.py install --target-dir "$target"
-          python install.py verify --target-dir "$target"
+          python install.py verify --panel-only --target-dir "$target"
           python install.py uninstall --target-dir "$target"

@@ -89,7 +89,7 @@ class DispatchTests(unittest.TestCase):
         return value
 
     def prepare(self, conversation, dispatch):
-        routing.prepare(conversation, dispatch, "test task", self.cwd, "read-only")
+        return routing.prepare(conversation, dispatch, "test task", self.cwd, "read-only")
 
     def test_scratch_reuse_across_executors_and_legacy_groups(self):
         root = Path(self.cwd) / "scratch"
@@ -196,13 +196,15 @@ class DispatchTests(unittest.TestCase):
         self.prepare("A", "second")
         with patch.object(routing, "executable", side_effect=lambda name: name == "codex"):
             self.prepare("A", "first")
-        self.assertEqual(self.spawn.call_count, 2)
+        self.assertEqual(self.spawn.call_count, 1)
         self.assertEqual(routing.context_state("A")["route_executor"], "codex")
-        self.assertIsNone(routing.context_state("A")["pending_choice"])
+        self.assertEqual(routing.context_state("A")["pending_choice"]["dispatch_id"], "second")
 
     def test_missing_saved_executor_switches_for_fresh_tasks_only(self):
         self.prepare("A", "first")
         routing.choose("A", "codex", "first")
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET trace=? WHERE id='first'", (json.dumps({"session_id":"codex-session"}),))
         with patch.object(routing, "executable", side_effect=lambda name: name == "dsh"):
             with self.assertRaisesRegex(ValueError, "续接原会话需要 codex"):
                 routing.prepare("A", "resume", "continue", self.cwd, resume="codex-session")
@@ -210,6 +212,49 @@ class DispatchTests(unittest.TestCase):
             self.prepare("A", "fresh")
         self.assertEqual(routing.context_state("A")["route_executor"], "dsh")
         self.assertEqual(self.spawn.call_count, 2)
+
+    def test_resume_checks_native_owner_before_launch(self):
+        self.prepare("A", "one")
+        routing.choose("A", "codex", "one")
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET status='completed',trace=? WHERE id='one'",
+                       (json.dumps({"session_id": "native-one"}),))
+        routing.choose("A", "dsh")
+        with self.assertRaisesRegex(ValueError, "codex"):
+            routing.prepare("A", "wrong", "continue", self.cwd, resume="native-one")
+        self.prepare("B", "two")
+        routing.choose("B", "codex", "two")
+        with self.assertRaisesRegex(ValueError, "当前对话"):
+            routing.prepare("B", "foreign", "continue", self.cwd, resume="native-one")
+        self.assertEqual(self.spawn.call_count, 2)
+        routing.choose("A", "codex")
+        self.assertEqual(routing.prepare("A", "right", "continue", self.cwd, resume="native-one")["status"], "running")
+
+    def test_event_journal_appends_updates_and_recovers_without_rewriting_history(self):
+        self.prepare("A", "log")
+        routing.choose("A", "dsh", "log")
+        trace = {"worker": 12345, "events": dispatch_worker.EventJournal()}
+        def emit(record):
+            self.assertTrue(dispatch_worker.project_event(trace, record, 2000))
+            dispatch_worker.save({"id": "log"}, trace)
+        emit(dict(type="tool_call", callId="first", tool="bash", input={"command":"sample"}))
+        emit(dict(type="tool_call", callId="later", tool="edit", input={"file_path":"a", "old_string":"a", "new_string":"b"}))
+        emit(dict(type="tool_result", callId="later", result="ok"))
+        emit(dict(type="text", text="done"))
+        emit(dict(type="final", text="done", reason={"kind":"completed"}))
+        with routing.connection(True) as db:
+            row = db.execute("SELECT * FROM jobs WHERE id='log'").fetchone()
+            self.assertLess(len(row["trace"]), 200)
+            hydrated = routing.job_trace(db, row)
+            self.assertEqual(len(hydrated["events"]), 3)
+            self.assertEqual(hydrated["files"][0]["path"], "a")
+            db.execute("UPDATE jobs SET updated=1 WHERE id='log'")
+        with patch.object(routing, "worker_alive", return_value=False):
+            routing.reap_interrupted()
+        with routing.connection() as db:
+            row = db.execute("SELECT * FROM jobs WHERE id='log'").fetchone()
+            self.assertEqual(row["status"], "aborted")
+            self.assertEqual(routing.job_trace(db, row)["events"][0]["phase"], "interrupted")
 
     def test_only_prelaunch_failures_can_replay_the_same_dispatch(self):
         self.prepare("A", "one")
@@ -278,8 +323,10 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(routing.overview_conversation(), "A")
         routing.choose("A", "dsh", "first")
         routing.choose("A", "dsh", "first")
-        self.assertEqual(self.spawn.call_count, 2)
-        self.assertIsNone(routing.context_state("A")["pending_choice"])
+        self.assertEqual(self.spawn.call_count, 1)
+        self.assertEqual(self.prepare("A", "second")["status"], "pending")
+        self.assertEqual(routing.context_state("A")["pending_choice"]["dispatch_id"], "second")
+        routing.choose("A", "dsh", "second")
         self.assertEqual(routing.overview_conversation(), "B")
         routing.choose("B", "codex", "other")
         self.prepare("A", "later")
@@ -440,6 +487,8 @@ class DispatchTests(unittest.TestCase):
         self.prepare("A", "normal")
         routing.set_speed("A", "fast")
         self.prepare("A", "normal")  # replay of a launched job leaves the next choice untouched
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET trace=? WHERE id='normal'", (json.dumps({"session_id": "prior"}),))
         routing.prepare("A", "resumed", "task", self.cwd, resume="prior", codex_speed="standard")
         self.prepare("A", "default")
         routing.set_speed("A", "fast")
@@ -548,7 +597,7 @@ class GitWorkspaceTests(unittest.TestCase):
     def test_selected_untracked_subdirectory_of_committed_repo_is_seeded(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
                 ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
-            repo = Path(tmp) / "project"
+            repo = Path(tmp).resolve() / "project"
             repo.mkdir()
 
             def git(*args):
@@ -572,6 +621,39 @@ class GitWorkspaceTests(unittest.TestCase):
             followup = dispatch_workspace.working_directory(dict(job, id="two", mode="read-only"))
             self.assertEqual((followup / "frame.png").read_bytes(), b"edited")
             self.assertEqual((sub / "frame.png").read_bytes(), b"source")
+
+    def test_first_write_snapshots_live_files_and_then_keeps_worker_changes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp,
+                ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch"), GIT_CONFIG_COUNT="0"):
+            repo = Path(tmp).resolve() / "project"
+            repo.mkdir()
+            def git(*args):
+                return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=True).stdout
+            git("init", "-q")
+            (repo / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+            for name in ("staged", "mixed", "removed"):
+                (repo / name).write_bytes(b"original")
+            git("add", ".")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+            (repo / "staged").write_bytes(b"staged")
+            (repo / "mixed").write_bytes(b"index")
+            git("add", "staged", "mixed")
+            (repo / "mixed").write_bytes(b"working directory")
+            (repo / "removed").unlink()
+            (repo / "素材.bin").write_bytes(bytes(range(256)))
+            (repo / "private.tmp").touch()
+            original_status = git("status", "--porcelain=v1", "-z")
+            job = dict(id="task", conversation="same", cwd=str(repo), mode="read-only", resume="")
+            self.assertEqual(dispatch_workspace.working_directory(job), repo)
+            snapshot = dispatch_workspace.working_directory(dict(job, mode="write"))
+            self.assertNotEqual(snapshot, repo)
+            for name in ("staged", "mixed", "素材.bin"):
+                self.assertEqual((snapshot / name).read_bytes(), (repo / name).read_bytes())
+            self.assertFalse((snapshot / "removed").exists())
+            self.assertFalse((snapshot / "private.tmp").exists())
+            (snapshot / "mixed").write_bytes(b"worker")
+            self.assertEqual((dispatch_workspace.working_directory(job) / "mixed").read_bytes(), b"worker")
+            self.assertEqual(git("status", "--porcelain=v1", "-z"), original_status)
 
     def test_concurrent_writes_and_followup_read_share_checkout(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",

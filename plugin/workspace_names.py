@@ -126,7 +126,7 @@ class WorkspaceNames:
             dsh_groups.request_title(existing[0], existing[1], title)
 
 
-def apply_titles(sessions):
+def apply_titles(sessions, *, sync=True):
     names = WorkspaceNames(s.get("conversation_id") for s in sessions)
     for session in sessions:
         cwd, cid = session.get("cwd"), session.get("conversation_id")
@@ -147,7 +147,8 @@ def apply_titles(sessions):
         title = names.resolve(cid, cwd, session.get("project"), prompt)
         session["project"] = title
         try:
-            names.sync_title(cwd, title)
+            if sync:
+                names.sync_title(cwd, title)
         except OSError:
             # A temporarily unwritable DSH queue must not hide history in the monitor.
             pass

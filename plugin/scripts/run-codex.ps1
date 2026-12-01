@@ -104,12 +104,12 @@ $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $userHome
 $logPath = Join-Path $codexHome 'codex-worker-dispatches.json'
 $entry = @{codex_speed=$Speed; dispatch_id=$DispatchId; direction='ag_to_codex'; session_id=$ResumeSessionId; target_root=$target; mode=$Mode; sandbox=$Sandbox; model=$Model; effort=$Effort; started_at=[DateTime]::UtcNow.ToString('o'); prompt_preview=$Prompt.Substring(0,[Math]::Min(4000,$Prompt.Length)); status='running'}
 function Update-Dispatch {
-    $lockPath = "$logPath.lock"
+    $lockPath = "$logPath.os-lock"
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     while ($true) {
         try {
-            $lock = [IO.FileStream]::new($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
-                [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+            $lock = [IO.FileStream]::new($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
+            try { $lock.Lock(0,1) } catch { $lock.Dispose(); throw }
             break
         }
         catch [IO.IOException], [UnauthorizedAccessException] {

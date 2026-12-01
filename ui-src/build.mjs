@@ -229,6 +229,13 @@ html, body {
 .task-trigger-title { flex: 1; min-width: 0; }
 .task-count { color: var(--ink-2); white-space: nowrap; }
 .task-options { position: absolute; inset: calc(100% + 5px) 0 auto; max-height: min(55vh,390px); overflow: auto; overscroll-behavior: contain; padding: 6px; background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 17px; box-shadow: 0 10px 32px #17181f23; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+.history-tools { display:flex; gap:6px; align-items:center; padding:4px 2px 8px; }
+.history-tools input { min-width:0; flex:1; }
+.history-scope, .older-events { background:var(--surface); color:var(--ink-2); font:inherit; border:1px solid var(--border); border-radius:8px; padding:4px 6px; }
+.older-events { cursor:pointer; margin:4px; }
+.workspace-path { color:var(--ink-2); font-size:12px; overflow-wrap:anywhere; }
+.workspace-path summary { cursor:pointer; }
+.side-head .history-scope { margin-bottom:5px; }
 .task-group { display: flex; align-items: center; gap: 6px; padding: 7px 8px; border-radius: 9px; color: var(--ink-2); font: 600 12px/1.45 var(--sans); list-style: none; cursor: pointer; user-select: none; }
 .task-group::-webkit-details-marker { display: none; }
 .task-group:hover { background: var(--surface-warm); }
@@ -802,6 +809,7 @@ ${dshLicense}
       </div>
     </div>
     <div class="side-head">
+      <select data-history-scope class="history-scope" aria-label="历史范围"><option value="current">当前对话</option><option value="all">全部历史</option></select>
       <div class="search-field">
         <svg class="search-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="M13.5 13.5L17 17" stroke-linecap="round"/></svg>
         <input id="side-search" class="ctrl-input" type="search" placeholder="搜索对话..." />
@@ -825,7 +833,7 @@ ${dshLicense}
       <div id="thread-meta" class="thread-meta"></div>
       <div class="header-controls">
         <span id="full-access-note" class="access-note" hidden>写任务完全访问</span>
-        <span id="live-pill" class="live-pill" title="每 0.8 秒自动同步"><span class="live-dot"></span><span id="live-text">实时同步</span></span>
+        <span id="live-pill" class="live-pill offline" title="每 0.8 秒自动同步"><span class="live-dot"></span><span id="live-text">连接中</span></span>
         <button aria-label="自动跟随" id="follow-btn" class="follow-toggle is-on" type="button" aria-pressed="true" title="新派单出现时自动切换并滚动到底部">
           <span class="toggle-track"><span class="toggle-thumb"></span></span>
           <span><span class="follow-long">自动</span>跟随</span>
@@ -839,6 +847,7 @@ ${dshLicense}
         <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
           <span id="more-menu" role="menu" aria-label="更多操作" hidden>
             <small id="menu-access-note" hidden>写任务完全访问</small>
+            <button role="menuitem" id="menu-detect" hidden>重新检测执行器</button>
             <button role="menuitem" id="menu-reset" hidden>随配置</button>
             <button role="menuitem" data-target="theme-btn">切换浅色 / 深色主题</button>
             <button role="menuitem" data-target="refresh-btn">刷新</button>
@@ -850,11 +859,11 @@ ${dshLicense}
     <div class="compact-switcher">
       <details id="task-picker" class="task-picker">
         <summary id="task-trigger" aria-label="切换查看的任务"></summary>
-        <div id="task-options" class="task-options"></div>
+        <div class="task-options"><div class="history-tools"><select data-history-scope class="history-scope" aria-label="历史范围"><option value="current">当前对话</option><option value="all">全部历史</option></select><input id="picker-search" class="ctrl-input" type="search" aria-label="搜索历史" placeholder="搜索历史任务" /></div><div id="task-options"></div></div>
       </details>
     </div>
 
-    <div id="service-update" class="route-notice" role="status" hidden>监控服务仍在使用旧版。重启 Antigravity 后即可加载旧会话切换和模型强度。</div>
+    <div id="service-update" class="route-notice" role="status" hidden>监控服务仍在使用旧版。重新加载 Monitor MCP 或重启 Antigravity 即可启用对话隔离和历史搜索。</div>
     <div id="mixed-route" class="mixed-route" hidden></div>
     <button type="button" id="reopen-choice" class="reopen-choice" hidden>待派任务 · 选择执行器</button>
     <dialog id="first-choice" class="choice" aria-labelledby="choice-title" aria-describedby="choice-summary">
@@ -862,6 +871,7 @@ ${dshLicense}
         <button type="button" class="choice-later" id="defer-choice">稍后</button></div>
       <h2 id="choice-title" tabindex="-1" autofocus>这次任务派给谁？</h2>
       <p id="choice-summary" class="choice-summary"></p>
+      <p id="choice-worktree" class="choice-note" hidden>Git 项目首次派写会带上所选目录的本地改动，后续使用同一份工作副本。</p>
       <div class="choice-actions">
         <button type="button" data-pick="codex" class="choice-pick" aria-label="派给 Codex"><span class="pick-medal" id="choice-codex" aria-hidden="true"></span><span class="pick-name">派给 Codex<small>Codex CLI</small></span><span class="pick-arrow">${arrow}</span></button>
         <button type="button" data-pick="dsh" class="choice-pick" aria-label="派给 DSH"><span class="pick-medal" id="choice-dsh" aria-hidden="true"></span><span class="pick-name">派给 DSH<small>DeepSeek Harness</small></span><span class="pick-arrow">${arrow}</span></button>

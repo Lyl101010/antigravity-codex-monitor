@@ -2,6 +2,8 @@
 import configparser
 from functools import lru_cache
 import os
+import re
+import json
 from pathlib import Path
 import shlex
 import subprocess
@@ -183,3 +185,40 @@ def executable(name):
             if path.is_file() and os.access(path, os.X_OK):
                 return str(path)
     return None
+
+@lru_cache(maxsize=16)
+def _probe(path, stamp, refresh):
+    try:
+        result = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
+                                timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"available": False, "path": path, "reason": f"版本检测失败（{type(exc).__name__}）"}
+    output = (result.stdout + b"\n" + result.stderr).decode("utf-8", "replace")
+    version = next((line.strip()[:160] for line in output.splitlines() if re.search(r"\b\d+\.\d+(?:\.\d+)?\b", line)), "")
+    if result.returncode or not version:
+        return {"available": False, "path": path, "reason": f"版本检测失败（退出码 {result.returncode}）"}
+    return {"available": True, "path": path, "version": version}
+
+
+def probe(name):
+    path = executable(name)
+    try:
+        if path:
+            return _probe(path, os.stat(path).st_mtime_ns, int(time.monotonic() // 60))
+    except OSError:
+        pass
+    return {"available": False, "path": path, "reason": f"未找到 {name} 命令，请检查安装或自定义路径"}
+
+
+def refresh():
+    _probe.cache_clear()
+    registered_dirs.cache_clear()
+
+
+def ready_executable(name):
+    result = probe(name)
+    return result["path"] if result["available"] else None
+
+
+if __name__ == "__main__":
+    print(json.dumps({name: probe(name) for name in ("codex", "dsh")}, ensure_ascii=True))

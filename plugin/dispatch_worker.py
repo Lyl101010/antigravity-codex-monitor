@@ -18,10 +18,40 @@ import run_models
 CODEX_MODEL = os.environ.get("ANTIGRAVITY_MONITOR_CODEX_MODEL", "").strip()
 
 
+class EventJournal(list):
+    """Keep the live view in order and write only appended or changed entries."""
+    def __init__(self):
+        super().__init__()
+        self.saved_length = 0
+        self.changed = set()
+
+    def persist(self, db, job_id):
+        if len(self) < self.saved_length:
+            db.execute("DELETE FROM job_events WHERE job_id=? AND seq>=?", (job_id, len(self)))
+        indices = self.changed | set(range(self.saved_length, len(self)))
+        db.executemany("INSERT OR REPLACE INTO job_events VALUES (?,?,?)",
+                       ((job_id, i, json.dumps(self[i], ensure_ascii=False)) for i in indices if i < len(self)))
+
+
+def edit_event(events, index):
+    if isinstance(events, EventJournal):
+        events.changed.add(index)
+    return events[index]
+
+
 def save(job, trace, status="running"):
+    events = trace.get("events")
+    data = trace
     with routing.connection(True) as db:
+        if isinstance(events, EventJournal):
+            events.persist(db, job["id"])
+            data = {k: v for k, v in trace.items() if k not in ("events", "pending_files", "files")}
+            data["event_store"] = True
         db.execute("UPDATE jobs SET status=?,updated=?,trace=? WHERE id=?",
-                   (status, routing.now_ms(), json.dumps(trace, ensure_ascii=False), job["id"]))
+                   (status, routing.now_ms(), json.dumps(data, ensure_ascii=False), job["id"]))
+    if isinstance(events, EventJournal):
+        events.saved_length = len(events)
+        events.changed.clear()
 
 
 def project_event(trace, record, stamp):
@@ -47,8 +77,9 @@ def project_event(trace, record, stamp):
                                     cmd=command or (f"{tool} {file_path}" if file_path else tool), is_shell=isinstance(command, str), started_ms=stamp, phase="waiting",
                                     ts="", exit_code=None, duration_s=None, output=""))
     elif kind == "tool_result":
-        event = next((e for e in reversed(trace["events"]) if e.get("call_id") == record.get("callId")
-                      and e.get("phase") == "waiting"), None)
+        events = trace["events"]
+        event = next((edit_event(events, i) for i in range(len(events)-1, -1, -1)
+                      if events[i].get("call_id") == record.get("callId") and events[i].get("phase") == "waiting"), None)
         if event is None:
             return False
         output = record.get("result") or ""
@@ -160,7 +191,7 @@ def project_codex_command(trace, record, stamp):
     if not call_id:
         return False
     events = trace["events"]
-    command = next((event for event in reversed(events) if event.get("call_id") == call_id), None)
+    command = next((edit_event(events, i) for i in range(len(events)-1, -1, -1) if events[i].get("call_id") == call_id), None)
     saw_start = command is not None
     if command is None:
         command = dict(kind="command", call_id=call_id, is_shell=True, cmd=item.get("command") or "",
@@ -215,6 +246,9 @@ def run_codex(job, trace, diagnostics):
                     message = error.get("message") if isinstance(error, dict) else error
                     if isinstance(message, str) and message.strip():
                         error_message = message.strip()[-1600:]
+                if isinstance(record, dict) and record.get("type") == "thread.started" and record.get("thread_id"):
+                    trace["session_id"] = record["thread_id"]
+                    save(job, trace)
                 stamp = routing.now_ms()
                 if isinstance(record, dict) and project_codex_command(trace, record, stamp):
                     trace["last_event_ms"] = stamp
@@ -236,11 +270,13 @@ def main(job_id):
         if not job or json.loads(job["trace"]).get("launch_pid") not in launch_pids:
             return
         db.execute("UPDATE jobs SET trace=? WHERE id=?", (json.dumps({"worker": os.getpid()}), job_id))
-    trace = {"events": [], "worker": os.getpid()}
+    trace = {"events": EventJournal(), "worker": os.getpid()}
     with tempfile.TemporaryFile() as diagnostics:
         try:
             workdir = str(dispatch_workspace.working_directory(job))
             trace["workdir"] = workdir
+            if Path(workdir).is_relative_to(dispatch_workspace.scratch_root() / "worktrees"):
+                trace["workspace_kind"] = "worktree"
             if job["executor"] == "codex" and CODEX_MODEL:
                 trace["model"] = CODEX_MODEL
             save(job, trace)
@@ -256,9 +292,9 @@ def main(job_id):
                 trace["failure_stage"] = "workspace"
             trace["events"].append(dict(kind="commentary", ts="", text=str(exc)))
             status = "failed"
-        for event in trace["events"]:
+        for i, event in enumerate(trace["events"]):
             if event.get("phase") == "waiting":
-                event["phase"] = "interrupted"
+                edit_event(trace["events"], i)["phase"] = "interrupted"
         try:
             trace.update(run_models.labels(job, trace))
         finally:

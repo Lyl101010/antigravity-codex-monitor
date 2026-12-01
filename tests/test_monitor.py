@@ -577,6 +577,98 @@ class MonitorTests(unittest.TestCase):
                     'Codex Monitor UI', 'text/html;profile=mcp-app', {'ui': {'prefersBorder': False}},
                 ))
 
+    def test_scoped_history_filters_native_turns_before_return_and_labels_independent_runs(self):
+        server = self.load_server()
+        stamps = ["2026-11-26T10:00:00Z", "2026-11-26T10:01:00Z"]
+        events = []
+        for cid, stamp in zip(("A","B"), stamps):
+            events += [(stamp, "turn_context", {"turn_id":cid,"cwd":"/workspace/"+cid}),
+                       (stamp, "event_msg", {"type":"item_completed","turn_id":cid,"item":{"type":"UserMessage","content":[{"text":"task-"+cid}]}}),
+                       (stamp, "event_msg", {"type":"task_complete","turn_id":cid,"last_agent_message":"reply-"+cid})]
+        self.write_rollout("shared", *events)
+        self.write_rollout("independent", (stamps[0], "turn_context", {"turn_id":"solo"}))
+        with server.routing.connection(True) as db:
+            for cid, stamp in zip(("A","B"), stamps):
+                ts = self.dashboard.to_epoch_ms(stamp)
+                db.execute("""INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,executor,status,created,started,updated,trace)
+                              VALUES (?,?,?,?,'read-only','low','','codex','completed',?,?,?,?)""",
+                           ("job-"+cid,cid,"task-"+cid,"/workspace/"+cid,ts,ts,ts,json.dumps({"session_id":"shared"})))
+        scoped = server.open_codex_monitor(conversation_id="A").structuredContent
+        self.assertEqual([(s["session_id"], s["dispatch_ids"]) for s in scoped["sessions"]], [("shared", ["job-A"])])
+        self.assertEqual([t["final_message"] for t in scoped["sessions"][0]["turns"]], ["reply-A"])
+        self.assertNotIn("reply-B", json.dumps(scoped))
+        self.assertEqual(server.open_codex_monitor().structuredContent["sessions"], [])
+        self.assertEqual(server.get_codex_state().structuredContent["sessions"], [])
+        all_runs = server.get_codex_state(all_history=True).structuredContent["sessions"]
+        self.assertEqual(next(s for s in all_runs if s["session_id"] == "independent")["direction"], "local_codex")
+        self.assertEqual(len(next(s for s in all_runs if s["session_id"] == "shared")["turns"]), 2)
+        self.assertTrue(server.get_monitor_events("shared", "B", 1, conversation_id="A").isError)
+
+    def test_search_reaches_old_native_and_routed_jobs_and_hydrates_only_hits(self):
+        server = self.load_server()
+        stamp = "2026-11-26T10:00:00Z"
+        for i in range(18):
+            text = "用户的第一份素材" if not i else "recent"
+            path = self.write_rollout(f"native-{i}", (stamp, "turn_context", {"turn_id":str(i)}),
+                 (stamp, "event_msg", {"type":"item_completed", "turn_id":str(i),
+                                      "item":{"type":"CommandExecution","command":["test"],"exit_code":0}}),
+                 (stamp, "event_msg", {"type":"task_complete", "turn_id":str(i), "last_agent_message":text}))
+            os.utime(path, (10000+i,10000+i))
+        with server.routing.connection(True) as db:
+            for i in range(21):
+                trace = json.dumps({"final_message":"独有旧回复" if not i else "recent", "events":[{"kind":"commentary","text":"step"}]})
+                db.execute("""INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,executor,status,created,started,updated,trace)
+                           VALUES (?,'room','task','','read-only','low','','dsh','completed',?,?,?,?)""", (f"job-{i}",i+1,i+1,i+1,trace))
+        native = server.get_codex_state(all_history=True, query="第一份素材").structuredContent["sessions"]
+        self.assertEqual([s["session_id"] for s in native], ["native-0"])
+        self.assertEqual(native[0]["turns"][0]["cmd_count"], 1)
+        jobs = server.get_codex_state(conversation_id="room", query="独有旧回复").structuredContent["sessions"]
+        self.assertEqual([s["session_id"] for s in jobs], ["job-0"])
+        self.assertEqual(jobs[0]["turns"][0]["events"][0]["text"], "step")
+        self.assertEqual(server.get_codex_state(conversation_id="elsewhere", query="独有旧回复").structuredContent["sessions"], [])
+
+    def test_long_trace_retains_recent_events_and_can_read_earlier_pages(self):
+        server = self.load_server()
+        events = [{"kind":"commentary", "text":str(i)+"测"*2700, "ts":""} for i in range(210)]
+        def state(*args, **kwargs):
+            return {"sessions":[{"session_id":"s","turns":[{"turn_id":"t","status":"running","events":list(events)}]}]}
+        with patch.object(self.dashboard, "build_state", side_effect=state):
+            payload = server.get_codex_state(all_history=True).structuredContent
+            turn = payload["sessions"][0]["turns"][0]
+            omitted = turn["omitted_events"]
+            self.assertEqual(turn["events"], events[omitted:])
+            self.assertGreater(len(turn["events"]), 0)
+            self.assertLessEqual(server._payload_size(payload), server.MAX_PAYLOAD_BYTES)
+            page = server.get_monitor_events("s","t",omitted,all_history=True).structuredContent
+            self.assertEqual(page["events"],events[page["start"]:omitted])
+
+    def test_utf16_desktop_profile_preserves_bom_and_rollback_after_publish_error(self):
+        import codecs
+        installer = load("installer", ROOT / "install.py")
+        profile = self.path / "dsh/profiles/desktop"
+        profile.mkdir(parents=True)
+        patchfile = profile / "cordis.patch.yml"
+        target = self.path / "installed"
+        target.mkdir()
+        (target / "plugin.json").write_text('{"name":"antigravity-codex-monitor","version":"old"}', encoding="utf-8")
+        args = types.SimpleNamespace(target_dir=target, python=None, force=True)
+        with patch.dict(os.environ, DSH_HOME=str(self.path / "dsh")), patch.object(installer, "DEFAULT_TARGET", target), \
+             patch.object(installer, "check_target", return_value=target), patch.object(installer, "doctor", return_value={
+                 "python":{"path":sys.executable}, "standalone_skill_conflict":False}):
+            for bom, codec in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
+                raw = bom + "# 用户设置\r\n[]\r\n".encode(codec)
+                patchfile.write_bytes(raw)
+                with patch.object(installer.dsh_groups, "atomic_write", side_effect=OSError("profile busy")):
+                    with self.assertRaisesRegex(OSError, "profile busy"):
+                        installer.install(args)
+                self.assertEqual(json.loads((target/"plugin.json").read_text())["version"], "old")
+                self.assertEqual(patchfile.read_bytes(), raw)
+                self.assertTrue(installer.dsh_groups.configure_desktop(target))
+                self.assertTrue(patchfile.read_bytes().startswith(bom))
+                self.assertIn("# 用户设置\r\n", patchfile.read_bytes()[len(bom):].decode(codec))
+                self.assertTrue(installer.dsh_groups.configure_desktop(target, enable=False))
+                self.assertNotIn("antigravity-monitor-workspaces", patchfile.read_bytes()[len(bom):].decode(codec))
+
     def test_v2_result_uses_wire_aliases(self):
         with patch.dict(sys.modules, self.server_modules(sdk='mcp.server')):
             server = load('monitor_server', ROOT/'plugin/server.py')
@@ -588,7 +680,7 @@ class MonitorTests(unittest.TestCase):
         self.assertFalse(unchanged.structured_content['changed'])
         self.assertEqual(unchanged.content[0].text, 'unchanged')
         with patch.object(self.dashboard, 'build_state', side_effect=OSError):
-            for result in (server.open_codex_monitor(), server.get_codex_state()):
+            for result in (server.open_codex_monitor(conversation_id='A'), server.get_codex_state(all_history=True)):
                 self.assertTrue(result.is_error)
                 self.assertEqual(result.structured_content, {'error': result.content[0].text})
 
@@ -624,14 +716,14 @@ class MonitorTests(unittest.TestCase):
             opened = server.open_codex_monitor(dispatch_id='queued').structuredContent
             self.assertEqual(opened['focus_dispatch_id'], 'queued')
             self.assertIsInstance(opened['opened_at_ms'], int)
-            self.assertIn('target', {s['session_id'] for s in opened['sessions']})
-            state = server.get_codex_state(limit=1, session_id='target').structuredContent
+            self.assertEqual(opened['sessions'], [])  # The global app reads its explicit selection separately.
+            state = server.get_codex_state(limit=1, session_id='target', all_history=True).structuredContent
             target = next(s for s in state['sessions'] if s['session_id'] == 'target')
             self.assertEqual(target['turns'][0]['dispatch_id'], 'queued')
-            self.assertFalse(server.get_codex_state(state['fingerprint'], limit=1, session_id='target').structuredContent['changed'])
+            self.assertFalse(server.get_codex_state(state['fingerprint'], limit=1, session_id='target', all_history=True).structuredContent['changed'])
             with rollout.open('a', encoding='utf-8') as f:
                 f.write('\n' + json.dumps(dict(timestamp=stamp, type='event_msg', payload={'type':'task_complete', 'turn_id':'t1'})))
-            updated = server.get_codex_state(state['fingerprint'], limit=1, session_id='target').structuredContent
+            updated = server.get_codex_state(state['fingerprint'], limit=1, session_id='target', all_history=True).structuredContent
             self.assertTrue(updated['changed'])
             target = next(s for s in updated['sessions'] if s['session_id'] == 'target')
             self.assertEqual(target['turns'][0]['status'], 'completed')
@@ -661,11 +753,11 @@ class MonitorTests(unittest.TestCase):
             {'session_id':'target', 'dispatch_id':'second', 'status':'running', 'started_at':resume},
         ]), encoding='utf-8')
         server = self.load_server()
-        full = server.open_codex_monitor(session_id='target', dispatch_id='first').structuredContent
+        full = server._compact_state(session_id='target', dispatch_id='first', opened_at_ms=1)
         self.assertLessEqual(len(json.dumps(full, ensure_ascii=False).encode('utf-8')), 750_000)
         self.assertEqual((full['focus_session_id'], full['focus_dispatch_id'], full['changed']), ('target', 'first', True))
         with patch.object(server, 'MAX_PAYLOAD_BYTES', 1000):
-            small = server.open_codex_monitor(session_id='target', dispatch_id='first').structuredContent
+            small = server._compact_state(session_id='target', dispatch_id='first', opened_at_ms=1)
         self.assertLessEqual(len(json.dumps(small, ensure_ascii=False).encode('utf-8')), 1000)
         session, = small['sessions']
         turn, = session['turns']
@@ -691,8 +783,8 @@ class MonitorTests(unittest.TestCase):
                 self.assertTrue(result.isError)
                 self.assertIn('byte budget', result.structuredContent['error'])
         with patch.object(self.dashboard, 'build_state', side_effect=OSError('read failed')):
-            self.assertTrue(server.open_codex_monitor().isError)
-            self.assertTrue(server.get_codex_state().isError)
+            self.assertTrue(server.open_codex_monitor(conversation_id='A').isError)
+            self.assertTrue(server.get_codex_state(all_history=True).isError)
         self.assertTrue(server.open_codex_monitor().structuredContent['changed'])
         self.assertTrue(server.get_codex_state().structuredContent['changed'])
 
@@ -729,9 +821,10 @@ class MonitorTests(unittest.TestCase):
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            fake.write_text('''import json,sys\nfor line in sys.stdin:\n m=json.loads(line); method=m.get("method"); i=m.get("id")\n if i is None: continue\n if method=="initialize": result={}\n elif method=="tools/list": result={"tools":[{"name":"open_codex_monitor"},{"name":"get_codex_state"},{"name":"confirm_monitor_dispatch"},{"name":"set_monitor_executor"},{"name":"set_codex_dispatch_speed"}]}\n else: result={"contents":[{"text":"<html>ok</html>"}]}\n print(json.dumps({"jsonrpc":"2.0","id":i,"result":result}),flush=True)\n''',encoding='utf-8')
+            fake.write_text('''import json,sys\nfor line in sys.stdin:\n m=json.loads(line); method=m.get("method"); i=m.get("id")\n if i is None: continue\n if method=="initialize": result={}\n elif method=="tools/list": result={"tools":[{"name":"open_codex_monitor"},{"name":"get_codex_state"},{"name":"get_monitor_events"},{"name":"confirm_monitor_dispatch"},{"name":"set_monitor_executor"},{"name":"set_codex_dispatch_speed"}]}\n else: result={"contents":[{"text":"<html>ok</html>"}]}\n print(json.dumps({"jsonrpc":"2.0","id":i,"result":result}),flush=True)\n''',encoding='utf-8')
             config['mcpServers']['monitor']['args'] = [str(fake)]
             (target/'mcp_config.json').write_text(json.dumps(config),encoding='utf-8')
+            args.panel_only = True  # The fake server supplies panel resources only.
             self.assertTrue(installer.verify(args)['verified'])
             installer.uninstall(args)
             self.assertFalse(target.exists())
@@ -863,7 +956,7 @@ class MonitorTests(unittest.TestCase):
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.0.3')
+        self.assertEqual(manifest['version'],'2.1.0')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1050,6 +1143,9 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
     @unittest.skipUnless(shutil.which('bash'), 'Bash is unavailable')
     def test_bash_launch_arguments_and_prompt_scope(self):
         bin_dir, target, prompt, result, env = self.launcher_fixture()
+        old_lock = Path(env["CODEX_HOME"]) / "codex-worker-dispatches.json.lock"
+        old_lock.parent.mkdir(parents=True, exist_ok=True)
+        old_lock.touch()  # Left by a terminated pre-2.1 Bash launcher.
         scripts = {
             'python3':'exec "$TEST_PYTHON" "$@"',
             'codex':'exec "$TEST_PYTHON" "$TEST_STUB" "$@"',
@@ -1142,7 +1238,7 @@ const feed = {querySelectorAll: () => []};
 const context = {
   window: {matchMedia: () => ({matches:true})},
   document: { getElementById: (id) => id === 'chat-feed' ? feed : null, querySelectorAll: () => [] },
-  expandedKeys: new Set(), userToggledTraces: new Map(),
+  expandedKeys: new Set(), userToggledTraces: new Map(), earlierEvents: new Map(),
   GEMINI_SVG: '', OPENAI_SVG: '', DSH_SVG: '', autoFollow: false, searchQuery: '', selectedSid: null,
   pinnedTarget: null, runningAtPinRelease: null,
 };
@@ -1301,16 +1397,16 @@ function fixture({ web = false, search = '', controls = false } = {}) {
     }
     nodes.fast = {setAttribute(k,v) { this[k]=v; }, getAttribute(k) { return this[k]; }};
   }
-  const bridge = { callServerTool: (args) => new Promise((resolve) => requests.push({ args, resolve })) };
-  const window = {};
+  const bridge = { connect: async () => {}, close: async () => {}, getHostContext: () => ({}), callServerTool: (args) => new Promise((resolve) => requests.push({ args, resolve })) };
+  const window = {clearTimeout(){}, setTimeout(){return 0}};
   window.parent = web ? window : {};
   const context = vm.createContext({
     window, location: { search }, URLSearchParams, App: function () { return bridge; },
-    fetch: async (url) => ({ ok: url === '/api/state', json: async () => ({ sessions: [] }) }),
+    fetch: async (url) => ({ ok: url.startsWith('/api/state?'), json: async () => ({ sessions: [] }) }),
     setInterval: (_fn, delay) => intervals.push(delay),
-    document: { getElementById: (id) => nodes[id], querySelectorAll: (s) => s.includes('[data-route-pick]') ? picks : controls && s === '[data-fast]' ? [nodes.fast] : [], documentElement: { setAttribute() {} } },
+    document: { getElementById: (id) => nodes[id], querySelectorAll: (s) => s.includes('#side-search') ? [input] : s.includes('[data-route-pick]') ? picks : controls && s === '[data-fast]' ? [nodes.fast] : [], documentElement: { setAttribute() {} } },
   });
-  vm.runInContext(code, context);
+  vm.runInContext(code + '\nif(app){bindHost(app);connected=true;}', context);
   const read = (expression) => vm.runInContext(expression, context);
   const query = (value) => { input.value = value; input.oninput(); };
   return { read, bridge, query, input, follow, badge, feed, scrolls, intervals, requests, nodes, picks };

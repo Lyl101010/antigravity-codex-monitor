@@ -15,6 +15,10 @@ type TurnEvent =
   | { kind: 'file_change'; ts: string; changes: DiffChange[] };
 type TokenStats = { input?: number; cached?: number; output?: number; reasoning?: number; total: number; scope?: 'request' | 'session' | 'turn' };
 type Turn = {
+  direction?: string;
+  workspace_kind?: string;
+  omitted_events?: number;
+  omitted_files?: number;
   round_number?: number | null;
   conversation_id?: string;
   turn_id: string;
@@ -46,7 +50,7 @@ type Session = {
   executor?: Executor;
   conversation_id?: string;
   dispatch_ids?: string[];
-  direction?: 'ag_to_codex' | 'ag_to_dsh';
+  direction?: 'ag_to_codex' | 'ag_to_dsh' | 'local_codex';
   cwd: string;
   project: string;
   display_title?: string;
@@ -63,12 +67,13 @@ type Session = {
 };
 type DashboardState = {
   history_version?: number;
+  history_query?: string;
   write_sandbox?: string;
   configured_fast?: boolean | null;
   conversation_id?: string;
   route_executor?: Executor | null;
   next_codex_speed?: CodexSpeed;
-  pending_choice?: { dispatch_id: string; prompt: string; codex_speed?: CodexSpeed | null } | null;
+  pending_choice?: { dispatch_id: string; prompt: string; mode?: string; codex_speed?: CodexSpeed | null } | null;
   executors?: Availability;
   generated_at?: string;
   server_time_ms?: number;
@@ -83,7 +88,17 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const app = isWebMode ? null : new App({ name: 'Codex Monitor', version: '2.0.3' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.1.0' }, {});
+let app = isWebMode ? null : newApp();
+let connected = false;
+let connecting = false;
+let retryAfter = 0;
+let retryDelay = 500;
+let allHistory = isWebMode;
+let refreshExecutors = false;
+let searchTimer = 0;
+type EventPage = { start: number; end: number; events: TurnEvent[] };
+const earlierEvents = new Map<string, EventPage>();
 
 let state: DashboardState =
   (window as unknown as { __INITIAL_STATE__?: DashboardState }).__INITIAL_STATE__ || { sessions: [] };
@@ -184,7 +199,7 @@ function sessionMeta(session: Session): string {
   }
   const last = session.turns.at(-1);
   const model = last?.model_display || last?.model || session.model || '';
-  const rounds = session.turns.length + ' 轮';
+  const rounds = session.turns.length + ' 轮' + (session.direction === 'local_codex' ? ' · 独立 Codex' : '');
   const modelHtml = model ? '<span class="model"><span class="long-model"> · ' + esc(model)
     + '</span><span class="short-model"> · ' + esc(model.replace(/^DeepSeek-/, 'DS-')) + '</span></span>' : '';
   return '<span class="session-fields' + (suffix ? ' same-second' : '') + '" title="'
@@ -594,8 +609,8 @@ function applyTheme(theme: string | undefined): void {
 
 function matchesSearch(s: Session): boolean {
   const q = searchQuery.trim().toLowerCase();
-  if (!q) return true;
-  const blob = s.project + ' ' + (s.display_title || '') + ' ' + s.cwd + ' ' + s.model + ' ' + s.turns.map((t) => t.prompt + ' ' + t.final_message).join(' ');
+  if (!q || state.history_query?.toLowerCase() === q) return true;
+  const blob = s.session_id + ' ' + (s.dispatch_ids || []).join(' ') + ' ' + s.project + ' ' + (s.display_title || '') + ' ' + s.cwd + ' ' + s.model + ' ' + s.turns.map((t) => t.prompt + ' ' + t.final_message).join(' ');
   return blob.toLowerCase().includes(q);
 }
 
@@ -691,6 +706,8 @@ function syncRouteUi(executor?: Executor, status?: string): void {
   const show = waiting && deferredDispatch !== pending!.dispatch_id;
   reopen.hidden = !waiting || show;
   document.getElementById('choice-summary')!.textContent = pending?.prompt || '';
+  const workspaceHint = document.getElementById('choice-worktree');
+  if (workspaceHint) workspaceHint.hidden = pending?.mode !== 'write';
   document.querySelectorAll<HTMLButtonElement>('[data-route-pick], [data-pick]').forEach((btn) => {
     const key = (btn.dataset.pick || btn.dataset.routePick) as Executor;
     const info = state.executors?.[key];
@@ -700,7 +717,10 @@ function syncRouteUi(executor?: Executor, status?: string): void {
     btn.title = info?.available === false ? info.reason || '不可用' : destination;
     if (btn.dataset.routePick) btn.setAttribute('aria-label', destination);
   });
-  const reason = bound && state.executors?.dsh.available === false ? state.executors.dsh.reason : '';
+  const missing = bound && state.executors ? Object.values(state.executors).filter(e => !e.available) : [];
+  const reason = missing.length === 2 ? missing.map(e => e.reason).filter(Boolean).join(' · ') : '';
+  const detect = document.getElementById('menu-detect');
+  if (detect) detect.hidden = !bound;
   const message = [choiceBusy ? '正在保存…' : choiceError, reason].filter(Boolean).join(' · ');
   document.getElementById('choice-notice')!.textContent = message;
   document.getElementById('route-notice')!.hidden = waiting || !message;
@@ -824,7 +844,7 @@ function render(focusedTurn?: Turn): void {
             const itemsHtml = g.sessions
               .map((s) => {
                 const firstPrompt = taskTitle(s);
-                const dirIcons = `<span class="dir-icons" title="Antigravity → ${executorLabel(s.executor)}">${MINI_GEMINI_SVG}${MINI_ARROW_SVG}${s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}</span>`;
+                const dirIcons = s.direction === 'local_codex' ? '<span class="dir-icons" title="独立 Codex">' + MINI_OPENAI_SVG + '</span>' : `<span class="dir-icons" title="Antigravity → ${executorLabel(s.executor)}">${MINI_GEMINI_SVG}${MINI_ARROW_SVG}${s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}</span>`;
                 return `
                   <button class="side-item ${s.session_id === selectedSid ? 'active' : ''}" data-executor="${s.executor || 'codex'}" data-sid="${esc(s.session_id)}">
                     <div class="side-item-head">
@@ -893,7 +913,7 @@ function render(focusedTurn?: Turn): void {
 
   if (metaEl) {
     metaEl.setAttribute?.('data-executor', activeExecutor);
-    const dirLabel = executorLabel(activeExecutor);
+    const dirLabel = sess.direction === 'local_codex' ? '独立 Codex' : executorLabel(activeExecutor);
     const subBits = [
       dirLabel,
       `${activeTurn?.model_display || activeTurn?.model || sess.model}${activeTurn?.effort || sess.effort ? ' · ' + (activeTurn?.effort || sess.effort) : ''}`,
@@ -947,13 +967,14 @@ function render(focusedTurn?: Turn): void {
       const isRun = t.status === 'running';
 
       // Fixed speaker positions: Codex is ALWAYS on the LEFT, Antigravity is ALWAYS on the RIGHT
-      const dispatcherName = 'Antigravity';
-      const dispatcherAvatar = GEMINI_SVG;
+      const standalone = (t.direction || sess.direction) === 'local_codex';
+      const dispatcherName = standalone ? '本机用户' : 'Antigravity';
+      const dispatcherAvatar = standalone ? '⌘' : GEMINI_SVG;
       const dispatcherAvatarCls = 'avatar-ag';
       const dispatcherOnLeft = false;
 
       const executorName = executorLabel(executor);
-      const dispatcherLabel = runLabel(t.dispatcher_model, t.dispatcher_effort, t.status);
+      const dispatcherLabel = standalone ? '' : runLabel(t.dispatcher_model, t.dispatcher_effort, t.status);
       const execLabel = runLabel(t.model_display || t.model || (sess.turns.length === 1 ? sess.model : ''), t.effort || (sess.turns.length === 1 ? sess.effort : ''), t.status, executor === 'codex' && ['priority', 'fast'].includes(t.service_tier || ''));
       const executorAvatar = executor === 'dsh' ? DSH_SVG : OPENAI_SVG;
       const executorAvatarCls = 'avatar-cx';
@@ -971,13 +992,13 @@ function render(focusedTurn?: Turn): void {
              <span class="avatar ${dispatcherAvatarCls}" title="${dispatcherName}">${dispatcherAvatar}</span>
              <span class="speaker-name">${dispatcherName}</span>
              ${dispatcherLabel}
-             <span class="round-tag">第 ${idx + 1} 轮派单</span>
+             <span class="round-tag">第 ${idx + 1} 轮${standalone ? '本机任务' : '派单'}</span>
              <span class="speaker-time">${esc(fmtClock(t.started_fmt))}</span>
            </div>`
         : `<div class="speaker-line right">
              ${dispatcherLabel}
              <span class="speaker-time">${esc(fmtClock(t.started_fmt))}</span>
-             <span class="round-tag">第 ${idx + 1} 轮派单</span>
+             <span class="round-tag">第 ${idx + 1} 轮${standalone ? '本机任务' : '派单'}</span>
              <span class="speaker-name">${dispatcherName}</span>
              <span class="avatar ${dispatcherAvatarCls}" title="${dispatcherName}">${dispatcherAvatar}</span>
            </div>`;
@@ -1035,7 +1056,13 @@ function render(focusedTurn?: Turn): void {
       if (dedupFiles.length > 0) summaryBits.push(`${dedupFiles.length} 个文件`);
       if (!isRun && durHtml) summaryBits.push(durHtml);
       const turnRail = isRun || t.status === 'completed' ? turnProgressRail(executor, tKey, meter) : '';
-      const hasSteps = isRun || t.events.length > 0;
+      const eventKey = JSON.stringify([sess.session_id, t.turn_id]);
+      const page = earlierEvents.get(eventKey);
+      const offset = t.omitted_events || 0;
+      const contiguous = !!page && page.start < offset && page.end >= offset;
+      const before = contiguous ? page.start : offset;
+      const displayed = contiguous ? [...page.events.slice(0, offset - page.start), ...t.events] : t.events;
+      const hasSteps = isRun || displayed.length > 0 || before > 0;
       const summaryTag = hasSteps ? 'summary' : 'div';
       const traceSummary = `<${summaryTag} class="trace-summary"${t.status === 'completed' ? ' data-complete' : ''}${turnRail ? ` data-progress-key="${esc(tKey)}:task-progress"` : ''}>
           <span class="trace-icon">${finishing ? '✓' : isRun ? '<span class="spinner"></span>' : '✦'}</span>
@@ -1044,9 +1071,9 @@ function render(focusedTurn?: Turn): void {
           ${turnRail}${t.status === 'completed' ? '<svg class="success-tick" viewBox="0 0 16 16" aria-label="已完成"><path d="m3 8.5 3 3 7-8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>' : ''}${hasSteps ? '<span class="trace-chevron">▾</span>' : ''}
         </${summaryTag}>`;
 
-      const stepsHtml = (t.events || [])
+      const stepsHtml = displayed
         .map((ev, eIdx) => {
-          const eKey = ev.kind === 'command' && ev.call_id ? `${tKey}:call:${ev.call_id}` : `${tKey}:ev:${eIdx}`;
+          const eKey = ev.kind === 'command' && ev.call_id ? `${tKey}:call:${ev.call_id}` : `${tKey}:ev:${before + eIdx}`;
           if (ev.kind === 'commentary') {
             return `
               <div class="step step-note">
@@ -1145,12 +1172,15 @@ function render(focusedTurn?: Turn): void {
             ${execSpeaker}
 
             <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
+              ${t.workspace_kind === 'worktree' ? `<details class="workspace-path"><summary>本对话的 Git 工作副本</summary><code>${esc(t.cwd)}</code></details>` : ''}
               ${usageDetails(t.tokens, t === latest ? sess.tokens_used : undefined, tKey + ':usage')}
               ${
                 hasSteps
                   ? `<details class="trace-drawer ${isRun ? 'is-running' : ''}" data-key="${esc(traceKey)}" ${traceOpen ? 'open' : ''}>
                       ${traceSummary}
                       <div class="trace-body">
+                        ${before ? `<button type="button" class="older-events" data-turn="${esc(t.turn_id)}" data-before="${before}">查看更早记录（还有 ${before} 条）</button>` : ''}
+                        ${t.omitted_files ? `<small>另有 ${t.omitted_files} 条文件记录</small>` : ''}
                         ${stepsHtml || `<div class="step-wait">${waitingFirst ? '已派给 DSH，等待第一条执行记录…' : executor === 'dsh' ? '等待 DSH 下一步' : '正在等待返回第一步动作...'}</div>`}
                       </div>
                     </details>`
@@ -1233,7 +1263,7 @@ function applyIncoming(next: DashboardState): void {
   if (next.fingerprint) lastFingerprint = next.fingerprint;
   if (next.changed === false) return;
   const updateNotice = document.getElementById('service-update');
-  if (updateNotice) updateNotice.hidden = (next.history_version || 0) >= 2 || !next.sessions?.length;
+  if (updateNotice) updateNotice.hidden = (next.history_version || 0) >= 3 || !next.sessions?.length;
   if (state.conversation_id !== next.conversation_id) choiceError = '';
   if (next.conversation_id && next.conversation_id !== state.conversation_id) {
     try { autoFollow = localStorage.getItem('ag_monitor_follow:' + next.conversation_id) !== 'off'; } catch { /* embedded storage may be disabled */ }
@@ -1270,6 +1300,8 @@ function applyIncoming(next: DashboardState): void {
       searchQuery = '';
       const search = document.getElementById('side-search') as HTMLInputElement | null;
       if (search) search.value = '';
+      const narrow = document.getElementById('picker-search') as HTMLInputElement | null;
+      if (narrow) narrow.value = '';
     }
     if (exact) pinResolved = true;
     const targetTurn = findPinnedTurn(pinned, dispatchId);
@@ -1283,6 +1315,57 @@ function applyIncoming(next: DashboardState): void {
   render(focusedTurn);
 }
 
+async function loadEarlier(button: HTMLButtonElement): Promise<void> {
+  const session = state.sessions?.find(s => s.session_id === selectedSid);
+  const turn = session?.turns.find(t => t.turn_id === button.dataset.turn);
+  if (!session || !turn) return;
+  const epoch = stateEpoch, before = Number(button.dataset.before);
+  const key = JSON.stringify([session.session_id, turn.turn_id]);
+  button.disabled = true;
+  try {
+    const params = {session_id: session.session_id, turn_id: turn.turn_id, dispatch_id: turn.dispatch_id || ''};
+    let page: EventPage | undefined;
+    if (isWebMode) {
+      const response = await fetch('/api/history?' + new URLSearchParams({...params, before:String(before)}));
+      if (response.ok) page = await response.json();
+    } else if (app) {
+      const response = await app.callServerTool({name: 'get_monitor_events', arguments: {
+        ...params, before, all_history: allHistory, conversation_id: hostConversation || viewedConversation || state.conversation_id || '',
+      }});
+      if (!response.isError) page = response.structuredContent as EventPage | undefined;
+    }
+    if (epoch !== stateEpoch) return;
+    if (!page || !Array.isArray(page.events) || page.end !== before || page.start >= before) throw Error();
+    const tail = earlierEvents.get(key);
+    earlierEvents.set(key, tail?.start === page.end ? {start: page.start, end: tail.end, events: [...page.events, ...tail.events]} : page);
+    render();
+  } catch {
+    button.disabled = false;
+    button.textContent = '加载失败，点击重试';
+  }
+}
+
+async function connectHost(): Promise<void> {
+  if (!app || connecting || Date.now() < retryAfter) return;
+  connecting = true;
+  const current = app;
+  try {
+    await current.connect(undefined, {timeout: 5000});
+    connected = true;
+    retryDelay = 500;
+    applyTheme(current.getHostContext()?.theme);
+  } catch {
+    setLiveBadge(false, '重连中');
+    await current.close().catch(() => {});
+    app = newApp();
+    bindHost(app);
+    retryAfter = Date.now() + retryDelay;
+    retryDelay = Math.min(8000, retryDelay * 2);
+  } finally {
+    connecting = false;
+  }
+}
+
 async function pollNow(): Promise<void> {
   const epoch = stateEpoch;
   if (choiceBusy || pollInFlight === epoch) return;
@@ -1290,15 +1373,19 @@ async function pollNow(): Promise<void> {
   try {
     let data: unknown;
     if (isWebMode) {
-      const resp = await fetch('/api/state', { cache: 'no-store' });
+      const params = new URLSearchParams({last_fingerprint: lastFingerprint, query: searchQuery,
+        session_id: pinnedTarget?.sessionId || '', dispatch_id: pinnedTarget?.dispatchId || ''});
+      const resp = await fetch('/api/state?' + params, { cache: 'no-store' });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       data = await resp.json();
     } else if (app) {
+      if (!connected) await connectHost();
+      if (!connected || epoch !== stateEpoch) return;
       const res = await app.callServerTool({
         name: 'get_codex_state',
         arguments: {
           ...(hostConversation || viewedConversation ? { conversation_id: hostConversation || viewedConversation } : {}),
-          last_fingerprint: lastFingerprint,
+          last_fingerprint: lastFingerprint, all_history: allHistory, query: searchQuery, refresh_executors: refreshExecutors,
           limit: 15,
           session_id: pinnedTarget?.sessionId || (runningAtPinRelease ? selectedSid || '' : ''),
           dispatch_id: pinnedTarget?.dispatchId || '',
@@ -1309,6 +1396,7 @@ async function pollNow(): Promise<void> {
     }
     if (epoch !== stateEpoch) return;
     if (!isDashboardState(data)) throw new Error('Invalid dashboard state');
+    refreshExecutors = false;
     applyIncoming(data);
     setLiveBadge(true, '实时同步');
   } catch {
@@ -1358,7 +1446,9 @@ function wireOverflowMenu(): void {
   menu.addEventListener('click', event => {
     const button = (event.target as Element).closest<HTMLButtonElement>('button');
     if (!button || button.disabled || button.hidden) return;
-    if (button.id === 'menu-reset') {
+    if (button.id === 'menu-detect') {
+      refreshExecutors = true; lastFingerprint = ''; void pollNow();
+    } else if (button.id === 'menu-reset') {
       document.getElementById('route-fast')?.querySelector<HTMLButtonElement>('[data-reset-speed]')?.click();
     } else {
       document.getElementById(button.dataset.target || '')?.click();
@@ -1379,6 +1469,8 @@ function wireControls(): void {
   const codexIcon = document.getElementById('route-codex-icon');
   if (codexIcon) codexIcon.innerHTML = MINI_OPENAI_SVG;
   document.addEventListener?.('click', event => {
+    const older = (event.target as Element).closest<HTMLButtonElement>('.older-events');
+    if (older) { void loadEarlier(older); return; }
     const trace = (event.target as Element).closest('summary.trace-summary')?.parentElement as HTMLDetailsElement | null;
     if (trace?.dataset.key) userToggledTraces.set(trace.dataset.key, !trace.open);
     const header = (event.target as Element).closest<HTMLElement>('.task-group,.proj-head');
@@ -1412,7 +1504,7 @@ function wireControls(): void {
     btn.onclick = () => saveSpeed('inherit');
   });
   document.querySelectorAll<HTMLButtonElement>('[data-retry]').forEach((btn) => {
-    btn.onclick = () => { lastFingerprint = ''; choiceError = ''; void pollNow(); };
+    btn.onclick = () => { refreshExecutors = true; lastFingerprint = ''; choiceError = ''; void pollNow(); };
   });
   const dialog = document.getElementById('first-choice') as HTMLDialogElement | null;
   if (dialog) {
@@ -1454,7 +1546,7 @@ function wireControls(): void {
     };
     picker.onkeydown = event => {
       if (event.key === 'Escape' && picker.open) { event.preventDefault(); close(); return; }
-      if (!['ArrowDown','ArrowUp','Home','End'].includes(event.key)) return;
+      if ((event.target as HTMLElement).matches('input,select') || !['ArrowDown','ArrowUp','Home','End'].includes(event.key)) return;
       const items = [...menu.querySelectorAll<HTMLElement>('.task-group, .task-section[open] > .task-option')];
       if (!items.length) return;
       event.preventDefault();
@@ -1474,16 +1566,36 @@ function wireControls(): void {
       if (picker.open && !picker.contains(event.target as Node)) picker.open = false;
     });
   }
-  const searchEl = document.getElementById('side-search') as HTMLInputElement | null;
-  if (searchEl) {
-    searchEl.oninput = () => {
-      searchQuery = searchEl.value;
+  const searches = [...document.querySelectorAll<HTMLInputElement>('#side-search, #picker-search')];
+  for (const box of searches) {
+    box.oninput = () => {
+      if (choiceBusy) { box.value = searchQuery; return; }
+      searchQuery = box.value.slice(0, 240);
+      for (const other of searches) other.value = searchQuery;
+      stateEpoch++; lastFingerprint = ''; pinnedTarget = null;
+      window.clearTimeout(searchTimer);
+      searchTimer = window.setTimeout(() => void pollNow(), 250);
       render();
+    };
+  }
+  const scopes = [...document.querySelectorAll<HTMLSelectElement>('[data-history-scope]')];
+  for (const scope of scopes) {
+    scope.value = allHistory ? 'all' : 'current';
+    scope.disabled = isWebMode;
+    scope.onchange = () => {
+      if (choiceBusy) { scope.value = allHistory ? 'all' : 'current'; return; }
+      allHistory = scope.value === 'all';
+      for (const other of scopes) other.value = scope.value;
+      stateEpoch++; lastFingerprint = ''; pinnedTarget = null; selectedSid = null;
+      choiceBusy = false; earlierEvents.clear();
+      state = {...state, sessions: []};
+      render(); void pollNow();
     };
   }
   const refreshBtn = document.getElementById('refresh-btn');
   if (refreshBtn) {
     refreshBtn.onclick = () => {
+      retryAfter = 0;
       refreshBtn.classList.add('spinning');
       setTimeout(() => refreshBtn.classList.remove('spinning'), 520);
       lastFingerprint = '';
@@ -1505,7 +1617,7 @@ function wireControls(): void {
   }
 }
 
-if (app) {
+function bindHost(app: App): void {
   app.ontoolinput = () => {
     setLiveBadge(true, '同步中');
   };
@@ -1516,6 +1628,9 @@ if (app) {
       return;
     }
     hostConversation = result.structuredContent.conversation_id || '';
+    if (hostConversation !== state.conversation_id) earlierEvents.clear();
+    allHistory = !hostConversation;
+    document.querySelectorAll<HTMLSelectElement>('[data-history-scope]').forEach(el => { el.value = allHistory ? 'all' : 'current'; });
     viewedConversation = null;
     if (!hostConversation) {
       const {sessions, focus_session_id, focus_dispatch_id} = result.structuredContent;
@@ -1652,9 +1767,8 @@ async function boot(): Promise<void> {
     }
     setInterval(() => void pollNow(), 800);
   } else if (app) {
-    await app.connect();
-    const ctx = app.getHostContext();
-    applyTheme(ctx?.theme);
+    bindHost(app);
+    setLiveBadge(false, '连接中');
     await pollNow();
     setInterval(() => void pollNow(), 800);
   }
