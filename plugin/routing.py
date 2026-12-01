@@ -157,13 +157,25 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
             if old["status"] == "failed" and failed_before_launch(old["trace"]):
                 start_job(db, job_id, old["executor"], retry=True)
                 return _dispatch_receipt(db, conversation, job_id, replayed=False)
-            return _dispatch_receipt(db, conversation, job_id, replayed=True)
-        stamp = now_ms()
-        db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,status,created,updated,requested_speed)
-                      VALUES (?,?,?,?,?,?,?,'pending',?,?,?)""", (job_id, *spec, stamp, stamp, codex_speed))
+            if old["status"] != "pending":
+                return _dispatch_receipt(db, conversation, job_id, replayed=True)
+        else:
+            stamp = now_ms()
+            db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,status,created,updated,requested_speed)
+                          VALUES (?,?,?,?,?,?,?,'pending',?,?,?)""", (job_id, *spec, stamp, stamp, codex_speed))
         route = saved_executor(db, conversation)
-        if route and executable(route):
+        available = [key for key in EXECUTORS if executable(key)]
+        if not available:
+            raise ValueError("未检测到 Codex 或 DSH，请安装并配置其中一个执行器后重试派单")
+        if route in available:
             start_job(db, job_id, route)
+        elif len(available) == 1:
+            if route and db.execute("SELECT 1 FROM jobs WHERE conversation=? AND status='pending' AND resume!='' LIMIT 1",
+                                    (conversation,)).fetchone():
+                raise ValueError(f"续接原会话需要 {route}，请恢复该执行器后重试")
+            start_pending(db, conversation, available[0])
+        else:
+            return _dispatch_receipt(db, conversation, job_id, replayed=old is not None)
         return _dispatch_receipt(db, conversation, job_id, replayed=False)
 
 
@@ -177,6 +189,14 @@ def saved_executor(db, conversation):
     if route and has_dispatched(db, conversation):
         return route[0]
     return "codex" if legacy_dispatch.conversation_launches(conversation) else None
+
+
+def start_pending(db, conversation, executor, first_job=""):
+    db.execute("INSERT OR REPLACE INTO routes VALUES (?,?)", (conversation, executor))
+    queued = db.execute("""SELECT id FROM jobs WHERE conversation=? AND status='pending'
+                           ORDER BY (id=?) DESC, created, rowid""", (conversation, first_job)).fetchall()
+    for item in queued:
+        start_job(db, item["id"], executor)
 
 
 def choose(conversation, executor, job_id=""):
@@ -199,15 +219,10 @@ def choose(conversation, executor, job_id=""):
             raise ValueError("首次派单时，请在弹窗中选择执行器")
         if not executable(executor):
             raise ValueError(f"未找到 {executor} 命令，请安装后重试检测")
-        db.execute("INSERT OR REPLACE INTO routes VALUES (?,?)", (conversation, executor))
         if job_id:
-            start_job(db, job_id, executor)
-            # Submissions that arrived while the first decision was pending share the same choice.
-            queued = db.execute("SELECT id FROM jobs WHERE conversation=? AND status='pending' ORDER BY created,rowid",
-                                (conversation,)).fetchall()
-            for item in queued:
-                start_job(db, item[0], executor)
+            start_pending(db, conversation, executor, job_id)
             return _dispatch_receipt(db, conversation, job_id, replayed=False)
+        db.execute("INSERT OR REPLACE INTO routes VALUES (?,?)", (conversation, executor))
 
 
 def set_speed(conversation, speed, job_id=""):

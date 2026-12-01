@@ -155,6 +155,62 @@ class DispatchTests(unittest.TestCase):
         self.assertIsNone(state["route_executor"])
         self.assertEqual(state["pending_choice"]["dispatch_id"], "one")
 
+    def test_single_executor_starts_once_and_is_remembered_per_conversation(self):
+        for executor in routing.EXECUTORS:
+            with self.subTest(executor=executor):
+                chat = "only-" + executor
+                job = "job-" + executor
+
+                def submit():
+                    return routing.prepare(chat, job, "test task", self.cwd, "read-only")
+
+                before = self.spawn.call_count
+                with patch.object(routing, "executable", side_effect=lambda name: name == executor):
+                    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                        attempts = [pool.submit(submit) for _ in range(2)]
+                        receipts = [attempt.result() for attempt in attempts]
+                    self.assertEqual(sorted(r["replayed"] for r in receipts), [False, True])
+                    self.assertTrue(all((r["status"], r["executor"]) == ("running", executor) for r in receipts))
+                    self.assertIsNone(routing.context_state(chat)["pending_choice"])
+                # Both executors are now installed. Only a new chat should prompt.
+                followup = routing.prepare(chat, job + "-next", "next task", self.cwd)
+                self.assertEqual(followup["executor"], executor)
+                self.assertEqual(routing.context_state(chat)["route_executor"], executor)
+                self.assertEqual(self.spawn.call_count, before + 2)
+        self.prepare("new-chat", "both")
+        self.assertEqual(routing.context_state("new-chat")["pending_choice"]["dispatch_id"], "both")
+
+    def test_no_executor_reports_installation_and_allows_retry(self):
+        with patch.object(routing, "executable", return_value=None):
+            with self.assertRaisesRegex(ValueError, "未检测到 Codex 或 DSH"):
+                self.prepare("A", "first")
+            self.assertIsNone(routing.context_state("A")["pending_choice"])
+            self.spawn.assert_not_called()
+        with patch.object(routing, "executable", side_effect=lambda name: name == "dsh"):
+            self.prepare("A", "first")
+        self.assertEqual(routing.context_state("A")["route_executor"], "dsh")
+        self.spawn.assert_called_once()
+
+    def test_pending_first_dispatch_recovers_when_only_one_executor_remains(self):
+        self.prepare("A", "first")
+        self.prepare("A", "second")
+        with patch.object(routing, "executable", side_effect=lambda name: name == "codex"):
+            self.prepare("A", "first")
+        self.assertEqual(self.spawn.call_count, 2)
+        self.assertEqual(routing.context_state("A")["route_executor"], "codex")
+        self.assertIsNone(routing.context_state("A")["pending_choice"])
+
+    def test_missing_saved_executor_switches_for_fresh_tasks_only(self):
+        self.prepare("A", "first")
+        routing.choose("A", "codex", "first")
+        with patch.object(routing, "executable", side_effect=lambda name: name == "dsh"):
+            with self.assertRaisesRegex(ValueError, "续接原会话需要 codex"):
+                routing.prepare("A", "resume", "continue", self.cwd, resume="codex-session")
+            self.assertEqual(routing.context_state("A")["route_executor"], "codex")
+            self.prepare("A", "fresh")
+        self.assertEqual(routing.context_state("A")["route_executor"], "dsh")
+        self.assertEqual(self.spawn.call_count, 2)
+
     def test_only_prelaunch_failures_can_replay_the_same_dispatch(self):
         self.prepare("A", "one")
         routing.choose("A", "codex", "one")

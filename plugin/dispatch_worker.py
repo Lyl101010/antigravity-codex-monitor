@@ -181,6 +181,9 @@ def project_codex_command(trace, record, stamp):
 
 
 def run_codex(job, trace, diagnostics):
+    cli = routing.executable("codex")
+    if not cli:
+        raise ValueError("找不到 Codex 启动程序")
     windows = os.name == "nt"
     script = routing.ROOT / "scripts" / ("run-codex.ps1" if windows else "run-codex.sh")
     args = (["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
@@ -188,7 +191,8 @@ def run_codex(job, trace, diagnostics):
     with tempfile.TemporaryDirectory() as folder:
         prompt = Path(folder)/"prompt.txt"
         prompt.write_text(job["prompt"], encoding="utf-8")
-        for win, unix, value in [("-DispatchId", "--dispatch-id", job["id"]), ("-TargetPath", "--target-path", job["cwd"]),
+        for win, unix, value in [("-CodexPath", "--codex-path", cli),
+                                 ("-DispatchId", "--dispatch-id", job["id"]), ("-TargetPath", "--target-path", job["cwd"]),
                                  ("-Model", "--model", CODEX_MODEL), ("-Speed", "--speed", job["codex_speed"]),
                                  ("-Sandbox", "--sandbox", routing.dispatch_sandbox(job["mode"])),
                                  ("-Mode", "--mode", job["mode"]), ("-Effort", "--effort", job["effort"]),

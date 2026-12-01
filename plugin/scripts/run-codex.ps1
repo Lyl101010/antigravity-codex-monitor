@@ -6,7 +6,8 @@ param(
     [ValidateSet('inherit','fast','standard')][string]$Speed='inherit',
     [string]$Model='', [string]$Prompt='', [string]$PromptFile='',
     [string]$ResumeSessionId='', [switch]$InPlace, [string]$DispatchId='',
-    [ValidateSet('','read-only','workspace-write','full-access',IgnoreCase=$false)][string]$Sandbox=''
+    [ValidateSet('','read-only','workspace-write','full-access',IgnoreCase=$false)][string]$Sandbox='',
+    [string]$CodexPath=''
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Sandbox) { $Sandbox = if ($Mode -eq 'write') { 'workspace-write' } else { 'read-only' } }
@@ -19,13 +20,15 @@ if ($PSBoundParameters.ContainsKey('DispatchId')) {
 } else { $DispatchId = [guid]::NewGuid().ToString() }
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $OutputEncoding = [Text.UTF8Encoding]::new($false)
-$codex = Get-Command codex -ErrorAction SilentlyContinue
-if (-not $codex) {
-    foreach ($candidate in @((Join-Path $env:APPDATA 'npm/codex.cmd'), (Join-Path $env:LOCALAPPDATA 'Programs/OpenAI/Codex/bin/codex.exe'), (Join-Path $env:USERPROFILE '.local/bin/codex.exe'))) {
-        if (Test-Path -LiteralPath $candidate) { $codex = Get-Command $candidate; break }
+if (-not $CodexPath) {
+    $CodexPath = (Get-Command codex -ErrorAction SilentlyContinue).Source
+    if (-not $CodexPath) {
+        foreach ($candidate in @((Join-Path $env:APPDATA 'npm/codex.cmd'), (Join-Path $env:LOCALAPPDATA 'Programs/OpenAI/Codex/bin/codex.exe'), (Join-Path $env:USERPROFILE '.local/bin/codex.exe'))) {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $CodexPath = $candidate; break }
+        }
     }
 }
-if (-not $codex) { throw 'codex not found on PATH' }
+if (-not $CodexPath) { throw 'codex not found' }
 if ($PromptFile) { $Prompt = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $PromptFile).Path, [Text.Encoding]::UTF8) }
 if (-not $Prompt.Trim()) { throw 'Provide -Prompt or -PromptFile' }
 
@@ -81,7 +84,7 @@ if (-not $scratchTask -and (Get-Command git -ErrorAction SilentlyContinue)) {
 if ($isGit -and -not $InPlace) { $target = $root.Trim() }
 $config = 'model_reasoning_effort="{0}"' -f $Effort
 if ($PSVersionTable.PSVersion -lt [version]'7.3' -or $PSNativeCommandArgumentPassing -eq 'Legacy' -or
-    ($PSNativeCommandArgumentPassing -eq 'Windows' -and $codex.Source -match '\.(cmd|bat|ps1)$')) {
+    ($PSNativeCommandArgumentPassing -eq 'Windows' -and $CodexPath -match '\.(cmd|bat|ps1)$')) {
     $config = $config.Replace('"', '\"')
 }
 $arguments = @('exec')
@@ -141,7 +144,7 @@ Write-Output "DISPATCH_ID: $DispatchId`nSESSION_ID: $ResumeSessionId`nWORKDIR: $
 $old = $ErrorActionPreference
 try {
     $ErrorActionPreference = 'Continue'
-    $Prompt | & $codex.Source @arguments 2>&1 | ForEach-Object {
+    $Prompt | & $CodexPath @arguments 2>&1 | ForEach-Object {
         $line = $_.ToString()
         Write-Host $line
         if ($line.StartsWith('{')) {

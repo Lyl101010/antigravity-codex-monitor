@@ -1,0 +1,88 @@
+"""CLI discovery with installation records outside the process PATH."""
+from pathlib import Path
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin"))
+import executables
+
+
+class ExecutableTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        for manager in (patch.dict(os.environ, {"PATH": ""}, clear=True),
+                        patch.object(Path, "home", return_value=self.root)):
+            manager.start()
+            self.addCleanup(manager.stop)
+        executables.registered_dirs.cache_clear()
+        self.addCleanup(executables.registered_dirs.cache_clear)
+
+    def make_cli(self, relative):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        path.chmod(0o755)
+        return path
+
+    def test_custom_npm_prefix_and_explicit_portable_binary(self):
+        prefix = self.root / "自定义 tools"
+        (self.root / ".npmrc").write_text(f'prefix="{prefix}"\n', encoding="utf-8")
+        for name in ("codex", "dsh"):
+            rel = name + ".cmd" if os.name == "nt" else "bin/" + name
+            cli = self.make_cli(prefix / rel)
+            self.assertEqual(executables.executable(name), str(cli))
+        extra = self.make_cli("portable/独立程序.exe")
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_CODEX_PATH=str(extra)):
+            self.assertEqual(executables.executable("codex"), str(extra))
+            extra.unlink()
+            self.assertIsNone(executables.executable("codex"))
+
+    def test_standalone_codex_with_nonstandard_home(self):
+        store = self.root / "my codex home"
+        cli = self.make_cli(store / "packages/standalone/current/bin" / ("codex.exe" if os.name == "nt" else "codex"))
+        with patch.dict(os.environ, CODEX_HOME=str(store)):
+            self.assertEqual(executables.executable("codex"), str(cli))
+
+    def test_windows_detects_registered_desktop_and_updated_user_path(self):
+        cli = self.make_cli("custom DSH/resources/runtime/cli/bin/dsh.cmd")
+        codex = self.make_cli("custom Codex/codex.exe")
+        with patch.object(sys, "platform", "win32"), \
+             patch.object(executables, "windows_install_dirs", return_value=[self.root / "custom DSH"]), \
+             patch.object(executables, "windows_path_dirs", return_value=[str(codex.parent)]):
+            self.assertEqual(executables.executable("dsh"), str(cli))
+            self.assertEqual(executables.executable("codex"), str(codex))
+
+    def test_macos_uses_cli_from_registered_moved_bundle(self):
+        for name, relative in (("dsh", "runtime/cli/bin/dsh"), ("codex", "codex")):
+            bundle = self.root / "Tools" / (name + ".app")
+            cli = self.make_cli(bundle / "Contents/Resources" / relative)
+            result = subprocess.CompletedProcess([], 0, str(bundle) + "\n", "")
+            with patch.object(sys, "platform", "darwin"), patch.object(subprocess, "run", return_value=result) as lookup:
+                self.assertEqual(executables.executable(name), str(cli))
+                self.assertIn("URLForApplicationWithBundleIdentifier", lookup.call_args.args[0][-1])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Launch Services")
+    def test_native_launch_services_returns_an_installed_application(self):
+        finder = executables.mac_app("com.apple.finder")
+        self.assertIsNotNone(finder)
+        self.assertTrue((finder / "Contents/Info.plist").is_file())
+
+    def test_linux_reads_xdg_launcher_without_executing_it(self):
+        data = self.root / "custom-data"
+        apps = data / "applications"
+        apps.mkdir(parents=True)
+        for name, desktop_id, relative in (("dsh", "com.deepseek.dsh", "resources/runtime/cli/bin/dsh"),
+                                           ("codex", "com.openai.codex", "resources/codex")):
+            root = self.root / ("moved app " + name)
+            cli = self.make_cli(root / relative)
+            (apps / (desktop_id + ".desktop")).write_text(
+                f'[Desktop Entry]\nExec="{(root / "Launcher").as_posix()}" %U\n', encoding="utf-8")
+            with patch.object(sys, "platform", "linux"), patch.dict(os.environ, XDG_DATA_HOME=str(data)), \
+                 patch.object(subprocess, "run", side_effect=AssertionError("desktop launcher must not run")):
+                self.assertEqual(executables.executable(name), str(cli))

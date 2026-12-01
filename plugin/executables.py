@@ -1,17 +1,185 @@
-"""Discover the same executor binaries for the installer and the monitor."""
+"""Locate executor CLIs without changing PATH or executing candidate programs."""
+import configparser
+from functools import lru_cache
 import os
-import pathlib
-import shutil
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+
+
+def absolute(value):
+    """Ignore missing/relative entries instead of searching the active project."""
+    if value:
+        path = Path(os.path.expanduser(os.path.expandvars(str(value).strip().strip('"'))))
+        if path.is_absolute():
+            return path
+    return None
+
+
+def npm_prefix():
+    for key in ("npm_config_prefix", "NPM_CONFIG_PREFIX"):
+        prefix = absolute(os.environ.get(key))
+        if prefix:
+            return prefix
+    config = absolute(os.environ.get("NPM_CONFIG_USERCONFIG") or os.environ.get("npm_config_userconfig")) or Path.home() / ".npmrc"
+    try:
+        with config.open(encoding="utf-8-sig", errors="replace") as stream:
+            prefix = None
+            for line in stream:
+                key, sep, value = line.partition("=")
+                if sep and key.strip().lower() == "prefix":
+                    prefix = absolute(value.strip().strip("'\""))
+            return prefix
+    except OSError:
+        return None
+
+
+def windows_install_dirs(name):
+    import winreg
+
+    relative = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+    products = {"DeepSeek Harness"} if name == "dsh" else {"Codex", "OpenAI Codex", "Codex CLI"}
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(hive, relative, 0, winreg.KEY_READ | view) as parent:
+                    for index in range(winreg.QueryInfoKey(parent)[0]):
+                        try:
+                            with winreg.OpenKey(parent, winreg.EnumKey(parent, index)) as entry:
+                                if winreg.QueryValueEx(entry, "DisplayName")[0] in products:
+                                    root = absolute(winreg.QueryValueEx(entry, "InstallLocation")[0])
+                                    if root:
+                                        yield root
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+
+def windows_path_dirs():
+    import winreg
+
+    for hive, key in ((winreg.HKEY_CURRENT_USER, "Environment"),
+                      (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")):
+        try:
+            with winreg.OpenKey(hive, key) as entry:
+                yield from winreg.QueryValueEx(entry, "Path")[0].split(";")
+        except OSError:
+            continue
+
+
+def mac_app(bundle):
+    script = ('ObjC.import("AppKit"); ObjC.unwrap($.NSWorkspace.sharedWorkspace'
+              f'.URLForApplicationWithBundleIdentifier("{bundle}").path) || ""')
+    try:
+        result = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", script],
+                                capture_output=True, text=True, encoding="utf-8", timeout=2)
+        if result.returncode == 0:
+            return absolute(result.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def linux_app_dirs(name):
+    ids = (("com.deepseek.dsh", "deepseek-harness", "DeepSeek Harness") if name == "dsh"
+           else ("com.openai.codex", "codex", "Codex"))
+    data_dirs = [os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share",
+                 *os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":")]
+    for data in data_dirs:
+        base = absolute(data)
+        if not base:
+            continue
+        for app_id in ids:
+            config = configparser.ConfigParser(interpolation=None, strict=False)
+            try:
+                config.read(base / "applications" / (app_id + ".desktop"), encoding="utf-8")
+                parts = shlex.split(config.get("Desktop Entry", "Exec"))
+                launcher = absolute(parts[0]) if parts else None
+                if launcher:
+                    yield launcher.parent
+            except (OSError, UnicodeError, ValueError, configparser.Error):
+                continue
+
+
+@lru_cache(maxsize=6)
+def registered_dirs(name, platform, refresh):
+    # The visible panel polls frequently. Cache directory metadata, not file existence.
+    if platform == "win32":
+        dirs = list(windows_path_dirs())
+        for root in windows_install_dirs(name):
+            dirs.extend([root / "resources/runtime/cli/bin", root / "bin"] if name == "dsh" else
+                        [root / "bin", root / "resources", root / "app/resources"])
+    elif platform == "darwin":
+        bundle_id = "com.deepseek.dsh" if name == "dsh" else "com.openai.codex"
+        bundle_name = "DeepSeek Harness.app" if name == "dsh" else "Codex.app"
+        relative = "Contents/Resources/runtime/cli/bin" if name == "dsh" else "Contents/Resources"
+        dirs = [root / relative for root in (mac_app(bundle_id), Path.home() / "Applications" / bundle_name,
+                                              Path("/Applications") / bundle_name) if root]
+    else:
+        dirs = []
+        for root in linux_app_dirs(name):
+            dirs.extend([root / "resources/runtime/cli/bin", root / "bin"] if name == "dsh" else
+                        [root / "resources", root / "bin"])
+    return dirs
+
+
+def search_dirs(name, platform):
+    windows = platform == "win32"
+    yield from os.environ.get("PATH", os.defpath).split(os.pathsep)
+    if name == "codex":
+        yield os.environ.get("CODEX_INSTALL_DIR")
+        codex_home = absolute(os.environ.get("CODEX_HOME")) or Path.home() / ".codex"
+        current = codex_home / "packages/standalone/current"
+        yield current / "bin"
+        yield current
+    prefix = npm_prefix()
+    if prefix:
+        yield prefix if windows else prefix / "bin"
+    yield os.environ.get("PNPM_HOME")
+    yield Path.home() / ".local/bin"
+    if windows:
+        appdata = absolute(os.environ.get("APPDATA"))
+        local = absolute(os.environ.get("LOCALAPPDATA"))
+        if appdata:
+            yield appdata / "npm"
+        if local:
+            yield local / "Programs" / ("DeepSeek Harness/resources/runtime/cli/bin" if name == "dsh" else "OpenAI/Codex/bin")
+            yield local / "pnpm"
+    else:
+        yield os.environ.get("NVM_BIN")
+        yield os.environ.get("XDG_BIN_HOME")
+        yield Path.home() / ("Library/pnpm" if platform == "darwin" else ".local/share/pnpm")
+        brew = absolute(os.environ.get("HOMEBREW_PREFIX"))
+        if brew:
+            yield brew / "bin"
+        yield Path.home() / ".npm-global/bin"
+        yield "/usr/local/bin"
+        yield "/opt/homebrew/bin" if platform == "darwin" else "/home/linuxbrew/.linuxbrew/bin"
+    yield from registered_dirs(name, platform, int(time.monotonic() // 10))
 
 
 def executable(name):
-    found = shutil.which(name)
-    if found:
-        return found
-    if os.name == "nt":
-        programs = pathlib.Path(os.environ.get("LOCALAPPDATA", "")) / "Programs"
-        path = (programs / "DeepSeek Harness/resources/runtime/cli/bin/dsh.cmd" if name == "dsh"
-                else programs / "OpenAI/Codex/bin/codex.exe")
-        if path.is_file():
+    if name not in ("codex", "dsh"):
+        raise ValueError(f"Unknown executor: {name}")
+    windows = sys.platform == "win32"
+    extensions = (".exe", ".cmd", ".bat", ".com") if windows else ("",)
+    override = os.environ.get(f"ANTIGRAVITY_MONITOR_{name.upper()}_PATH")
+    if override:
+        path = absolute(override)
+        if path and (not windows or path.suffix.lower() in extensions) and path.is_file() and os.access(path, os.X_OK):
             return str(path)
+        return None
+    seen = set()
+    for value in search_dirs(name, sys.platform):
+        folder = absolute(value)
+        if not folder or folder in seen:
+            continue
+        seen.add(folder)
+        for extension in extensions:
+            path = folder / (name + extension)
+            if path.is_file() and os.access(path, os.X_OK):
+                return str(path)
     return None

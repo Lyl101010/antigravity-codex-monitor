@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 target='' prompt='' prompt_file='' resume='' mode=write effort=medium model='' in_place=0 sandbox='' speed=inherit
-dispatch_id='' dispatch_supplied=0
+dispatch_id='' dispatch_supplied=0 codex=''
 while (($#)); do
   case "$1" in
     --target-path) target=${2?}; shift 2;; --prompt) prompt=${2:?}; shift 2;;
@@ -9,6 +9,7 @@ while (($#)); do
     --mode) mode=${2:?}; shift 2;; --effort) effort=${2:?}; shift 2;;
     --model) model=${2?}; shift 2;; --in-place) in_place=1; shift;;
     --speed) speed=${2:?}; shift 2;;
+    --codex-path) codex=${2:?}; shift 2;;
     --sandbox) sandbox=${2?}; shift 2;;
     --dispatch-id) dispatch_id=${2?}; dispatch_supplied=1; shift 2;;
     *) printf 'Unknown argument: %s\n' "$1" >&2; exit 2;;
@@ -28,7 +29,7 @@ if [[ "$mode" == read-only && "$sandbox" != read-only ]]; then
 fi
 if [[ -n "$prompt_file" ]]; then prompt=$(cat "$prompt_file"); fi
 [[ -n "$prompt" ]] || { printf 'Prompt is required\n' >&2; exit 2; }
-codex=$(command -v codex || true)
+if [[ -z "$codex" ]]; then codex=$(command -v codex || true); fi
 if [[ -z "$codex" ]]; then for p in "$HOME/.local/bin/codex" "$HOME/.npm-global/bin/codex" /usr/local/bin/codex /opt/homebrew/bin/codex; do if [[ -x "$p" ]]; then codex=$p; break; fi; done; fi
 [[ -n "$codex" ]] || { printf 'codex not found\n' >&2; exit 2; }
 python=$(command -v python3 || command -v python || true)

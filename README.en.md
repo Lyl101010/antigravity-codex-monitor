@@ -15,7 +15,7 @@ Dispatch tasks from Antigravity to a local Codex CLI or DeepSeek Harness (DSH). 
 ## What's new in 2.0
 
 - Codex uses an amber activity bar and DSH uses a blue one. The pace adapts to the task, the duration of similar runs and the work observed so far. With auto-follow on, the bar stays in view as commands scroll past. On completion it fills and briefly brightens before the summary appears.
-- Choose Codex or DSH for the first dispatch, then switch future tasks from the header. Task IDs let a retry recover the original receipt. Git write tasks use isolated worktrees. When no project is selected, both executors share a directory for that conversation.
+- A new conversation starts its first task with the sole detected executor. If both Codex and DSH are available, choose once in the panel. Later tasks use the saved choice, which you can change in the header. Task IDs let a retry recover the original receipt. Git write tasks use isolated worktrees. When no project is selected, both executors share a directory for that conversation.
 - Read PowerShell commands, Markdown and source files with syntax highlighting. Additions and deletions are marked in both themes. DSH retains its blue theme.
 - See the recorded dispatcher and executor model and reasoning effort for each turn. Expand token totals, input, output and cache hits where available. The panel labels request, turn and session totals.
 - Select Fast, standard or the configured speed for the next Codex task. The Fast switch has a particle animation and a white thumb and border in dark mode. Selecting DSH hides the control and preserves the next Codex preset.
@@ -46,6 +46,8 @@ This recording uses sample tasks in the v2.0.2 panel. Watch the amber Codex bar 
 - **Google Antigravity 2.x**
 - At least one configured executor: the official Codex CLI with an active login, or DeepSeek Harness with `dsh headless` and a configured model.
 - **Python 3.10+**. Run `python3 -m pip install -r requirements.txt` in the project directory to install the MCP SDK and the dependencies your Python version needs to read Codex configuration and compressed DSH history.
+
+The monitor finds custom installs through Codex's standalone installation and npm's user-level global prefix. It also reads Windows installer records and the current registered PATH, queries macOS for installed app locations, and reads XDG desktop entries on Linux. Run `python3 install.py doctor` to see the detected CLI paths. For an unregistered portable copy, set `ANTIGRAVITY_MONITOR_CODEX_PATH` or `ANTIGRAVITY_MONITOR_DSH_PATH` to the absolute CLI file path in the monitor's MCP environment.
 
 Codex uses its local CLI model selection. Set `ANTIGRAVITY_MONITOR_CODEX_MODEL` in the monitor server environment to pin a model for monitor dispatches only. DSH uses its own configured model. To use credentials saved in DSH Desktop, opt in with `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1`. Fresh installations use workspace-write for write tasks and a read-only sandbox for read tasks.
 

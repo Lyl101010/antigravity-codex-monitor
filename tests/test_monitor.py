@@ -1070,7 +1070,12 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
         options = ['-s', 'workspace-write', '-c', 'model_reasoning_effort="medium"']
         generated = self.check_launcher(command, result, env,
                                         ['exec', '-C', str(target), *options, '--worktree', '-m', 'test-model', '--json', '-'])
-        self.check_launcher(command+['--speed', 'fast', '--resume', 'test-session', '--dispatch-id', '/explicit/bash'], result, env,
+        portable = self.path / 'outside PATH [codex]'
+        portable.write_text('#!/usr/bin/env bash\nexport TEST_EXIT=0\nexec "$TEST_PYTHON" "$TEST_STUB" "$@"\n',
+                            encoding='utf-8', newline='\n')
+        portable.chmod(0o755)
+        self.check_launcher(command+['--codex-path', portable.as_posix(), '--speed', 'fast', '--resume', 'test-session',
+                                     '--dispatch-id', '/explicit/bash'], result, dict(env, TEST_EXIT='91'),
                             ['exec', *options, '-c', 'service_tier=fast', '-m', 'test-model', 'resume', 'test-session', '--json', '-'],
                             dispatch_id='/explicit/bash')
         records = json.loads(self.dashboard.DISPATCH_LOG.read_text(encoding='utf-8'))
@@ -1099,7 +1104,10 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
         options = ['-s', 'workspace-write', '-c', 'model_reasoning_effort="medium"']
         self.check_launcher(command, result, env,
                             ['exec', '-C', str(target), *options, '--worktree', '-m', 'test-model', '--json', '-'])
-        self.check_launcher(command+['-Speed', 'standard', '-ResumeSessionId', 'test-session', '-DispatchId', 'ps:explicit'], result, env,
+        portable = self.path / 'outside PATH [codex].cmd'
+        portable.write_text('@set "TEST_EXIT=0"\n@"%TEST_PYTHON%" "%TEST_STUB%" %*\n', encoding='utf-8')
+        self.check_launcher(command+['-CodexPath', str(portable), '-Speed', 'standard', '-ResumeSessionId', 'test-session',
+                                     '-DispatchId', 'ps:explicit'], result, dict(env, TEST_EXIT='91'),
                             ['exec', *options, '-c', 'service_tier=default', '-m', 'test-model', 'resume', 'test-session', '--json', '-'],
                             dispatch_id='ps:explicit')
         env.update(TEST_GIT_ROOT='', TEST_EXIT='9')

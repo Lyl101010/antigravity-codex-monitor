@@ -16,7 +16,7 @@
 ## 2.0 的主要变化
 
 - **执行进度。** Codex 用橙金色、DSH 用蓝色显示任务进度。面板根据任务描述、同类任务耗时和已执行的工作量调整节奏。开启自动跟随时，长命令列表的进度条会停在消息区顶部。任务完成后，进度条走满并短暂高亮，再显示结束总结。
-- **按对话派单。** 首单在面板里选择 Codex 或 DSH。任务有固定编号，重复投递同一笔可取回原回执。Git 写任务使用隔离工作树。未选项目时，同一对话的两种执行器共用一个临时工作目录。
+- **按对话派单。** 新对话首次派单时，只检测到一个执行器就直接使用它；两个都可用时，在面板里选一次。同一对话后续沿用该选择。任务有固定编号，重复投递同一笔可取回原回执。Git 写任务使用隔离工作树。未选项目时，同一对话的两种执行器共用一个临时工作目录。
 - **实时查看执行。** 可展开正在运行的命令、工具输出、文件 Diff 和最终回复。PowerShell、代码和 Markdown 文件读取支持语法高亮，Diff 用红绿区分增删。浅色和深色都可使用，DSH 沿用蓝色标识。
 - **核对模型和用量。** 分别展示派单方和执行方的实际模型与强度。可用时展开 token 总数、输入、输出和缓存命中。面板注明最近一次调用、本轮合计或会话累计。
 - **下一笔 Codex 的速度。** 选择 Codex 时可将下一笔设为 Fast 或标准，或点「随配置」。开启时显示粒子动效，深色主题使用白色滑块和边框。选择 DSH 时收起速度控件，已保存的预设留给下一笔 Codex 任务。
@@ -47,6 +47,8 @@
 - **Google Antigravity 2.x** 桌面端
 - 至少配置一个执行器。Codex 用户安装官方 Codex CLI 并登录；DSH 用户安装并配置可运行 `dsh headless` 的 DeepSeek Harness。
 - **Python 3.10+**。在项目目录运行 `python -m pip install -r requirements.txt`，安装 MCP SDK 和当前 Python 版本读取 Codex 配置及 DSH 压缩历史所需的依赖。
+
+自定义安装目录也可以派单。插件会检查 Codex 官方安装目录和 npm 的用户级全局前缀。Windows 还会读取安装记录及最新登记的 PATH，macOS 会向系统查询应用位置，Linux 会读取 XDG 应用启动项。运行 `python install.py doctor` 可以看到找到的 CLI 路径。对于手动解压、没有安装记录的便携版，可以在 Monitor MCP 的环境设置中把 `ANTIGRAVITY_MONITOR_CODEX_PATH` 或 `ANTIGRAVITY_MONITOR_DSH_PATH` 设为 CLI 文件的绝对路径。
 
 Codex 默认由自己的 CLI 选择模型。如需只为监控派单固定型号，可在该 MCP 服务的环境中设置 `ANTIGRAVITY_MONITOR_CODEX_MODEL`。DSH 使用自己的模型配置。若需要使用 DSH Desktop 已保存的凭据，可自行开启 `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1`。首次安装默认使用工作区写权限，只读任务使用只读沙箱。
 
