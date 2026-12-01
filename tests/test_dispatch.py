@@ -91,6 +91,65 @@ class DispatchTests(unittest.TestCase):
     def prepare(self, conversation, dispatch):
         return routing.prepare(conversation, dispatch, "test task", self.cwd, "read-only")
 
+    def test_partial_and_bom_workspace_naming_settings(self):
+        policy = Path(self.cwd) / "workspace-names.json"
+        policy.write_text(json.dumps({"summary_length": 3, "shared_scratch": "自定义", "untitled_project": []}), encoding="utf-8-sig")
+        with patch.object(workspace_names, "__file__", str(policy.with_suffix(".py"))):
+            workspace_names.policy.cache_clear()
+            self.addCleanup(workspace_names.policy.cache_clear)
+            self.assertEqual(workspace_names.prompt_title("测试一二"), "测试一…")
+            self.assertEqual(workspace_names.policy()["shared_scratch"], "自定义")
+            self.assertEqual(workspace_names.policy()["untitled_project"], "未命名项目")
+            policy.write_text('{"conversation_sources":[{}, "first_dispatch"],"summary_length":null}', encoding="utf-8-sig")
+            workspace_names.policy.cache_clear()
+            self.assertEqual(workspace_names.policy()["conversation_sources"], ["first_dispatch"])
+            self.assertEqual(workspace_names.policy()["summary_length"], 32)
+
+    def test_resume_uses_native_directory_with_original_or_omitted_project(self):
+        project = Path(self.cwd)
+        checkout = project / "isolated"
+        checkout.mkdir()
+        self.prepare("owner", "first")
+        routing.choose("owner", "dsh", "first")
+        trace = {"session_id": "session-real", "workdir": str(checkout)}
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET trace=?, status='completed' WHERE id='first'", (json.dumps(trace),))
+        job = dict(id="next", conversation="owner", executor="dsh", mode="read-only", resume="session-real")
+        for path in ("", str(checkout), self.cwd):
+            self.assertEqual(dispatch_workspace.working_directory(dict(job, cwd=path)), checkout)
+        with self.assertRaisesRegex(ValueError, "所选项目"):
+            dispatch_workspace.working_directory(dict(job, cwd=str(project.parent)))
+        checkout.rmdir()
+        with self.assertRaisesRegex(ValueError, "不存在"):
+            dispatch_workspace.working_directory(dict(job, cwd=self.cwd))
+
+    def test_legacy_codex_resume_uses_native_checkout_even_with_original_project(self):
+        project = Path(self.cwd)
+        checkout = project / "legacy-worktree"
+        checkout.mkdir()
+        with closing(sqlite3.connect(project / "state_5.sqlite")) as db:
+            db.execute("CREATE TABLE threads(id TEXT, cwd TEXT)")
+            db.execute("INSERT INTO threads VALUES (?, ?)", ("legacy-session", str(checkout)))
+            db.commit()
+        launcher = routing.database().with_name("codex-worker-dispatches.json")
+        launcher.write_text(json.dumps([dict(session_id="legacy-session", target_root=self.cwd)]), encoding="utf-8")
+        job = dict(id="retry", executor="codex", conversation="owner", resume="legacy-session", mode="read-only")
+        for cwd in (self.cwd, ""):
+            self.assertEqual(dispatch_workspace.working_directory(dict(job, cwd=cwd)), checkout)
+        checkout.rmdir()
+        with self.assertRaisesRegex(ValueError, "不存在"):
+            dispatch_workspace.working_directory(dict(job, cwd=self.cwd))
+
+    def test_dsh_usage_preserves_known_counts_without_cache_measurement(self):
+        path = Path(self.cwd) / "session.jsonl"
+        records = [{"type": "turn/start", "time": 10}]
+        for usage in ({"inputTokens": 5, "outputTokens": 1, "totalTokens": 6},
+                      {"inputTokens": 3, "outputTokens": 2, "cacheReadTokens": 1}):
+            records.append({"type": "assistant/message", "data": {"usage": usage}})
+        path.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+        turn, = run_models._dsh_turns(path, run_models.signature(path))
+        self.assertEqual(turn[4], {"scope": "turn", "input": 9, "output": 3, "total": 12})
+
     def test_failed_git_probe_blocks_repository_writes_only(self):
         base = Path(self.cwd)
         project = base / "项目"

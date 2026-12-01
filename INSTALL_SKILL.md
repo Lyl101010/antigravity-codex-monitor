@@ -9,6 +9,8 @@ description: Automated deployment, verification, and uninstallation contract for
 
 ## Step 1：前置环境诊断
 
+在 macOS 或 Linux 遇到 `externally-managed-environment` 时，运行 `python3 -m venv ~/.local/share/antigravity-monitor/venv` 并使用该环境的 `bin/python` 完成依赖安装、体检、安装和验收。保留该解释器供 Monitor 启动。
+
 在仓库根目录执行：
 
 ```bash

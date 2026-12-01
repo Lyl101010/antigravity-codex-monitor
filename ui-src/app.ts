@@ -90,7 +90,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.1.2' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.1.3' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -1398,6 +1398,7 @@ async function pollNow(): Promise<void> {
   const epoch = stateEpoch;
   if (choiceBusy || pollInFlight === epoch) return;
   pollInFlight = epoch;
+  let sentRefresh = false;
   try {
     let data: unknown;
     if (isWebMode) {
@@ -1409,11 +1410,13 @@ async function pollNow(): Promise<void> {
     } else if (app) {
       if (!connected) await connectHost();
       if (!connected || epoch !== stateEpoch) return;
+      sentRefresh = refreshExecutors;
+      refreshExecutors = false;
       const res = await app.callServerTool({
         name: 'get_codex_state',
         arguments: {
           ...(hostConversation || viewedConversation ? { conversation_id: hostConversation || viewedConversation } : {}),
-          last_fingerprint: lastFingerprint, all_history: allHistory, query: searchQuery, refresh_executors: refreshExecutors,
+          last_fingerprint: lastFingerprint, all_history: allHistory, query: searchQuery, refresh_executors: sentRefresh,
           limit: 15,
           session_id: pinnedTarget?.sessionId || (runningAtPinRelease ? selectedSid || '' : ''),
           dispatch_id: pinnedTarget?.dispatchId || '',
@@ -1424,10 +1427,10 @@ async function pollNow(): Promise<void> {
     }
     if (epoch !== stateEpoch) return;
     if (!isDashboardState(data)) throw new Error('Invalid dashboard state');
-    refreshExecutors = false;
     applyIncoming(data);
     setLiveBadge(true, '实时同步');
   } catch {
+    if (sentRefresh) refreshExecutors = true;
     if (epoch === stateEpoch) setLiveBadge(false, '重连中');
   } finally {
     if (pollInFlight === epoch) pollInFlight = null;

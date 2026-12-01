@@ -5,6 +5,7 @@ from pathlib import Path
 import queue
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -109,7 +110,7 @@ def require_owned_plugin(target):
     manifest = target/'plugin.json'
     if manifest.is_file():
         try:
-            data = json.loads(manifest.read_text(encoding='utf-8'))
+            data = json.loads(manifest.read_text(encoding='utf-8-sig'))
         except ValueError:
             data = None
         if isinstance(data, dict) and data.get('name') == PLUGIN_NAME:
@@ -155,10 +156,20 @@ def install(args):
     target = check_target(args.target_dir)
     target.parent.mkdir(parents=True, exist_ok=True)
     with updates.install_lock(target):
+        if args.force and target.exists():
+            require_owned_plugin(target)
+            config_file = target / 'mcp_config.json'
+            config = json.loads(config_file.read_text(encoding='utf-8-sig')) if config_file.is_file() else {}
+            entry = config.get('mcpServers', {}).get('monitor', {})
+            env = monitor_env(entry, target)
+            profile = env.get('USERPROFILE' if os.name == 'nt' else 'HOME') or str(Path.home())
+            home = Path(env.get('CODEX_HOME') or Path(profile) / '.codex')
+            with updates.idle_dispatches((target / home).resolve()):
+                return install_locked(args, target, config)
         return install_locked(args, target)
 
 
-def install_locked(args, target):
+def install_locked(args, target, config=None):
     previous = updates.installed_version(target)
     version = updates.installed_version(ROOT / 'plugin')
     expected = getattr(args, 'update_from', None)
@@ -173,7 +184,8 @@ def install_locked(args, target):
     if notice:
         print(f"大版本更新 v{previous} → v{version}。{notice['message']}", file=sys.stderr, flush=True)
     config_file = target / 'mcp_config.json'
-    config = json.loads(config_file.read_text(encoding='utf-8-sig')) if config_file.is_file() else {}
+    if config is None:
+        config = json.loads(config_file.read_text(encoding='utf-8-sig')) if config_file.is_file() else {}
     monitor = config.setdefault('mcpServers', {}).setdefault('monitor', {})
     info = doctor(args)
     py = info['python']
@@ -257,11 +269,12 @@ def install_locked(args, target):
 
 def verify(args):
     target = check_target(args.target_dir)
-    config = json.loads((target/'mcp_config.json').read_text(encoding='utf-8'))
+    config = json.loads((target/'mcp_config.json').read_text(encoding='utf-8-sig'))
     entry = config['mcpServers']['monitor']
     command = args.python or entry['command']
     cmd = [command] + [x.replace('${PLUGIN_ROOT}', str(target)) for x in entry['args']]
-    proc = subprocess.Popen(cmd, env=monitor_env(entry, target), cwd=target, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding='utf-8', bufsize=1)
+    env = {**monitor_env(entry, target), 'ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY': '1'}
+    proc = subprocess.Popen(cmd, env=env, cwd=target, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding='utf-8', bufsize=1)
     responses = queue.Queue()
     def read():
         for line in proc.stdout:
@@ -302,8 +315,11 @@ def verify(args):
         size = len(html.encode('utf-8'))
         if not 0 < size < 10*1024*1024 or '<html' not in html.lower():
             raise RuntimeError('Invalid UI resource')
+        state = request(4, 'tools/call', {'name': 'get_codex_state', 'arguments': {'all_history': True, 'limit': 1}})
+        if state.get('isError') or not isinstance((state.get('structuredContent') or {}).get('sessions'), list):
+            raise RuntimeError('无法读取已安装面板的任务状态，请检查配置和本地历史记录。')
         panel_only = getattr(args, 'panel_only', False)
-        facts = {'verified': True, 'panel_verified': True, 'html_bytes': size, 'tools': sorted(names)}
+        facts = {'verified': True, 'panel_verified': True, 'state_verified': True, 'html_bytes': size, 'tools': sorted(names)}
         if not panel_only:
             executors = executor_report(target, entry, target / 'executables.py', command)
             if not any(item['available'] for item in executors.values()):
@@ -370,8 +386,11 @@ def main(argv=None):
             except UnicodeEncodeError:
                 print(json.dumps(result, indent=2))
         return 0
-    except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
-        print(json.dumps({'error':str(exc)}) if args.json else str(exc), file=sys.stderr)
+    except (OSError, ValueError, RuntimeError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        failure = {'error': str(exc)}
+        if isinstance(exc, updates.TasksRunning):
+            failure['waiting_for_tasks'] = True
+        print(json.dumps(failure) if args.json else str(exc), file=sys.stderr)
         return 1
 
 if __name__ == '__main__':

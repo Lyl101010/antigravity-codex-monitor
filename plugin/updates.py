@@ -1,4 +1,5 @@
 """Discover and install stable Monitor releases from the project's public GitHub repository."""
+from contextlib import closing, contextmanager
 import hashlib
 import http.client
 import json
@@ -6,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -13,22 +15,24 @@ import tempfile
 import threading
 import time
 from urllib import request
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 import zipfile
 
 if __package__:
-    from .dispatch_log import locked
+    from . import dispatch_log
 else:
-    from dispatch_log import locked
+    import dispatch_log
 
 
 def install_lock(root):
-    return locked(root.parent / f".{root.name}.install.lock")
+    return dispatch_log.locked(root.parent / f".{root.name}.install.lock")
 
 
 NAME = "antigravity-codex-monitor"
 REPO = "Lyl101010/" + NAME
 LATEST_API = f"https://api.github.com/repos/{REPO}/releases/latest"
+LATEST_METADATA = f"https://github.com/{REPO}/releases/latest/download/monitor-update.json"
 NOTICE_FILE = "major-upgrade.json"
 MAX_ZIP = 32 * 1024 * 1024
 MAX_UNPACKED = 128 * 1024 * 1024
@@ -78,11 +82,27 @@ class ReleaseRedirect(request.HTTPRedirectHandler):
 
 def open_github(url, accept):
     req = request.Request(url, headers={"Accept": accept, "User-Agent": NAME})
-    return request.build_opener(ReleaseRedirect()).open(req, timeout=10)
+    opener = request.build_opener(ReleaseRedirect())
+    try:
+        return opener.open(req, timeout=10)
+    except HTTPError as exc:
+        if exc.code != 618 or not url.startswith(f"https://github.com/{REPO}/releases/"):
+            raise
+        exc.close()
+        # An intermediate cache can retain GitHub's expired signed asset redirect.
+        req = request.Request(f"{url}?refresh={time.time_ns()}", headers=req.headers)
+        return opener.open(req, timeout=10)
 
 
 def latest_release():
-    with open_github(LATEST_API, "application/vnd.github+json") as response:
+    try:
+        response = open_github(LATEST_API, "application/vnd.github+json")
+    except HTTPError as exc:
+        if exc.code not in (403, 429):
+            raise
+        exc.close()
+        response = open_github(LATEST_METADATA, "application/json")
+    with response:
         raw = response.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
         raise ValueError("GitHub 版本信息过大")
@@ -150,20 +170,44 @@ def extract_package(archive, dest, version):
         raise ValueError("安装包中的插件名称或版本不匹配")
 
 
+def running_dispatches(db, log):
+    if db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone():
+        for updated, raw in db.execute("SELECT updated,trace FROM jobs WHERE status='running'"):
+            trace = json.loads(raw)
+            pid = trace.get("worker") or trace.get("launch_pid")
+            if (pid and dispatch_log.worker_alive(pid)) or time.time_ns() // 1_000_000 - updated < 15000:
+                return True
+    return any(dispatch_log.active(log, row) is True for row in dispatch_log.running(log))
+
+
 def active_jobs():
-    # Running workers keep using their installed scripts until the job finishes.
-    import dispatch_log
     import routing
     routing.reap_interrupted()
     with routing.connection() as db:
-        if db is not None:
-            for row in db.execute("SELECT updated,trace FROM jobs WHERE status='running'"):
-                trace = json.loads(row["trace"])
-                pid = trace.get("worker") or trace.get("launch_pid")
-                if (pid and routing.worker_alive(pid)) or routing.now_ms() - row["updated"] < 15000:
-                    return True
-    log = dispatch_log.log_path()
-    return any(dispatch_log.active(log, row) is True for row in dispatch_log.running(log))
+        return running_dispatches(db, dispatch_log.log_path())
+
+
+class TasksRunning(RuntimeError):
+    pass
+
+
+@contextmanager
+def idle_dispatches(home):
+    # Both gates already exist in older launchers. A routed worker must commit its
+    # row, and a standalone launcher must publish its lease, before executing a CLI.
+    home.mkdir(parents=True, exist_ok=True)
+    log = home / "codex-worker-dispatches.json"
+    with closing(sqlite3.connect(home / "antigravity-monitor.sqlite", timeout=12)) as db:
+        try:
+            db.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc).lower():
+                raise TasksRunning("有任务正在启动，请在任务结束后重试更新。") from exc
+            raise
+        with dispatch_log.locked(log.with_suffix(".json.os-lock")):
+            if running_dispatches(db, log):
+                raise TasksRunning("有任务正在运行，请在任务结束后重试更新。")
+            yield
 
 
 class MonitorUpdates:
@@ -248,7 +292,10 @@ class MonitorUpdates:
                     reason = "安装器未能完成更新"
                     if lines:
                         try:
-                            reason = json.loads(lines[-1]).get("error") or reason
+                            failure = json.loads(lines[-1])
+                            if failure.get("waiting_for_tasks"):
+                                return {**self.local_state(), "waiting_for_tasks": True}
+                            reason = failure.get("error") or reason
                         except (ValueError, AttributeError):
                             pass
                     raise ValueError(str(reason)[:400])

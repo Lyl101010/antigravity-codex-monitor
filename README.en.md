@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English**
 
-[![Version](https://img.shields.io/badge/version-2.1.2-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.1.3-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -76,6 +76,8 @@ Paste this prompt into Antigravity:
 > Clone `https://github.com/Lyl101010/antigravity-codex-monitor.git`, read `INSTALL_SKILL.md`, and run `python3 -m pip install -r requirements.txt`, `python3 install.py doctor --json`, `python3 install.py install --json`, and `python3 install.py verify --json` to deploy and verify the plugin.
 
 ### Option 2: Manual CLI Install
+
+If pip reports `externally-managed-environment`, run `python3 -m venv ~/.local/share/antigravity-monitor/venv` and `. ~/.local/share/antigravity-monitor/venv/bin/activate` first. Continue the installation in the same terminal and keep this environment for Monitor.
 
 Clone the repo or download and unzip the latest release from [Releases](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest), then run:
 

@@ -15,7 +15,19 @@ import routing
 
 @cache
 def policy():
-    return json.loads(Path(__file__).with_name("workspace-names.json").read_text("utf-8"))
+    defaults = {"conversation_sources": ["antigravity_title", "first_dispatch"], "summary_length": 32,
+                "untitled_conversation": "临时对话", "shared_scratch": "共享临时工作区", "untitled_project": "未命名项目"}
+    values = read_json(Path(__file__).with_name("workspace-names.json"))
+    for key in ("untitled_conversation", "shared_scratch", "untitled_project"):
+        if isinstance(values.get(key), str) and values[key].strip():
+            defaults[key] = values[key]
+    length = values.get("summary_length")
+    if type(length) is int and length > 0:
+        defaults["summary_length"] = length
+    sources = values.get("conversation_sources")
+    if isinstance(sources, list):
+        defaults["conversation_sources"] = [name for name in sources if name in defaults["conversation_sources"]]
+    return defaults
 
 
 def summary_db():

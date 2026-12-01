@@ -863,7 +863,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         relevant = [d for d in dispatches if d.get("session_id") in sids or d.get("dispatch_id") in dids]
         return build_state(limit, include_session_id, include_dispatch_id, conversation=conversation,
                            selection=(sids, dids, relevant))
-    workspace_names.apply_titles(visible)
+    workspace_names.apply_titles(visible, sync=os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") != "1")
     return {
         "history_version": 3,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
