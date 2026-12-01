@@ -83,7 +83,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const app = isWebMode ? null : new App({ name: 'Codex Monitor', version: '2.0.2' }, {});
+const app = isWebMode ? null : new App({ name: 'Codex Monitor', version: '2.0.3' }, {});
 
 let state: DashboardState =
   (window as unknown as { __INITIAL_STATE__?: DashboardState }).__INITIAL_STATE__ || { sessions: [] };
