@@ -47,6 +47,8 @@ This recording uses sample tasks in the v2.0.2 panel. Watch the amber Codex bar 
 - At least one configured executor: the official Codex CLI with an active login, or DeepSeek Harness with `dsh headless` and a configured model.
 - **Python 3.10+**. Run `python3 -m pip install -r requirements.txt` in the project directory to install the MCP SDK and the dependencies your Python version needs to read Codex configuration and compressed DSH history.
 
+The monitor finds custom installs through Codex's standalone installation and npm's user-level global prefix. It also reads Windows installer records and the current registered PATH, queries macOS for installed app locations, and reads XDG desktop entries on Linux. Run `python3 install.py doctor` to see the detected CLI paths. For an unregistered portable copy, set `ANTIGRAVITY_MONITOR_CODEX_PATH` or `ANTIGRAVITY_MONITOR_DSH_PATH` to the absolute CLI file path in the monitor's MCP environment.
+
 Codex uses its local CLI model selection. Set `ANTIGRAVITY_MONITOR_CODEX_MODEL` in the monitor server environment to pin a model for monitor dispatches only. DSH uses its own configured model. To use credentials saved in DSH Desktop, opt in with `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1`. Fresh installations use workspace-write for write tasks and a read-only sandbox for read tasks.
 
 To upgrade, run `python install.py install --force` from the new version, then `python install.py verify`. Once your active tasks finish, reload the Monitor MCP service or restart Antigravity. The installer retains a working configured Python interpreter, MCP settings and workspace naming preferences. Dispatch history and per-conversation executor choices live outside the plugin directory.
