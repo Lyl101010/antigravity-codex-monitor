@@ -24,12 +24,17 @@ The [installation guide](./INSTALL_SKILL.md) also covers agent-assisted installa
 
 ## Previews
 
-The following previews use synthetic tasks.
+This recording uses sample tasks in the v2.0.2 panel. Watch the amber Codex bar first. Then follow the blue DSH bar as it stays pinned above a growing command list, fills on completion and briefly brightens before the summary appears.
 
-![Antigravity Codex Monitor live demo](assets/demo.gif)
+![Codex and DSH task progress, sticky auto-follow and the completion summary](assets/demo.gif?v=2.0.2)
 
-![Light theme preview](assets/preview-light.png)
-![Dark theme preview](assets/preview-dark.png)
+**Codex · Light theme.** The login form has visible focus styles and the keyboard navigation test is running.
+
+![Light Codex panel with the amber task bar and keyboard navigation test](assets/preview-light.png?v=2.0.2)
+
+**DSH · Dark theme.** The command log beneath the blue bar shows the focus order checks.
+
+![Dark DSH panel with the blue task bar and focus order checks](assets/preview-dark.png?v=2.0.2)
 
 *(Open `plugin/ui/app.html?demo=1` or `?demo=1&theme=dark` locally in any browser for an interactive offline demo.)*
 

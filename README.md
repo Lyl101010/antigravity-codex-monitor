@@ -25,15 +25,17 @@
 
 ## 界面预览
 
-下面的截图和动图使用示例任务。
+以下动图录自 v2.0.2 面板，使用示例任务。先看 Codex 的橙金色进度条，再看 DSH 如何在命令列表变长时把蓝色进度条留在顶部。任务完成后，进度条走满并短暂高亮，再显示总结。
 
-![Antigravity Codex Monitor 实机动态演示](assets/demo.gif)
+![Codex 和 DSH 从执行、进度条吸顶到显示总结的动态演示](assets/demo.gif?v=2.0.2)
 
-### 浅色暖纸模式（左侧会话列表 + 实时对话流 / 命令输出 / 语法高亮 Diff）
-![Antigravity Codex Monitor 浅色模式预览](assets/preview-light.png)
+**Codex · 浅色模式**　登录表单已补齐焦点样式，正在运行键盘导航测试。
 
-### 深色书卷模式（自适应宿主深浅色，支持右上角一键切换）
-![Antigravity Codex Monitor 深色模式预览](assets/preview-dark.png)
+![浅色面板中 Codex 的橙金色任务进度条和键盘导航测试命令](assets/preview-light.png?v=2.0.2)
+
+**DSH · 深色模式**　蓝色进度条下方可以看到焦点顺序检查的命令记录。
+
+![深色面板中 DSH 的蓝色任务进度条和焦点顺序检查记录](assets/preview-dark.png?v=2.0.2)
 
 *(本地也可直接用浏览器打开 `plugin/ui/app.html?demo=1` 或 `?demo=1&theme=dark` 离线体验交互式演示界面。)*
 
