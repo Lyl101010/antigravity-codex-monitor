@@ -190,6 +190,25 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT codex_speed FROM jobs WHERE id='one'").fetchone()[0], "fast")
             self.assertEqual(db.execute("SELECT speed FROM next_codex_speed WHERE conversation='A'").fetchone()[0], "standard")
 
+    def test_windows_venv_worker_can_claim_its_redirector_once(self):
+        self.prepare("A", "one")
+        self.spawn.return_value.pid = 9001
+        routing.choose("A", "dsh", "one")
+        with patch.object(dispatch_worker, "os") as host, patch.object(sys, "prefix", "test-venv"), \
+             patch.object(dispatch_workspace, "working_directory", return_value=self.cwd), \
+             patch.object(dispatch_worker, "run_dsh", return_value="completed") as execute:
+            host.name = "nt"
+            host.getpid.return_value = 9002
+            host.getppid.return_value = 9000
+            dispatch_worker.main("one")
+            execute.assert_not_called()
+            host.getppid.return_value = 9001
+            dispatch_worker.main("one")
+            dispatch_worker.main("one")
+            execute.assert_called_once()
+        with routing.connection() as db:
+            self.assertEqual(db.execute("SELECT status FROM jobs WHERE id='one'").fetchone()[0], "completed")
+
     def test_first_choice_is_dispatch_scoped_and_recovered_without_a_chat_picker(self):
         self.assertEqual(routing.overview_conversation(), "")
         with self.assertRaises(ValueError):

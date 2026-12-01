@@ -225,7 +225,11 @@ def run_codex(job, trace, diagnostics):
 def main(job_id):
     with routing.connection(True) as db:
         job = db.execute("SELECT * FROM jobs WHERE id=? AND status='running'", (job_id,)).fetchone()
-        if not job or json.loads(job["trace"]).get("launch_pid") != os.getpid():
+        launch_pids = {os.getpid()}
+        if os.name == "nt" and sys.prefix != sys.base_prefix:
+            # The Windows venv redirector can be the process returned by Popen.
+            launch_pids.add(os.getppid())
+        if not job or json.loads(job["trace"]).get("launch_pid") not in launch_pids:
             return
         db.execute("UPDATE jobs SET trace=? WHERE id=?", (json.dumps({"worker": os.getpid()}), job_id))
     trace = {"events": [], "worker": os.getpid()}
