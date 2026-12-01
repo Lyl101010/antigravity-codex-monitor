@@ -104,8 +104,12 @@ function Update-Dispatch {
     $lockPath = "$logPath.lock"
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     while ($true) {
-        try { $lock = [IO.File]::Open($lockPath, [IO.FileMode]::CreateNew); break }
-        catch [IO.IOException] {
+        try {
+            $lock = [IO.FileStream]::new($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
+                [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+            break
+        }
+        catch [IO.IOException], [UnauthorizedAccessException] {
             if ([DateTime]::UtcNow -ge $deadline) { throw }
             Start-Sleep -Milliseconds 25
         }
@@ -117,18 +121,19 @@ function Update-Dispatch {
         $items = @($items | Where-Object { $_.dispatch_id -cne $entry.dispatch_id }) + @([pscustomobject]$entry)
         $items = @($items | Select-Object -Last 200)
         [IO.File]::WriteAllText($temp,(ConvertTo-Json -InputObject @($items) -Depth 8),[Text.UTF8Encoding]::new($false))
-        for ($attempt = 0; ; $attempt++) {
+        while ($true) {
             try {
                 if (Test-Path -LiteralPath $logPath) { [IO.File]::Replace($temp, $logPath, [NullString]::Value) } else { [IO.File]::Move($temp,$logPath) }
                 break
-            } catch [IO.IOException] {
-                if ($attempt -ge 19) { throw }
+            } catch [IO.IOException], [UnauthorizedAccessException] {
+                # Readers of the shared history can briefly deny rename/delete on Windows.
+                if ([DateTime]::UtcNow -ge $deadline) { throw }
                 Start-Sleep -Milliseconds 25
             }
         }
     } finally {
         try { [IO.File]::Delete($temp) }
-        finally { $lock.Dispose(); [IO.File]::Delete($lockPath) }
+        finally { $lock.Dispose() }
     }
 }
 Update-Dispatch

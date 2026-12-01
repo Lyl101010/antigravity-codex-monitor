@@ -105,31 +105,73 @@ def require_owned_plugin(target):
     raise ValueError(f'Refusing to modify a directory without an owned {PLUGIN_NAME} manifest')
 
 
+def replace_locked_install(staged, target):
+    # Windows hosts can hold the plugin directory as their working directory.
+    # In that case its files can still be replaced atomically, one at a time.
+    saved = staged.parent / 'rollback'
+    changed = []
+    sources = [p for p in staged.rglob('*') if p.is_file()]
+    sources.sort(key=lambda p: (p.name == 'plugin.json', (target / p.relative_to(staged)).exists()))
+    try:
+        for src in sources:
+            rel = src.relative_to(staged)
+            dest = target / rel
+            if dest.resolve() != dest or not dest.is_relative_to(target):
+                raise ValueError(f'Unexpected linked plugin path: {rel}')
+            original = None
+            if dest.exists():
+                if src.read_bytes() == dest.read_bytes():
+                    continue
+                original = saved / rel
+                original.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dest, original)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            src.replace(dest)
+            changed.append((dest, original))
+    except BaseException:
+        for dest, original in reversed(changed):
+            if original is None:
+                dest.unlink()
+            else:
+                original.replace(dest)
+        raise
+
+
 def install(args):
     target = check_target(args.target_dir)
     if target.exists():
         require_owned_plugin(target)
         if not args.force:
             raise FileExistsError('Target exists; use --force to replace it')
+    config_file = target / 'mcp_config.json'
+    config = json.loads(config_file.read_text(encoding='utf-8-sig')) if config_file.is_file() else {}
+    monitor = config.setdefault('mcpServers', {}).setdefault('monitor', {})
     info = doctor(args)
     py = info['python']
+    configured = monitor.get('command')
+    if args.python is None and isinstance(configured, str) and Path(configured).is_absolute():
+        if not py or os.path.normcase(configured) != os.path.normcase(py['path']):
+            py = discover_python(configured) or py
     warning = None
     if not py:
         if args.python is not None:
             raise RuntimeError(f'Explicit Python interpreter failed the mcp check: {args.python}')
-        if not args.force:
+        if not args.force or target.exists():
             raise RuntimeError('No Python with mcp found. Run: python -m pip install -r requirements.txt')
         py = {'path':os.path.abspath(sys.executable), 'mcp_version':None}
         warning = 'Forced installation without a verified mcp interpreter; run python -m pip install -r requirements.txt.'
-    config_file = target / 'mcp_config.json'
-    config = json.loads(config_file.read_text(encoding='utf-8-sig')) if config_file.is_file() else {}
-    monitor = config.setdefault('mcpServers', {}).setdefault('monitor', {})
-    flags = ['--enable-http'] if '--enable-http' in monitor.get('args', []) else []
-    monitor.update(command=py['path'], args=['${PLUGIN_ROOT}/server.py', *flags])
+    server_script = '${PLUGIN_ROOT}/server.py'
+    launch_args = monitor.get('args', [])
+    if server_script not in launch_args:
+        launch_args = [server_script] + [flag for flag in launch_args if flag == '--enable-http']
+    monitor.update(command=py['path'], args=launch_args)
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=f'.{target.name}-') as staging:
         staged = Path(staging)/'plugin'
         shutil.copytree(ROOT/'plugin', staged, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        policy = target / 'workspace-names.json'
+        if policy.is_file() and not policy.is_symlink():
+            shutil.copy2(policy, staged / policy.name)
         (staged/'mcp_config.json').write_text(json.dumps(config, indent=2)+'\n',encoding='utf-8')
         hooks_path = staged/'hooks.json'
         hooks = json.loads(hooks_path.read_text(encoding='utf-8'))
@@ -147,8 +189,15 @@ def install(args):
             backup = Path(staging + '.backup')
         try:
             if backup:
-                target.rename(backup)
-            staged.rename(target)
+                try:
+                    target.rename(backup)
+                except OSError as exc:
+                    if os.name != 'nt' or getattr(exc, 'winerror', None) not in (5, 32, 33):
+                        raise
+                    replace_locked_install(staged, target)
+                    backup = None
+            if not target.exists():
+                staged.rename(target)
         except BaseException:
             if backup and backup.exists() and not target.exists():
                 backup.rename(target)

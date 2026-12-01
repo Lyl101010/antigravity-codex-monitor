@@ -797,6 +797,47 @@ class MonitorTests(unittest.TestCase):
                 del modules['mcp.types'].TextContent
                 self.assertIsNone(installer.discover_python(sys.executable))
 
+    def test_locked_folder_upgrade_restores_files_if_a_replacement_fails(self):
+        installer = load('installer', ROOT/'install.py')
+        stage, target = self.path/'stage', self.path/'installed'
+        stage.mkdir()
+        target.mkdir()
+        for name in ('plugin.json', 'worker.py'):
+            (stage/name).write_bytes(b'new')
+            (target/name).write_bytes(b'old')
+        (stage/'new-file').touch()
+        replace = Path.replace
+        def locked(path, dest):
+            if path == stage/'plugin.json':
+                raise PermissionError('locked manifest')
+            return replace(path, dest)
+        with patch.object(Path, 'replace', locked), self.assertRaises(PermissionError):
+            installer.replace_locked_install(stage, target)
+        self.assertFalse((target/'new-file').exists())
+        self.assertEqual((target/'worker.py').read_bytes(), b'old')
+        self.assertEqual((target/'plugin.json').read_bytes(), b'old')
+
+    def test_upgrade_keeps_configured_python_and_user_settings(self):
+        installer = load('installer', ROOT/'install.py')
+        target = self.path/'installed'
+        target.mkdir()
+        (target/'plugin.json').write_text('{"name":"antigravity-codex-monitor"}', encoding='utf-8')
+        previous = str(self.path/'venv'/'python')
+        config = {'mcpServers': {'monitor': {'command': previous,
+                  'args': ['-u', '${PLUGIN_ROOT}/server.py', '--enable-http'], 'env': {'EXAMPLE': 'keep'}},
+                  'other': {'command': 'other'}}}
+        (target/'mcp_config.json').write_text(json.dumps(config), encoding='utf-8')
+        policy = (ROOT/'plugin/workspace-names.json').read_bytes().replace(b'32', b'48')
+        (target/'workspace-names.json').write_bytes(policy)
+        args = types.SimpleNamespace(target_dir=target, python=None, force=True)
+        info = {'python': {'path': sys.executable}, 'standalone_skill_conflict': False}
+        with patch.object(installer, 'check_target', return_value=target), patch.object(installer, 'doctor', return_value=info), \
+             patch.object(installer, 'discover_python', return_value={'path': previous}) as probe:
+            installer.install(args)
+            probe.assert_called_once_with(previous)
+        self.assertEqual(json.loads((target/'mcp_config.json').read_bytes()), config)
+        self.assertEqual((target/'workspace-names.json').read_bytes(), policy)
+
     def test_failed_upgrade_restores_existing_install(self):
         installer = load('installer', ROOT/'install.py')
         target = self.path/'installed'
@@ -822,7 +863,7 @@ class MonitorTests(unittest.TestCase):
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.0.0')
+        self.assertEqual(manifest['version'],'2.0.1')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)

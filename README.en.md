@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English**
 
-[![Version](https://img.shields.io/badge/version-2.0.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.0.1-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -43,7 +43,9 @@ The following previews use synthetic tasks.
 
 Codex uses its local CLI model selection. Set `ANTIGRAVITY_MONITOR_CODEX_MODEL` in the monitor server environment to pin a model for monitor dispatches only. DSH uses its own configured model. To use credentials saved in DSH Desktop, opt in with `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1`. Fresh installations use workspace-write for write tasks and a read-only sandbox for read tasks.
 
-To upgrade an existing installation, run `python install.py install --force` from the new version, then `python install.py verify` and reopen the pane. The installer retains the server environment and optional local HTTP preview setting. Dispatch history lives outside the installed plugin directory.
+To upgrade, run `python install.py install --force` from the new version, then `python install.py verify`. Once your active tasks finish, reload the Monitor MCP service or restart Antigravity. The installer retains a working configured Python interpreter, MCP settings and workspace naming preferences. Dispatch history and per-conversation executor choices live outside the plugin directory.
+
+Writing to a Git repository before its first commit requires Git 2.42 or later. The plugin copies tracked files and non-ignored project inputs into an isolated worktree.
 
 ### Option 1: One-Prompt Agent Install (Recommended)
 

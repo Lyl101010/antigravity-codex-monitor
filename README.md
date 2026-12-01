@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![Version](https://img.shields.io/badge/version-2.0.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.0.1-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -47,7 +47,9 @@
 
 Codex 默认由自己的 CLI 选择模型。如需只为监控派单固定型号，可在该 MCP 服务的环境中设置 `ANTIGRAVITY_MONITOR_CODEX_MODEL`。DSH 使用自己的模型配置。若需要使用 DSH Desktop 已保存的凭据，可自行开启 `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1`。首次安装默认使用工作区写权限，只读任务使用只读沙箱。
 
-已有安装可从新版目录运行 `python install.py install --force`，再运行 `python install.py verify` 并重新打开面板。安装器保留既有 MCP 服务环境和本地 HTTP 预览开关，派单记录保存在插件目录之外。
+已有安装可从新版目录运行 `python install.py install --force`，再运行 `python install.py verify`。等当前任务完成后，重新加载 Antigravity 的 Monitor MCP 服务或重启 Antigravity。安装器沿用可用的原 Python 环境、MCP 设置和工作区命名设置。派单历史和每个对话的执行器选择保存在插件目录之外。
+
+在尚无首次提交的 Git 仓库里派发写任务需要 Git 2.42 或更高版本。插件把已跟踪的文件和未被 Git 忽略的素材复制到独立工作树。
 
 ### 方式一：复制引导词发给你的 AI Agent 一键安装（推荐）
 
