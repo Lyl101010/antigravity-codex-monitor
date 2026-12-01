@@ -5,6 +5,14 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: macOS runner for this manual check
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-26-intel
 
 permissions:
   contents: read
@@ -17,7 +25,8 @@ jobs:
         include:
           - os: ubuntu-latest
             python: '3.10'
-          - os: macos-latest
+          # Pull requests cover Apple Silicon, and main pushes cover Intel Macs.
+          - os: ${{ inputs.macos_runner || (github.event_name == 'push' && 'macos-26-intel' || 'macos-latest') }}
             python: '3.12'
           - os: windows-latest
             python: '3.12'
