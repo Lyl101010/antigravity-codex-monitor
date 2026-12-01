@@ -45,6 +45,19 @@ jobs:
       - run: npm run build
         working-directory: ui-src
       - run: git diff --exit-code -- plugin/ui/app.html
+      - name: Diagnose intermittent macOS cancellation
+        if: runner.os == 'macOS'
+        run: |
+          python - <<'PY'
+          import sys, unittest
+          sys.path.insert(0, "tests")
+          from test_cancellation import CancellationTests
+          suite = unittest.TestSuite(
+              CancellationTests(name) for _ in range(12)
+              for name in ("test_explicit_cancel_is_scoped_to_one_live_dispatch",
+                           "test_external_launcher_death_stops_the_actual_cli_and_finishes_history"))
+          sys.exit(not unittest.TextTestRunner(failfast=True).run(suite).wasSuccessful())
+          PY
       - run: python -m unittest discover -s tests -q
       - name: Install and verify the packaged MCP server
         shell: bash
