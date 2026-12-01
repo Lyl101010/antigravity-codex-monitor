@@ -101,65 +101,20 @@ if ($ResumeSessionId) { $arguments += @('resume',$ResumeSessionId) }
 $arguments += @('--json','-')
 $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $userHome '.codex' }
 [IO.Directory]::CreateDirectory($codexHome) | Out-Null
-$logPath = Join-Path $codexHome 'codex-worker-dispatches.json'
-$entry = @{codex_speed=$Speed; dispatch_id=$DispatchId; direction='ag_to_codex'; session_id=$ResumeSessionId; target_root=$target; mode=$Mode; sandbox=$Sandbox; model=$Model; effort=$Effort; started_at=[DateTime]::UtcNow.ToString('o'); prompt_preview=$Prompt.Substring(0,[Math]::Min(4000,$Prompt.Length)); status='running'}
-function Update-Dispatch {
-    $lockPath = "$logPath.os-lock"
-    $deadline = [DateTime]::UtcNow.AddSeconds(10)
-    while ($true) {
-        try {
-            $lock = [IO.FileStream]::new($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
-            try { $lock.Lock(0,1) } catch { $lock.Dispose(); throw }
-            break
-        }
-        catch [IO.IOException], [UnauthorizedAccessException] {
-            if ([DateTime]::UtcNow -ge $deadline) { throw }
-            Start-Sleep -Milliseconds 25
-        }
+$python = $env:ANTIGRAVITY_MONITOR_PYTHON
+if (-not $python) {
+    $mcpConfig = Join-Path (Split-Path $PSScriptRoot) 'mcp_config.json'
+    if (Test-Path -LiteralPath $mcpConfig) {
+        $python = ([IO.File]::ReadAllText($mcpConfig) | ConvertFrom-Json).mcpServers.monitor.command
     }
-    $temp = Join-Path $codexHome ('.dispatch-' + [guid]::NewGuid().ToString() + '.tmp')
-    try {
-        $items = @()
-        if (Test-Path -LiteralPath $logPath) { $items = [array]([IO.File]::ReadAllText($logPath,[Text.Encoding]::UTF8) | ConvertFrom-Json) }
-        $items = @($items | Where-Object { $_.dispatch_id -cne $entry.dispatch_id }) + @([pscustomobject]$entry)
-        $items = @($items | Select-Object -Last 200)
-        [IO.File]::WriteAllText($temp,(ConvertTo-Json -InputObject @($items) -Depth 8),[Text.UTF8Encoding]::new($false))
-        while ($true) {
-            try {
-                if (Test-Path -LiteralPath $logPath) { [IO.File]::Replace($temp, $logPath, [NullString]::Value) } else { [IO.File]::Move($temp,$logPath) }
-                break
-            } catch [IO.IOException], [UnauthorizedAccessException] {
-                # Readers of the shared history can briefly deny rename/delete on Windows.
-                if ([DateTime]::UtcNow -ge $deadline) { throw }
-                Start-Sleep -Milliseconds 25
-            }
-        }
-    } finally {
-        try { [IO.File]::Delete($temp) }
-        finally { $lock.Dispose() }
-    }
+    if (-not $python) { $python = (Get-Command python -ErrorAction Stop).Source }
 }
-Update-Dispatch
-Write-Output "DISPATCH_ID: $DispatchId`nSESSION_ID: $ResumeSessionId`nWORKDIR: $target`nMODEL: $Model`nEFFORT: $Effort"
-$old = $ErrorActionPreference
-try {
-    $ErrorActionPreference = 'Continue'
-    $Prompt | & $CodexPath @arguments 2>&1 | ForEach-Object {
-        $line = $_.ToString()
-        Write-Host $line
-        if ($line.StartsWith('{')) {
-            $obj = $null
-            try { $obj = $line | ConvertFrom-Json -ErrorAction Stop } catch {}
-            if ($obj.type -eq 'thread.started' -and $obj.thread_id -and $entry.session_id -cne $obj.thread_id) {
-                $entry.session_id = $obj.thread_id
-                Update-Dispatch
-            }
-        }
-    }
-    $exitCode = $LASTEXITCODE
-} finally { $ErrorActionPreference = $old }
-$entry.status = if ($exitCode -eq 0) { 'completed' } else { 'failed' }
-$entry.exit_code = $exitCode
-Update-Dispatch
-Write-Output "DISPATCH_ID: $DispatchId`nSESSION_ID: $($entry.session_id)`nWORKDIR: $target`nEXIT_CODE: $exitCode`nMODEL: $Model`nEFFORT: $Effort"
-exit $exitCode
+$env:CODEX_HOME = $codexHome
+$env:AGCM_PS_PARENT = [string]$PID
+$env:AGCM_PS_SPEC = ConvertTo-Json -Depth 4 -Compress -InputObject @{
+    shell=(Get-Process -Id $PID).Path; cli=$CodexPath; argv=$arguments
+    entry=@{codex_speed=$Speed; dispatch_id=$DispatchId; session_id=$ResumeSessionId; target_root=$target;
+            mode=$Mode; sandbox=$Sandbox; model=$Model; effort=$Effort}
+}
+$Prompt | & $python (Join-Path $PSScriptRoot 'supervise_codex.py') --powershell
+exit $LASTEXITCODE

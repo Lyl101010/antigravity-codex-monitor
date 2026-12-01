@@ -1,5 +1,6 @@
 import routing
 import dispatch_workspace
+import dispatch_log
 import workspace_names
 import legacy_dispatch
 import run_models
@@ -241,6 +242,23 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
         omitted_ms = to_epoch_ms(first_omitted["updated_at"])
         latest_omitted_ms = max(latest_omitted_ms, omitted_ms if omitted_ms is not None else float("inf"))
     return ordered[:limit] + [th for th in overflow if th["session_id"] in include_session_ids], latest_omitted_ms
+
+
+def recover_launchers():
+    rows = dispatch_log.running(DISPATCH_LOG)
+    if not rows:
+        return
+    historical = {}
+    old = [row for row in rows if not row.get("run_token") and row.get("dispatch_id")]
+    if old:
+        with routing.connection() as db:
+            if db is not None:
+                for row in old:
+                    job = db.execute("SELECT status FROM jobs WHERE id=? AND executor='codex'",
+                                     (row["dispatch_id"],)).fetchone()
+                    if job and job["status"] in ("aborted", "completed", "failed"):
+                        historical[dispatch_log.record_key(row)] = job["status"]
+    dispatch_log.recover(DISPATCH_LOG, historical=historical)
 
 
 def load_dispatches():
@@ -496,6 +514,7 @@ def dispatch_session_ids(dispatches, session_id, dispatch_id):
 
 def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conversation="", query="", selection=None):
     routing.reap_interrupted()
+    recover_launchers()
     query = query.strip().casefold()[:240]
     dispatch_stat = _dispatch_log_stat()
     dispatches = list(selection[2]) if selection is not None else load_dispatches()
@@ -579,6 +598,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
     matched_turns = set()
     pending = []
     restored_projects = set()
+    historical_results = {}
 
     def attach(session, turn, dispatch, status):
         dispatch_id = dispatch.get("dispatch_id") or ""
@@ -590,6 +610,19 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
             dispatch.get("dispatcher_model"), dispatch.get("dispatcher_effort"))
         if dispatch_id and dispatch_id not in session["dispatch_ids"]:
             session["dispatch_ids"].append(dispatch_id)
+        if status == "running" and dispatch.get("run_token") and dispatch_log.lease_path(DISPATCH_LOG, dispatch):
+            turn["cancel_token"] = dispatch["run_token"]
+        elif (status == "running" and not dispatch.get("run_token") and dispatch.get("session_id")
+              and dispatch["session_id"] == session.get("session_id") and turn["status"] in ("completed", "failed", "aborted")):
+            historical_results[dispatch_log.record_key(dispatch)] = turn["status"]
+        if status == "aborted":
+            turn["status"] = "aborted"
+            if dispatch.get("ended_at"):
+                turn["ended_fmt"] = fmt_ts(dispatch["ended_at"])
+                turn["ended_at"] = dispatch["ended_at"]
+            for event in turn.get("events", []):
+                if event.get("phase") == "waiting":
+                    event["phase"] = "interrupted"
         if status == "failed" and turn["status"] != "aborted":
             turn["status"] = "failed"
 
@@ -597,7 +630,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
     for d in dispatches:
         status = d.get("status")
         try:
-            if int(d.get("exit_code") or 0) != 0:
+            if status != "aborted" and int(d.get("exit_code") or 0) != 0:
                 status = "failed"
         except (TypeError, ValueError):
             pass
@@ -636,7 +669,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
                 attach(session, turn, d, status)
                 session["status"] = rollout_turns[-1]["status"]
                 continue
-        if status in ("running", "failed") and not d.get("from_job"):
+        if status in ("running", "failed", "aborted") and not d.get("from_job"):
             pending.append((d, status, sid, d_ms))
 
     # Before thread.started, require a unique new rollout with the dispatch's prompt and project.
@@ -690,6 +723,10 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
             "cmd_count": 0,
             "tokens": None,
         }
+        if status == "running" and d.get("run_token") and dispatch_log.lease_path(DISPATCH_LOG, d):
+            turn["cancel_token"] = d["run_token"]
+        if d.get("ended_at") and status != "running":
+            turn["ended_fmt"] = fmt_ts(d["ended_at"])
         if session:
             turns = session["turns"]
             turns.append(turn)
@@ -719,6 +756,8 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         if sid:
             by_sid[sid] = session
 
+    if historical_results:
+        dispatch_log.recover(DISPATCH_LOG, historical=historical_results)
     if conversation:
         legacy_dispatch.attach(sessions, legacy)
     requested = ([*selection[1], include_dispatch_id] if selection is not None else (include_session_id, include_dispatch_id))
@@ -726,10 +765,21 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
                            conversation, summary_only=bool(query))
     if not conversation:
         legacy_dispatch.attach(sessions)
+    old_running = {r.get("dispatch_id") for r in dispatches if r.get("status") == "running" and not r.get("run_token")}
+    if old_running:
+        with routing.connection() as db:
+            if db is not None:
+                old_running.difference_update(row[0] for row in db.execute("SELECT id FROM jobs WHERE status='running'"))
+    quiet_cutoff = routing.now_ms() - 15 * 60_000
     visible_sessions = []
     for session in sessions:
         turns = session["turns"]
         for turn in turns:
+            latest = max(turn.get("last_event_ms") or 0, turn.get("started_ms") or 0, session.get("updated_ms") or 0)
+            if turn.get("status") == "running" and turn.get("dispatch_id") in old_running and latest < quiet_cutoff:
+                turn["status"] = "unverified"
+                if turn is turns[-1]:
+                    session["status"] = "unverified"
             turn["direction"] = ("ag_to_" + (turn.get("executor") or "codex")
                                  if turn.get("dispatch_id") or turn.get("conversation_id") else turn.get("direction", "local_codex"))
         if conversation:
@@ -786,11 +836,14 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
 
 def compute_fingerprint(include_session_id="", include_dispatch_id=""):
     parts = [str(routing.fingerprint())]
+    recover_launchers()
     summaries = workspace_names.summary_db()
     for path in (summaries, summaries.with_name(summaries.name + "-wal"), workspace_names.dsh_groups.home() / "storages/workspace.json"):
         parts.append(str(run_models.signature(path)))
     dispatch_stat = _dispatch_log_stat()
     if dispatch_stat is not None:
+        if any(not row.get("run_token") for row in dispatch_log.running(DISPATCH_LOG)):
+            parts.append(str(int(time.time() // 60)))
         mtime_ns, size = dispatch_stat
         parts.append(f"d:{mtime_ns}:{size}")
     state_db = state_database()

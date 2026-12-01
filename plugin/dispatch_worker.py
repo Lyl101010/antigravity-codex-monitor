@@ -232,6 +232,7 @@ def run_codex(job, trace, diagnostics):
                 args += [win if windows else unix, value]
         args.append("-InPlace" if windows else "--in-place")
         with subprocess.Popen(args, cwd=job["cwd"], stdout=subprocess.PIPE, stderr=diagnostics,
+                              env={**os.environ, "ANTIGRAVITY_MONITOR_PYTHON": sys.executable, "AGCM_WORKER_PID": str(os.getpid())},
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
             error_message = ""
             for line in child.stdout:
@@ -257,6 +258,8 @@ def run_codex(job, trace, diagnostics):
             if code:
                 trace["events"].append(dict(kind="commentary", ts="",
                     text=error_message or f"Codex CLI 退出，状态码 {code}。"))
+    if code in (130, 137, 143, -1073741510, 3221225786) or code < 0:
+        return "aborted"
     return "completed" if code == 0 else "failed"
 
 

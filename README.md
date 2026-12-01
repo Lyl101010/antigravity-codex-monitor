@@ -54,6 +54,8 @@ Codex 默认由自己的 CLI 选择模型。如需只为监控派单固定型号
 
 面板默认显示当前对话。选择“全部历史”可查其他项目及独立运行的 Codex。宽栏、窄栏都支持搜索旧任务，长任务可以按需展开更早记录。
 
+运行中的 Codex 派单可以在执行明细里点“中止本单”并确认，也可以在插件目录运行 `python dispatch_log.py --cancel 派单编号`。外部取消或强制关闭启动器后，记录会更新为“已中止”。旧版直接启动的任务缺少进程标识，遇到“旧任务 · 状态待核实”时，先确认进程已退出，再用 `python dispatch_log.py --mark-ended 派单编号` 归档该记录。
+
 已有安装可从新版目录运行 `python install.py install --force`，再运行 `python install.py verify`。等当前任务完成后，重新加载 Antigravity 的 Monitor MCP 服务或重启 Antigravity。安装器沿用可用的原 Python 环境、MCP 设置和工作区命名设置。派单历史和每个对话的执行器选择保存在插件目录之外。验收会用实际 MCP 配置检查面板，并确认至少一个执行器能返回版本。只验收面板可用 `python install.py verify --panel-only`。
 
 在尚无首次提交的 Git 仓库里派发写任务需要 Git 2.42 或更高版本。插件把已跟踪的文件和未被 Git 忽略的素材复制到独立工作树。

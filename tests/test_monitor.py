@@ -114,6 +114,7 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(turn['dispatch_id'], f'd{idx}')
                 self.assertEqual(turn['duration_s'], 25)
 
+    @patch("routing.now_ms", lambda: int(datetime.fromisoformat("2026-11-26T10:02:00+00:00").timestamp() * 1000))
     def test_dispatch_migrates_and_resumes_with_a_new_id(self):
         start, resumed = '2026-11-26T10:00:00Z', '2026-11-26T10:01:00Z'
         first = {'dispatch_id':'first', 'status':'running', 'started_at':start, 'target_root':'/workspace/demo',
@@ -195,6 +196,7 @@ class MonitorTests(unittest.TestCase):
             db.executemany('INSERT INTO threads VALUES (?, ?, ?, ?, ?, "", "", 0, "exec")', rows)
         return path
 
+    @patch("routing.now_ms", lambda: int(datetime.fromisoformat("2026-11-26T10:02:00+00:00").timestamp() * 1000))
     def test_pending_dispatch_matches_with_more_than_default_limit_of_historical_threads(self):
         dashboard = self.dashboard
         cwd = '/workspace/demo'
@@ -226,6 +228,7 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual((turn['turn_id'], turn['status'], turn['dispatch_id']), ('t1', 'running', 'job'))
         self.assertNotIn('job', {session['session_id'] for session in sessions})
 
+    @patch("routing.now_ms", lambda: int(datetime.fromisoformat("2026-11-26T10:02:00+00:00").timestamp() * 1000))
     def test_pending_dispatch_checks_rollout_truncation_per_dispatch(self):
         dashboard = self.dashboard
         start = '2026-11-26T10:00:00Z'
@@ -627,6 +630,31 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(jobs[0]["turns"][0]["events"][0]["text"], "step")
         self.assertEqual(server.get_codex_state(conversation_id="elsewhere", query="独有旧回复").structuredContent["sessions"], [])
 
+    def test_cancel_tool_checks_visible_run_and_marked_legacy_records_lose_the_running_badge(self):
+        import socket
+        import dispatch_log as ledger
+        server = self.load_server()
+        path = self.dashboard.DISPATCH_LOG
+        row = dict(dispatch_id="owned", session_id="", run_token=uuid.uuid4().hex, run_host=socket.gethostname(),
+                   started_at=ledger.stamp(), status="running", target_root=str(self.path))
+        lease = ledger.lease_path(path, row)
+        lease.parent.mkdir()
+        old = dict(dispatch_id="old", status="running", started_at="2020-01-01T00:00:00Z")
+        with ledger.locked(lease):
+            ledger.write(path, [row, old])
+            with server.routing.connection(True) as db:
+                db.execute("""INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,executor,status,created,started,updated,trace)
+                          VALUES ('owned','A','sample','','read-only','low','','codex','running',1,1,1,'{}')""")
+            self.assertTrue(server.cancel_monitor_dispatch("owned", row["run_token"], "B").isError)
+            self.assertFalse(lease.with_suffix(".cancel").exists())
+            self.assertTrue(server.cancel_monitor_dispatch("owned", row["run_token"], "A").structuredContent["requested"])
+            self.assertTrue(lease.with_suffix(".cancel").exists())
+            self.assertTrue(server.cancel_monitor_dispatch("owned", "wrong", "A").isError)
+        snapshots = self.dashboard.build_state()["sessions"]
+        self.assertEqual(next(s for s in snapshots if s["session_id"] == "old")["status"], "unverified")
+        ledger.mark_legacy_ended("old", path)
+        self.assertEqual(next(r for r in ledger.read(path) if r["dispatch_id"] == "old")["status"], "aborted")
+
     def test_long_trace_retains_recent_events_and_can_read_earlier_pages(self):
         server = self.load_server()
         events = [{"kind":"commentary", "text":str(i)+"测"*2700, "ts":""} for i in range(210)]
@@ -821,7 +849,7 @@ class MonitorTests(unittest.TestCase):
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            fake.write_text('''import json,sys\nfor line in sys.stdin:\n m=json.loads(line); method=m.get("method"); i=m.get("id")\n if i is None: continue\n if method=="initialize": result={}\n elif method=="tools/list": result={"tools":[{"name":"open_codex_monitor"},{"name":"get_codex_state"},{"name":"get_monitor_events"},{"name":"confirm_monitor_dispatch"},{"name":"set_monitor_executor"},{"name":"set_codex_dispatch_speed"}]}\n else: result={"contents":[{"text":"<html>ok</html>"}]}\n print(json.dumps({"jsonrpc":"2.0","id":i,"result":result}),flush=True)\n''',encoding='utf-8')
+            fake.write_text('''import json,sys\nfor line in sys.stdin:\n m=json.loads(line); method=m.get("method"); i=m.get("id")\n if i is None: continue\n if method=="initialize": result={}\n elif method=="tools/list": result={"tools":[{"name":"open_codex_monitor"},{"name":"get_codex_state"},{"name":"get_monitor_events"},{"name":"cancel_monitor_dispatch"},{"name":"confirm_monitor_dispatch"},{"name":"set_monitor_executor"},{"name":"set_codex_dispatch_speed"}]}\n else: result={"contents":[{"text":"<html>ok</html>"}]}\n print(json.dumps({"jsonrpc":"2.0","id":i,"result":result}),flush=True)\n''',encoding='utf-8')
             config['mcpServers']['monitor']['args'] = [str(fake)]
             (target/'mcp_config.json').write_text(json.dumps(config),encoding='utf-8')
             args.panel_only = True  # The fake server supplies panel resources only.
@@ -961,7 +989,8 @@ class MonitorTests(unittest.TestCase):
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
         self.assertNotRegex(ps, r'File\]::Replace\([^\n]*,\s*\$null\s*\)')
-        self.assertRegex(ps, r'File\]::Replace\([^\n]*,\s*\[NullString\]::Value\)')
+        self.assertIn('supervise_codex.py', ps)
+        self.assertIn('supervise_codex.py', sh)
         self.assertRegex(ps, r'if \(-not \$ResumeSessionId[^)\n]*\)[^\n]*--worktree')
         self.assertRegex(sh, r'(?m)^if .* -z "\$resume" .*--worktree')
         self.assertNotRegex(sh, r'(?m)^\s*export\b[^\n]*\bMONITOR_PROMPT\b')
@@ -1238,7 +1267,7 @@ const feed = {querySelectorAll: () => []};
 const context = {
   window: {matchMedia: () => ({matches:true})},
   document: { getElementById: (id) => id === 'chat-feed' ? feed : null, querySelectorAll: () => [] },
-  expandedKeys: new Set(), userToggledTraces: new Map(), earlierEvents: new Map(),
+  app: null, expandedKeys: new Set(), userToggledTraces: new Map(), earlierEvents: new Map(),
   GEMINI_SVG: '', OPENAI_SVG: '', DSH_SVG: '', autoFollow: false, searchQuery: '', selectedSid: null,
   pinnedTarget: null, runningAtPinRelease: null,
 };

@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Windows/MSYS uses different quote rules from native Python. Recover the exact
+# prevalidated argument vector without parsing a command string.
+if [[ $# == 1 && $1 == --run-prepared && -n ${AGCM_ARGV_FILE:-} ]]; then
+  prepared=()
+  while IFS= read -r -d '' value; do prepared+=("$value"); done < "$AGCM_ARGV_FILE"
+  exec "${prepared[@]}"
+fi
 target='' prompt='' prompt_file='' resume='' mode=write effort=medium model='' in_place=0 sandbox='' speed=inherit
 dispatch_id='' dispatch_supplied=0 codex=''
 while (($#)); do
@@ -32,7 +39,7 @@ if [[ -n "$prompt_file" ]]; then prompt=$(cat "$prompt_file"); fi
 if [[ -z "$codex" ]]; then codex=$(command -v codex || true); fi
 if [[ -z "$codex" ]]; then for p in "$HOME/.local/bin/codex" "$HOME/.npm-global/bin/codex" /usr/local/bin/codex /opt/homebrew/bin/codex; do if [[ -x "$p" ]]; then codex=$p; break; fi; done; fi
 [[ -n "$codex" ]] || { printf 'codex not found\n' >&2; exit 2; }
-python=$(command -v python3 || command -v python || true)
+python=${ANTIGRAVITY_MONITOR_PYTHON:-$(command -v python3 || command -v python || true)}
 [[ -n "$python" ]] || { printf 'Python 3 is required to record dispatches\n' >&2; exit 2; }
 if ((dispatch_supplied)); then
   printf '%s' "$dispatch_id" | "$python" -c 'import sys, unicodedata
@@ -70,7 +77,6 @@ print(target.as_posix())
 fi
 export CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 mkdir -p "$CODEX_HOME"
-started=$("$python" -c 'from datetime import datetime,timezone; print(datetime.now(timezone.utc).isoformat())')
 is_git=0
 if (( ! scratch_task )); then
   root=$(git -C "$target" rev-parse --show-toplevel 2>/dev/null || true)
@@ -92,87 +98,9 @@ if (( is_git && ! in_place )) && [[ "$mode" == write && -z "$resume" ]]; then ar
 if [[ -n "$model" ]]; then args+=(-m "$model"); fi
 if [[ -n "$resume" ]]; then args+=(resume "$resume"); fi
 args+=(--json -)
-session=$resume
-update() {
-  printf '%s\n%s' "$dispatch_id" "$prompt" | MONITOR_TARGET="$target" MONITOR_MODE="$mode" MONITOR_SANDBOX="$sandbox" \
-    MONITOR_MODEL="$model" MONITOR_SPEED="$speed" MONITOR_EFFORT="$effort" MONITOR_STARTED="$started" MONITOR_SESSION="$session" \
-    MONITOR_STATUS="$1" MONITOR_EXIT="${2:-}" "$python" -c '
-import json, os, pathlib, sys, tempfile, time
-e = os.environ
-p = pathlib.Path(e["CODEX_HOME"]) / "codex-worker-dispatches.json"
-dispatch_id = sys.stdin.buffer.readline().decode("utf-8").rstrip("\n")
-preview = sys.stdin.buffer.read().decode("utf-8", errors="replace")[:4000]
-entry = dict(dispatch_id=dispatch_id, direction="ag_to_codex", session_id=e["MONITOR_SESSION"],
-             target_root=e["MONITOR_TARGET"], mode=e["MONITOR_MODE"], model=e["MONITOR_MODEL"],
-             sandbox=e["MONITOR_SANDBOX"], codex_speed=e["MONITOR_SPEED"],
-             effort=e["MONITOR_EFFORT"], started_at=e["MONITOR_STARTED"], prompt_preview=preview,
-             status=e["MONITOR_STATUS"], exit_code=e["MONITOR_EXIT"])
-# The OS releases this lock even if the writer is killed mid-update.
-lock = open(p.with_suffix(".json.os-lock"), "a+b")
-try:
-    if os.name == "nt":
-        import msvcrt
-        lock.seek(0)
-        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-    else:
-        import fcntl
-        fcntl.flock(lock, fcntl.LOCK_EX)
-    try:
-        entries = json.loads(p.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        entries = []
-    if not isinstance(entries, list):
-        raise ValueError("invalid dispatch log")
-    entries = [x for x in entries if x.get("dispatch_id") != entry["dispatch_id"]] + [entry]
-    tmp_fd, tmp = tempfile.mkstemp(prefix=".dispatch-", dir=p.parent)
-    try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-            json.dump(entries[-200:], f, ensure_ascii=False)
-        for attempt in range(20):
-            try:
-                os.replace(tmp, p)
-                break
-            except PermissionError:
-                if attempt == 19:
-                    raise
-                time.sleep(0.025)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-finally:
-    lock.close()
-'
-}
-update running
-printf 'DISPATCH_ID: %s\nSESSION_ID: %s\nWORKDIR: %s\nMODEL: %s\nEFFORT: %s\n' "$dispatch_id" "$resume" "$target" "${model:-config default}" "$effort"
-session_file=$(mktemp "${TMPDIR:-/tmp}/codex-monitor.XXXXXXXX")
-trap 'rm -f "$session_file"' EXIT
-stream_output() {
-  local line thread_id
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    printf '%s\n' "$line"
-    if [[ "$line" == *'"thread.started"'* ]]; then
-      thread_id=$(printf '%s' "$line" | "$python" -c 'import json, sys
-try:
-    event = json.load(sys.stdin)
-    if isinstance(event, dict) and event.get("type") == "thread.started":
-        print(event.get("thread_id") or "")
-except ValueError:
-    pass')
-      if [[ -n "$thread_id" && "$thread_id" != "$session" ]]; then
-        session=$thread_id
-        printf '%s' "$session" > "$session_file"
-        update running
-      fi
-    fi
-  done
-}
-set +e
-printf '%s' "$prompt" | "$codex" "${args[@]}" | stream_output
-status=${PIPESTATUS[1]}
-set -e
-session=$(cat "$session_file")
-session=${session:-$resume}
-if ((status == 0)); then update completed "$status"; else update failed "$status"; fi
-printf 'DISPATCH_ID: %s\nSESSION_ID: %s\nWORKDIR: %s\nEXIT_CODE: %s\nMODEL: %s\nEFFORT: %s\n' "$dispatch_id" "$session" "$target" "$status" "${model:-config default}" "$effort"
-exit "$status"
+script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+# Dispatch/session IDs are opaque even if they start with a slash on Git Bash.
+export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:-};AGCM_DISPATCH_ID;AGCM_SESSION_ID;AGCM_MODEL"
+export AGCM_DISPATCH_ID="$dispatch_id" AGCM_SESSION_ID="$resume" AGCM_TARGET_ROOT="$target"
+export AGCM_MODE="$mode" AGCM_SANDBOX="$sandbox" AGCM_MODEL="$model" AGCM_EFFORT="$effort" AGCM_CODEX_SPEED="$speed"
+exec "$python" "$script_dir/supervise_codex.py" "$BASH" "$codex" "${args[@]}" < <(printf '%s' "$prompt")

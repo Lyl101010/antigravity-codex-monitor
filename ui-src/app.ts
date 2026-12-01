@@ -17,6 +17,7 @@ type TokenStats = { input?: number; cached?: number; output?: number; reasoning?
 type Turn = {
   direction?: string;
   workspace_kind?: string;
+  cancel_token?: string;
   omitted_events?: number;
   omitted_files?: number;
   round_number?: number | null;
@@ -1044,7 +1045,7 @@ function render(focusedTurn?: Turn): void {
         ? '<span class="step-pill st-err">执行失败</span>'
         : t.status === 'aborted'
           ? '<span class="step-pill st-run">已中止</span>'
-          : '';
+          : t.status === 'unverified' ? '<span class="step-pill">旧任务 · 状态待核实</span>' : '';
       const waitingCall = t.events.some((ev) => ev.kind === 'command' && ev.phase === 'waiting');
       const waitingFirst = executor === 'dsh' && !t.events.length && !t.last_event_ms;
       const progress = finishing ? '执行完成' : waitingFirst ? '已派出，等待执行记录' : waitingCall ? '等待命令结果' : '正在执行';
@@ -1172,6 +1173,8 @@ function render(focusedTurn?: Turn): void {
             ${execSpeaker}
 
             <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
+              ${isRun && app && t.cancel_token && t.dispatch_id ? `<details class="workspace-path" data-key="${esc(tKey)}:cancel">
+                <summary>中止本单</summary><button type="button" class="older-events" data-stop-job="${esc(t.dispatch_id)}" data-run="${esc(t.cancel_token)}">确认中止这笔 Codex 任务</button></details>` : ''}
               ${t.workspace_kind === 'worktree' ? `<details class="workspace-path"><summary>本对话的 Git 工作副本</summary><code>${esc(t.cwd)}</code></details>` : ''}
               ${usageDetails(t.tokens, t === latest ? sess.tokens_used : undefined, tKey + ':usage')}
               ${
@@ -1469,7 +1472,21 @@ function wireControls(): void {
   const codexIcon = document.getElementById('route-codex-icon');
   if (codexIcon) codexIcon.innerHTML = MINI_OPENAI_SVG;
   document.addEventListener?.('click', event => {
-    const older = (event.target as Element).closest<HTMLButtonElement>('.older-events');
+    const stop = (event.target as Element).closest<HTMLButtonElement>('[data-stop-job]');
+    if (stop && app) {
+      stop.disabled = true;
+      const epoch = stateEpoch;
+      void app.callServerTool({name:'cancel_monitor_dispatch', arguments:{
+        dispatch_id: stop.dataset.stopJob!, run_token: stop.dataset.run!,
+        conversation_id: hostConversation || viewedConversation || state.conversation_id || '', all_history: allHistory,
+      }}).then(reply => {
+        if (reply.isError) throw new Error(String(reply.structuredContent?.error || '中止失败，请重试'));
+        stop.textContent = '正在中止…';
+        if (epoch === stateEpoch) { lastFingerprint = ''; void pollNow(); }
+      }).catch(error => { stop.textContent = String(error.message || '中止失败，请重试'); stop.disabled = false; });
+      return;
+    }
+    const older = (event.target as Element).closest<HTMLButtonElement>('.older-events[data-before]');
     if (older) { void loadEarlier(older); return; }
     const trace = (event.target as Element).closest('summary.trace-summary')?.parentElement as HTMLDetailsElement | null;
     if (trace?.dataset.key) userToggledTraces.set(trace.dataset.key, !trace.open);

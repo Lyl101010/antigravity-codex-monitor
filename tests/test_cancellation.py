@@ -1,0 +1,119 @@
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+
+PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
+sys.path.insert(0, str(PLUGIN))
+import dispatch_log
+import routing
+
+
+class CancellationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.log = self.root / "codex-worker-dispatches.json"
+        self.env = dict(os.environ, CODEX_HOME=str(self.root), ANTIGRAVITY_MONITOR_PYTHON=sys.executable)
+        self.stub = self.root / "sleeping.py"
+        self.stub.write_text("import json, time, os, pathlib\n"
+                             "pathlib.Path(os.environ['CHILD_MARK']).write_text(str(os.getpid()))\n"
+                             "print(json.dumps({'type':'thread.started','thread_id':'native-test'}),flush=True)\n"
+                             "time.sleep(90)\n", encoding="utf-8")
+        if os.name == "nt":
+            self.cli = self.root / "codex.cmd"
+            self.cli.write_text('@"%TEST_PYTHON%" "%TEST_CLI%"\n', encoding="ascii")
+        else:
+            self.cli = self.root / "codex"
+            self.cli.write_text('#!/bin/sh\nexec "$TEST_PYTHON" "$TEST_CLI"\n', encoding="utf-8")
+            self.cli.chmod(0o755)
+
+    def wait_for(self, check, timeout=14):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if value := check():
+                return value
+            time.sleep(.08)
+        self.fail("Timed out waiting for the owned test process or its terminal record")
+
+    def row(self, did):
+        return next((r for r in dispatch_log.read(self.log) if r["dispatch_id"] == did), {})
+
+    def launch(self, did):
+        if os.name == "nt":
+            command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PLUGIN/"scripts/run-codex.ps1"),
+                       "-CodexPath", str(self.cli), "-TargetPath", str(self.root), "-InPlace",
+                       "-Mode", "read-only", "-Prompt", "fixture", "-DispatchId", did]
+        else:
+            command = ["bash", str(PLUGIN/"scripts/run-codex.sh"), "--codex-path", str(self.cli), "--target-path",
+                       str(self.root), "--in-place", "--mode", "read-only", "--prompt", "fixture", "--dispatch-id", did]
+        marker = self.root / (did + ".pid")
+        proc = subprocess.Popen(command, env=dict(self.env, CHILD_MARK=str(marker), TEST_PYTHON=sys.executable,
+                                                 TEST_CLI=str(self.stub)), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def cleanup():
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=12)
+        self.addCleanup(cleanup)
+        self.wait_for(lambda: self.row(did).get("session_id") == "native-test")
+        return proc, int(marker.read_text()), self.row(did)
+
+    def test_explicit_cancel_is_scoped_to_one_live_dispatch(self):
+        proc, pid, first = self.launch("first")
+        other, _, second = self.launch("other")
+        self.assertTrue(dispatch_log.active(self.log, first))
+        with self.assertRaises(ValueError):
+            dispatch_log.request_stop("first", second["run_token"], self.log)
+        dispatch_log.recover(self.log)
+        self.assertEqual(self.row("first")["status"], "running")
+        dispatch_log.request_stop("first", first["run_token"], self.log)
+        self.assertEqual(proc.wait(timeout=12), 130)
+        self.assertEqual(self.row("first")["status"], "aborted")
+        self.assertFalse(routing.worker_alive(pid))
+        self.assertIsNone(other.poll())
+        self.assertEqual(self.row("other")["status"], "running")
+        dispatch_log.request_stop("other", second["run_token"], self.log)
+        self.assertEqual(other.wait(timeout=12), 130)
+
+    def test_external_launcher_death_stops_the_actual_cli_and_finishes_history(self):
+        signals = (None,) if os.name == "nt" else (signal.SIGTERM, signal.SIGINT, signal.SIGKILL)
+        for sig in signals:
+            with self.subTest(signal=sig):
+                did = "external-" + str(int(sig or 0))
+                proc, pid, entry = self.launch(did)
+                if sig is None:
+                    proc.kill()
+                else:
+                    proc.send_signal(sig)
+                proc.wait(timeout=12)
+                self.wait_for(lambda: self.row(did).get("status") == "aborted")
+                self.wait_for(lambda: not routing.worker_alive(pid))
+                self.assertFalse(dispatch_log.active(self.log, entry))
+
+    @unittest.skipIf(os.name == "nt", "POSIX signal exit codes")
+    def test_external_signal_to_cli_finishes_the_live_launcher(self):
+        proc, pid, _ = self.launch("direct")
+        os.kill(pid, signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=12), 143)
+        row = self.row("direct")
+        self.assertEqual((row["status"], row["exit_code"]), ("aborted", 143))
+        self.assertTrue(row["ended_at"])
+
+    def test_backend_persists_disappeared_lease_and_keeps_legacy_uncertainty(self):
+        row = dict(dispatch_id="disappeared", run_host=socket.gethostname(), run_token=uuid.uuid4().hex, status="running")
+        old = dict(dispatch_id="legacy", status="running")
+        dispatch_log.write(self.log, [row, old])
+        dispatch_log.recover(self.log)
+        self.assertEqual(self.row("disappeared")["status"], "aborted")
+        self.assertEqual(self.row("legacy")["status"], "running")
+        dispatch_log.recover(self.log, historical={dispatch_log.record_key(old):"completed"})
+        self.assertEqual(self.row("legacy")["status"], "completed")

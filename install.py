@@ -266,7 +266,7 @@ def verify(args):
         send({'jsonrpc':'2.0','method':'notifications/initialized'})
         tools = request(2,'tools/list',{})
         names = {x['name'] for x in tools['tools']}
-        if not {'open_codex_monitor', 'get_codex_state', 'get_monitor_events', 'confirm_monitor_dispatch', 'set_monitor_executor', 'set_codex_dispatch_speed'} <= names:
+        if not {'open_codex_monitor', 'get_codex_state', 'get_monitor_events', 'cancel_monitor_dispatch', 'confirm_monitor_dispatch', 'set_monitor_executor', 'set_codex_dispatch_speed'} <= names:
             raise RuntimeError('Missing MCP tools')
         resource = request(3,'resources/read',{'uri':APP_URI})
         html = resource['contents'][0].get('text','')

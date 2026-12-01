@@ -449,6 +449,7 @@ class DispatchTests(unittest.TestCase):
             for mode, expected in [("write", "full-access"), ("read-only", "read-only")]:
                 job = dict(id="job", prompt="task", cwd=self.cwd, mode=mode, effort="low", codex_speed="fast", resume="prior")
                 with patch.object(dispatch_worker, "CODEX_MODEL", ""), patch.object(subprocess, "Popen") as launcher:
+                    launcher.return_value.__enter__.return_value.wait.return_value = 0
                     dispatch_worker.run_codex(job, {"events": []}, None)
                     args = launcher.call_args.args[0]
                     self.assertEqual(args[args.index("-Sandbox" if os.name == "nt" else "--sandbox") + 1], expected)

@@ -1,0 +1,233 @@
+"""Stream one Codex CLI and record its terminal state, even if the launcher disappears."""
+import json
+import os
+from pathlib import Path
+import queue
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import dispatch_log as ledger
+
+
+def interrupt_flag():
+    event = threading.Event()
+    for name in ("SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), lambda *_: event.set())
+    return event
+
+
+def process_group():
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+    return {"start_new_session": True}
+
+
+def protect_windows_children():
+    # Put this supervisor in its own kill-on-close job before it starts the CLI.
+    # Windows then cleans up the whole descendant tree if the supervisor itself dies.
+    import ctypes
+    from ctypes import wintypes as wt
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64), ("flags", wt.DWORD),
+                    ("min_working_set", ctypes.c_size_t), ("max_working_set", ctypes.c_size_t),
+                    ("active_processes", wt.DWORD), ("affinity", ctypes.c_size_t),
+                    ("priority", wt.DWORD), ("scheduling", wt.DWORD)]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [("basic", BasicLimits), ("io_counters", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wt.HANDLE
+    job = wt.HANDLE(kernel.CreateJobObjectW(None, None))
+    if not job:
+        return
+    limits = ExtendedLimits()
+    limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if (kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+            and kernel.AssignProcessToJobObject(job, wt.HANDLE(-1))):
+        # The handle is intentionally retained until the supervising process exits.
+        return
+    kernel.CloseHandle(job)  # Restricted hosts may already own a non-nestable job.
+
+
+def relay(args):
+    # Only the original launcher holds the write end. Even SIGKILL closes it.
+    stop = interrupt_flag()
+    prompt = sys.stdin.buffer.read()
+    with subprocess.Popen([sys.executable, __file__, "--supervise", *args], stdin=subprocess.PIPE, **process_group()) as monitor:
+        monitor.stdin.write(str(len(prompt)).encode("ascii") + b"\n" + prompt)
+        monitor.stdin.flush()
+        parents = [int(os.environ[k]) for k in ("AGCM_PS_PARENT", "AGCM_WORKER_PID") if os.environ.get(k)]
+        if parents:
+            import routing
+        while monitor.poll() is None:
+            if stop.is_set() or any(not routing.worker_alive(pid) for pid in parents):
+                monitor.stdin.close()
+                break
+            time.sleep(.1)
+        return monitor.wait()
+
+
+def stop_child(child):
+    if child.poll() is not None:
+        return
+    if os.name == "nt":
+        # This PID comes directly from the live Popen handle, never from the panel.
+        taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
+        subprocess.run([str(taskkill), "/PID", str(child.pid), "/T", "/F"], capture_output=True, timeout=10)
+        if child.poll() is None:
+            child.kill()
+    else:
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                child.poll()
+                os.killpg(child.pid, 0)
+                time.sleep(.05)
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    child.wait()
+
+
+def launch_spec(args, prompt):
+    env = os.environ
+    if args == ["--powershell"]:
+        spec = json.loads(env["AGCM_PS_SPEC"])
+        # Use the same PowerShell argument binding for native programs and npm shims.
+        command = [spec["shell"], "-NoProfile", "-NonInteractive", "-Command",
+                   "$OutputEncoding=[Console]::InputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);"
+                   "$spec=ConvertFrom-Json $env:AGCM_PS_SPEC;$params=@($spec.argv);"
+                   "[Console]::In.ReadToEnd() | & $spec.cli @params 2>&1 | ForEach-Object {[Console]::Out.WriteLine($_.ToString())};"
+                   "exit $LASTEXITCODE"]
+        prompt = prompt[:-2] if prompt.endswith(b"\r\n") else prompt.removesuffix(b"\n")
+        return spec["entry"], command, prompt
+    shell, cli, *cli_args = args
+    entry = {k: env["AGCM_" + k.upper()] for k in (
+        "dispatch_id", "session_id", "target_root", "mode", "sandbox", "model", "effort", "codex_speed")}
+    return entry, [shell, "-c", 'exec "$@"', "codex-monitor", cli, *cli_args], prompt
+
+
+def stream_child(child, stop, cancel, entry, path):
+    lines = queue.Queue(maxsize=128)
+    def consume():
+        try:
+            for line in child.stdout:
+                lines.put(line)
+        finally:
+            lines.put(None)
+    threading.Thread(target=consume, daemon=True).start()
+    eof = False
+    while True:
+        if stop.is_set() or cancel.exists():
+            stop.set()
+            stop_child(child)
+            return 130
+        if eof:
+            try:
+                return child.wait(timeout=.1)
+            except subprocess.TimeoutExpired:
+                continue
+        try:
+            line = lines.get(timeout=.15)
+        except queue.Empty:
+            if child.poll() is not None:
+                return child.returncode
+            continue
+        if line is None:
+            eof = True
+            continue
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+        if b"thread.started" in line:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("type") == "thread.started" and rec.get("thread_id"):
+                entry["session_id"] = rec["thread_id"]
+                ledger.publish(path, entry)
+
+
+def supervise(args):
+    stop = interrupt_flag()
+    if os.name == "nt":
+        protect_windows_children()
+    length = int(sys.stdin.buffer.readline())
+    prompt = sys.stdin.buffer.read(length)
+    if len(prompt) != length:
+        return 130
+    def watch_launcher():
+        os.read(0, 1)
+        stop.set()
+    threading.Thread(target=watch_launcher, daemon=True).start()
+    entry, command, prompt = launch_spec(args, prompt)
+    entry.update(direction="ag_to_codex", status="running", prompt_preview=prompt.decode("utf-8", "replace")[:4000],
+                 started_at=ledger.stamp(), run_token=uuid.uuid4().hex, run_host=socket.gethostname(),
+                 launcher_pid=os.getpid())
+    path = ledger.log_path()
+    lease = ledger.lease_path(path, entry)
+    lease.parent.mkdir(parents=True, exist_ok=True)
+    cancel = lease.with_suffix(".cancel")
+    def summary(code=None):
+        print(f"DISPATCH_ID: {entry['dispatch_id']}\nSESSION_ID: {entry['session_id']}\nWORKDIR: {entry['target_root']}", flush=True)
+        if code is not None:
+            print(f"EXIT_CODE: {code}", flush=True)
+        print(f"MODEL: {entry['model'] or 'config default'}\nEFFORT: {entry['effort']}", flush=True)
+    try:
+        with ledger.locked(lease) as guard, tempfile.TemporaryFile() as task, tempfile.TemporaryDirectory() as private:
+            child_env = dict(os.environ)
+            if os.name == "nt" and args != ["--powershell"]:
+                arguments = Path(private) / "argv"
+                arguments.write_bytes(b"".join(value.encode("utf-8") + bytes(1) for value in args[1:]))
+                child_env["AGCM_ARGV_FILE"] = arguments.as_posix()
+                command = [args[0], Path(__file__).with_name("run-codex.sh").as_posix(), "--run-prepared"]
+            ledger.publish(path, entry, first=True)
+            child = None
+            code = 1
+            try:
+                summary()
+                task.write(prompt)
+                task.seek(0)
+                options = process_group()
+                if os.name != "nt":
+                    options["pass_fds"] = (guard.fileno(),)
+                if not stop.is_set():
+                    child = subprocess.Popen(command, stdin=task, stdout=subprocess.PIPE, env=child_env, **options)
+                    entry["cli_pid"] = child.pid
+                    ledger.publish(path, entry)
+                    code = stream_child(child, stop, cancel, entry, path)
+            finally:
+                if child is not None and child.poll() is None:
+                    stop.set()
+                    stop_child(child)
+                aborted = stop.is_set() or code in (130, 137, 143, -1073741510, 3221225786) or code < 0
+                code = 130 if stop.is_set() else 128 - code if code < 0 else code
+                entry.update(status="aborted" if aborted else "failed" if code else "completed",
+                             exit_code=code, ended_at=ledger.stamp())
+                ledger.publish(path, entry)
+            summary(code)
+    finally:
+        cancel.unlink(missing_ok=True)
+        lease.unlink(missing_ok=True)
+    return code
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    try:
+        result = supervise(sys.argv[2:]) if sys.argv[1:2] == ["--supervise"] else relay(sys.argv[1:])
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(str(exc), file=sys.stderr)
+        result = 1
+    sys.exit(result)

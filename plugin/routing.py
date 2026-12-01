@@ -448,7 +448,8 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                 if trace.get("workspace_kind"):
                     t["workspace_kind"] = trace["workspace_kind"]
                 if row["status"] in ("failed", "aborted") or (row["status"] == "completed" and t.get("status") == "running"):
-                    t.update(status=row["status"], ended_fmt=format_time(row["updated"]))
+                    status = "aborted" if t.get("status") == "aborted" else row["status"]
+                    t.update(status=status, ended_fmt=format_time(row["updated"]))
                     if t.get("started_ms"):
                         t["duration_s"] = max(0, row["updated"] - t["started_ms"]) / 1000
                     for event in t.get("events", []):

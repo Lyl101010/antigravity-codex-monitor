@@ -148,6 +148,24 @@ def get_codex_state(last_fingerprint: str = "", limit: int = 15, session_id: str
     )
 
 
+@mcp.tool(name="cancel_monitor_dispatch", title="中止本单 Codex 任务", meta=APP_ONLY_META,
+          description="Request cancellation of the selected live Codex dispatch after confirmation.")
+def cancel_monitor_dispatch(dispatch_id: str, run_token: str, conversation_id: str = "",
+                            all_history: bool = False) -> CallToolResult:
+    try:
+        if not run_token:
+            raise ValueError("请刷新面板后再中止当前任务")
+        scope = "" if all_history else routing.identity(conversation_id)
+        snapshot = dashboard_server_loader.build_state(1, include_dispatch_id=dispatch_id, conversation=scope)
+        if not any(t.get("dispatch_id") == dispatch_id and t.get("status") == "running" and t.get("cancel_token") == run_token
+                   for session in snapshot["sessions"] for t in session["turns"]):
+            raise ValueError("当前范围内找不到这笔正在运行的 Codex 任务")
+        dashboard_server_loader.dispatch_log.request_stop(dispatch_id, run_token, dashboard_server_loader.DISPATCH_LOG)
+        return CallToolResult(content=[TextContent(type="text", text="已请求中止该任务")], structuredContent={"requested": True})
+    except (OSError, ValueError) as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], structuredContent={"error": str(exc)}, isError=True)
+
+
 @mcp.tool(name="get_monitor_events", title="读取更早执行记录", meta=APP_ONLY_META,
           description="Read a bounded page of earlier events for the selected turn.")
 def get_monitor_events(session_id: str, turn_id: str, before: int, conversation_id: str = "",
