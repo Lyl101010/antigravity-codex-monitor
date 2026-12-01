@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import socket
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import Mock, patch
 import uuid
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
@@ -113,6 +115,23 @@ class CancellationTests(unittest.TestCase):
         row = self.row("direct")
         self.assertEqual((row["status"], row["exit_code"]), ("aborted", 143))
         self.assertTrue(row["ended_at"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_macos_exiting_group_requires_the_child_to_have_stopped(self):
+        stop_child = runpy.run_path(str(PLUGIN / "scripts/supervise_codex.py"))["stop_child"]
+        for stopped in (True, False):
+            with self.subTest(stopped=stopped):
+                child = Mock(pid=42)
+                child.poll.return_value = None
+                if not stopped:
+                    child.wait.side_effect = subprocess.TimeoutExpired("owned test CLI", 1.5)
+                with patch.object(sys, "platform", "darwin"), patch.object(os, "killpg", side_effect=[None, PermissionError(1, "EPERM")]):
+                    if stopped:
+                        stop_child(child)
+                    else:
+                        with self.assertRaises(PermissionError):
+                            stop_child(child)
+                child.wait.assert_any_call(timeout=1.5)
 
     def test_backend_persists_disappeared_lease_and_keeps_legacy_uncertainty(self):
         row = dict(dispatch_id="disappeared", run_host=socket.gethostname(), run_token=uuid.uuid4().hex, status="running")

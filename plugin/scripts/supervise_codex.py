@@ -97,6 +97,15 @@ def stop_child(child):
             os.killpg(child.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError as exc:
+            # Darwin can report EPERM while the last process in a group is exiting.
+            # Verify the owned child actually ended before accepting that result.
+            if sys.platform != "darwin":
+                raise
+            try:
+                child.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                raise exc from None
     child.wait()
 
 
