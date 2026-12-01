@@ -97,6 +97,15 @@ def stop_child(child):
             os.killpg(child.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError as exc:
+            # Darwin can report EPERM while the last process in a group is exiting.
+            # Verify the owned child actually ended before accepting that result.
+            if sys.platform != "darwin":
+                raise
+            try:
+                child.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                raise exc from None
     child.wait()
 
 
@@ -111,11 +120,16 @@ def launch_spec(args, prompt):
                    "[Console]::In.ReadToEnd() | & $spec.cli @params 2>&1 | ForEach-Object {[Console]::Out.WriteLine($_.ToString())};"
                    "exit $LASTEXITCODE"]
         prompt = prompt[:-2] if prompt.endswith(b"\r\n") else prompt.removesuffix(b"\n")
-        return spec["entry"], command, prompt
-    shell, cli, *cli_args = args
-    entry = {k: env["AGCM_" + k.upper()] for k in (
-        "dispatch_id", "session_id", "target_root", "mode", "sandbox", "model", "effort", "codex_speed")}
-    return entry, [shell, "-c", 'exec "$@"', "codex-monitor", cli, *cli_args], prompt
+        entry, cli_args = spec["entry"], spec["argv"]
+    else:
+        shell, cli, *cli_args = args
+        entry = {k: env["AGCM_" + k.upper()] for k in (
+            "dispatch_id", "session_id", "target_root", "mode", "sandbox", "model", "effort", "codex_speed")}
+        command = [shell, "-c", 'exec "$@"', "codex-monitor", cli, *cli_args]
+    if entry["mode"] == "write" and "--skip-git-repo-check" in cli_args:
+        from dispatch_workspace import require_plain_workspace, workspace_path
+        require_plain_workspace(workspace_path(entry["target_root"]).resolve())
+    return entry, command, prompt
 
 
 def stream_child(child, stop, cancel, entry, path):

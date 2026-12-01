@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import socket
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import Mock, patch
 import uuid
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
@@ -36,16 +38,21 @@ class CancellationTests(unittest.TestCase):
             self.cli.write_text('#!/bin/sh\nexec "$TEST_PYTHON" "$TEST_CLI"\n', encoding="utf-8")
             self.cli.chmod(0o755)
 
-    def wait_for(self, check, timeout=14):
+    def wait_for(self, check, timeout=14, did=None):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if value := check():
                 return value
             time.sleep(.08)
-        self.fail("Timed out waiting for the owned test process or its terminal record")
+        self.fail("Timed out waiting for the owned test process or its terminal record. " +
+                  (self.diagnostics(did) if did else ""))
 
     def row(self, did):
         return next((r for r in dispatch_log.read(self.log) if r["dispatch_id"] == did), {})
+
+    def diagnostics(self, did):
+        output = (self.root / (did + ".stderr")).read_text(encoding="utf-8", errors="replace")
+        return f"{did} status={self.row(did).get('status')}, launcher stderr={output[-2000:]}"
 
     def launch(self, did):
         if os.name == "nt":
@@ -56,15 +63,16 @@ class CancellationTests(unittest.TestCase):
             command = ["bash", str(PLUGIN/"scripts/run-codex.sh"), "--codex-path", str(self.cli), "--target-path",
                        str(self.root), "--in-place", "--mode", "read-only", "--prompt", "fixture", "--dispatch-id", did]
         marker = self.root / (did + ".pid")
-        proc = subprocess.Popen(command, env=dict(self.env, CHILD_MARK=str(marker), TEST_PYTHON=sys.executable,
-                                                 TEST_CLI=str(self.stub)), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with (self.root / (did + ".stderr")).open("wb") as diagnostics:
+            proc = subprocess.Popen(command, env=dict(self.env, CHILD_MARK=str(marker), TEST_PYTHON=sys.executable,
+                                                     TEST_CLI=str(self.stub)), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=diagnostics)
         def cleanup():
             if proc.poll() is None:
                 proc.terminate()
             proc.wait(timeout=12)
         self.addCleanup(cleanup)
-        self.wait_for(lambda: self.row(did).get("session_id") == "native-test")
+        self.wait_for(lambda: self.row(did).get("session_id") == "native-test", did=did)
         return proc, int(marker.read_text()), self.row(did)
 
     def test_explicit_cancel_is_scoped_to_one_live_dispatch(self):
@@ -76,13 +84,13 @@ class CancellationTests(unittest.TestCase):
         dispatch_log.recover(self.log)
         self.assertEqual(self.row("first")["status"], "running")
         dispatch_log.request_stop("first", first["run_token"], self.log)
-        self.assertEqual(proc.wait(timeout=12), 130)
+        self.assertEqual(proc.wait(timeout=12), 130, self.diagnostics("first"))
         self.assertEqual(self.row("first")["status"], "aborted")
         self.assertFalse(routing.worker_alive(pid))
         self.assertIsNone(other.poll())
         self.assertEqual(self.row("other")["status"], "running")
         dispatch_log.request_stop("other", second["run_token"], self.log)
-        self.assertEqual(other.wait(timeout=12), 130)
+        self.assertEqual(other.wait(timeout=12), 130, self.diagnostics("other"))
 
     def test_external_launcher_death_stops_the_actual_cli_and_finishes_history(self):
         signals = (None,) if os.name == "nt" else (signal.SIGTERM, signal.SIGINT, signal.SIGKILL)
@@ -95,7 +103,7 @@ class CancellationTests(unittest.TestCase):
                 else:
                     proc.send_signal(sig)
                 proc.wait(timeout=12)
-                self.wait_for(lambda: self.row(did).get("status") == "aborted")
+                self.wait_for(lambda: self.row(did).get("status") == "aborted", did=did)
                 self.wait_for(lambda: not routing.worker_alive(pid))
                 self.assertFalse(dispatch_log.active(self.log, entry))
 
@@ -107,6 +115,23 @@ class CancellationTests(unittest.TestCase):
         row = self.row("direct")
         self.assertEqual((row["status"], row["exit_code"]), ("aborted", 143))
         self.assertTrue(row["ended_at"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_macos_exiting_group_requires_the_child_to_have_stopped(self):
+        stop_child = runpy.run_path(str(PLUGIN / "scripts/supervise_codex.py"))["stop_child"]
+        for stopped in (True, False):
+            with self.subTest(stopped=stopped):
+                child = Mock(pid=42)
+                child.poll.return_value = None
+                if not stopped:
+                    child.wait.side_effect = subprocess.TimeoutExpired("owned test CLI", 1.5)
+                with patch.object(sys, "platform", "darwin"), patch.object(os, "killpg", side_effect=[None, PermissionError(1, "EPERM")]):
+                    if stopped:
+                        stop_child(child)
+                    else:
+                        with self.assertRaises(PermissionError):
+                            stop_child(child)
+                child.wait.assert_any_call(timeout=1.5)
 
     def test_backend_persists_disappeared_lease_and_keeps_legacy_uncertainty(self):
         row = dict(dispatch_id="disappeared", run_host=socket.gethostname(), run_token=uuid.uuid4().hex, status="running")

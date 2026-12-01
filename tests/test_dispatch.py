@@ -91,6 +91,39 @@ class DispatchTests(unittest.TestCase):
     def prepare(self, conversation, dispatch):
         return routing.prepare(conversation, dispatch, "test task", self.cwd, "read-only")
 
+    def test_failed_git_probe_blocks_repository_writes_only(self):
+        base = Path(self.cwd)
+        project = base / "项目"
+        nested = project / "src"
+        nested.mkdir(parents=True)
+        plain = base / "plain"
+        plain.mkdir()
+        job = dict(id="job", executor="codex", cwd=str(nested), conversation="chat", mode="write", resume="")
+        marker = project / ".git"
+        for missing in (True, False):
+            failed = subprocess.CompletedProcess([], 128, b"", b"")
+            with self.subTest(missing=missing), patch.object(dispatch_workspace, "git", return_value=failed,
+                    side_effect=FileNotFoundError if missing else None):
+                marker.mkdir()
+                with self.assertRaisesRegex(ValueError, "Git"):
+                    dispatch_workspace.working_directory(job)
+                self.assertEqual(dispatch_workspace.working_directory(dict(job, mode="read-only")), nested)
+                self.assertEqual(dispatch_workspace.working_directory(dict(job, cwd=str(plain))), plain)
+                marker.rmdir()
+                marker.write_text("gitdir: linked-worktree", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Git"):
+                    dispatch_workspace.working_directory(dict(job, executor="dsh", resume="session"))
+                marker.unlink()
+
+        with patch.object(dispatch_workspace, "git", side_effect=FileNotFoundError):
+            (project / "HEAD").touch()
+            (project / "objects").mkdir()
+            (project / "refs").mkdir()
+            with self.assertRaisesRegex(ValueError, "Git"):
+                dispatch_workspace.working_directory(job)
+            with patch.dict(os.environ, GIT_DIR=str(project)), self.assertRaisesRegex(ValueError, "Git"):
+                dispatch_workspace.working_directory(dict(job, cwd=str(plain)))
+
     def test_scratch_reuse_across_executors_and_legacy_groups(self):
         root = Path(self.cwd) / "scratch"
         self.enter_context(patch.dict(os.environ, ANTIGRAVITY_SCRATCH_DIR=str(root)))

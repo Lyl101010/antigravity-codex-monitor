@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English**
 
-[![Version](https://img.shields.io/badge/version-2.1.1-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.1.2-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -54,6 +54,7 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
   Opens on the current conversation by default—even when multiple conversations resume the same Codex session. Switch to **All History** to search across projects or inspect standalone Codex runs, even in a narrow side pane.
 - **Safe Git Checkouts That Keep Uncommitted Work (v2.1)**  
   Git write tasks run in isolated worktrees, and the first checkout automatically carries over your local edits, deletions, and non-ignored new files (Git 2.42+ required before a repo's first commit). Without an open project, both executors share one temporary directory for the conversation.
+  If Antigravity cannot find Git or Git cannot read the repository, the write task stops before the executor starts. Restore Git access and retry the same dispatch ID. Plain folders and read-only tasks also work without Git.
 - **One-Click Cancel & Clean Recovery (v2.1)**  
   Each confirmation launches only the task in front of you. Need to stop a running Codex turn? Hit **Cancel** right inside the run details; external cancellations and killed launchers are reconciled automatically instead of staying stuck in "running".
 

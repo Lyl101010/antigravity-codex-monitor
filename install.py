@@ -19,7 +19,8 @@ PLUGIN_NAME = 'antigravity-codex-monitor'
 
 
 def run_checked(args):
-    return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=12, check=False)
+    return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, encoding='utf-8',
+                          errors='replace', env={**os.environ, 'PYTHONIOENCODING': 'utf-8'}, timeout=12, check=False)
 
 
 def python_candidates():
@@ -361,10 +362,16 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         result = globals()[args.command](args)
-        print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
+        if args.json:
+            print(json.dumps(result))  # A machine-readable receipt must survive any redirected code page.
+        else:
+            try:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            except UnicodeEncodeError:
+                print(json.dumps(result, indent=2))
         return 0
     except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
-        print(json.dumps({'error':str(exc)}, ensure_ascii=False) if args.json else str(exc), file=sys.stderr)
+        print(json.dumps({'error':str(exc)}) if args.json else str(exc), file=sys.stderr)
         return 1
 
 if __name__ == '__main__':

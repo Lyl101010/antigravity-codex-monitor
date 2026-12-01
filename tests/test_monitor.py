@@ -1,4 +1,4 @@
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import importlib.metadata
 import importlib.util
 from http.client import HTTPConnection
@@ -33,7 +33,8 @@ def load(name, path):
 
 class MonitorTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=ROOT)
+        # Keep plain test workspaces outside the source Git repository, on the same drive.
+        self.temp = tempfile.TemporaryDirectory(dir=ROOT.parent)
         self.path = Path(self.temp.name)
         home = patch.object(Path, "home", return_value=self.path)
         home.start()
@@ -922,6 +923,23 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(http.called, expected)
                 self.assertEqual(calls, ['mcp'])
 
+    def test_installer_receipts_on_legacy_code_pages(self):
+        installer = load('installer', ROOT/'install.py')
+        reason = '未找到执行器 🌱'
+        for command, flags in [('doctor', ['--json']), ('verify', ['--json']), ('doctor', [])]:
+            with self.subTest(command=command, flags=flags), patch.object(installer, command, return_value={'reason': reason}):
+                with io.TextIOWrapper(io.BytesIO(), encoding='cp1252', write_through=True) as stream, redirect_stdout(stream):
+                    self.assertEqual(installer.main([command, *flags]), 0)
+                    self.assertEqual(json.loads(stream.buffer.getvalue()), {'reason': reason})
+        with patch.object(installer, 'verify', side_effect=ValueError(reason)):
+            with io.TextIOWrapper(io.BytesIO(), encoding='cp1252', write_through=True) as stream, redirect_stderr(stream):
+                self.assertEqual(installer.main(['verify', '--json']), 1)
+                self.assertEqual(json.loads(stream.buffer.getvalue()), {'error': reason})
+        with patch.dict(os.environ, PYTHONIOENCODING='cp1252', PYTHONUTF8='0'):
+            probe = installer.run_checked([sys.executable, '-c', 'print(' + ascii(reason) + ')'])
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            self.assertEqual(probe.stdout.strip(), reason)
+
     def test_installer_lifecycle_and_conflict(self):
         installer = load('installer', ROOT/'install.py')
         target = self.path/'installed'
@@ -1080,7 +1098,7 @@ class MonitorTests(unittest.TestCase):
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.1.1')
+        self.assertEqual(manifest['version'],'2.1.2')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1201,6 +1219,16 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
         self.assertEqual(list(decoy.iterdir()), [])
 
         env['TEST_GIT_ROOT'] = ''
+        repo = self.path/'unreadable repo'
+        (repo/'.git').mkdir(parents=True)
+        src = repo/'src'
+        src.mkdir()
+        unexpected = self.path/'unexpected-write.json'
+        blocked = subprocess.run(command + [target_flag, src.as_posix()], capture_output=True,
+                                 env=dict(env, TEST_RESULT=unexpected.as_posix()), cwd=ROOT, timeout=20)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn(b'Git', blocked.stderr)
+        self.assertFalse(unexpected.exists())
         child = scratch/'new'/'nested'
         self.assertFalse(child.exists())
         launch([target_flag, child.as_posix(), sandbox_flag, 'full-access'], child, 'full-access',
@@ -1280,14 +1308,14 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
             path = bin_dir/name
             path.write_text('#!/usr/bin/env bash\n' + script + '\n', encoding='utf-8', newline='\n')
             path.chmod(0o755)
-        env['TMPDIR'] = self.path.name
-        env['CODEX_HOME'] = self.path.name
+        env['TMPDIR'] = Path(os.path.relpath(self.path, ROOT)).as_posix()
+        env['CODEX_HOME'] = env['TMPDIR']
         env['TEST_REQUIRE_LIVE'] = '1'
         launcher = [shutil.which('bash'), '-c',
                     'export PATH="$(CDPATH= cd "$TEST_BIN" && pwd -P):$PATH" CDPATH=.; '
                     'exec bash plugin/scripts/run-codex.sh "$@"',
                     'launcher', '--prompt-file', prompt.as_posix()]
-        command = launcher + ['--target-path', target.relative_to(ROOT).as_posix(), '--model', 'test-model']
+        command = launcher + ['--target-path', Path(os.path.relpath(target, ROOT)).as_posix(), '--model', 'test-model']
         options = ['-s', 'workspace-write', '-c', 'model_reasoning_effort="medium"']
         generated = self.check_launcher(command, result, env,
                                         ['exec', '-C', str(target), *options, '--worktree', '-m', 'test-model', '--json', '-'])

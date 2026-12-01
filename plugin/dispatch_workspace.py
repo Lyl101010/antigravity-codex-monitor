@@ -98,10 +98,32 @@ def digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:24]
 
 
-def git_root(cwd):
-    probe = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace")
-    return Path(probe.stdout.strip()).resolve() if probe.returncode == 0 else None
+def require_plain_workspace(cwd):
+    """A failed Git probe must not turn a repository write into an in-place write."""
+    for directory in (cwd, *cwd.parents):
+        try:
+            (directory / ".git").lstat()  # Also covers worktree gitfiles and broken links.
+        except FileNotFoundError:
+            if not ((directory / "HEAD").is_file() and (directory / "objects").is_dir()
+                    and (directory / "refs").is_dir()):
+                continue
+        raise ValueError(f"已停止写任务：检测到 Git 仓库 {directory}，但 Git 未能确认工作树。"
+                         "请确认 Antigravity 的 PATH 中有 git 且能读取该仓库，然后重试原派单。")
+    if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
+        raise ValueError("已停止写任务：Git 无法确认环境变量指定的工作树。请检查 Git 配置后重试原派单。")
+
+
+def git_root(cwd, *, writing=False):
+    try:
+        probe = git(cwd, "rev-parse", "--show-toplevel", check=False)
+    except FileNotFoundError:
+        pass
+    else:
+        if probe.returncode == 0 and probe.stdout.strip():
+            return Path(os.fsdecode(probe.stdout.rstrip(b"\r\n"))).resolve()
+    if writing:
+        require_plain_workspace(cwd)
+    return None
 
 
 def git(repo, *args, check=True):
@@ -203,11 +225,15 @@ def working_directory(job):
                 raise ValueError("找不到续跑会话的工作目录，请传入该轮记录的 cwd")
             cwd = root / "conversations" / ("chat-" + digest(conversation))
             cwd.mkdir(parents=True, exist_ok=True)
-    if job["resume"] or scratch_session(cwd, root) or not shutil.which("git"):
+    reuse = job["resume"] or scratch_session(cwd, root)
+    writing = job["mode"] == "write"
+    if reuse and not writing:
         return cwd
-    repo = git_root(cwd)
+    repo = git_root(cwd, writing=writing)
+    if repo is None or reuse:
+        return cwd
     parent = root / "worktrees"
-    if (repo is None or repo.parent in (parent, root / "dsh-tasks")
+    if (repo.parent in (parent, root / "dsh-tasks")
             or repo.is_relative_to(routing.database().parent / "worktrees")):
         return cwd
     target = parent / digest(conversation + "\0" + os.path.normcase(str(repo)))
