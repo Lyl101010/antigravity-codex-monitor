@@ -15,7 +15,7 @@ Dispatch tasks from Antigravity to a local Codex CLI or DeepSeek Harness (DSH). 
 ## What's new in 2.0
 
 - Codex uses an amber activity bar and DSH uses a blue one. The pace adapts to the task, the duration of similar runs and the work observed so far. With auto-follow on, the bar stays in view as commands scroll past. On completion it fills and briefly brightens before the summary appears.
-- Choose Codex or DSH for the first dispatch, then switch future tasks from the header. Task IDs let a retry recover the original receipt. Git write tasks use isolated worktrees. When no project is selected, both executors share a directory for that conversation.
+- A new conversation starts its first task with the sole detected executor. If both Codex and DSH are available, choose once in the panel. Later tasks use the saved choice, which you can change in the header. Task IDs let a retry recover the original receipt. Git write tasks use isolated worktrees. When no project is selected, both executors share a directory for that conversation.
 - Read PowerShell commands, Markdown and source files with syntax highlighting. Additions and deletions are marked in both themes. DSH retains its blue theme.
 - See the recorded dispatcher and executor model and reasoning effort for each turn. Expand token totals, input, output and cache hits where available. The panel labels request, turn and session totals.
 - Select Fast, standard or the configured speed for the next Codex task. The Fast switch has a particle animation and a white thumb and border in dark mode. Selecting DSH hides the control and preserves the next Codex preset.
