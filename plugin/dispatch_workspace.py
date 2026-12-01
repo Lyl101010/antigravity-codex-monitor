@@ -52,46 +52,68 @@ def load_codex_dispatches(path):
     return [row for row in data if isinstance(row, dict) and row.get("direction", "ag_to_codex") == "ag_to_codex"]
 
 
-def legacy_codex_directory(session):
+def legacy_codex_directory(session, *, include_missing=False):
     if session:
         states = routing.database().parent.glob("state_*.sqlite")
         for state in sorted(states, key=lambda p: p.stat().st_mtime, reverse=True):
             try:
                 with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as db:
                     row = db.execute("SELECT cwd FROM threads WHERE id=?", (session,)).fetchone()
-                if row and row[0] and Path(row[0]).is_dir():
+                if row and row[0] and (include_missing or workspace_path(row[0]).is_dir()):
                     return row[0]
             except sqlite3.Error:
                 continue
 
 
-def previous_directory(job, root):
+def previous_directory(job, root, requested=None):
+    resume = job["resume"]
     with routing.connection() as db:
-        if db is None:
-            return None
         rows = db.execute("""SELECT id, executor, cwd, trace FROM jobs
                              WHERE conversation=? AND id!=? AND started IS NOT NULL
-                             ORDER BY started DESC, rowid DESC""", (job["conversation"], job["id"])).fetchall()
+                             ORDER BY CASE WHEN ? != '' AND resume = '' THEN 0 ELSE 1 END,
+                                      started DESC, rowid DESC""", (job["conversation"], job["id"], resume)).fetchall() if db else []
     legacy = None
+    native = legacy_codex_directory(resume, include_missing=True) if resume and job["executor"] == "codex" else None
+    recorded = workspace_path(native).resolve() if native else None
+    aliases = set()
     for row in rows:
         trace = json.loads(row["trace"])
         path = trace.get("workdir")
-        session = trace.get("resume_session_id") or trace.get("session_id")
-        if row["executor"] == "codex" and (not path or job["resume"]):
+        session = trace.get("session_id") or trace.get("resume_session_id")
+        if row["executor"] == "codex" and (not path or resume):
             if legacy is None:
                 legacy = {d.get("dispatch_id"): d for d in load_codex_dispatches(routing.database().with_name("codex-worker-dispatches.json"))}
             launch = legacy.get(row["id"], {})
             session = session or launch.get("session_id")
-            if not path and (not job["resume"] or job["resume"] == session):
-                path = legacy_codex_directory(session) or launch.get("target_root")
-        if job["resume"] and (session != job["resume"] or row["executor"] != job["executor"]):
+            if not path and (not resume or resume == session):
+                path = native or legacy_codex_directory(session) or launch.get("target_root")
+        if resume and (session != resume or row["executor"] != job["executor"]):
             continue
+        if resume and row["cwd"]:
+            aliases.add(workspace_path(row["cwd"]).resolve())
         path = path or row["cwd"]
         if path:
-            path = workspace_path(path)
-            if path.is_dir() and (job["resume"] or path != root):
-                return workspace_path(path.resolve())
-    return None
+            path = workspace_path(workspace_path(path).resolve())
+            if resume:
+                recorded = recorded or path
+                aliases.add(path)
+            elif path.is_dir() and path != root:
+                return path
+    if resume and job["executor"] == "codex":
+        # Pre-router dispatches can have a native thread and launcher record only.
+        launches = (legacy.values() if legacy is not None else
+                    load_codex_dispatches(routing.database().with_name("codex-worker-dispatches.json")))
+        for launch in launches:
+            if launch.get("session_id") == resume and launch.get("target_root"):
+                original = workspace_path(launch["target_root"]).resolve()
+                aliases.add(original)
+                recorded = recorded or original
+    if recorded is not None:
+        if not recorded.is_dir():
+            raise ValueError(f"续跑会话的工作目录已不存在：{recorded}")
+        if requested and requested != recorded and requested not in aliases:
+            raise ValueError(f"所选项目与此续跑会话不符，请使用原项目或记录的目录：{recorded}")
+    return recorded
 
 
 def digest(value):
@@ -218,11 +240,13 @@ def working_directory(job):
     root = scratch_root()
     conversation = job["conversation"]
     cwd = workspace_path(workspace_path(job["cwd"]).resolve()) if job["cwd"] else None
-    if cwd is None or (cwd == root and not job["resume"]):
+    if job["resume"]:
+        cwd = previous_directory(job, root, cwd) or cwd
+        if cwd is None:
+            raise ValueError("找不到续跑会话的工作目录，请传入该轮记录的 cwd")
+    elif cwd is None or cwd == root:
         cwd = previous_directory(job, root)
         if cwd is None:
-            if job["resume"]:
-                raise ValueError("找不到续跑会话的工作目录，请传入该轮记录的 cwd")
             cwd = root / "conversations" / ("chat-" + digest(conversation))
             cwd.mkdir(parents=True, exist_ok=True)
     reuse = job["resume"] or scratch_session(cwd, root)

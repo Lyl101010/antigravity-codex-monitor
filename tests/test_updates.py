@@ -1,17 +1,20 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr
+from contextlib import closing, redirect_stderr
 import hashlib
 from http.client import HTTPConnection
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +37,9 @@ class UpdateTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
+        env = patch.dict(os.environ, CODEX_HOME=str(self.base / "history"))
+        env.start()
+        self.addCleanup(env.stop)
         self.target = self.base / "installed"
         self.target.mkdir()
         (self.target / "plugin.json").write_text(json.dumps({"name": updates.NAME, "version": "1.1.2"}))
@@ -41,6 +47,34 @@ class UpdateTests(unittest.TestCase):
                                                    "env": {"CUSTOM_SETTING": "keep"}}}}
         (self.target / "mcp_config.json").write_text(json.dumps(self.config))
         self.manager = updates.MonitorUpdates(self.target)
+
+    def test_update_reserves_routed_and_standalone_launches(self):
+        home = self.base / "history"
+        with updates.idle_dispatches(home):
+            with closing(sqlite3.connect(home / "antigravity-monitor.sqlite", timeout=0)) as other:
+                with self.assertRaises(sqlite3.OperationalError):
+                    other.execute("BEGIN IMMEDIATE")
+            with self.assertRaises(OSError), updates.dispatch_log.locked(home / "codex-worker-dispatches.json.os-lock", wait=False):
+                self.fail("a standalone launcher entered the install window")
+        with closing(sqlite3.connect(home / "antigravity-monitor.sqlite")) as db:
+            db.execute("CREATE TABLE jobs (updated INTEGER, trace TEXT, status TEXT)")
+            db.execute("INSERT INTO jobs VALUES (0, ?, 'running')", (json.dumps({"worker": os.getpid()}),))
+            db.commit()
+        with self.assertRaises(updates.TasksRunning), updates.idle_dispatches(home):
+            self.fail("a running dispatch must finish before updating")
+        with closing(sqlite3.connect(home / "antigravity-monitor.sqlite")) as db:
+            db.execute("UPDATE jobs SET status='completed'")
+            db.commit()
+        with updates.idle_dispatches(home):
+            pass
+
+    def test_rate_limited_api_uses_project_release_metadata(self):
+        for code in (403, 429):
+            error = HTTPError(updates.LATEST_API, code, "rate limited", {}, None)
+            body = io.BytesIO(json.dumps(release_json("2.11.0")).encode())
+            with patch.object(updates, "open_github", side_effect=[error, body]) as opened:
+                self.assertEqual(updates.latest_release()["version"], "2.11.0")
+                self.assertEqual(opened.call_args.args[0], updates.LATEST_METADATA)
 
     def test_checks_share_metadata_and_keep_migration_visible_offline(self):
         latest = {"version": "2.10.0"}

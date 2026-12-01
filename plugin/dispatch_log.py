@@ -20,6 +20,28 @@ def stamp():
     return datetime.now(timezone.utc).isoformat()
 
 
+def worker_alive(pid):
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return ctypes.get_last_error() != 87
+    try:
+        return kernel.WaitForSingleObject(wintypes.HANDLE(handle), 0) != 0
+    finally:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+
+
 @contextmanager
 def locked(path, *, wait=True):
     if os.name == "nt":
@@ -127,6 +149,8 @@ def record_key(row):
 
 
 def recover(path, *, historical=None):
+    if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
+        return
     rows = running(path)
     def terminal(row):
         if row.get("status") == "running":

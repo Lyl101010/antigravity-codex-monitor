@@ -960,11 +960,14 @@ class MonitorTests(unittest.TestCase):
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            fake.write_text('''import json,sys\nfor line in sys.stdin:\n m=json.loads(line); method=m.get("method"); i=m.get("id")\n if i is None: continue\n if method=="initialize": result={}\n elif method=="tools/list": result={"tools":[{"name":"open_codex_monitor"},{"name":"get_codex_state"},{"name":"get_monitor_events"},{"name":"cancel_monitor_dispatch"},{"name":"check_monitor_update"},{"name":"install_monitor_update"},{"name":"dismiss_monitor_upgrade"},{"name":"confirm_monitor_dispatch"},{"name":"set_monitor_executor"},{"name":"set_codex_dispatch_speed"}]}\n else: result={"contents":[{"text":"<html>ok</html>"}]}\n print(json.dumps({"jsonrpc":"2.0","id":i,"result":result}),flush=True)\n''',encoding='utf-8')
+            fake.write_text('''import json,sys\nfor line in sys.stdin:\n m=json.loads(line); method=m.get("method"); i=m.get("id")\n if i is None: continue\n if method=="initialize": result={}\n elif method=="tools/list": result={"tools":[{"name":"open_codex_monitor"},{"name":"get_codex_state"},{"name":"get_monitor_events"},{"name":"cancel_monitor_dispatch"},{"name":"check_monitor_update"},{"name":"install_monitor_update"},{"name":"dismiss_monitor_upgrade"},{"name":"confirm_monitor_dispatch"},{"name":"set_monitor_executor"},{"name":"set_codex_dispatch_speed"}]}\n elif method=="tools/call": result={"structuredContent":{"sessions":[]}}\n else: result={"contents":[{"text":"<html>ok</html>"}]}\n print(json.dumps({"jsonrpc":"2.0","id":i,"result":result}),flush=True)\n''',encoding='utf-8')
             config['mcpServers']['monitor']['args'] = [str(fake)]
             (target/'mcp_config.json').write_text(json.dumps(config),encoding='utf-8')
             args.panel_only = True  # The fake server supplies panel resources only.
             self.assertTrue(installer.verify(args)['verified'])
+            fake.write_text(fake.read_text(encoding='utf-8').replace('{"sessions":[]}', '{"error":"bad state"}'), encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, '任务状态'):
+                installer.verify(args)
             installer.uninstall(args)
             self.assertFalse(target.exists())
             self.assertTrue(skill.exists())
@@ -1087,7 +1090,7 @@ class MonitorTests(unittest.TestCase):
 
         with patch.object(installer, 'check_target', return_value=target), patch.object(
             installer, 'doctor', return_value={'python':{'path':sys.executable}, 'standalone_skill_conflict':False}
-        ), patch.object(Path, 'rename', fail_publish):
+        ), patch.object(Path, 'rename', fail_publish), tempfile.TemporaryDirectory() as history, patch.dict(os.environ, CODEX_HOME=history):
             with self.assertRaisesRegex(OSError, 'publish failed'):
                 installer.install(args)
         self.assertEqual(marker.read_text(encoding='utf-8'), 'previous install')
@@ -1098,7 +1101,7 @@ class MonitorTests(unittest.TestCase):
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.1.2')
+        self.assertEqual(manifest['version'],'2.1.3')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1640,6 +1643,19 @@ function session(session_id, project, turns) {
     return request.args.arguments;
   };
   const real = session('real', 'cache', [turn('target-turn', 'running', 'job'), turn('other-turn', 'running', 'other')]);
+  const detect = fixture();
+  const oldPoll = detect.read('pollNow()');
+  detect.read('refreshExecutors = true; void pollNow()');
+  detect.requests[0].resolve({structuredContent: {sessions: []}});
+  await oldPoll;
+  for (const expected of [true, true, false]) {
+    const request = detect.read('pollNow()');
+    const pending = detect.requests.at(-1);
+    assert.equal(pending.args.arguments.refresh_executors, expected);
+    if (detect.requests.length === 2) detect.read('refreshExecutors = true; void pollNow()');
+    pending.resolve({structuredContent: {sessions: []}});
+    await request;
+  }
   const focusedArgs = await poll({ sessions: [existing, real], fingerprint: 'migrated' });
   assert.equal(focusedArgs.session_id, 'existing');
   assert.equal(focusedArgs.dispatch_id, 'job');

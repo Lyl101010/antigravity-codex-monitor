@@ -151,20 +151,27 @@ def _dsh_turns(path, stamp):
                     usage = data.get("usage")
                     if not isinstance(usage, dict):
                         continue
-                    counts = [usage.get(key) for key in ("inputTokens", "cacheReadTokens", "outputTokens")]
-                    counts.append(usage.get("cacheWriteTokens", 0))
+                    cached = usage.get("cacheReadTokens")
+                    counts = [usage.get("inputTokens"), usage.get("outputTokens"), usage.get("cacheWriteTokens", 0)]
                     if not all(type(n) is int and n >= 0 for n in counts):
                         continue
-                    uncached, cached, output, written = counts
+                    uncached, output, written = counts
+                    cache_known = type(cached) is int and cached >= 0
                     # DSH stores uncached input separately from cache reads and writes.
-                    input_total = uncached + cached + written
+                    input_total = uncached + (cached if cache_known else 0) + written
                     total = usage.get("totalTokens", input_total + output)
                     if type(total) is not int or total < 0:
                         continue
+                    if not cache_known and total >= input_total + output:
+                        input_total = total - output
                     if turns[-1][4] is None:
                         turns[-1][4] = {"scope": "turn", "input": 0, "cached": 0, "output": 0, "total": 0}
                     accumulated = turns[-1][4]
-                    for key, value in (("input", input_total), ("cached", cached), ("output", output), ("total", total)):
+                    if not cache_known:
+                        accumulated.pop("cached", None)
+                    elif "cached" in accumulated:
+                        accumulated["cached"] += cached
+                    for key, value in (("input", input_total), ("output", output), ("total", total)):
                         accumulated[key] += value
     except (OSError, EOFError, UnicodeError, KeyError, TypeError, AttributeError, ValueError, getattr(zstd, "ZstdError", OSError)):
         pass  # An active session may still be writing its last frame.

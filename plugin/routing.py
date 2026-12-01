@@ -10,6 +10,7 @@ import time
 from contextlib import contextmanager
 from functools import lru_cache
 from executables import ready_executable as executable
+from dispatch_log import worker_alive
 import legacy_dispatch
 import run_models
 
@@ -62,7 +63,12 @@ def connection(write=False):
     db.row_factory = sqlite3.Row
     try:
         if write:
-            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower():
+                    raise
+                raise ValueError("Monitor 正在更新或写入任务记录，请稍后用原派单编号重试。") from exc
             db.execute("CREATE TABLE IF NOT EXISTS routes (conversation TEXT PRIMARY KEY, executor TEXT NOT NULL)")
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY, conversation TEXT NOT NULL, prompt TEXT NOT NULL, cwd TEXT NOT NULL,
@@ -118,6 +124,9 @@ def check_resume(db, conversation, session, executor):
 
 
 def start_job(db, job_id, executor, *, retry=False):
+    import updates
+    if updates.monitor.local_state()["reload_required"]:
+        raise ValueError("Monitor 已更新，请重新加载 Monitor MCP 后用原派单编号重试。")
     if executor not in EXECUTORS or not executable(executor):
         raise ValueError(f"未找到 {executor} 命令，请重试检测或改选执行器")
     job = db.execute("SELECT conversation,resume FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -320,29 +329,9 @@ def context_state(conversation):
             "pending_choice": dict(pending) if pending else None, "executors": availability()}
 
 
-def worker_alive(pid):
-    if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-    import ctypes
-    from ctypes import wintypes
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenProcess.restype = wintypes.HANDLE
-    handle = kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
-    if not handle:
-        return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER for an absent PID
-    try:
-        return kernel.WaitForSingleObject(wintypes.HANDLE(handle), 0) != 0
-    finally:
-        kernel.CloseHandle(wintypes.HANDLE(handle))
-
-
 def reap_interrupted():
+    if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
+        return
     # A closed panel does not affect its worker. Recover terminal state after a host crash.
     with connection() as db:
         if db is None:
