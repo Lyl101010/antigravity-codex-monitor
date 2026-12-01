@@ -36,16 +36,21 @@ class CancellationTests(unittest.TestCase):
             self.cli.write_text('#!/bin/sh\nexec "$TEST_PYTHON" "$TEST_CLI"\n', encoding="utf-8")
             self.cli.chmod(0o755)
 
-    def wait_for(self, check, timeout=14):
+    def wait_for(self, check, timeout=14, did=None):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if value := check():
                 return value
             time.sleep(.08)
-        self.fail("Timed out waiting for the owned test process or its terminal record")
+        self.fail("Timed out waiting for the owned test process or its terminal record. " +
+                  (self.diagnostics(did) if did else ""))
 
     def row(self, did):
         return next((r for r in dispatch_log.read(self.log) if r["dispatch_id"] == did), {})
+
+    def diagnostics(self, did):
+        output = (self.root / (did + ".stderr")).read_text(encoding="utf-8", errors="replace")
+        return f"{did} status={self.row(did).get('status')}, launcher stderr={output[-2000:]}"
 
     def launch(self, did):
         if os.name == "nt":
@@ -56,15 +61,16 @@ class CancellationTests(unittest.TestCase):
             command = ["bash", str(PLUGIN/"scripts/run-codex.sh"), "--codex-path", str(self.cli), "--target-path",
                        str(self.root), "--in-place", "--mode", "read-only", "--prompt", "fixture", "--dispatch-id", did]
         marker = self.root / (did + ".pid")
-        proc = subprocess.Popen(command, env=dict(self.env, CHILD_MARK=str(marker), TEST_PYTHON=sys.executable,
-                                                 TEST_CLI=str(self.stub)), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with (self.root / (did + ".stderr")).open("wb") as diagnostics:
+            proc = subprocess.Popen(command, env=dict(self.env, CHILD_MARK=str(marker), TEST_PYTHON=sys.executable,
+                                                     TEST_CLI=str(self.stub)), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=diagnostics)
         def cleanup():
             if proc.poll() is None:
                 proc.terminate()
             proc.wait(timeout=12)
         self.addCleanup(cleanup)
-        self.wait_for(lambda: self.row(did).get("session_id") == "native-test")
+        self.wait_for(lambda: self.row(did).get("session_id") == "native-test", did=did)
         return proc, int(marker.read_text()), self.row(did)
 
     def test_explicit_cancel_is_scoped_to_one_live_dispatch(self):
@@ -76,13 +82,13 @@ class CancellationTests(unittest.TestCase):
         dispatch_log.recover(self.log)
         self.assertEqual(self.row("first")["status"], "running")
         dispatch_log.request_stop("first", first["run_token"], self.log)
-        self.assertEqual(proc.wait(timeout=12), 130)
+        self.assertEqual(proc.wait(timeout=12), 130, self.diagnostics("first"))
         self.assertEqual(self.row("first")["status"], "aborted")
         self.assertFalse(routing.worker_alive(pid))
         self.assertIsNone(other.poll())
         self.assertEqual(self.row("other")["status"], "running")
         dispatch_log.request_stop("other", second["run_token"], self.log)
-        self.assertEqual(other.wait(timeout=12), 130)
+        self.assertEqual(other.wait(timeout=12), 130, self.diagnostics("other"))
 
     def test_external_launcher_death_stops_the_actual_cli_and_finishes_history(self):
         signals = (None,) if os.name == "nt" else (signal.SIGTERM, signal.SIGINT, signal.SIGKILL)
@@ -95,7 +101,7 @@ class CancellationTests(unittest.TestCase):
                 else:
                     proc.send_signal(sig)
                 proc.wait(timeout=12)
-                self.wait_for(lambda: self.row(did).get("status") == "aborted")
+                self.wait_for(lambda: self.row(did).get("status") == "aborted", did=did)
                 self.wait_for(lambda: not routing.worker_alive(pid))
                 self.assertFalse(dispatch_log.active(self.log, entry))
 
