@@ -452,11 +452,12 @@ class GitWorkspaceTests(unittest.TestCase):
             (repo / "frames").mkdir()
             (repo / "frames/input").write_bytes(b"frame")
             try:
-                (repo / "preview").symlink_to("frames/input")
+                (repo / "preview").symlink_to(Path("frames") / "input")
             except OSError as exc:
                 if getattr(exc, "winerror", None) == 1314:
                     self.skipTest("Windows requires permission to create symbolic links")
                 raise
+            self.assertEqual((repo / "preview").resolve(strict=True), repo / "frames/input")
             subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
             copy = repo.parent / "copy"
             dispatch_workspace.copy_project_files(repo, copy, Path("."))
