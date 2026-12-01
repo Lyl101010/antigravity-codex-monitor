@@ -16,6 +16,7 @@ const SIX_HOURS = 6 * 60 * 60 * 1000;
 export function wireUpdates(call: Call) {
   const bar = document.getElementById('release-update')!;
   const message = document.getElementById('release-message')!;
+  const toast = document.getElementById('release-toast')!;
   const button = document.getElementById('release-action') as HTMLButtonElement;
   const migration = document.getElementById('major-upgrade')!;
   const migrationTitle = document.getElementById('major-title')!;
@@ -23,16 +24,24 @@ export function wireUpdates(call: Call) {
   const dismiss = document.getElementById('major-dismiss') as HTMLButtonElement;
   const checkButtons = ['check-update-btn', 'menu-check-update'].map(id => document.getElementById(id) as HTMLButtonElement);
   let state: UpdateState = {installed_version: ''};
-  let feedback = '';
+  let actionError = '';
+  let toastTimer = 0;
   let installing = false;
   let checking = false;
   let waiting = '';
   let retry = 0;
   let waitId = 0;
 
+  function showCheckToast(text: string): void {
+    window.clearTimeout(toastTimer);
+    toast.textContent = text;
+    if (text) toastTimer = window.setTimeout(() => { toast.textContent = ''; }, 3000);
+  }
+
   function cancelWaiting(): void {
     waitId++;
     window.clearTimeout(retry);
+    showCheckToast('');
     waiting = '';
     draw();
   }
@@ -48,13 +57,13 @@ export function wireUpdates(call: Call) {
       migrationBody.textContent = notice.message;
     }
     const available = state.available_version;
-    bar.hidden = !available && !feedback && !state.reload_required && !waiting && !installing;
+    bar.hidden = !available && !actionError && !state.reload_required && !waiting && !installing;
     const reload = '已安装 v' + state.installed_version + '。重新加载 Monitor MCP 或重启 Antigravity 后生效。';
     const major = state.major_update;
     const discovery = major ? '大版本更新 · ' + major.message : '有新的 Monitor 正式版';
     message.textContent = installing ? '正在下载、安装并验证新版…'
       : waiting ? '任务还在运行。完成后将更新到 v' + waiting + '，等待期间请保持面板打开。'
-      : state.reload_required ? reload : feedback || (available ? discovery : '');
+      : state.reload_required ? reload : actionError || (available ? discovery : '');
     button.hidden = installing || !!state.reload_required || (!waiting && !available);
     button.disabled = installing;
     button.textContent = waiting ? '取消等待' : '更新到 v' + (available || '');
@@ -65,15 +74,19 @@ export function wireUpdates(call: Call) {
     checking = true;
     const snapshot = revision;
     lastCheck = Date.now();
-    if (manual) feedback = '正在检查 GitHub 正式版…';
+    if (manual) showCheckToast('正在检查 GitHub 正式版…');
     draw();
     try {
       const next = await call('check', {});
       if (snapshot !== revision) return;
       state = next;
-      feedback = manual ? next.check_error || (next.available_version ? '' : '已是最新正式版 v' + next.installed_version) : '';
+      actionError = '';
+      if (manual) {
+        const current = !next.available_version && !next.reload_required;
+        showCheckToast(next.check_error || (current ? '已是最新正式版 v' + next.installed_version : ''));
+      }
     } catch {
-      if (manual) feedback = '检查失败，请稍后再试。刚完成升级时，请先重新加载 Monitor MCP。';
+      if (manual && snapshot === revision) showCheckToast('检查失败，请稍后再试。刚完成升级时，请先重新加载 Monitor MCP。');
     } finally {
       checking = false;
       draw();
@@ -85,7 +98,8 @@ export function wireUpdates(call: Call) {
     revision++;
     const intent = waitId;
     installing = true;
-    feedback = '';
+    actionError = '';
+    showCheckToast('');
     draw();
     try {
       const next = await call('install', {version});
@@ -99,7 +113,7 @@ export function wireUpdates(call: Call) {
       }
     } catch (err) {
       waiting = '';
-      feedback = err instanceof Error ? err.message : '更新失败，请稍后重试。';
+      actionError = err instanceof Error ? err.message : '更新失败，请稍后重试。';
       // Refresh a superseded offer without approving a different version.
       try { state = await call('check', {}); } catch { /* Keep the last known version for retry. */ }
     } finally {
@@ -124,7 +138,7 @@ export function wireUpdates(call: Call) {
       revision++;
       state.upgrade_notice = next.upgrade_notice;
     } catch {
-      feedback = '提醒暂未关闭，请稍后再试。';
+      actionError = '提醒暂未关闭，请稍后再试。';
     } finally { dismiss.disabled = false; draw(); }
   };
   for (const control of checkButtons) {

@@ -383,6 +383,7 @@ html, body {
 /* Single calm editorial header on chat pane */
 .chat-pane { display: flex; flex-direction: column; overflow: hidden; min-width: 0; background: var(--canvas); }
 .chat-header {
+  z-index: 5;
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 11px 20px;
   background: color-mix(in srgb, var(--canvas) 88%, transparent);
@@ -446,6 +447,19 @@ html, body {
   border: 1px solid transparent; background: transparent;
   color: var(--ink-2); display: grid; place-items: center;
   cursor: pointer; transition: background .15s, color .15s;
+}
+.update-anchor { position: relative; display: inline-flex; align-items: center; }
+#release-toast {
+  position: absolute; top: calc(100% + 6px); left: 50%; transform: translateX(-50%); z-index: 1;
+  width: max-content; max-width: min(30ch, calc(100vw - 24px)); pointer-events: none;
+  color: var(--ink); font: 12px/1.5 var(--sans); overflow-wrap: anywhere;
+}
+#release-toast:not(:empty) {
+  padding: 6px 11px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface); box-shadow: 0 4px 12px #0002;
+}
+@media (max-width: 780px) {
+  #release-toast { left: auto; right: 0; transform: none; }
 }
 #check-update-btn { width: auto; padding-inline: 8px; font: 12px var(--sans); white-space: nowrap; border-color: var(--border); }
 #check-update-btn:focus-visible { outline: 2px solid var(--ag-accent); outline-offset: 2px; }
@@ -847,23 +861,26 @@ ${dshLicense}
           <span class="toggle-track"><span class="toggle-thumb"></span></span>
           <span><span class="follow-long">自动</span>跟随</span>
         </button>
-        <button id="check-update-btn" class="icon-btn" type="button" hidden>检查更新</button>
+        <span class="update-anchor">
+          <button id="check-update-btn" class="icon-btn" type="button" hidden>检查更新</button>
+          <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
+            <span id="more-menu" role="menu" aria-label="更多操作" hidden>
+              <small id="menu-access-note" hidden>写任务完全访问</small>
+              <button role="menuitem" id="menu-check-update" hidden>检查版本更新</button>
+              <button role="menuitem" id="menu-detect" hidden>重新检测执行器</button>
+              <button role="menuitem" id="menu-reset" hidden>随配置</button>
+              <button role="menuitem" data-target="theme-btn">切换浅色 / 深色主题</button>
+              <button role="menuitem" data-target="refresh-btn">刷新</button>
+            </span>
+          </span>
+          <span id="release-toast" role="status" aria-atomic="true"></span>
+        </span>
         <button id="theme-btn" class="icon-btn" type="button" title="切换浅色 / 深色主题">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.2 12.1A6.5 6.5 0 0 1 7.9 3.8a6.5 6.5 0 1 0 8.3 8.3z"/></svg>
         </button>
         <button id="refresh-btn" class="icon-btn" type="button" title="立即刷新">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.25"/><path d="M16.5 3.5v3.2h-3.2"/></svg>
         </button>
-        <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
-          <span id="more-menu" role="menu" aria-label="更多操作" hidden>
-            <small id="menu-access-note" hidden>写任务完全访问</small>
-            <button role="menuitem" id="menu-check-update" hidden>检查版本更新</button>
-            <button role="menuitem" id="menu-detect" hidden>重新检测执行器</button>
-            <button role="menuitem" id="menu-reset" hidden>随配置</button>
-            <button role="menuitem" data-target="theme-btn">切换浅色 / 深色主题</button>
-            <button role="menuitem" data-target="refresh-btn">刷新</button>
-          </span>
-        </span>
       </div>
     </header>
 

@@ -1523,7 +1523,7 @@ function fixture({ web = false, search = '', controls = false } = {}) {
     nodes.fast = {setAttribute(k,v) { this[k]=v; }, getAttribute(k) { return this[k]; }};
   }
   const bridge = { connect: async () => {}, close: async () => {}, getHostContext: () => ({}), callServerTool: (args) => new Promise((resolve) => requests.push({ args, resolve })) };
-  for (const id of ['release-update','release-message','release-action','major-upgrade','major-title','major-message','major-dismiss','check-update-btn','menu-check-update']) nodes[id] = {};
+  for (const id of ['release-update','release-message','release-toast','release-action','major-upgrade','major-title','major-message','major-dismiss','check-update-btn','menu-check-update']) nodes[id] = {};
   const window = {addEventListener(){}, clearTimeout(){}, setTimeout(){return 0}, setInterval: (_fn, delay) => intervals.push(delay)};
   window.parent = web ? window : {};
   const context = vm.createContext({
@@ -1666,7 +1666,24 @@ function session(session_id, project, turns) {
   assert.equal(f.badge.offline, true);
 
   const updates = fixture();
-  updates.read('wireUpdates(updateRequest)');
+  const toast = updates.nodes['release-toast'], bar = updates.nodes['release-update'];
+  toast.textContent = '';
+  const timers = new Map();
+  const clock = updates.read('window');
+  let timerId = 0;
+  clock.setTimeout = (run, delay) => { timers.set(++timerId, {run, delay}); return timerId; };
+  clock.clearTimeout = id => timers.delete(id);
+
+  const updatePanel = updates.read('wireUpdates(updateRequest)');
+  const settleCheck = async (state) => {
+    updates.requests.at(-1).resolve({structuredContent: {installed_version: '2.1.1', ...state}});
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  updatePanel.opened();
+  await settleCheck({});
+  assert.equal(toast.textContent, '');
+  assert.equal(bar.hidden, true);
+
   const wide = updates.nodes['check-update-btn'], narrow = updates.nodes['menu-check-update'];
   for (const button of [wide, narrow]) {
     const before = updates.requests.length;
@@ -1679,12 +1696,31 @@ function session(session_id, project, turns) {
     assert.equal(narrow.disabled, true);
     wide.onclick();
     assert.equal(updates.requests.length, before + 1);
-    request.resolve({structuredContent: {installed_version: '2.1.1'}});
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(updates.nodes['release-message'].textContent, '已是最新正式版 v2.1.1');
+    assert.equal(toast.textContent, '正在检查 GitHub 正式版…');
+    assert.equal(bar.hidden, true);
+    await settleCheck({});
+    assert.equal(toast.textContent, '已是最新正式版 v2.1.1');
+    assert.equal(bar.hidden, true);
+    assert.equal(timers.size, 1); // Checking again replaces the preceding toast's timeout.
     assert.equal(wide.disabled, false);
     assert.equal(narrow.disabled, false);
   }
+  const expiry = timers.values().next().value;
+  assert.equal(expiry.delay, 3000);
+  expiry.run();
+  assert.equal(toast.textContent, '');
+
+  wide.onclick();
+  await settleCheck({check_error: '暂时无法检查 GitHub 版本'});
+  assert.equal(toast.textContent, '暂时无法检查 GitHub 版本');
+  assert.equal(bar.hidden, true);
+  narrow.onclick();
+  await settleCheck({available_version: '2.1.2'});
+  assert.equal(toast.textContent, '');
+  assert.equal(timers.size, 0);
+  assert.equal(bar.hidden, false);
+  assert.equal(updates.nodes['release-action'].textContent, '更新到 v2.1.2');
+
   const demo = fixture({ web: true, search: '?demo=1' });
   await demo.read('boot()');
   assert.equal(demo.read('state.sessions.length'), 2);
