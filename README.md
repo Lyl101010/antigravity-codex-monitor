@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![Version](https://img.shields.io/badge/version-2.0.1-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.0.2-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -15,6 +15,7 @@
 
 ## 2.0 的主要变化
 
+- **执行进度。** Codex 用橙金色、DSH 用蓝色显示任务进度。面板根据任务描述、同类任务耗时和已执行的工作量调整节奏。开启自动跟随时，长命令列表的进度条会停在消息区顶部。任务完成后，进度条走满并短暂高亮，再显示结束总结。
 - **按对话派单。** 首单在面板里选择 Codex 或 DSH。任务有固定编号，重复投递同一笔可取回原回执。Git 写任务使用隔离工作树。未选项目时，同一对话的两种执行器共用一个临时工作目录。
 - **实时查看执行。** 可展开正在运行的命令、工具输出、文件 Diff 和最终回复。PowerShell、代码和 Markdown 文件读取支持语法高亮，Diff 用红绿区分增删。浅色和深色都可使用，DSH 沿用蓝色标识。
 - **核对模型和用量。** 分别展示派单方和执行方的实际模型与强度。可用时展开 token 总数、输入、输出和缓存命中。面板注明最近一次调用、本轮合计或会话累计。

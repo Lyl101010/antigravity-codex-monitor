@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English**
 
-[![Version](https://img.shields.io/badge/version-2.0.1-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.0.2-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -14,6 +14,7 @@ Dispatch tasks from Antigravity to a local Codex CLI or DeepSeek Harness (DSH). 
 
 ## What's new in 2.0
 
+- Codex uses an amber activity bar and DSH uses a blue one. The pace adapts to the task, the duration of similar runs and the work observed so far. With auto-follow on, the bar stays in view as commands scroll past. On completion it fills and briefly brightens before the summary appears.
 - Choose Codex or DSH for the first dispatch, then switch future tasks from the header. Task IDs let a retry recover the original receipt. Git write tasks use isolated worktrees. When no project is selected, both executors share a directory for that conversation.
 - Read PowerShell commands, Markdown and source files with syntax highlighting. Additions and deletions are marked in both themes. DSH retains its blue theme.
 - See the recorded dispatcher and executor model and reasoning effort for each turn. Expand token totals, input, output and cache hits where available. The panel labels request, turn and session totals.

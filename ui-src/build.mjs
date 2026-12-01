@@ -182,7 +182,7 @@ const css = `
 @media (max-width: 480px) {
   .shell .chat-header { padding: 8px 10px; gap: 3px; }
   .shell .header-controls { gap: 3px; }
-  .shell .chat-scroll { padding: 12px 12px 28px; }
+  .shell .chat-scroll { --feed-top: 12px; padding: 0 12px 28px; }
   .shell .exec-align-left { padding-left: 0; }
   .shell .live-pill:not(.offline) #live-text, .follow-long { display: none; }
   .route-control { gap: 3px; }
@@ -438,8 +438,8 @@ html, body {
 .icon-btn svg { width: 14px; height: 14px; transition: transform .5s ease; }
 .icon-btn.spinning svg { transform: rotate(360deg); }
 
-.chat-scroll { flex: 1; overflow-y: auto; padding: 18px 16px 36px; }
-.chat-feed { max-width: 740px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
+.chat-scroll { flex: 1; overflow-y: auto; padding: 0 16px 36px; }
+.chat-feed { max-width: 740px; margin: 0 auto; padding-top: var(--feed-top, 18px); display: flex; flex-direction: column; gap: 24px; }
 .round-pair { display: flex; flex-direction: column; gap: 16px; }
 
 .msg-row { display: flex; width: 100%; }
@@ -578,17 +578,11 @@ details[data-call][open] .cmd-preview { white-space: pre-wrap; overflow-wrap: an
   max-height: 220px; overflow-y: auto;
 }
 .command-progress { display: grid; grid-template-columns: minmax(0,1fr) 4ch; align-items: center; gap: 8px; padding: 6px 10px; color: var(--ink-2); background: var(--code-bg); font: 11px/14px var(--mono); min-height: 26px; }
-.turn-progress { flex: 0 1 32%; max-width: 220px; min-width: 65px; display: grid; grid-template-columns: minmax(0,1fr) 4ch; align-items: center; gap: 5px; font: 11px/14px var(--mono); color: var(--ink-2); }
-.turn-progress .command-track { height: 5px; }
 div.trace-summary { cursor: default; }
-@media (max-width: 500px) {
-  .trace-summary[data-progress-key] { flex-wrap: wrap; }
-  .turn-progress { order: 1; flex-basis: 100%; max-width: none; }
-}
 .command-track { height: 4px; overflow: hidden; border-radius: 10px; background: var(--border); }
 .command-track i { display: block; width: 100%; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--clay), var(--accent-text, var(--clay))); }
 .command-percent { text-align: right; font-variant-numeric: tabular-nums; }
-:is(.command-progress,.turn-progress).is-waiting .command-track i { animation: command-activity 1.5s ease-in-out var(--progress-offset, 0ms) infinite alternate; }
+.command-progress.is-waiting .command-track i { animation: command-activity 1.5s ease-in-out var(--progress-offset, 0ms) infinite alternate; }
 @keyframes command-activity { from { clip-path: inset(0 64% 0 0 round 4px); } to { clip-path: inset(0 0 0 64% round 4px); } }
 @media (prefers-reduced-motion: no-preference) {
   .is-settling { --finish-motion: 640ms var(--finish-offset, 0ms) both; }
@@ -597,13 +591,13 @@ div.trace-summary { cursor: default; }
   .is-settling > summary .step-pill { animation: command-badge var(--finish-motion) ease-out; }
   .is-settling .command-output { display: grid; animation: command-reveal var(--finish-motion) ease-in-out; }
   .is-settling .command-output > div { min-height: 0; overflow: hidden; }
-  @keyframes command-fill { from { clip-path: var(--activity-mask); } 85%, to { clip-path: inset(0 0 0 0 round 4px); } }
+  @keyframes command-fill { from { clip-path: var(--activity-from); } 85%, to { clip-path: inset(0 0 0 0 round 4px); } }
   @keyframes command-confirm { 0%, 55% { opacity: 0; } to { opacity: 1; } }
   @keyframes command-badge { from { background-color: var(--amber-soft); color: var(--amber); } }
   @keyframes command-reveal { 0%, 18% { grid-template-rows: 0fr; opacity: 0; } to { grid-template-rows: 1fr; opacity: 1; } }
 }
 @media (prefers-reduced-motion: reduce) {
-  :is(.command-progress,.turn-progress).is-waiting .command-track i { animation: none; background: repeating-linear-gradient(120deg, var(--clay) 0 4px, transparent 4px 10px); }
+  .command-progress.is-waiting .command-track i { animation: none; background: repeating-linear-gradient(120deg, var(--clay) 0 4px, transparent 4px 10px); }
 }
 
 .file-kind {

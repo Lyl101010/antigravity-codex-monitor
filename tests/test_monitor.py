@@ -863,7 +863,7 @@ class MonitorTests(unittest.TestCase):
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.0.1')
+        self.assertEqual(manifest['version'],'2.0.2')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1132,13 +1132,26 @@ const syntax = require('esbuild').buildSync({entryPoints:['highlighting.ts'], bu
   format:'iife', globalName:'syntax', write:false}).outputFiles[0].text;
 const feed = {querySelectorAll: () => []};
 const context = {
+  window: {matchMedia: () => ({matches:true})},
   document: { getElementById: (id) => id === 'chat-feed' ? feed : null, querySelectorAll: () => [] },
   expandedKeys: new Set(), userToggledTraces: new Map(),
-  GEMINI_SVG: '', OPENAI_SVG: '', autoFollow: false, searchQuery: '', selectedSid: null,
+  GEMINI_SVG: '', OPENAI_SVG: '', DSH_SVG: '', autoFollow: false, searchQuery: '', selectedSid: null,
   pinnedTarget: null, runningAtPinRelease: null,
 };
 vm.runInNewContext(syntax + '\nObject.assign(this, syntax);\n' + code, context);
 const fileRead = {tool:'read', is_shell:false, cmd:'read example.md'};
+const readTurn = {prompt:'只读任务：读取项目说明', started_ms:1000, cmd_count:0, files:[]};
+const largeTurn = {...readTurn, prompt:'重构跨模块的发布流程'};
+const history = [{executor:'dsh', turns:[{...readTurn, status:'completed', duration_s:85, cmd_count:20}]}];
+assert.ok(context.estimatedSeconds(readTurn, 'dsh', history) > context.estimatedSeconds(readTurn, 'codex', history));
+assert.ok(context.estimatedSeconds(largeTurn, 'dsh', []) > context.estimatedSeconds(readTurn, 'dsh', []));
+const first = context.observeRunningTurn('sample', readTurn, 'dsh', [], 1000);
+assert.ok(context.meterPercent(first, 5000) < 25);
+const busy = context.observeRunningTurn('sample', {...readTurn, cmd_count:21}, 'dsh', [], 42000);
+assert.equal(context.meterPercent(first, 42000), context.meterPercent(busy, 42000));
+assert.ok(busy.seconds > first.seconds);
+assert.ok(context.meterPercent(busy, 81000) > context.meterPercent(busy, 42000));
+assert.ok(context.meterPercent(busy, 3600000) < 100);
 const readOutput = '<path>example.md</path>\n<type>file</type>\n<content>\n1: # Title\n2: **bold** <img src=x>\n</content>';
 const readHtml = context.renderCommandOutput(fileRead, readOutput);
 assert.match(readHtml, /class="read-line-number">1: <\/span><span class="hljs-section"># Title/);
@@ -1163,10 +1176,14 @@ for (const [status, label, events] of [
 }
 for (const [status, events] of [['running', []], ['completed', []],
     ['completed', [{kind:'command', cmd:'read', phase:'returned', exit_code:0, duration_s:0.24, output:'ok'}]]]) {
-  context.state = {sessions:[{session_id:'s1', status, turns:[{turn_id:'t1', status, events}]}]};
-  context.render();
-  assert.match(feed.innerHTML, /class="trace-summary"[\s\S]*?class="turn-progress/);
-  assert.ok(feed.innerHTML.includes(status === 'running' ? 'aria-valuetext="执行中"' : 'aria-valuenow="100"'));
+  for (const [executor, label] of [['codex', 'Codex'], ['dsh', 'DSH']]) {
+    const turn = {turn_id:'t1', executor, status, events};
+    context.state = {sessions:[{session_id:'s1', executor:executor === 'dsh' ? 'codex' : 'dsh', status, turns:[turn]}]};
+    context.render();
+    assert.match(feed.innerHTML, /class="trace-summary"[\s\S]*?class="turn-progress/);
+    assert.ok(feed.innerHTML.includes('aria-label="' + label + ' 任务进度"'));
+    assert.ok(feed.innerHTML.includes(status === 'running' ? 'aria-valuetext="执行中"' : 'aria-valuenow="100"'));
+  }
 }
 '''
         subprocess.run([shutil.which('node'), '-e', script], cwd=ROOT/'ui-src', check=True, timeout=10)

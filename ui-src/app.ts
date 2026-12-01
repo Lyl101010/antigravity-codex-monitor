@@ -83,7 +83,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const app = isWebMode ? null : new App({ name: 'Codex Monitor', version: '2.0.1' }, {});
+const app = isWebMode ? null : new App({ name: 'Codex Monitor', version: '2.0.2' }, {});
 
 let state: DashboardState =
   (window as unknown as { __INITIAL_STATE__?: DashboardState }).__INITIAL_STATE__ || { sessions: [] };
@@ -412,43 +412,127 @@ function captureExpanded(): void {
   });
 }
 
-// Polling replaces the feed. Carry the last painted mask (or an in-flight
-// finish) across that replacement only for the same visible tool call.
+// Preserve an expanded command's finish animation across feed replacements.
 function replaceCommandFeed(feed: HTMLElement, html: string): void {
-  const motion = new Map<string, { mask: string; start: number }>();
-  const selector = '.trace-summary[data-progress-key], .trace-drawer[open] .step-box[open][data-call]';
+  const motion = new Map<string, { from: string; start: number }>();
+  const selector = '.trace-drawer[open] .step-box[open][data-call]';
   const now = Date.now();
   feed.querySelectorAll<HTMLElement>(selector).forEach(box => {
-    const key = box.dataset.progressKey || box.dataset.key;
+    const key = box.dataset.key;
     if (!key) return;
     const fill = box.querySelector('.is-waiting .command-track i');
     if (fill) {
-      motion.set(key, { mask: getComputedStyle(fill).clipPath, start: now });
+      const style = getComputedStyle(fill);
+      motion.set(key, { from: style.clipPath, start: now });
     } else if (box.dataset.finishStart) {
       const start = Number(box.dataset.finishStart);
-      if (now - start < 640) motion.set(key, { mask: box.style.getPropertyValue('--activity-mask'), start });
+      if (now - start < 640) motion.set(key, { from: box.style.getPropertyValue('--activity-from'), start });
     }
   });
   feed.innerHTML = html;
   if (!motion.size) return;
   feed.querySelectorAll<HTMLElement>(selector).forEach(box => {
-    const previous = motion.get(box.dataset.progressKey || box.dataset.key || '');
+    const previous = motion.get(box.dataset.key || '');
     if (!previous || !box.querySelector('[role="progressbar"][aria-valuenow="100"]')) return;
     box.dataset.finishStart = String(previous.start);
-    box.style.setProperty('--activity-mask', previous.mask);
+    box.style.setProperty('--activity-from', previous.from);
     box.style.setProperty('--finish-offset', (previous.start - Date.now()) + 'ms');
     box.classList.add('is-settling');
-    if (box.hasAttribute('data-complete')) {
-      window.setTimeout(() => box.classList.remove('is-settling'), Math.max(0, 640 - (Date.now() - previous.start)));
+  });
+}
+
+type TurnMeter = { turn: Turn; seconds: number; units: number; sampledAt: number; finishAt?: number };
+const turnMeters = new Map<string, TurnMeter>();
+const finishDuration = 1400;
+
+// Use broad task families. A longer-than-expected run can outgrow its initial family.
+function taskFamily(prompt = ''): 'read' | 'change' | 'large' | 'general' {
+  if (/只读|仅.{0,3}(读取|查看)|read[- ]only/i.test(prompt)) return 'read';
+  if (/重构|迁移|全量|端到端|全项目|跨模块|\b(refactor|migrat\w*|end.to.end)\b/i.test(prompt)) return 'large';
+  if (/修复|实现|开发|修改|构建|部署|\b(implement|fix|build|deploy)\b/i.test(prompt)) return 'change';
+  if (/读取|查看|列出|概述|总结|查找|\b(read|list|summari[sz]e|inspect)\b/i.test(prompt)) return 'read';
+  return 'general';
+}
+
+function estimatedSeconds(turn: Turn, executor: Executor, sessions: Session[]): number {
+  const family = taskFamily(turn.prompt);
+  const listedSteps = (turn.prompt || '').match(/(?:^|\n)\s*\d{1,2}[.、)]/g)?.length || 0;
+  const prior = { read:30, general:65, change:110, large:210 }[family]
+    * (1 + .15 * Math.min(4, Math.max(0, listedSteps - 1)));
+  const commands = turn.cmd_count || 0;
+  const samples: number[] = [];
+  for (const session of sessions) {
+    for (const past of session.turns) {
+      if (past.status !== 'completed' || (past.executor || session.executor || 'codex') !== executor
+          || !past.duration_s || past.duration_s <= 0 || !Number.isFinite(past.duration_s)
+          || taskFamily(past.prompt) !== family || (past.cmd_count || 0) < commands * .65) continue;
+      samples.push(past.duration_s);
+    }
+  }
+  samples.sort((a,b) => a-b);
+  const mid = Math.floor(samples.length / 2);
+  const median = samples.length ? (samples[mid] + samples[Math.floor((samples.length-1)/2)]) / 2 : prior;
+  const weight = Math.min(.85, samples.length / (samples.length + 2));
+  const typical = samples.length < 3 ? Math.min(median, prior * 4) : median;
+  const baseline = prior + (typical - prior) * weight;
+  // Early calls can expose a multi-step investigation even in a short read-only prompt.
+  const observedWork = 12 + Math.min(4, commands) * 5 + commands * 5 + (turn.files?.length || 0) * 4;
+  return Math.max(baseline, observedWork);
+}
+
+function elapsedUnits(meter: TurnMeter, now: number): number {
+  return meter.units + Math.max(0, now - meter.sampledAt) / (meter.seconds * 1000);
+}
+
+function meterPercent(meter: TurnMeter, now: number): number {
+  const units = elapsedUnits(meter, now);
+  // Even pacing to 74% at the estimated duration, then a continuous, slower tail.
+  const tail = Math.log1p(Math.max(0, units - 1) * 70/25);
+  return 4 + 70 * Math.min(1, units) + 25 * tail / (1 + tail);
+}
+
+function observeRunningTurn(key: string, turn: Turn, executor: Executor, sessions: Session[], now: number): TurnMeter {
+  const previous = turnMeters.get(key);
+  const seconds = estimatedSeconds(turn, executor, sessions);
+  // Changing the estimated duration changes only future speed, preserving distance already travelled.
+  const units = previous && previous.finishAt == null ? elapsedUnits(previous, now)
+    : Math.max(0, now - (turn.started_ms || now)) / (seconds * 1000);
+  const meter = { turn, seconds, units, sampledAt:now };
+  turnMeters.set(key, meter);
+  return meter;
+}
+
+function paintRunningMeters(): void {
+  const now = Date.now();
+  document.querySelectorAll<HTMLElement>('.turn-progress.is-waiting .turn-fill').forEach(fill => {
+    const meter = turnMeters.get(fill.dataset.meterKey || '');
+    if (!meter) return;
+    const width = meterPercent(meter, now) + '%';
+    fill.getAnimations().forEach(animation => animation.cancel());
+    fill.style.width = width;
+    if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      fill.animate([{width}, {width:meterPercent(meter, now + 1000) + '%'}], {duration:1000, fill:'forwards'});
     }
   });
 }
 
-function progressRail(scope: 'turn' | 'command', waiting: boolean, started?: number | null): string {
-  const label = scope === 'turn' ? 'Codex 任务进度' : '命令执行进度';
+function turnProgressRail(executor: Executor, key: string, meter?: TurnMeter): string {
+  const now = Date.now();
+  const running = !!meter && meter.finishAt == null;
+  const finishAt = meter?.finishAt;
+  const age = Math.max(0, now - (meter?.turn.started_ms || 0));
+  const style = meter ? `--turn-phase:-${age % 36000}ms;--turn-width:${meterPercent(meter, meter.finishAt ?? now)}%` : '';
+  const finishStyle = finishAt == null ? '' : `;--finish-delay:-${Math.max(0, now - finishAt)}ms;--finish-duration:${finishDuration}ms`;
+  const sparks = running ? '<span class="turn-sheen"></span><i></i><i></i><i></i><i></i><i></i><i></i>' : '';
+  return `<span class="turn-progress${running ? ' is-waiting' : finishAt != null ? ' is-finishing' : ''}" role="progressbar" aria-label="${executorLabel(executor)} 任务进度"
+    ${running ? 'aria-valuetext="执行中"' : 'aria-valuenow="100"'} style="${style}${finishStyle}">
+    <span class="turn-track" aria-hidden="true"><span class="turn-fill" data-meter-key="${esc(key)}">${sparks}</span></span></span>`;
+}
+
+function commandProgressRail(waiting: boolean, started?: number | null): string {
   const phase = Math.max(0, Date.now() - (started ?? 0)) % 3000;
-  return `<span class="${scope}-progress${waiting ? ' is-waiting' : ''}" role="progressbar" aria-label="${label}"
-    ${waiting ? `aria-valuetext="${scope === 'turn' ? '执行中' : '等待结果'}" style="--progress-offset:-${phase}ms"` : 'aria-valuenow="100"'}>
+  return `<span class="command-progress${waiting ? ' is-waiting' : ''}" role="progressbar" aria-label="命令执行进度"
+    ${waiting ? `aria-valuetext="等待结果" style="--progress-offset:-${phase}ms"` : 'aria-valuenow="100"'}>
     <span class="command-track"><i></i></span>${waiting ? '' : '<span class="command-percent" aria-hidden="true">100%</span>'}</span>`;
 }
 
@@ -788,6 +872,7 @@ function render(focusedTurn?: Turn): void {
   if (!feedEl) return;
 
   if (!sess) {
+    turnMeters.clear();
     syncRouteUi();
     if (metaEl) metaEl.innerHTML = '';
     feedEl.innerHTML = `
@@ -826,9 +911,39 @@ function render(focusedTurn?: Turn): void {
       </div>`;
   }
 
+  const now = Date.now();
+  const retainedMeters = new Set<string>();
+  let holdingActive = false;
+  let revealIndex = -1;
   const blocks = sess.turns
-    .map((t, idx) => {
-      const tKey = t.dispatch_id ? `dispatch:${t.dispatch_id}` : `${sess.session_id}:${t.turn_id}`;
+    .map((received, idx) => {
+      const tKey = received.dispatch_id ? `dispatch:${received.dispatch_id}` : `${sess.session_id}:${received.turn_id}`;
+      const executor = received.executor || sess.executor || 'codex';
+      let meter = turnMeters.get(tKey);
+      if (received.status === 'running') {
+        meter = observeRunningTurn(tKey, received, executor, sessions, now);
+      } else if (meter && received.status === 'completed') {
+        const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (meter.finishAt == null && !reduced) {
+          meter.finishAt = now;
+          const finishingMeter = meter;
+          window.setTimeout(() => {
+            if (turnMeters.get(tKey) === finishingMeter) render();
+          }, finishDuration);
+        }
+        if (reduced || (meter.finishAt != null && now - meter.finishAt >= finishDuration)) {
+          meter = undefined;
+          if (received === activeTurn) revealIndex = idx;
+        }
+      } else {
+        meter = undefined;
+      }
+      if (meter) retainedMeters.add(tKey);
+      const finishAt = meter?.finishAt;
+      const finishing = finishAt != null;
+      if (finishing && received === activeTurn) holdingActive = true;
+      // Keep the live drawer and its scroll geometry on screen until the full-width glow has played.
+      const t = meter?.turn ?? received;
       const isRun = t.status === 'running';
 
       // Fixed speaker positions: Codex is ALWAYS on the LEFT, Antigravity is ALWAYS on the RIGHT
@@ -837,7 +952,6 @@ function render(focusedTurn?: Turn): void {
       const dispatcherAvatarCls = 'avatar-ag';
       const dispatcherOnLeft = false;
 
-      const executor = t.executor || sess.executor || 'codex';
       const executorName = executorLabel(executor);
       const dispatcherLabel = runLabel(t.dispatcher_model, t.dispatcher_effort, t.status);
       const execLabel = runLabel(t.model_display || t.model || (sess.turns.length === 1 ? sess.model : ''), t.effort || (sess.turns.length === 1 ? sess.effort : ''), t.status, executor === 'codex' && ['priority', 'fast'].includes(t.service_tier || ''));
@@ -892,7 +1006,7 @@ function render(focusedTurn?: Turn): void {
       const traceOpen = userToggledTraces.has(traceKey) ? Boolean(userToggledTraces.get(traceKey)) : isRun || t.status === 'failed';
 
       const durHtml =
-        isRun && t.started_ms
+        finishing ? fmtDur(received.duration_s ?? (t.started_ms ? (finishAt - t.started_ms) / 1000 : null)) : isRun && t.started_ms
           ? `<span class="live-timer" data-start="${t.started_ms}">${fmtDur((Date.now() - t.started_ms) / 1000)}</span>`
           : fmtDur(t.duration_s);
 
@@ -912,21 +1026,21 @@ function render(focusedTurn?: Turn): void {
           : '';
       const waitingCall = t.events.some((ev) => ev.kind === 'command' && ev.phase === 'waiting');
       const waitingFirst = executor === 'dsh' && !t.events.length && !t.last_event_ms;
-      const progress = waitingFirst ? '已派出，等待执行记录' : waitingCall ? '等待命令结果' : '正在执行';
+      const progress = finishing ? '执行完成' : waitingFirst ? '已派出，等待执行记录' : waitingCall ? '等待命令结果' : '正在执行';
       const summaryBits = [terminalBadge || (isRun ? progress : '已完成执行')];
       const lastUpdate = t.last_event_ms || t.started_ms;
-      const quiet = isRun && executor === 'dsh' && lastUpdate
+      const quiet = isRun && !finishing && executor === 'dsh' && lastUpdate
         ? `<span class="quiet-time" data-since="${lastUpdate}" data-first="${!!waitingFirst}"></span>` : '';
       if (t.cmd_count > 0) summaryBits.push(`${t.cmd_count} 条命令`);
       if (dedupFiles.length > 0) summaryBits.push(`${dedupFiles.length} 个文件`);
-      if (durHtml) summaryBits.push(durHtml);
-      const turnRail = executor === 'codex' && (isRun || t.status === 'completed')
-        ? progressRail('turn', isRun, t.started_ms) : '';
+      if (!isRun && durHtml) summaryBits.push(durHtml);
+      const turnRail = isRun || t.status === 'completed' ? turnProgressRail(executor, tKey, meter) : '';
       const hasSteps = isRun || t.events.length > 0;
       const summaryTag = hasSteps ? 'summary' : 'div';
       const traceSummary = `<${summaryTag} class="trace-summary"${t.status === 'completed' ? ' data-complete' : ''}${turnRail ? ` data-progress-key="${esc(tKey)}:task-progress"` : ''}>
-          <span class="trace-icon">${isRun ? '<span class="spinner"></span>' : '✦'}</span>
+          <span class="trace-icon">${finishing ? '✓' : isRun ? '<span class="spinner"></span>' : '✦'}</span>
           <span class="trace-label">${summaryBits.join(' · ')}${quiet}</span>
+          ${isRun && durHtml ? `<span class="turn-time">${durHtml}</span>` : ''}
           ${turnRail}${t.status === 'completed' ? '<svg class="success-tick" viewBox="0 0 16 16" aria-label="已完成"><path d="m3 8.5 3 3 7-8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>' : ''}${hasSteps ? '<span class="trace-chevron">▾</span>' : ''}
         </${summaryTag}>`;
 
@@ -952,9 +1066,9 @@ function render(focusedTurn?: Turn): void {
             let commandProgress = '';
             if (ev.is_shell !== false && !failed && ev.phase !== 'interrupted') {
               if (pending && isRun) {
-                commandProgress = progressRail('command', true, ev.started_ms);
+                commandProgress = commandProgressRail(true, ev.started_ms);
               } else if (ev.phase === 'returned' || ev.exit_code === 0) {
-                commandProgress = progressRail('command', false);
+                commandProgress = commandProgressRail(false);
               }
             }
             return `
@@ -1013,7 +1127,7 @@ function render(focusedTurn?: Turn): void {
 
       const execSpeaker = executorOnRight
         ? `<div class="speaker-line right">
-             ${isRun ? '<span class="live-chip"><span class="pulse-dot"></span>执行中</span>' : ''}
+             ${isRun ? `<span class="live-chip">${finishing ? '✓ 已完成' : '<span class="pulse-dot"></span>执行中'}</span>` : ''}
              ${execLabel}
              <span class="speaker-name">${executorName}</span>
              <span class="avatar ${executorAvatarCls}" title="${executorName}">${executorAvatar}</span>
@@ -1022,7 +1136,7 @@ function render(focusedTurn?: Turn): void {
              <span class="avatar ${executorAvatarCls}" title="${executorName}">${executorAvatar}</span>
              <span class="speaker-name">${executorName}</span>
              ${execLabel}
-             ${isRun ? '<span class="live-chip"><span class="pulse-dot"></span>执行中</span>' : ''}
+             ${isRun ? `<span class="live-chip">${finishing ? '✓ 已完成' : '<span class="pulse-dot"></span>执行中'}</span>` : ''}
            </div>`;
 
       const codexBubble = `
@@ -1050,7 +1164,7 @@ function render(focusedTurn?: Turn): void {
               }
 
               ${
-                t.final_message
+                !isRun && t.final_message
                   ? `<div class="reply-card ${executorOnRight ? 'reply-right' : 'reply-left'}">
                       <div class="rich-body">${formatRichText(t.final_message)}</div>
                       ${fileChipsHtml}
@@ -1063,20 +1177,28 @@ function render(focusedTurn?: Turn): void {
           </div>
         </div>`;
 
-      return `<div class="round-pair" data-executor="${executor}">${agBubble}${codexBubble}</div>`;
+      return `<div class="round-pair${finishing ? ' finishing-turn' : ''}" data-executor="${executor}">${agBubble}${codexBubble}</div>`;
     })
     .join('');
 
+  for (const key of turnMeters.keys()) if (!retainedMeters.has(key)) turnMeters.delete(key);
   replaceCommandFeed(feedEl, blocks);
+  paintRunningMeters();
   updateQuietTimes();
 
   // Scroll gently to bottom when a new turn arrives or while running in autoFollow
   const turnKey = `${sess.session_id}:${activeTurn?.turn_id || ''}:${activeTurn?.events?.length || 0}:${activeTurn?.status || ''}`;
-  if (autoFollow && turnKey !== lastSessionTurnKey) {
+  if (autoFollow && !holdingActive && (turnKey !== lastSessionTurnKey || revealIndex >= 0)) {
     lastSessionTurnKey = turnKey;
     const scroller = document.getElementById('chat-scroll');
     if (scroller) {
-      if (activeTurn && activeTurn !== latest) {
+      if (revealIndex >= 0) {
+        const column = feedEl.children.item(revealIndex)?.querySelector('.codex-col');
+        column?.scrollIntoView({ behavior:'instant', block:'start' });
+        if (column && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          column.animate([{opacity:.75}, {opacity:1}], {duration:220, easing:'ease-out'});
+        }
+      } else if (activeTurn && activeTurn !== latest) {
         feedEl.children.item(sess.turns.indexOf(activeTurn))?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       } else {
         scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
@@ -1539,6 +1661,7 @@ async function boot(): Promise<void> {
 
   setInterval(() => {
     updateQuietTimes();
+    paintRunningMeters();
     document.querySelectorAll<HTMLElement>('.live-timer').forEach((el) => {
       const start = Number(el.dataset.start);
       if (start) el.textContent = fmtDur((Date.now() - start) / 1000);

@@ -92,12 +92,80 @@
 @media(max-width:345px){.route-control{gap:3px}.shell .chat-header .header-controls{gap:1px}}
 
 
-.trace-summary[data-complete] .turn-progress{display:none}
-.trace-summary[data-complete].is-settling .turn-progress{display:grid}
-.trace-summary[data-complete].is-settling .success-tick{display:none}
-@media(prefers-reduced-motion:reduce){
-  .trace-summary[data-complete].is-settling .turn-progress{display:none}
-  .trace-summary[data-complete].is-settling .success-tick{display:inline-flex}
+.trace-summary[data-progress-key] { flex-wrap:wrap; }
+/* Keep the original summary attached to its command list as auto-follow scrolls. */
+.chat-pane:has(#follow-btn[aria-pressed=true]) .trace-drawer.is-running[open] {
+  overflow:clip;
+}
+.chat-pane:has(#follow-btn[aria-pressed=true]) .trace-drawer.is-running[open] > .trace-summary {
+  position:sticky;
+  top:0;
+  z-index:1;
+  background-color:var(--surface);
+  box-shadow:0 1px var(--border-soft);
+}
+.is-running > .trace-summary .trace-label { font-weight:600; }
+.turn-time { font:600 12px/1.4 var(--mono); color:var(--accent-text); white-space:nowrap; }
+.turn-progress {
+  --tail:#a54e27; --body:#ed994f; --tip:#ffe1a6; --glow:#f7a65270;
+  --sweep-time:1.2s; --spark-time:.9s; --drift:-36px;
+  order:1; flex:0 0 100%; min-width:0; padding:2px 0 3px; pointer-events:none;
+}
+[data-executor=dsh] .turn-progress {
+  --tail:#265ac5; --body:#5099ff; --tip:#b9ddff; --glow:#438cff66;
+  --sweep-time:1.8s; --spark-time:1.2s; --drift:-18px;
+}
+.turn-track {
+  display:block; height:6px; border-radius:99px;
+  background:color-mix(in srgb, var(--ink) 13%, var(--surface));
+}
+[data-theme=dark] .turn-track { background:#090d13; }
+.turn-fill {
+  position:relative; display:block; width:100%; height:100%; border-radius:inherit;
+  background:linear-gradient(90deg,var(--tail),var(--body) 66%,var(--tip));
+  box-shadow:0 0 7px var(--glow);
+}
+.turn-progress.is-waiting .turn-fill { width:var(--turn-width); }
+.turn-sheen, .turn-fill > i { display:none; }
+.trace-summary[data-complete] .turn-progress { display:none; }
+@media (prefers-reduced-motion:no-preference) {
+  .turn-sheen { display:block; position:absolute; inset:0; border-radius:inherit; overflow:hidden; }
+  .turn-sheen::before {
+    content:''; position:absolute; inset:1px 0; border-radius:inherit;
+    background:linear-gradient(90deg,transparent 65%,var(--tip) 89%,transparent 95%);
+    animation:turn-sweep var(--sweep-time) linear var(--turn-phase) infinite;
+  }
+  .turn-fill > i {
+    display:block; position:absolute; right:1px; top:50%; width:2.4px; height:2.4px;
+    border-radius:50%; background:var(--tip); box-shadow:0 0 3px var(--glow);
+    animation:turn-spark var(--spark-time) ease-out calc(var(--turn-phase) - var(--lead)) infinite;
+  }
+  .turn-fill > i:nth-of-type(1) { --lead:.08s; --lift:-7px; }
+  .turn-fill > i:nth-of-type(2) { --lead:.41s; --lift:7px; }
+  .turn-fill > i:nth-of-type(3) { --lead:.66s; --lift:-2px; width:3px; }
+  .turn-fill > i:nth-of-type(4) { --lead:.22s; --lift:4px; }
+  .turn-fill > i:nth-of-type(5) { --lead:.8s; --lift:-7px; }
+  .turn-fill > i:nth-of-type(6) { --lead:.51s; --lift:2px; width:4px; }
+  [data-executor=dsh] .turn-fill > i:nth-of-type(n+4) { display:none; }
+  @keyframes turn-sweep { from { transform:translateX(-96%); } to { transform:translateX(36%); } }
+  @keyframes turn-spark {
+    from { opacity:.95; transform:translate(1px,calc(-50% + var(--lift) * .5)); }
+    40% { opacity:.8; }
+    to { opacity:0; transform:translate(var(--drift),calc(-50% + var(--lift))) scale(.65); }
+  }
+  .turn-progress.is-finishing .turn-fill {
+    animation:turn-finish var(--finish-duration) ease-in-out var(--finish-delay) both;
+  }
+  @keyframes turn-finish {
+    from { width:var(--turn-width); }
+    52%, to { width:100%; }
+    0%, 52%, 100% { transform:scaleY(1); filter:brightness(1); }
+    68%, 83% { transform:scaleY(1.32); filter:brightness(1.16); box-shadow:0 0 10px 2px var(--glow); }
+  }
+}
+.finishing-turn .thinking-line { visibility:hidden; }
+@media (prefers-reduced-motion:reduce) {
+  .is-running > .trace-summary .spinner { animation:none; }
 }
 
 /* Usage stays with its executor, including when the compact toolbar hides session metadata. */
