@@ -73,6 +73,28 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
 > - **Where do I sign in?** The plugin never handles login itself—it reuses your local `~/.codex/` credentials (shared with the desktop app). Check with `codex login status`, or sign in via `codex login`.
 > - **Custom installs**: The monitor checks standard install paths, npm global prefixes, Windows registry/PATH, macOS app locations, and Linux XDG entries. For unregistered portable binaries, see Advanced Configuration below.
 
+### DeepSeek Harness (DSH) Credentials & Setup
+
+- **Case A: `dsh headless` already runs in your terminal** (API key and model already configured via environment variables or CLI config)  
+  No extra setup needed—install the plugin and start dispatching.
+
+- **Case B: Your API key is only saved inside DSH Desktop**  
+  Stored desktop credentials are opt-in. Open `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`, add the following entry under `mcpServers.monitor.env`, and reload the Monitor MCP service (or restart Antigravity):
+
+  ```json
+  "env": {
+    "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"
+  }
+  ```
+
+  > **Prefer not to edit JSON by hand?** Paste this prompt into Antigravity:  
+  > `Please add "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1" to mcpServers.monitor.env in ~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json (keeping all existing fields) and let me know when done.`
+
+  DSH reads the key through its own credential service—you never enter API keys into this plugin, and future upgrades preserve this setting automatically.
+
+- **Case C: DSH is not detected after install (portable / custom path)**  
+  Run `python3 install.py doctor` to inspect detected paths. For an unregistered portable binary, add `"ANTIGRAVITY_MONITOR_DSH_PATH": "/absolute/path/to/dsh"` under the same `env` block and reload Monitor MCP.
+
 ### Option 1: Let Antigravity Install It for You (Recommended)
 
 Paste this prompt into Antigravity:

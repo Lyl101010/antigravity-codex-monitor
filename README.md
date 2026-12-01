@@ -86,6 +86,28 @@
 > - **在哪里登录？** 插件本身**不用登录**，直接复用本机 `~/.codex/` 登录态（与桌面端共用）。终端跑 `codex login status` 可查状态；未登录时跑 `codex login` 完成浏览器登录即可。
 > - **自定义路径**：插件会自动扫描 Codex 官方目录、npm 全局目录、Windows 安装记录与最新 PATH、macOS 应用位置和 Linux XDG 启动项；手动解压的便携版见下方「进阶配置」。
 
+### DSH（DeepSeek Harness）凭据与环境配置（按你的使用方式选一种）
+
+- **情况 A：本机 `dsh headless` 已经能跑任务**（已通过环境变量或 CLI 配置好模型与 Key）  
+  无需任何额外设置，装好插件即可直接派单。
+
+- **情况 B：只在 DSH 桌面端里保存过 API Key**  
+  默认不会读取桌面端凭据。打开 `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`，在 `mcpServers.monitor.env` 中添加以下字段，保存后重载 Monitor MCP（或重启 Antigravity）即可：
+
+  ```json
+  "env": {
+    "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"
+  }
+  ```
+
+  > **懒得手动改 JSON？** 直接把下面这句话发给 Antigravity：  
+  > `请帮我在 ~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json 的 mcpServers.monitor.env 中添加 "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"（保留其他已有字段），改完告诉我。`
+
+  密钥全程由 DSH 自己的凭据服务读取，无需填进插件里；以后通过面板一键更新或手动覆盖升级，这项设置都会自动保留。
+
+- **情况 C：安装后提示找不到 DSH（便携版 / 非默认路径）**  
+  先运行 `python install.py doctor` 查看探测结果。如果是手动解压的便携版，在同一份 `mcp_config.json` 的 `env` 里添加 `"ANTIGRAVITY_MONITOR_DSH_PATH": "你的 dsh 可执行文件绝对路径"`，重载 Monitor MCP 即可。
+
 ### 方式一：让 Antigravity 帮你一键装（推荐）
 
 直接把下面这段话复制发给 Antigravity，它会自动完成克隆、环境体检、安装和真实握手验收：
