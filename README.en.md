@@ -67,7 +67,11 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
 2. **Python 3.10+** (the UI is precompiled into a single HTML file—**no Node.js required**)
 3. **At least one local executor**: official **Codex CLI** (logged in) or **DeepSeek Harness** (`dsh headless` configured)
 
-> Custom install paths work out of the box—the monitor automatically checks standard install locations, npm global prefixes, Windows registry/PATH, macOS app locations, and Linux XDG entries. For unregistered portable binaries, see Advanced Configuration below.
+> 💡 **Codex Desktop & Login FAQ**:
+> - **Windows users**: The official/Microsoft Store Codex Desktop app does **not** expose `codex.exe` to the CLI—install the standalone Codex CLI (`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` or `npm install -g @openai/codex`).
+> - **macOS users**: Official `Codex.app` bundles an internal `codex` binary that the monitor auto-detects.
+> - **Where do I sign in?** The plugin never handles login itself—it reuses your local `~/.codex/` credentials (shared with the desktop app). Check with `codex login status`, or sign in via `codex login`.
+> - **Custom installs**: The monitor checks standard install paths, npm global prefixes, Windows registry/PATH, macOS app locations, and Linux XDG entries. For unregistered portable binaries, see Advanced Configuration below.
 
 ### Option 1: Let Antigravity Install It for You (Recommended)
 

@@ -78,7 +78,13 @@
 2. **Python 3.10+**（前端已预编译为单文件，**不需要装 Node.js**）
 3. **至少装好一个执行器**：官方 **Codex CLI**（已登录）或 **DeepSeek Harness**（已配置好可运行 `dsh headless`）
 
-> 找不到执行器？插件会自动扫描 Codex 官方安装目录、npm 全局目录、Windows 安装记录与最新 PATH、macOS 应用位置和 Linux XDG 启动项。如果你用的是手动解压的便携版，见下方「进阶配置」。
+> 💡 **Codex 桌面端 & 登录常见疑问**：
+> - **Windows 用户**：无论从官网还是微软商店装的 Codex 桌面端，都**不会提供命令行 `codex.exe`**，需要额外装一份官方 Codex CLI（二选一）：
+>   - 免 Node.js 官方脚本：`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"`
+>   - 或用 npm：`npm install -g @openai/codex`
+> - **macOS 用户**：官方 `Codex.app` 通常自带内置 CLI，插件会自动扫到。
+> - **在哪里登录？** 插件本身**不用登录**，直接复用本机 `~/.codex/` 登录态（与桌面端共用）。终端跑 `codex login status` 可查状态；未登录时跑 `codex login` 完成浏览器登录即可。
+> - **自定义路径**：插件会自动扫描 Codex 官方目录、npm 全局目录、Windows 安装记录与最新 PATH、macOS 应用位置和 Linux XDG 启动项；手动解压的便携版见下方「进阶配置」。
 
 ### 方式一：让 Antigravity 帮你一键装（推荐）
 
