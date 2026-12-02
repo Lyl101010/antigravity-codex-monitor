@@ -7,9 +7,14 @@ from pathlib import Path
 import re
 import tempfile
 
+if __package__:
+    from .codex_paths import dsh_home
+else:
+    from codex_paths import dsh_home
+
 
 def home():
-    return Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh")
+    return dsh_home(resolve=False)
 
 
 def atomic_write(path, content):

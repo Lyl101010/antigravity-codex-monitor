@@ -9,6 +9,7 @@ import threading
 import time
 
 import dispatch_status
+from followup_hook import receipt_filename
 import model_catalog
 import conversation_delete
 import routing
@@ -62,8 +63,8 @@ def _panel_context(conversation, cwd=""):
         if cwd:
             context["catalog_cwd"] = cwd
         if context["executors"]["codex"]["available"] and (context["pending_choice"] or context["route_executor"] != "dsh"):
-            pending_cwd = (context["pending_choice"] or {}).get("cwd")
-            context["configured_fast"] = model_catalog.configured_fast(conversation, pending_cwd or cwd)
+            pending = context["pending_choice"]
+            context["configured_fast"] = model_catalog.configured_fast(conversation, pending["cwd"] if pending else cwd, pending)
     return context
 
 
@@ -78,7 +79,7 @@ def _state_limit(limit, conversation):
 
 
 def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, session_id="", dispatch_id="",
-                   fingerprint="", opened_at_ms=None, context=None, conversation="", query="", empty=False) -> dict:
+                   fingerprint="", opened_at_ms=None, context=None, conversation="", query="", empty=False, deck_conversation="") -> dict:
     limit = _state_limit(limit, conversation)
     args = {"include_session_id": session_id, "include_dispatch_id": dispatch_id} if session_id or dispatch_id else {}
     if conversation:
@@ -87,6 +88,8 @@ def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, se
         args["query"] = query
     state = ({"history_version": 3, "sessions": [], "server_time_ms": routing.now_ms()} if empty
              else dashboard_server_loader.build_state(limit=max(0, min(limit, 200)), **args))
+    if deck_conversation:
+        dashboard_server_loader.add_conversation_tasks(state, deck_conversation, max(0, min(limit, 200)), session_id, dispatch_id)
     state.update(context or {})
     state["write_sandbox"] = routing.dispatch_sandbox("write")
     state.update(fingerprint=fingerprint or _fingerprint(limit, session_id, dispatch_id, context), changed=True)
@@ -156,7 +159,7 @@ def get_dispatch_status(dispatch_id: str, conversation_id: str = "") -> CallTool
 )
 def get_codex_state(last_fingerprint: str = "", limit: int | None = None, session_id: str = "", dispatch_id: str = "",
                     conversation_id: str = "", all_history: bool = False, query: str = "",
-                    refresh_executors: bool = False, cwd: str = "") -> CallToolResult:
+                    refresh_executors: bool = False, cwd: str = "", include_conversation_tasks: bool = False) -> CallToolResult:
     try:
         if refresh_executors:
             import executables
@@ -169,14 +172,15 @@ def get_codex_state(last_fingerprint: str = "", limit: int | None = None, sessio
         context["history_scope"] = "all" if all_history else "current"
         if query:
             context["history_query"] = query
-        fp = _fingerprint(limit, session_id, dispatch_id, context)
+        deck = cid if include_conversation_tasks and (all_history or query) else ""
+        fp = _fingerprint(limit, session_id, dispatch_id, [context, deck] if deck else context)
         if fp == last_fingerprint:
             payload = {"changed": False, "fingerprint": fp, "server_time_ms": int(time.time() * 1000)}
             if _payload_size(payload) > MAX_PAYLOAD_BYTES:
                 raise ValueError("Dashboard payload exceeds its byte budget")
             return CallToolResult(content=[TextContent(type="text", text="unchanged")], structuredContent=payload)
         state = _compact_state(limit=limit, session_id=session_id, dispatch_id=dispatch_id, fingerprint=fp, context=context,
-                               conversation=scope, query=query, empty=not cid and not all_history)
+                               conversation=scope, query=query, empty=not cid and not all_history, deck_conversation=deck)
     except Exception as exc:
         return _state_error(exc)
     return CallToolResult(
@@ -267,6 +271,8 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd=""):
         context = _panel_context(conversation_id, cwd)
         if receipt:
             context["dispatch_receipt"] = receipt
+            if receipt["status"] in ("pending", "running"):
+                context["followup_artifact"] = receipt_filename(receipt["dispatch_id"])
         target = receipt["dispatch_id"] if receipt else focus_dispatch_id
         state = _compact_state(context=context, dispatch_id=target, conversation=conversation_id,
                                opened_at_ms=routing.now_ms() if focus_dispatch_id else None)
@@ -279,6 +285,8 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd=""):
         return CallToolResult(content=[TextContent(type="text", text=message)], structuredContent=error, isError=True)
     if receipt:
         message = _dispatch_message(receipt, state["route_executor"])
+        if "followup_artifact" in state:
+            message += " 定时跟进时读取本对话的回执文件 " + state["followup_artifact"] + "。"
     elif state["pending_choice"]:
         message = "等待选择执行器"
     elif state["route_executor"]:

@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from threading import Lock
 
+import dispatch_workspace
 import executables
 import routing
 from run_models import signature
@@ -172,8 +173,10 @@ async def query(command, cwd, env=None, *, read_speed=False):
 _cache = {}
 
 
-def _configuration(conversation, cwd="", *, catalog=True):
+def _configuration(conversation, cwd="", *, catalog=True, pending=None):
     cwd = project_directory(conversation, cwd)
+    if not catalog:
+        cwd = dispatch_workspace.existing_speed_directory(conversation, cwd, pending)
     cli = executables.executable("codex")  # Discovery only. Never run a custom batch version probe here.
     if not cli:
         raise ValueError("未找到 Codex CLI")
@@ -209,11 +212,11 @@ def _refresh_speed(key, command, project, env):
         _speed_cache[key] = (time.monotonic() + (300 if value is not None else 15), value)
 
 
-def configured_fast(conversation, cwd=""):
+def configured_fast(conversation, cwd="", pending=None):
     if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
         return None
     try:
-        key, command, project, env = _configuration(conversation, cwd, catalog=False)
+        key, command, project, env = _configuration(conversation, cwd, catalog=False, pending=pending)
     except (OSError, ValueError):
         return None
     with _speed_lock:

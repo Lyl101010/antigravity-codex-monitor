@@ -74,6 +74,7 @@ type Session = {
 type DashboardState = {
   history_version?: number;
   history_query?: string;
+  history_session_ids?: string[];
   write_sandbox?: string;
   configured_fast?: boolean | null;
   conversation_id?: string;
@@ -98,7 +99,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.2.3' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.2.4' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -213,10 +214,22 @@ function taskExecutor(s: Session): Executor {
 }
 
 function computeMultiTaskCohort(sessions: Session[], conversation = state.conversation_id || ''): Session[] {
-  const scoped = sessions.filter(s => (s.conversation_id || '') === conversation);
+  const scoped = sessions.flatMap(s => {
+    const owned = conversation ? s.turns.filter(t => t.conversation_id === conversation) : [];
+    if (owned.length && (owned.length < s.turns.length || s.conversation_id !== conversation)) {
+      const last = owned[owned.length - 1];
+      return [{...s, conversation_id: conversation, turns: owned, status: last.status,
+        updated_ms: last.last_event_ms ?? last.started_ms, dispatch_ids: owned.flatMap(t => t.dispatch_id ? [t.dispatch_id] : [])}];
+    }
+    return (s.conversation_id || '') === conversation ? [s] : [];
+  });
   if (scoped.length <= 1) return scoped;
   const firstStart = (s: Session) => s.turns.find(t => t.started_ms != null)?.started_ms ?? Infinity;
-  const activity = (s: Session) => s.turns.at(-1)?.started_ms ?? s.updated_ms ?? 0;
+  const activity = (s: Session) => {
+    const turn = s.turns.at(-1);
+    const end = (turn?.started_ms ?? 0) + (turn?.duration_s ?? 0) * 1000;
+    return Math.max(s.updated_ms ?? 0, turn?.last_event_ms ?? 0, end);
+  };
   return scoped.sort((a, b) => {
     const running = a.status === 'running';
     if (running !== (b.status === 'running')) return running ? -1 : 1;
@@ -801,7 +814,7 @@ function selectSession(sessionId: string | null): void {
     lastFingerprint = '';
     void pollNow();
   }
-  if (app && !hostConversation) {
+  if ((app || isWebMode) && !hostConversation) {
     viewedConversation = state.sessions?.find((s) => s.session_id === sessionId)?.conversation_id || '';
     stateEpoch++;
     choiceBusy = false;
@@ -1074,7 +1087,9 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   type ProjectGroup = { key: string; name: string; root: string; hasRunning: boolean; sessions: Session[] };
   const groups: ProjectGroup[] = [];
   const groupMap = new Map<string, ProjectGroup>();
+  const historyIds = state.history_session_ids ? new Set(state.history_session_ids) : null;
   for (const s of list) {
+    if (historyIds && !historyIds.has(s.session_id)) continue;
     const gKey = s.project_key || s.cwd || s.project || 'unknown';
     let g = groupMap.get(gKey);
     if (!g) {
@@ -1570,6 +1585,8 @@ function isDashboardState(value: unknown): value is DashboardState {
   if ([data.fingerprint, data.focus_session_id, data.focus_dispatch_id, data.catalog_cwd].some((value) => value !== undefined && typeof value !== 'string')) return false;
   const validExecutor = (value: unknown) => value === 'codex' || value === 'dsh';
   if (data.conversation_id !== undefined && typeof data.conversation_id !== 'string') return false;
+  if (data.history_session_ids !== undefined && (!Array.isArray(data.history_session_ids)
+      || !data.history_session_ids.every(id => typeof id === 'string'))) return false;
   if (data.route_executor != null && !validExecutor(data.route_executor)) return false;
   if (data.pending_choice != null && (typeof data.pending_choice.dispatch_id !== 'string' || typeof data.pending_choice.prompt !== 'string')) return false;
   if (data.executors && [data.executors.codex, data.executors.dsh].some((e) => typeof e?.available !== 'boolean')) return false;
@@ -1732,7 +1749,8 @@ async function pollNow(): Promise<void> {
     let data: unknown;
     if (isWebMode) {
       const params = new URLSearchParams({last_fingerprint: lastFingerprint, query: searchQuery,
-        session_id: pinnedTarget?.sessionId || '', dispatch_id: pinnedTarget?.dispatchId || ''});
+        session_id: pinnedTarget?.sessionId || selectedSid || '', dispatch_id: pinnedTarget?.dispatchId || ''});
+      if (viewedConversation != null) params.set('conversation_id', viewedConversation);
       const resp = await fetch('/api/state?' + params, { cache: 'no-store' });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       data = await resp.json();
@@ -1747,8 +1765,8 @@ async function pollNow(): Promise<void> {
           ...(hostConversation || viewedConversation ? { conversation_id: hostConversation || viewedConversation } : {}),
           ...(hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}),
           last_fingerprint: lastFingerprint, all_history: allHistory, query: searchQuery, refresh_executors: sentRefresh,
-          limit: allHistory ? 15 : 50,
-          session_id: pinnedTarget?.sessionId || (runningAtPinRelease ? selectedSid || '' : ''),
+          limit: allHistory ? 15 : 50, include_conversation_tasks: true,
+          session_id: pinnedTarget?.sessionId || selectedSid || '',
           dispatch_id: pinnedTarget?.dispatchId || '',
         },
       });
@@ -2255,10 +2273,9 @@ function wireControls(): void {
       if (choiceBusy) { scope.value = allHistory ? 'all' : 'current'; return; }
       allHistory = scope.value === 'all';
       for (const other of scopes) other.value = scope.value;
-      stateEpoch++; lastFingerprint = ''; pinnedTarget = null; selectedSid = null;
-      choiceBusy = false; earlierEvents.clear();
-      state = {...state, sessions: []};
-      render(); void pollNow();
+      stateEpoch++; lastFingerprint = ''; pinnedTarget = null;
+      choiceBusy = false;
+      void pollNow();
     };
   }
   const refreshBtn = document.getElementById('refresh-btn');

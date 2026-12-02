@@ -60,6 +60,17 @@ class MultiTaskTests(unittest.TestCase):
         ]:
             self.assertEqual(len(result.structuredContent['sessions']), count)
 
+        with server.routing.connection(True) as db:
+            db.execute("UPDATE jobs SET conversation='foreign' WHERE started>2")
+        page = server.get_codex_state(conversation_id='room', all_history=True, include_conversation_tasks=True).structuredContent
+        self.assertEqual(len(page['history_session_ids']), 15)
+        self.assertEqual(len(page['sessions']), 17)
+        self.assertEqual([s['session_id'] for s in page['sessions'] if s['conversation_id']=='room'], ['job-2','job-1'])
+        searched = server.get_codex_state(conversation_id='room', all_history=True, include_conversation_tasks=True,
+                                          query='job-48').structuredContent
+        self.assertEqual(searched['history_session_ids'], ['job-48'])
+        self.assertEqual({s['session_id'] for s in searched['sessions']}, {'job-1','job-2','job-48'})
+
     @unittest.skipUnless(shutil.which('node'), 'Node.js is unavailable')
     def test_conversation_cohort_order_and_activity(self):
         script = r"""
@@ -90,9 +101,9 @@ const done=job('done',12,35), failed=job('failed',15,33), aborted=job('aborted',
 failed.status='failed'; aborted.status='aborted';
 const unknown=job('unverified',null,18); unknown.status='unverified';
 const jobs=[c,failed,done,b,unknown,a,aborted];
-assert.deepEqual(ids(jobs),['a','b','c','unverified','aborted','failed','done']);
+assert.deepEqual(ids(jobs),['a','b','c','done','failed','aborted','unverified']);
 a.updated_ms=1000; b.updated_ms=2000; a.session_id='rollout';
-assert.deepEqual(ids(jobs),['rollout','b','c','unverified','aborted','failed','done']);
+assert.deepEqual(ids(jobs),['rollout','b','c','done','failed','aborted','unverified']);
 
 const task=job('activity',0,null), turn=task.turns[0];
 const activity=()=>latestTaskActivity(task).text;
@@ -192,7 +203,7 @@ window.addEventListener('message', e=>{
   if(method==='tools/call') {
     calls.push(params.name);
     if(params.name==='get_codex_state') {polls++; lastLimit=params.arguments.limit;}
-    result={content:[],structuredContent:params.name==='get_codex_state'?snapshot:{installed_version:'2.2.3'}};
+    result={content:[],structuredContent:params.name==='get_codex_state'?snapshot:{installed_version:'2.2.4'}};
     if(params.name==='cancel_monitor_dispatch') {
       stops.push(params.arguments);
       result={content:[],structuredContent:{requested:true}};
@@ -304,7 +315,8 @@ async function run(){
   check(cards[0].top===cards[1].top && cards[0].right<cards[1].left,'wide two-column deck');
   const scope=q('.sidebar [data-history-scope]');
   scope.value='all'; scope.dispatchEvent(new Event('change'));
-  snapshot.sessions.push(foreign); await refresh();
+  snapshot.sessions.push(foreign); snapshot.history_session_ids=[foreign.session_id]; await refresh();
+  check(!q('.side-item[data-sid="work-dsh"]') && card(dsh.session_id),'cards survive a disjoint history page');
   check(q('.side-item[data-sid="foreign"]') && !card('foreign'),'all-history scope only changes history');
   ct.status=codex.status='completed'; ct.duration_s=30; await refresh();
   check(qa('.mt-card').length===2,'completed wave');
@@ -318,6 +330,7 @@ async function run(){
   check(qa('.mt-card').length===3 && qa('.mt-card')[0]===card('later') && q('#mt-expand-btn').hidden,'three including sequential');
   check(selected()===codex.session_id && scroll.scrollTop===250 && q('.step-out').scrollTop===48,'completed log stays selected');
   panel.style.width='340px';
+  delete snapshot.history_session_ids;
   scope.value='current'; scope.dispatchEvent(new Event('change'));
   const expand=q('#mt-expand-btn'), deck=q('#multi-task-deck'), list=q('#multi-deck-list');
   for(let i=3;i<32;i++){

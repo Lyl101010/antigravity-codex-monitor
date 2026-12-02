@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![Version](https://img.shields.io/badge/version-2.2.3-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.2.4-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -213,7 +213,7 @@ python install.py verify
 ```bash
 python install.py uninstall
 ```
-默认卸载会移除插件安装目录。若将 `CODEX_HOME` 放在插件目录内，卸载会保留数据所在的子目录与 MCP 配置，列出保留路径；以后可在原位置重新安装。
+默认卸载会移除插件安装目录。若将 `CODEX_HOME` 或 `DSH_HOME` 放在插件目录内，升级和卸载都会保留数据所在的子目录与 MCP 配置，列出保留路径；以后可在原位置重新安装。
 
 ---
 

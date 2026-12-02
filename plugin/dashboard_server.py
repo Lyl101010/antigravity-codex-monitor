@@ -884,6 +884,15 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
     }
 
 
+def add_conversation_tasks(state, conversation, limit, session_id="", dispatch_id=""):
+    """Keep the history page in its original order and include the current conversation's cards."""
+    rows = state["sessions"]
+    history = {row["session_id"] for row in rows}
+    state["history_session_ids"] = [row["session_id"] for row in rows[:limit]]
+    scoped = build_state(50, session_id, dispatch_id, conversation=conversation)
+    rows.extend(row for row in scoped["sessions"] if row["session_id"] not in history)
+
+
 def compute_fingerprint(include_session_id="", include_dispatch_id=""):
     parts = [str(routing.fingerprint())]
     recover_launchers()
@@ -1010,7 +1019,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.update_json(updates.update_result(updates.monitor.check))
             return
         if url.path in ("/api/state", "/api/history"):
-            opts = parse_qs(url.query)
+            opts = parse_qs(url.query, keep_blank_values=True)
             get = lambda key: opts.get(key, [""])[0]
             query = get("query")[:240]
             sid, did = get("session_id")[:128], get("dispatch_id")[:128]
@@ -1022,12 +1031,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     self.send_error(400)
                     return
             else:
-                fp = hashlib.sha256(json.dumps([query, sid, did, compute_fingerprint(sid, did)]).encode()).hexdigest()
+                # An explicit empty ID selects standalone Codex history.
+                selected = opts.get("conversation_id", [None])[0]
+                fp = hashlib.sha256(json.dumps([query, sid, did, selected, compute_fingerprint(sid, did)]).encode()).hexdigest()
                 if fp == get("last_fingerprint"):
                     data = {"changed": False, "fingerprint": fp, "server_time_ms": routing.now_ms()}
                 else:
                     data = build_state(25, sid, did, query=query)
-                    data.update(changed=True, fingerprint=fp, history_query=query)
+                    if selected is None:
+                        selected = next((row["conversation_id"] for row in data["sessions"] if row.get("conversation_id")), "")
+                    if selected:
+                        try:
+                            routing.identity(selected)
+                        except ValueError:
+                            self.send_error(400)
+                            return
+                        add_conversation_tasks(data, selected, 25, sid, did)
+                    data.update(changed=True, fingerprint=fp, history_query=query, conversation_id=selected)
                     data = _fit_state(data, MAX_PAYLOAD_BYTES, sid, did)
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             content_type = "application/json; charset=utf-8"

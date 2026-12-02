@@ -31,7 +31,7 @@ class DispatchTests(unittest.TestCase):
             folder = Path(self.cwd) / cid
             folder.mkdir()
             event = {"conversationId": cid, "artifactDirectoryPath": str(folder)}
-            wake = dict(event, hookEventName="PreInvocation")
+            wake = dict(event, hookEventName="PreInvocation", lastUserInput="Monitor-Dispatch: watched\nCheck 1")
             timer = dict(event, hookEventName="PostToolUse", toolCall={"name": "schedule", "args": {
                 "DurationSeconds": 30, "Prompt": json.dumps("Monitor-Dispatch: watched\nRead the receipt.")}})
             self.assertEqual(hook.deliver(wake), {})
@@ -56,6 +56,43 @@ class DispatchTests(unittest.TestCase):
             result, = folder.glob("monitor-result-*.json")
             self.assertEqual(json.loads(result.read_text(encoding="utf-8"))["final_message"], "executor output")
             self.assertEqual(hook.deliver(wake), {})
+
+    def test_separate_wakes_and_host_and_worker_home_paths(self):
+        import followup_hook as hook
+        root = Path(self.cwd)
+        profile_key = "USERPROFILE" if os.name == "nt" else "HOME"
+        host = root / "host"
+        worker = root / "worker"
+        artifacts = host / "brain" / "A"
+        artifacts.mkdir(parents=True)
+        entry = {"env": {profile_key: str(worker), "CODEX_HOME": "~/.codex"}}
+        (root / "mcp_config.json").write_text(json.dumps({"mcpServers": {"monitor": entry}}))
+        with patch.dict(os.environ, CODEX_HOME=str(worker / ".codex")):
+            for name in ("alpha", "beta"):
+                self.prepare("A", name)
+            with routing.connection(True) as db:
+                db.execute("UPDATE jobs SET status='running'")
+        event = dict(conversationId="A", artifactDirectoryPath="~/brain/A")
+        def wake(prompt):
+            return hook.deliver(dict(event, hookEventName="PreInvocation", lastUserInput=prompt))
+        def arm(name):
+            timer = dict(name="schedule", args=dict(DurationSeconds=30, Prompt="Monitor-Dispatch: " + name))
+            hook.deliver(dict(event, hookEventName="PostToolUse", toolCall=timer))
+        with patch.object(hook, "ROOT", root), patch.dict(os.environ, {profile_key: str(host)}):
+            arm("alpha")
+            arm("beta")
+            self.assertEqual(wake("ordinary message"), {})
+            self.assertEqual(json.loads((artifacts / hook.receipt_filename("alpha")).read_text())["status"], "running")
+            self.assertIn("alpha: running", str(wake("Monitor-Dispatch: alpha")))
+            with routing.connection(True) as db:
+                db.execute("UPDATE jobs SET status='completed',trace=? WHERE id='beta'",
+                           (json.dumps({"final_message": "result for beta"}),))
+            arm("alpha")
+            self.assertNotIn("beta", str(wake("Monitor-Dispatch: alpha")))
+            self.assertEqual(wake("ordinary message"), {})
+            self.assertEqual(json.loads((artifacts / hook.receipt_filename("beta")).read_text())["final_message"], "result for beta")
+            self.assertIn("beta: completed", str(wake("Monitor-Dispatch: beta")))
+            self.assertEqual(wake("Monitor-Dispatch: beta"), {})
 
     def test_single_dispatch_status_is_scoped_bounded_and_read_only(self):
         import dispatch_status

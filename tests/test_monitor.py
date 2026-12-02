@@ -573,6 +573,33 @@ class MonitorTests(unittest.TestCase):
                 server.shutdown()
                 worker.join()
 
+    def test_web_preview_keeps_the_selected_conversations_cards(self):
+        with self.dashboard.routing.connection(True) as db:
+            db.executemany("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,executor,status,created,started,updated)
+                VALUES (?,?,?,'','read-only','low','','dsh','completed',?,?,?)""",
+                [(f"j{i}", "older" if i < 2 else "latest", f"task {i}", i,i,i) for i in range(30)])
+        class Quiet(self.dashboard.DashboardHandler):
+            def log_message(self, *_args):
+                pass
+        with self.dashboard.ThreadingHTTPServer(("127.0.0.1", 0), Quiet) as http:
+            worker = threading.Thread(target=http.serve_forever, daemon=True)
+            worker.start()
+            try:
+                for params, expected in (("", "latest"), ("?conversation_id=older", "older"), ("?conversation_id=", "")):
+                    connection = HTTPConnection("127.0.0.1", http.server_port, timeout=5)
+                    try:
+                        connection.request("GET", "/api/state" + params)
+                        data = json.loads(connection.getresponse().read())
+                    finally:
+                        connection.close()
+                    self.assertEqual(data["conversation_id"], expected)
+                    if expected == "older":
+                        self.assertEqual(len(data["history_session_ids"]), 25)
+                        self.assertEqual({s["session_id"] for s in data["sessions"] if s["conversation_id"]=="older"}, {"j0","j1"})
+            finally:
+                http.shutdown()
+                worker.join()
+
     def test_path_case(self):
         d = self.dashboard
         with patch.object(d.os, 'name', 'nt'):
@@ -691,7 +718,7 @@ class MonitorTests(unittest.TestCase):
         with patch.object(server.routing, "executable", return_value=sys.executable):
             opened = server.open_codex_monitor(conversation_id="A", cwd=str(project)).structuredContent
         self.assertEqual(opened["catalog_cwd"], str(project))
-        self.speed.assert_called_with("A", str(project))
+        self.speed.assert_called_with("A", str(project), None)
         async def query(command, cwd, env):
             return [{"model": cwd.name}]
         with patch.object(server.model_catalog, "query", query), \
@@ -954,11 +981,24 @@ if sys.argv[1] != 'child':
             target = next(s for s in updated['sessions'] if s['session_id'] == 'target')
             self.assertEqual(target['turns'][0]['status'], 'completed')
 
+    def test_long_parallel_logs_keep_both_cards_and_page_boundaries(self):
+        server = self.load_server()
+        logs = [{"kind":"command","cmd":str(i),"output":"normal output " * 80} for i in range(600)]
+        state = {"sessions":[{"session_id":sid,"status":"running","turns":[
+            {"turn_id":sid,"dispatch_id":sid,"events":[dict(item) for item in logs]}]} for sid in ("one", "two")]}
+        fitted = server._fit_state(state, server.MAX_PAYLOAD_BYTES, dispatch_id="two")
+        self.assertLessEqual(server._payload_size(fitted), server.MAX_PAYLOAD_BYTES)
+        self.assertEqual([s["session_id"] for s in fitted["sessions"]], ["one", "two"])
+        for session in fitted["sessions"]:
+            turn, = session["turns"]
+            self.assertEqual(turn["events"][-1]["cmd"], "599")
+            self.assertEqual(turn.get("omitted_events", 0) + len(turn["events"]), len(logs))
+
     def test_compaction_prioritizes_dispatch_session_and_running(self):
         server = self.load_server()
         def state():
             return {'sessions':[
-                {'session_id':sid, 'status':status, 'dispatch_ids':[did], 'turns':[{'prompt':'x'*1000}]}
+                {'session_id':sid, 'status':status, 'dispatch_ids':[did], 'cwd':'p'*830, 'turns':[{'prompt':'x'*1000}]}
                 for sid, status, did in [('recent', 'completed', 'a'), ('run', 'running', 'b'),
                                          ('session-focus', 'completed', 'c'), ('dispatch-focus', 'completed', 'd')]
             ]}
@@ -1237,7 +1277,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.2.3')
+        self.assertEqual(manifest['version'],'2.2.4')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)

@@ -6,6 +6,8 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
+from codex_paths import dsh_home
+
 try:
     from compression import zstd
 except ImportError:
@@ -181,7 +183,7 @@ def _dsh_turns(path, stamp):
 def dsh_paths(sid):
     if not isinstance(sid, str) or not re.fullmatch(r"session-[\w-]+", sid):
         return ()
-    root = Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh") / "sessions"
+    root = dsh_home() / "sessions"
     return sorted(root.glob(f"*/{sid}/session.v*.jsonl*"), reverse=True)
 
 
