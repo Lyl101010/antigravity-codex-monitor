@@ -50,8 +50,10 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
   Expand live shell/PowerShell output, syntax-highlighted source & Markdown reads, and red/green diffs. Check the real dispatcher and executor model, reasoning effort, and input/output/cache token totals at a glance.
 - **Two-Mode Codex Model Control (v2.2)**  
   Defaults to **Follow configuration** (`ANTIGRAVITY_MONITOR_CODEX_MODEL` or local CLI default, blocking accidental model overrides). Switch to **Allow per-dispatch override** in the toolbar's Codex model settings (next to Codex Fast in narrow panes) to pick a persistent default across all local conversations from your live Codex CLI catalog, or pass an explicit `codex_model` for a single dispatch (`param > panel default > env > CLI default`). DSH preserves the selection, returning to **Follow configuration** suspends it, and **Antigravity keeps auto-selecting `effort` in both modes**.
+- **Built-in collaboration rules**
+  Enabling the plugin loads scoped dispatch and acceptance guidance in new conversations. The host respects plan-only and pause requests, checks the worker’s actual directory and previews exported deliverables when appropriate. Existing global rules remain user-managed.
 - **Automatic dispatch follow-up**
-  In an Antigravity conversation with the built-in `schedule` tool, the dispatch skill sets one-shot timers and checks the individual job. It reports back after verification or on failure and stops after at most 20 checks.
+  In an Antigravity conversation with the built-in `schedule` tool, the dispatch skill sets one-shot timers and checks the individual job. It reports back after verification or on failure and stops after at most 20 checks. Agent wake-ups use normal host model usage.
 
 - **Per-Task Codex Fast Toggle**  
   Choose Fast, standard, or CLI-configured speed for the next Codex task (complete with particle motion). Switching to DSH neatly hides the toggle while keeping your next Codex preset intact. A manual choice is consumed by the next Codex dispatch. Inherited speed follows the CLI configuration for the project.

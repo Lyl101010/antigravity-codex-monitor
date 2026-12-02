@@ -88,6 +88,8 @@ class UpdateTests(unittest.TestCase):
         run("uninstall")
         run("install")
         self.assertTrue((self.target / "plugin.json").is_file())
+        rule = Path("rules/AGENTS.md")
+        self.assertEqual((self.target / rule).read_bytes(), (ROOT / "plugin" / rule).read_bytes())
 
     def test_force_install_uses_configured_profile_for_tilde_home(self):
         profile = self.base / "monitor-profile"
