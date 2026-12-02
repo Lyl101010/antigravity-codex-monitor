@@ -53,7 +53,7 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
 - **Built-in collaboration rules**
   Enabling the plugin loads scoped dispatch and acceptance guidance in new conversations. The host respects plan-only and pause requests, checks the worker’s actual directory and previews exported deliverables when appropriate. Existing global rules remain user-managed.
 - **Automatic dispatch follow-up**
-  In an Antigravity conversation with the built-in `schedule` tool, the dispatch skill sets one-shot timers and checks the individual job. It reports back after verification or on failure and stops after at most 20 checks. Agent wake-ups use normal host model usage.
+  In an Antigravity conversation with the built-in `schedule` tool, the dispatch skill sets one-shot timers and checks the individual job. If the host requests permission for the read-only status tool, allowing it for the current conversation enables unattended checks. It reports back after verification or on failure and stops after at most 20 checks. Agent wake-ups use normal host model usage.
 
 - **Per-Task Codex Fast Toggle**  
   Choose Fast, standard, or CLI-configured speed for the next Codex task (complete with particle motion). Switching to DSH neatly hides the toggle while keeping your next Codex preset intact. A manual choice is consumed by the next Codex dispatch. Inherited speed follows the CLI configuration for the project.
