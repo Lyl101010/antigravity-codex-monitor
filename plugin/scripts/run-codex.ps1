@@ -88,7 +88,7 @@ if ($PSVersionTable.PSVersion -lt [version]'7.3' -or $PSNativeCommandArgumentPas
     $config = $config.Replace('"', '\"')
 }
 $arguments = @('exec')
-if (-not $ResumeSessionId) { $arguments += @('-C',$target) }
+if (-not $ResumeSessionId -or $InPlace) { $arguments += @('-C',$target) }
 if ($Sandbox -eq 'full-access') { $arguments += '--dangerously-bypass-approvals-and-sandbox' }
 else { $arguments += @('-s',$Sandbox) }
 $arguments += @('-c',$config)

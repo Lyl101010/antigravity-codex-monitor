@@ -127,8 +127,6 @@ def start_job(db, job_id, executor, *, retry=False):
     import updates
     if updates.monitor.local_state()["reload_required"]:
         raise ValueError("Monitor 已更新，请重新加载 Monitor MCP 后用原派单编号重试。")
-    if executor not in EXECUTORS or not executable(executor):
-        raise ValueError(f"未找到 {executor} 命令，请重试检测或改选执行器")
     job = db.execute("SELECT conversation,resume FROM jobs WHERE id=?", (job_id,)).fetchone()
     check_resume(db, job["conversation"], job["resume"], executor)
     if executor == "codex" and not retry:
@@ -184,6 +182,8 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
     if mode not in ("write", "read-only") or effort not in ("low", "medium", "high", "xhigh"):
         raise ValueError("无效的任务模式或推理档位")
     cwd = str(pathlib.Path(cwd).resolve()) if cwd else ""
+    # Version probes can start external programs. They must not hold the job ledger's write lock.
+    available = [key for key in EXECUTORS if executable(key)]
     with connection(True) as db:
         spec = (conversation, prompt, cwd, mode, effort, resume)
         old = db.execute("SELECT conversation,prompt,cwd,mode,effort,resume,status,executor,trace FROM jobs WHERE id=?",
@@ -192,6 +192,8 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
             if tuple(old[:6]) != spec:
                 raise ValueError("该派单 ID 已用于其他任务；提交新一轮时请生成新的 dispatch_id")
             if old["status"] == "failed" and failed_before_launch(old["trace"]):
+                if old["executor"] not in available:
+                    raise ValueError(f"未找到 {old['executor']} 命令，请重试检测或改选执行器")
                 start_job(db, job_id, old["executor"], retry=True)
                 return _dispatch_receipt(db, conversation, job_id, replayed=False)
             if old["status"] != "pending":
@@ -201,7 +203,6 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
             db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,status,created,updated,requested_speed)
                           VALUES (?,?,?,?,?,?,?,'pending',?,?,?)""", (job_id, *spec, stamp, stamp, codex_speed))
         route = saved_executor(db, conversation)
-        available = [key for key in EXECUTORS if executable(key)]
         if not available:
             raise ValueError("未检测到 Codex 或 DSH，请安装并配置其中一个执行器后重试派单")
         if old and len(available) > 1:
@@ -236,6 +237,7 @@ def choose(conversation, executor, job_id=""):
     identity(conversation)
     if executor not in EXECUTORS:
         raise ValueError("请选择 Codex 或 DSH")
+    available = executable(executor)
     with connection(True) as db:
         if job_id:
             job = db.execute("SELECT status,executor FROM jobs WHERE conversation=? AND id=?",
@@ -250,7 +252,7 @@ def choose(conversation, executor, job_id=""):
             raise ValueError("请在待派任务上选择执行器")
         elif not has_dispatched(db, conversation):
             raise ValueError("首次派单时，请在弹窗中选择执行器")
-        if not executable(executor):
+        if not available:
             raise ValueError(f"未找到 {executor} 命令，请安装后重试检测")
         if job_id:
             start_selected(db, conversation, executor, job_id)
@@ -433,6 +435,8 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
             if row:
                 t.update(executor=row["executor"], conversation_id=row["conversation"])
                 trace = traces[row["id"]]
+                if row["executor"] == "codex" and not t.get("final_message") and trace.get("final_message"):
+                    t["final_message"] = trace["final_message"]
                 t.update(run_models.labels(row, trace))
                 if trace.get("workspace_kind"):
                     t["workspace_kind"] = trace["workspace_kind"]

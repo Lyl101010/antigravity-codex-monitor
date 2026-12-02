@@ -86,7 +86,7 @@ if (( ! scratch_task )); then
   fi
 fi
 args=(exec)
-if [[ -z "$resume" ]]; then args+=(-C "$target"); fi
+if [[ -z "$resume" ]] || (( in_place )); then args+=(-C "$target"); fi
 if [[ "$sandbox" == full-access ]]; then args+=(--dangerously-bypass-approvals-and-sandbox); else args+=(-s "$sandbox"); fi
 args+=(-c "model_reasoning_effort=\"$effort\"")
 if (( ! is_git )); then args+=(--skip-git-repo-check); fi

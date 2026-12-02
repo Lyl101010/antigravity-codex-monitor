@@ -90,7 +90,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.1.3' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.1.4' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -1007,7 +1007,8 @@ function render(focusedTurn?: Turn): void {
       // --- 1. Dispatcher bubble (left if Codex, right if Antigravity) ---
       const promptLines = (t.prompt || '').trim().split('\n');
       const isLongPrompt = promptLines.length > 7 || (t.prompt || '').length > 420;
-      const previewText = isLongPrompt ? promptLines.slice(0, 6).join('\n') : t.prompt;
+      const previewLines = promptLines.slice(0, 6).join('\n');
+      const previewText = previewLines.length > 420 ? previewLines.slice(0, 420).replace(/[\uD800-\uDBFF]$/, '') + '…' : previewLines;
       const pKey = `${tKey}:fullprompt`;
       const promptOpen = expandedKeys.has(pKey);
 
@@ -1058,7 +1059,7 @@ function render(focusedTurn?: Turn): void {
       // Deduplicate touched files client-side as well (preserve 'add' over subsequent 'update')
       const dedupFiles: FileSummary[] = [];
       for (const f of t.files || []) {
-        const prev = dedupFiles.find((x) => x.path.toLowerCase() === f.path.toLowerCase());
+        const prev = dedupFiles.find((x) => x.path === f.path);
         if (!prev) dedupFiles.push({ ...f });
         else if (f.kind === 'delete') prev.kind = 'delete';
         else if (prev.kind !== 'add') prev.kind = f.kind;
@@ -1197,9 +1198,9 @@ function render(focusedTurn?: Turn): void {
             ${execSpeaker}
 
             <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
-              ${isRun && app && t.cancel_token && t.dispatch_id ? `<details class="workspace-path" data-key="${esc(tKey)}:cancel">
+              ${isRun && app && t.cancel_token && t.dispatch_id ? `<details class="workspace-path" data-key="${esc(tKey)}:cancel" ${expandedKeys.has(tKey + ':cancel') ? 'open' : ''}>
                 <summary>中止本单</summary><button type="button" class="older-events" data-stop-job="${esc(t.dispatch_id)}" data-run="${esc(t.cancel_token)}">确认中止这笔 Codex 任务</button></details>` : ''}
-              ${t.workspace_kind === 'worktree' ? `<details class="workspace-path"><summary>本对话的 Git 工作副本</summary><code>${esc(t.cwd)}</code></details>` : ''}
+              ${t.workspace_kind === 'worktree' ? `<details class="workspace-path" data-key="${esc(tKey)}:worktree" ${expandedKeys.has(tKey + ':worktree') ? 'open' : ''}><summary>本对话的 Git 工作副本</summary><code>${esc(t.cwd)}</code></details>` : ''}
               ${usageDetails(t.tokens, t === latest ? sess.tokens_used : undefined, tKey + ':usage')}
               ${
                 hasSteps
@@ -1381,7 +1382,7 @@ async function connectHost(): Promise<void> {
     connected = true;
     releasePanel?.opened();
     retryDelay = 500;
-    applyTheme(current.getHostContext()?.theme);
+    applyTheme(userPinnedTheme || current.getHostContext()?.theme);
   } catch {
     setLiveBadge(false, '重连中');
     await current.close().catch(() => {});
@@ -1804,15 +1805,14 @@ async function boot(): Promise<void> {
   render();
   releasePanel = wireUpdates(updateRequest);
 
+  try {
+    const saved = localStorage.getItem('ag_cx_theme');
+    if (saved === 'dark' || saved === 'light') userPinnedTheme = saved;
+  } catch { /* The host may disable embedded storage. */ }
+  if (userPinnedTheme) applyTheme(userPinnedTheme);
   if (isWebMode) {
     releasePanel.opened();
-    let saved = 'light';
-    try {
-      saved = localStorage.getItem('ag_cx_theme') || 'light';
-    } catch {
-      saved = 'light';
-    }
-    applyTheme(saved);
+    if (!userPinnedTheme) applyTheme('light');
     if (!state.sessions || !state.sessions.length) {
       await pollNow();
     }
