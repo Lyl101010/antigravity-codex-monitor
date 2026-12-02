@@ -50,14 +50,12 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
   Expand live shell/PowerShell output, syntax-highlighted source & Markdown reads, and red/green diffs. Check the real dispatcher and executor model, reasoning effort, and input/output/cache token totals at a glance.
 - **Per-Task Codex Fast Toggle**  
   Choose Fast, standard, or CLI-configured speed for the next Codex task (complete with particle motion). Switching to DSH neatly hides the toggle while keeping your next Codex preset intact.
-- **Conversation-Scoped History (v2.1)**  
-  Opens on the current conversation by default—even when multiple conversations resume the same Codex session. Switch to **All History** to search across projects or inspect standalone Codex runs, even in a narrow side pane.
-- **Safe Git Checkouts That Keep Uncommitted Work (v2.1)**  
-  Git write tasks run in isolated worktrees, and the first checkout automatically carries over your local edits, deletions, and non-ignored new files (Git 2.42+ required before a repo's first commit). Without an open project, both executors share one temporary directory for the conversation.
-  If Antigravity cannot find Git or Git cannot read the repository, the write task stops before the executor starts. Restore Git access and retry the same dispatch ID. Plain folders and read-only tasks also work without Git.
-  Git submodules in the selected directory are copied from the local checkout, including uncommitted files. If Monitor reports that a submodule is not ready, initialize the named module in the original project and retry the same dispatch ID.
-- **One-Click Cancel & Clean Recovery (v2.1)**  
-  Each confirmation launches only the task in front of you. Need to stop a running Codex turn? Hit **Cancel** right inside the run details; external cancellations and killed launchers are reconciled automatically instead of staying stuck in "running".
+- **Read-Only → Write Resumes & Safe Git Checkouts**  
+  Start with a read-only inspection in a Git repo and continue seamlessly in an isolated writable worktree. The initial checkout carries over your **uncommitted edits/deletions/new files** as well as **initialized Git submodules** (Git 2.42+ required before a repo's first commit). If Git is missing or a submodule isn't ready, write tasks pause safely before launching so you can retry with the same dispatch ID once fixed; plain folders and read-only runs don't require Git, and no-project conversations share one scratch directory across both executors.
+- **Conversation-Scoped History & One-Click Cancel**  
+  Opens on the current conversation by default; switch to **All History** to search across projects or inspect standalone Codex runs (even in narrow panes). Each confirmation starts only the task in front of you, and running Codex tasks can be stopped anytime via **Cancel** with automatic recovery for external stops.
+- **Opt-In In-Panel Updates**  
+  Checks GitHub Releases on open (and every 6 hours while open). Nothing downloads until you click **Update to v…**; active tasks finish safely first, and local history stays readable offline.
 
 ---
 
@@ -69,19 +67,19 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
 3. **At least one local executor**: official **Codex CLI** (logged in) or **DeepSeek Harness** (`dsh headless` configured)
 
 > 💡 **Codex Desktop & Login FAQ**:
-> - **Windows users**: Run `python install.py doctor` first. If no usable Codex CLI is detected (for example, if you only installed the desktop app), install the standalone Codex CLI (`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` or `npm install -g @openai/codex`).
+> - **Windows users**: Run `python install.py doctor` first. If no usable Codex CLI is found (for example, if you only installed the desktop app), install the standalone Codex CLI (`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` or `npm install -g @openai/codex`).
 > - **macOS users**: Official `Codex.app` bundles an internal `codex` binary that the monitor auto-detects.
-> - **Where do I sign in?** The plugin never handles login itself—it reuses your local Codex login session (shared with the desktop app). Check with `codex login status`, or sign in via `codex login`.
-> - **Custom installs**: The monitor checks standard install paths, npm global prefixes, Windows registry/PATH, macOS app locations, and Linux XDG entries. For unregistered portable binaries, see Advanced Configuration below.
+> - **Where do I sign in?** The plugin never handles login itself—it reuses your local Codex session (shared with the desktop app). Check with `codex login status`, or sign in via `codex login`.
 
-### DeepSeek Harness (DSH) Credentials & Setup
+<details>
+<summary><strong>🔑 Using DeepSeek Harness (DSH)? Click for credentials & stored-auth setup</strong></summary>
+
+Pick the case that matches your setup:
 
 - **Case A: `dsh headless` already works via system environment variables or global CLI config** (not only in a `.gitignore`'d project `.env` file)  
   No extra setup needed—install the plugin and start dispatching.
-
 - **Case B: Your API key is only saved inside DSH Desktop**  
-  Stored desktop credentials are opt-in. After installing the plugin, open `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`. If `env` already exists under `monitor`, add `"ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"` inside it; otherwise create `env` under `monitor` as shown below, then reload Monitor MCP (or restart Antigravity):
-
+  Stored desktop credentials are opt-in. After installing, open `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`, add `"ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"` under `mcpServers.monitor.env` (create `env` if missing), and restart Monitor MCP:
   ```json
   "monitor": {
     "...": "...",
@@ -90,14 +88,14 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
     }
   }
   ```
-
-  > **Prefer not to edit JSON by hand?** Paste this prompt into Antigravity:  
+  > **Prefer not to edit JSON by hand?** Paste into Antigravity:  
   > `Please add "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1" to mcpServers.monitor.env in ~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json (keeping all existing fields) and let me know when done.`
-
-  DSH reads the key through its own credential service—you never enter API keys into this plugin, and future upgrades preserve this setting automatically.
-
+  
+  DSH reads the key through its own credential service—you never put API keys into this plugin, and future upgrades preserve this setting.
 - **Case C: DSH is not detected after install (portable / custom path)**  
-  Run `python3 install.py doctor` to inspect detected paths. For an unregistered portable binary, add `"ANTIGRAVITY_MONITOR_DSH_PATH": "/absolute/path/to/dsh"` under the same `env` block and reload Monitor MCP.
+  Run `python3 install.py doctor` to inspect detected paths. For an unregistered portable binary, add `"ANTIGRAVITY_MONITOR_DSH_PATH": "/absolute/path/to/dsh"` under the same `env` block and restart Monitor MCP.
+
+</details>
 
 ### Option 1: Let Antigravity Install It for You (Recommended)
 
@@ -106,8 +104,6 @@ Paste this prompt into Antigravity:
 > Clone `https://github.com/Lyl101010/antigravity-codex-monitor.git`, read `INSTALL_SKILL.md`, and run `python3 -m pip install -r requirements.txt`, `python3 install.py doctor --json`, `python3 install.py install --json`, and `python3 install.py verify --json` to deploy and verify the plugin.
 
 ### Option 2: Manual CLI Install
-
-If pip reports `externally-managed-environment`, run `python3 -m venv ~/.local/share/antigravity-monitor/venv` and `. ~/.local/share/antigravity-monitor/venv/bin/activate` first. Continue the installation in the same terminal and keep this environment for Monitor.
 
 Clone the repo or download and unzip the latest release from [Releases](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest), then run:
 
@@ -121,33 +117,35 @@ python3 install.py install
 python3 install.py verify
 ```
 
-*(On Windows, use `python` if `python3` is unavailable. To verify only the MCP panel without checking executors, run `python3 install.py verify --panel-only`.)*
+> **Tips**:
+> - On Windows, use `python` if `python3` is unavailable. To verify only the MCP panel without checking executors, run `python3 install.py verify --panel-only`.
+> - If `pip` reports `externally-managed-environment`, create and activate a dedicated venv first in the same terminal (and keep it for Monitor):  
+>   `python3 -m venv ~/.local/share/antigravity-monitor/venv && . ~/.local/share/antigravity-monitor/venv/bin/activate`
 
 ### Restart Monitor MCP in Antigravity
 
-After installing or updating the plugin, or after changing its MCP configuration, restart the service to load the changes.
+After installing, updating, or changing `mcp_config.json`, apply the changes in 3 quick steps:
 
-1. In the Antigravity app sidebar, open **Customizations**, then select **Installed**.
+1. In the Antigravity sidebar, open **Customizations** → **Installed**.
 2. Scroll to **MCP Servers** and find `antigravity-codex-monitor_monitor`.
-3. Open the **⋮** menu on that row and select **Restart**. Once the service reconnects, reopen the Monitor panel.
+3. Click **`⋮`** on that row → select **Restart**, then reopen the Monitor panel once reconnected.
 
-If the service is missing from the list, quit Antigravity completely and reopen it. [Antigravity MCP guide](https://antigravity.google/docs/mcp?app=antigravity)
+*(If the service isn't listed, quit Antigravity completely and reopen it. See the [Antigravity MCP guide](https://antigravity.google/docs/mcp?app=antigravity).)*
 
 ---
 
 ## Updating Monitor
 
-Starting in v2.1.1, opening the panel checks this project's latest stable GitHub release. An open panel checks again every six hours. Checks close together share a result. To check manually, select **检查更新 (Check for updates)** in the wide toolbar or **⋯ → 检查版本更新** in the narrow panel. Select **更新到 v… (Update)** to download and install the exact version shown. If a task is active, the panel waits. Close the panel or select **取消等待 (Cancel waiting)** to cancel the wait. After installation, [restart Monitor MCP](#restart-monitor-mcp-in-antigravity) to load the update. Your local task history remains available offline.
+### Already on `v2.1.1+`: One-Click In-Panel Update
+- **Auto-check**: Opening the panel checks GitHub's latest stable release (and rechecks every 6 hours while open; local history stays available offline).
+- **Manual check**: Click **检查更新 (Check for updates)** in the wide toolbar, or **`⋯` → 检查版本更新** in narrow panes.
+- **Safe install**: Downloads only after you click **更新到 v… (Update)** and waits if a task is running (with a **Cancel waiting** option). Afterward, [restart Monitor MCP](#restart-monitor-mcp-in-antigravity).
 
-### First upgrade from v1.x or v2.0.0–v2.1.0
+### First Upgrade from `v1.x` or `v2.0.0–v2.1.0`
+- **From 1.x**: Version 2 adds optional **DeepSeek Harness (DSH)** support—**Codex-only workflows keep working unchanged** (the upgraded panel shows a one-time dismissible notice).
+- **Safe in-place upgrade**: Your dispatch history, per-conversation executor choices, working Python interpreter, MCP environment variables, and workspace naming preferences are all preserved. Once upgraded, future updates happen inside the panel.
 
-**Upgrading from 1.x crosses a major version.** Version 2 adds DeepSeek Harness (DSH) as an optional executor. Codex-only setups continue to work, and users with both executors can choose one per conversation. The installer announces this change before replacing version 1. The upgraded panel also shows a notice you can dismiss.
-
-Use the existing installation method once to reach v2.1.1 or later. Future updates appear in the panel.
-
-**In-place upgrades are safe:** your dispatch history, per-conversation executor choices, working Python interpreter, MCP environment variables, and workspace naming preferences are all preserved. Wait for active tasks to finish before reloading the panel.
-
-Download and unzip the latest release (or run `git pull` inside your existing clone), then run:
+Download and unzip the latest release (or run `git pull` inside your clone), then run:
 
 ```bash
 python3 -m pip install -r requirements.txt
@@ -155,7 +153,7 @@ python3 install.py install --force
 python3 install.py verify
 ```
 
-Once verification succeeds, [restart Monitor MCP](#restart-monitor-mcp-in-antigravity) to load the update.
+Then [restart Monitor MCP](#restart-monitor-mcp-in-antigravity) to load the new version.
 
 ---
 
@@ -164,7 +162,7 @@ Once verification succeeds, [restart Monitor MCP](#restart-monitor-mcp-in-antigr
 <details>
 <summary><strong>🛠️ Environment variables, portable CLI paths & manual cancel/archive commands</strong></summary>
 
-Add any of these under `mcpServers.monitor.env` in `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`, then reload Monitor MCP:
+Add any of these under `mcpServers.monitor.env` in `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`, then restart Monitor MCP:
 
 | Variable | Purpose | Default |
 | :--- | :--- | :--- |

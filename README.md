@@ -43,21 +43,19 @@
 ## 2.x 都有哪些好用功能
 
 - **Codex & DSH 双执行器，想用谁就切谁**  
-  电脑上只装了 Codex 或只装了 DSH？新对话第一单**不弹窗，直接开跑**。两个都装了？首单挑一次，同一对话后面自动记住，随时也能在面板顶部切下一单交给谁。
+  电脑只装了 Codex 或只装了 DSH？新对话首单**不弹窗，直接开跑**。两个都装了？首单挑一次，同一对话后面自动记住，随时在顶部一键切换下一单用谁。
 - **会自己算节奏的双色进度条**  
-  Codex 橙金火花、DSH 蓝色扫光，根据任务描述、同类历史耗时和实时工作量估算节奏。开着「自动跟随」，命令列表滚再长，进度条都会吸顶停在眼前；任务跑完拉满提亮，再放出总结。
-- **命令、代码、红绿 Diff 一目了然**  
-  随时展开正在跑的命令、PowerShell、代码/Markdown 读取与文件 Diff（自带语法高亮与红绿增删标记）。还能核对派单方与执行方的真实模型、思考强度，以及输入/输出 Token 和缓存命中。
+  Codex 橙金火花、DSH 蓝色扫光，结合任务描述、同类历史耗时和实时工作量估算节奏。开着「自动跟随」，命令列表滚再长，进度条都会稳稳吸顶；任务跑完拉满提亮，再放出总结。
+- **命令、代码、红绿 Diff 与用量一目了然**  
+  随时展开正在跑的命令、PowerShell、代码/Markdown 读取与文件 Diff（自带语法高亮与红绿增删标记），还能核对派单方与执行方的真实模型、思考强度，以及输入/输出 Token 和缓存命中。
 - **Codex 专属 Fast 速度开关**  
-  选 Codex 时，顶部能单独给下一笔任务设「Fast」「标准」或「随配置」（开启时带粒子动效）；切去 DSH 会自动收起控件，但帮你留着原来的 Codex 预设。
-- **按对话隔离，不串场、能全局搜（v2.1）**  
-  面板默认只看当前对话的任务，哪怕多个对话复用了同一条 Codex 会话也不会混在一起。想跨项目翻旧账，或者看终端里单独跑的 Codex，切到「全部历史」就行，宽栏窄栏都能搜，长任务按需往前翻。
-- **写任务自动开安全副本，本地未提交改动也带走（v2.1）**  
-  Git 项目的写任务会自动建隔离工作副本，**而且第一次建副本时会把你本地没 commit 的修改、删除和未忽略的新文件一并带进去**，不用为了派单先凑一个临时提交（还没做过首次 commit 的仓库需 Git 2.42+）。没选项目时，同一对话的 Codex 和 DSH 共用一个临时工作目录。
-  如果 Antigravity 找不到 Git，或 Git 无法读取仓库，写任务会在启动前停下。恢复 Git 后可用同一派单编号重试。普通文件夹和只读任务可以在未安装 Git 的机器上使用。
-  所选目录里的 Git 子模块从本机复制，并带上模块里的未提交文件。若插件提示某个子模块尚未就绪，请在原项目初始化提示中的模块，再用原派单编号重试。
-- **确认不误触，跑偏了随时「中止本单」（v2.1）**  
-  弹窗确认一次只启动眼前这一单，其他待选任务继续排队，重复确认只返原回执。任务跑偏了直接在明细里点「中止本单」叫停，外部强关也会自动收尾更新状态，不再永远卡在“执行中”。
+  选 Codex 时，顶部能单独给下一笔任务设「Fast」「标准」或「随配置」（带粒子动效）；切去 DSH 自动收起控件，但帮你留着原来的 Codex 预设。
+- **先只读看方案、再无缝接着改，Git 安全副本自动护航**  
+  同一个 Git 项目里，可以先让 Codex / DSH 只读查代码，拍板后直接无缝转入独立工作副本开写。第一次建副本会自动带走你**本地未提交的修改/删除/新文件**以及**已初始化的 Git 子模块**（还没首次 commit 的仓库需 Git 2.42+）。本机 Git 异常或子模块未就绪时会在启动前安全拦停，修好后用原派单编号就能重试；普通文件夹、只读任务不依赖 Git，未选项目时两种执行器共用一个临时目录。
+- **按对话隔离、不误触、跑偏了随时「中止本单」**  
+  默认只看当前对话的任务，切到「全部历史」就能跨项目搜、看终端里单独跑的 Codex（窄栏也能搜）。确认弹窗一次只启动眼前这一单；任务跑偏直接在明细里点「中止本单」叫停，外部强关也会自动收尾，不再卡死在“执行中”。
+- **面板内一键检查更新，告别手动下 zip**  
+  打开面板自动检查 GitHub 最新正式版（一直开着每 6 小时再查一次），只有你主动点了「更新到 v…」才会下载安装；正在跑任务会乖乖等你跑完，断网照常看本机历史。
 
 ### 按任务难度自动匹配思考强度
 
@@ -80,21 +78,20 @@
 3. **至少装好一个执行器**：官方 **Codex CLI**（已登录）或 **DeepSeek Harness**（已配置好可运行 `dsh headless`）
 
 > 💡 **Codex 桌面端 & 登录常见疑问**：
-> - **Windows 用户**：先运行 `python install.py doctor`。如果没有检测到可用的 Codex（例如只装了桌面端），再安装一份独立 Codex CLI（二选一）：
->   - 免 Node.js 官方脚本：`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"`
->   - 或用 npm：`npm install -g @openai/codex`
+> - **Windows 用户**：先跑 `python install.py doctor`；如果只装了 Codex 桌面端没扫到 CLI，再装一份独立 Codex CLI（二选一）：  
+>   免 Node.js 官方脚本：`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` ｜ 或 `npm install -g @openai/codex`
 > - **macOS 用户**：官方 `Codex.app` 通常自带内置 CLI，插件会自动扫到。
-> - **在哪里登录？** 插件本身**不用登录**，直接复用本机 Codex 登录态（与桌面端共用）。终端跑 `codex login status` 可查状态；未登录时跑 `codex login` 完成登录即可。
-> - **自定义路径**：插件会自动扫描 Codex 官方目录、npm 全局目录、Windows 安装记录与最新 PATH、macOS 应用位置和 Linux XDG 启动项；手动解压的便携版见下方「进阶配置」。
+> - **在哪里登录？** 插件本身**不用登录**，直接复用本机 Codex 登录态（与桌面端共用）。终端跑 `codex login status` 可查状态，未登录跑 `codex login` 即可。
 
-### DSH（DeepSeek Harness）凭据与环境配置（按你的使用方式选一种）
+<details>
+<summary><strong>🔑 使用 DeepSeek Harness（DSH）？点这里看凭据与桌面端登录态配置</strong></summary>
 
-- **情况 A：本机已通过系统环境变量或全局配置跑通 `dsh headless`**（不是仅写在被 Git 忽略的项目 `.env` 里）  
-  无需任何额外设置，装好插件即可直接派单。
+按你本机的使用方式对号入座：
 
+- **情况 A：本机已通过系统环境变量或全局配置跑通 `dsh headless`**（不是仅写在被 `.gitignore` 忽略的项目 `.env` 里）  
+  无需额外配置，装好插件直接派单。
 - **情况 B：只在 DSH 桌面端里保存过 API Key**  
-  默认不会读取桌面端凭据。先安装插件，再打开 `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`：已有 `env` 就在里面加一行 `"ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"`；没有就在 `monitor` 下新建 `env`（如下方结构），保存后重载 Monitor MCP（或重启 Antigravity）即可：
-
+  默认不会读取桌面端凭据。装完插件后，打开 `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`，在 `mcpServers.monitor.env` 里加上 `"ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"`（没有 `env` 就新建一个），保存后重启 Monitor MCP 即可：
   ```json
   "monitor": {
     "...": "...",
@@ -103,26 +100,24 @@
     }
   }
   ```
-
-  > **懒得手动改 JSON？** 直接把下面这句话发给 Antigravity：  
+  > **懒得手改 JSON？** 直接发给 Antigravity：  
   > `请帮我在 ~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json 的 mcpServers.monitor.env 中添加 "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"（保留其他已有字段），改完告诉我。`
-
-  密钥全程由 DSH 自己的凭据服务读取，无需填进插件里；以后通过面板一键更新或手动覆盖升级，这项设置都会自动保留。
-
+  
+  密钥全程由 DSH 自己的凭据服务读取，不用填进插件；以后面板更新或手动升级都会自动保留这项设置。
 - **情况 C：安装后提示找不到 DSH（便携版 / 非默认路径）**  
-  先运行 `python install.py doctor` 查看探测结果。如果是手动解压的便携版，在同一份 `mcp_config.json` 的 `env` 里添加 `"ANTIGRAVITY_MONITOR_DSH_PATH": "你的 dsh 可执行文件绝对路径"`，重载 Monitor MCP 即可。
+  跑 `python install.py doctor` 看探测结果；便携版可在同一份 `mcp_config.json` 的 `env` 中加 `"ANTIGRAVITY_MONITOR_DSH_PATH": "你的 dsh 可执行文件绝对路径"`，重启 Monitor MCP 生效。
+
+</details>
 
 ### 方式一：让 Antigravity 帮你一键装（推荐）
 
-直接把下面这段话复制发给 Antigravity，它会自动完成克隆、环境体检、安装和真实握手验收：
+把下面这段话直接发给 Antigravity，它会自动完成克隆、环境体检、安装和真实握手验收：
 
 > 请帮我克隆 `https://github.com/Lyl101010/antigravity-codex-monitor.git`，阅读仓库内的 `INSTALL_SKILL.md`，然后依次执行 `python -m pip install -r requirements.txt`、`python install.py doctor --json`、`python install.py install --json` 和 `python install.py verify --json` 完成部署验收。
 
 ### 方式二：手动命令行安装
 
-如果 pip 提示 `externally-managed-environment`，先运行 `python3 -m venv ~/.local/share/antigravity-monitor/venv`，再运行 `. ~/.local/share/antigravity-monitor/venv/bin/activate`，然后在同一终端执行安装步骤。保留这个虚拟环境，Monitor 会使用其中的 Python。
-
-你既可以 `git clone` 仓库，也可以去 [Releases](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest) 下载最新版 `.zip` 解压后，在目录里跑下面几条命令：
+去 [Releases](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest) 下载最新版 `.zip` 解压，或者 `git clone` 仓库后在目录里跑下面几条命令：
 
 ```bash
 git clone https://github.com/Lyl101010/antigravity-codex-monitor.git
@@ -141,45 +136,43 @@ python install.py install
 python install.py verify
 ```
 
-*(macOS / Linux 如果默认命令是 `python3`，把上面的 `python` 换成 `python3`；只想先验收面板不测执行器，可以把最后一步换成 `python install.py verify --panel-only`。)*
+> **提示**：
+> - macOS / Linux 若默认命令为 `python3`，把上面的 `python` 换成 `python3`；只想先验面板不测执行器可加 `--panel-only`。
+> - 如果 `pip` 提示 `externally-managed-environment`（系统 Python 禁止直接安装），先在同一终端建并激活虚拟环境再跑上面步骤，**保留该目录不要删**：  
+>   `python3 -m venv ~/.local/share/antigravity-monitor/venv && . ~/.local/share/antigravity-monitor/venv/bin/activate`
 
 ### 在 Antigravity 中重启 Monitor MCP
 
-首次安装、更新插件或修改 MCP 配置后，按下面的步骤让更改生效。
+首次安装、更新插件或改完 `mcp_config.json` 后，按这 3 步让新版生效：
 
-1. 在 Antigravity 主窗口的左侧栏点 **Customizations（自定义）**，再点 **Installed（已安装）**。
-2. 向下找到 **MCP Servers**，在列表中找到 `antigravity-codex-monitor_monitor`。
-3. 点这一行右侧的 **⋮**，选择 **Restart（重启）**。等服务重新连接，再打开 Monitor 面板。
+1. 点 Antigravity 主窗口左侧栏 **Customizations（自定义）** → **Installed（已安装）**。
+2. 往下找到 **MCP Servers**，定位到 `antigravity-codex-monitor_monitor`。
+3. 点该行右侧 **`⋮`** → 选择 **Restart（重启）**，等服务重连后再打开 Monitor 面板即可。
 
-如果列表里找不到这项服务，完全退出 Antigravity 再打开即可。[Antigravity 官方操作说明](https://antigravity.google/docs/mcp?app=antigravity)
+*(找不到这一项？直接完全退出 Antigravity 再重新打开就行。详见 [Antigravity 官方操作说明](https://antigravity.google/docs/mcp?app=antigravity)。)*
 
 ---
 
 ## 更新 Monitor
 
-从 v2.1.1 起，打开面板时会自动向本项目的 GitHub Releases 查询最新正式版。面板持续打开时每 6 小时再查一次，短时间内重复打开会合并查询。也可以手动检查，宽屏点顶栏的「检查更新」，窄侧栏点「⋯」里的「检查版本更新」。发现新版后，点「更新到 v…」才会下载安装包。有任务在跑时会等待，关闭面板或点「取消等待」可取消这次等待。安装成功后，按[重启 Monitor MCP 的步骤](#在-antigravity-中重启-monitor-mcp)加载新版。断网时仍可照常查看本机任务。
+### 已经在 `v2.1.1` 及以上版本：面板里点一下就行
+- **自动查新版**：打开面板会自动查一次 GitHub 最新正式版，持续开着则每 6 小时再查一次（短时间重复打开会合并查询；断网照常看本机历史）。
+- **手动查入口**：宽屏点顶栏「**检查更新**」，窄侧栏点右上角 **`⋯`** →「**检查版本更新**」。
+- **安全更新**：只有你点了「**更新到 v…**」才会下载安装；有任务在跑时会先等待（可随时点「取消等待」）。装完后按[上方 3 步重启 Monitor MCP](#在-antigravity-中重启-monitor-mcp) 即可。
 
-### 从 v1.x 或 v2.0.0–v2.1.0 首次升级
+### 从 `v1.x` 或 `v2.0.0–v2.1.0` 首次升级（最后一次手动升）
 
-**从 1.x 升级是一次大版本更新。** 2.x 新增 DeepSeek Harness（DSH），仍然可以继续只用 Codex。装了两个执行器时，可按对话选择执行器。新版安装器会在替换旧版前单独提醒，升级后的面板也会显示这项变化，点「知道了」即可关闭。
-
-旧版用户用下方任一种方式升到 v2.1.1 或更新版本，之后即可在面板中更新。
-
-**放心覆盖升级，不用删旧版：** 你的派单历史、对话记住的执行器、原来配好的 Python 环境、MCP 环境变量和工作区命名都会自动保留。建议等手里正在跑的任务完成后再重启面板。
-
-### 懒人法：直接让 Antigravity 帮你升级
-> 请帮我把 `antigravity-codex-monitor` 更新到最新版本（下载最新 Release 或在本地仓库 `git pull`），在目录里依次执行 `python -m pip install -r requirements.txt`、`python install.py install --force` 和 `python install.py verify`，完成后告诉我结果。
-
-### 手动升级（3 条命令）
-去 [最新 Release](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest) 下载 zip 并解压（或者在之前 clone 的仓库目录执行 `git pull`），在目录里运行：
-
-```bash
-python -m pip install -r requirements.txt
-python install.py install --force
-python install.py verify
-```
-
-验收通过后，按[重启 Monitor MCP 的步骤](#在-antigravity-中重启-monitor-mcp)加载新版。
+- **1.x 老用户放心升**：2.x 新增了可选的 **DeepSeek Harness（DSH）**，**继续只用 Codex 完全不影响**；装完首次打开面板会弹出一次说明，点「知道了」关闭即可。
+- **数据全保留，不用删旧版**：派单历史、对话记住的执行器、原 Python 环境、MCP 环境变量和工作区命名全部自动继承。升上来之后，以后新版本就能直接在面板里点按更新了！
+- **懒人升级（发给 Antigravity）**：
+  > 请帮我把 `antigravity-codex-monitor` 更新到最新版本（下载最新 Release 或在本地仓库 `git pull`），在目录里依次执行 `python -m pip install -r requirements.txt`、`python install.py install --force` 和 `python install.py verify`，完成后告诉我结果。
+- **手动升级（3 条命令）**：去 [最新 Release](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest) 下载 `.zip` 解压（或在原仓库 `git pull`），运行：
+  ```bash
+  python -m pip install -r requirements.txt
+  python install.py install --force
+  python install.py verify
+  ```
+  验收通过后，按[上方 3 步重启 Monitor MCP](#在-antigravity-中重启-monitor-mcp) 切到新版。
 
 ---
 
@@ -191,7 +184,7 @@ python install.py verify
 <details>
 <summary><strong>🛠️ 环境变量、便携版 CLI 路径与手动中止/归档命令（点击展开）</strong></summary>
 
-可在已安装插件目录 `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json` 的 `mcpServers.monitor.env` 中按需添加以下环境变量（改完重载 Monitor MCP 生效）：
+可在已安装插件目录 `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json` 的 `mcpServers.monitor.env` 中按需添加以下环境变量（改完重启 Monitor MCP 生效）：
 
 | 环境变量 | 作用 | 默认行为 |
 | :--- | :--- | :--- |
@@ -244,9 +237,10 @@ antigravity-codex-monitor/
 │   ├── dashboard_server.py          # 本地会话解析、日志流与指纹引擎
 │   ├── routing.py                   # 对话级执行器路由与派单去重
 │   ├── dispatch_worker.py           # 跨平台派单调度器
-│   ├── dispatch_workspace.py        # Git 工作副本与临时工作目录管理
+│   ├── dispatch_workspace.py        # Git 工作副本、子模块与临时目录管理
 │   ├── dispatch_log.py              # 派单状态维护、中止与归档工具
 │   ├── executables.py               # 跨平台 Codex / DSH 路径自动探测
+│   ├── updates.py                   # 面板内检查更新与校验安装模块
 │   ├── ui/app.html                  # 预编译单文件前端（用户安装无需 Node.js）
 │   ├── scripts/                     # 启动监督脚本与跨平台封装 (ps1 / sh / py / mjs)
 │   └── skills/codex-worker/SKILL.md # 内嵌跨平台派单 Skill
