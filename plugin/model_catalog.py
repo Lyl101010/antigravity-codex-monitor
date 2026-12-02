@@ -21,8 +21,13 @@ MAX_BYTES = 64 * 1024
 MAX_CONCURRENT = 4
 
 
-def project_directory(conversation):
+def project_directory(conversation, cwd=""):
     routing.identity(conversation)
+    if cwd:
+        project = Path(cwd)
+        if not project.is_absolute() or not project.is_dir():
+            raise ValueError("找不到面板所选的项目目录")
+        return project.resolve()
     with routing.connection() as db:
         if db is not None:
             rows = db.execute("""SELECT cwd,json_extract(trace,'$.workdir') FROM jobs WHERE conversation=?
@@ -157,8 +162,8 @@ async def query(command, cwd, env=None):
 _cache = {}
 
 
-def _configuration(conversation):
-    cwd = project_directory(conversation)
+def _configuration(conversation, cwd=""):
+    cwd = project_directory(conversation, cwd)
     cli = executables.executable("codex")  # Discovery only. Never run a custom batch version probe here.
     if not cli:
         raise ValueError("未找到 Codex CLI")
@@ -178,28 +183,28 @@ def _resources(loop):
     return asyncio.Semaphore(MAX_CONCURRENT), asyncio.Semaphore(MAX_CONCURRENT), {}
 
 
-async def available_models(conversation):
+async def available_models(conversation, cwd=""):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + TIMEOUT
     probes, slots, flights = _resources(loop)
 
     async def lookup():
         await probes.acquire()
-        probe = asyncio.create_task(asyncio.to_thread(_configuration, conversation))
+        probe = asyncio.create_task(asyncio.to_thread(_configuration, conversation, cwd))
         def probe_done(task):
             # Cancelling a caller cannot stop a stat/SQLite operation already in a thread.
             probes.release()
             if not task.cancelled():
                 task.exception()
         probe.add_done_callback(probe_done)
-        key, command, cwd, env = await asyncio.shield(probe)
+        key, command, project, env = await asyncio.shield(probe)
         cached = _cache.get(key)
         if cached and cached[0] > time.monotonic():
             return cached[1]
 
         async def fetch():
             async with slots:
-                models = await query(command, cwd, env)
+                models = await query(command, project, env)
                 if len(_cache) >= 32:
                     _cache.pop(next(iter(_cache)))
                 _cache[key] = (time.monotonic() + 30, models)

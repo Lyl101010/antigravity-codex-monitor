@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -67,6 +68,26 @@ class UpdateTests(unittest.TestCase):
             db.commit()
         with updates.idle_dispatches(home):
             pass
+
+    def test_force_install_uses_configured_profile_for_tilde_home(self):
+        profile = self.base / "monitor-profile"
+        home = profile / ".codex"
+        home.mkdir(parents=True)
+        self.config["mcpServers"]["monitor"]["env"].update({
+            "USERPROFILE" if os.name == "nt" else "HOME": str(profile),
+            "CODEX_HOME": "~/.codex",
+        })
+        (self.target / "mcp_config.json").write_text(json.dumps(self.config))
+        with closing(sqlite3.connect(home / "antigravity-monitor.sqlite")) as db:
+            db.execute("CREATE TABLE jobs (updated INTEGER, trace TEXT, status TEXT)")
+            db.execute("INSERT INTO jobs VALUES (0, ?, 'running')", (json.dumps({"worker": os.getpid()}),))
+            db.commit()
+        result = subprocess.run([sys.executable, str(ROOT / "install.py"), "install", "--force",
+            "--target-dir", str(self.target), "--json"], cwd=self.base, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(json.loads(result.stderr)["waiting_for_tasks"])
+        self.assertEqual(updates.installed_version(self.target), "1.1.2")
+        self.assertFalse((self.target / "~").exists())
 
     def test_rate_limited_api_uses_project_release_metadata(self):
         for code in (403, 429):

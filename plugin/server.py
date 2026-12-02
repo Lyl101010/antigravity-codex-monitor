@@ -103,8 +103,11 @@ def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation
         return _route_result(lambda: routing.prepare(conversation_id, dispatch_id, prompt, cwd, mode,
                                                      effort, resume_session_id, codex_speed, codex_model), conversation_id)
     try:
+        context = routing.context_state(conversation_id)
+        if conversation_id and cwd:
+            context["catalog_cwd"] = cwd
         state = _compact_state(session_id=session_id, dispatch_id=dispatch_id, opened_at_ms=int(time.time() * 1000),
-                               context=routing.context_state(conversation_id) or None, conversation=conversation_id, empty=not conversation_id)
+                               context=context or None, conversation=conversation_id, empty=not conversation_id)
     except Exception as exc:
         return _state_error(exc)
     sessions = state.get("sessions", [])
@@ -276,9 +279,9 @@ def set_default_codex_model(model: str, conversation_id: str) -> CallToolResult:
 
 @mcp.tool(name="list_codex_models", title="读取 Codex 模型目录", meta=APP_ONLY_META,
           description="List models and reasoning efforts for the local Codex configuration.")
-async def list_codex_models(conversation_id: str) -> CallToolResult:
+async def list_codex_models(conversation_id: str, cwd: str = "") -> CallToolResult:
     try:
-        models = await model_catalog.available_models(conversation_id)
+        models = await model_catalog.available_models(conversation_id, cwd)
         return CallToolResult(content=[], structuredContent={"models": models})
     except (ValueError, OSError, asyncio.TimeoutError):
         message = "模型目录暂不可用，可跟随配置或手动输入模型 ID。"

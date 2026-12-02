@@ -78,6 +78,7 @@ type DashboardState = {
   configured_fast?: boolean | null;
   conversation_id?: string;
   route_executor?: Executor | null;
+  catalog_cwd?: string;
   next_codex_speed?: CodexSpeed;
   codex_model_policy?: 'inherit_only' | 'allow_override';
   model_policy_managed?: boolean;
@@ -97,7 +98,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.2.1' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.2.2' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -150,6 +151,7 @@ let userToggledGroups = new Map<string, boolean>();
 let choiceBusy = false;
 let choiceError = '';
 let hostConversation = '';
+let hostCatalogCwd = '';
 let viewedConversation: string | null = null;
 let deferredDispatch = '';
 const commandExpansion = new Map<string, boolean>();
@@ -1310,7 +1312,7 @@ function isDashboardState(value: unknown): value is DashboardState {
   if (!value || typeof value !== 'object') return false;
   const data = value as DashboardState;
   if (data.changed === false) return typeof data.fingerprint === 'string' && !!data.fingerprint;
-  if ([data.fingerprint, data.focus_session_id, data.focus_dispatch_id].some((id) => id !== undefined && typeof id !== 'string')) return false;
+  if ([data.fingerprint, data.focus_session_id, data.focus_dispatch_id, data.catalog_cwd].some((value) => value !== undefined && typeof value !== 'string')) return false;
   const validExecutor = (value: unknown) => value === 'codex' || value === 'dsh';
   if (data.conversation_id !== undefined && typeof data.conversation_id !== 'string') return false;
   if (data.route_executor != null && !validExecutor(data.route_executor)) return false;
@@ -1646,7 +1648,9 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
   status.textContent = '正在读取本机模型…';
   const current = () => dialog.open && request === catalogRequest && state.conversation_id === conversation;
   try {
-    const reply = await app.callServerTool({name: 'list_codex_models', arguments: {conversation_id: conversation}});
+    const cwd = conversation === hostConversation ? hostCatalogCwd : '';
+    const reply = await app.callServerTool({name: 'list_codex_models',
+      arguments: {conversation_id: conversation, ...(cwd ? {cwd} : {})}});
     if (!current()) return;
     const models = reply.structuredContent?.models;
     const rows = Array.isArray(models) ? models.filter((row): row is CatalogModel => typeof row?.model === 'string' && !!row.model) : [];
@@ -1976,6 +1980,13 @@ function bindHost(app: App): void {
       return;
     }
     hostConversation = result.structuredContent.conversation_id || '';
+    const cwd = hostConversation ? result.structuredContent.catalog_cwd || '' : '';
+    if (hostCatalogCwd !== cwd) {
+      hostCatalogCwd = cwd;
+      catalogRequest++;
+      const dialog = document.getElementById('model-settings');
+      if (dialog) delete dialog.dataset.queried;
+    }
     if (hostConversation !== state.conversation_id) earlierEvents.clear();
     allHistory = !hostConversation;
     document.querySelectorAll<HTMLSelectElement>('[data-history-scope]').forEach(el => { el.value = allHistory ? 'all' : 'current'; });
