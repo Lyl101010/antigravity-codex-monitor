@@ -83,7 +83,7 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(marker.read_bytes(), b"preserve history")
             return json.loads(result.stdout)
         run("install", "--force")
-        self.assertEqual(run("uninstall")["preserved_data"], [str(home)])
+        self.assertEqual(run("uninstall")["preserved_data"], [str(home.resolve())])
         self.assertFalse((self.target / "plugin.json").exists())
         run("uninstall")
         run("install")
