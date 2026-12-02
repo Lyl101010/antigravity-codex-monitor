@@ -7,7 +7,7 @@ import shutil
 import sqlite3
 import subprocess
 import threading
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
@@ -88,7 +88,17 @@ def dsh_lease(directory):
         except BlockingIOError as exc:
             raise ValueError(busy) from exc
         return
-    # Match DSH's SessionWriteLease on Windows (it does not lock a file).
+    # DSH hashes the lexical absolute path. A short name or junction in DSH_HOME
+    # can name the same session as its fully resolved path with a different semaphore.
+    names = {os.path.abspath(path).lower(), str(directory.resolve() / path.name).lower()}
+    with ExitStack() as held:
+        for name in sorted(names):
+            held.enter_context(windows_dsh_lease(name, busy))
+        yield
+
+
+@contextmanager
+def windows_dsh_lease(name, busy):
     import ctypes
     from ctypes import wintypes
     api = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -97,7 +107,7 @@ def dsh_lease(directory):
     api.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     api.ReleaseSemaphore.argtypes = [wintypes.HANDLE, wintypes.LONG, ctypes.c_void_p]
     api.CloseHandle.argtypes = [wintypes.HANDLE]
-    digest = hashlib.sha256(str(path.absolute()).lower().encode()).hexdigest()
+    digest = hashlib.sha256(name.encode()).hexdigest()
     handle = api.CreateSemaphoreW(None, 1, 1, "Local\\dsh-session-lock-" + digest)
     if not handle:
         raise ctypes.WinError(ctypes.get_last_error())
@@ -121,7 +131,7 @@ def safe_child(root, path):
 def delete_dsh(sid):
     if not re.fullmatch(r"session-[A-Za-z0-9_-]{1,128}", sid):
         raise ValueError("DSH 会话编号无效")
-    home = dsh_groups.home().resolve()
+    home = Path(os.path.abspath(dsh_groups.home()))
     sessions = safe_child(home, home / "sessions")
     folders = list(sessions.glob("*/" + sid))
     if len(folders) > 1:
