@@ -92,6 +92,10 @@ if (( ! scratch_task )); then
     if (( ! in_place )); then target=$root; fi
   fi
 fi
+if [[ -n ${MSYSTEM:-} ]]; then
+  # Pass the same drive-qualified path to native Python and Codex on Git Bash.
+  target=$(cygpath -am -- "$target")
+fi
 args=(exec)
 if [[ -z "$resume" ]] || (( in_place )); then args+=(-C "$target"); fi
 if [[ "$sandbox" == full-access ]]; then args+=(--dangerously-bypass-approvals-and-sandbox); else args+=(-s "$sandbox"); fi
