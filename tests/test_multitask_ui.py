@@ -347,18 +347,19 @@ async function run(){
   for(const row of [left,right]){
     const t=row.turns[0];
     row.dispatch_ids=['old-'+row.session_id,'live-'+row.session_id];
-    t.dispatch_id=row.dispatch_ids[1]; t.cancel_token='token-'+row.session_id;
+    t.dispatch_id=row.dispatch_ids[1]; t.cancel_token=crypto.randomUUID().replaceAll('-','');
   }
   snapshot.sessions=[left,right]; panel.style.width='960px'; await refresh();
   card('left').click();
   menuFor('right','side-list');
   check(!menu.hidden && !stop.disabled && !del.disabled && stop.textContent.includes('立即终止本单'),'wide DSH menu');
   stop.click(); await until(()=>stops.length===1 && menu.hidden,'send DSH stop');
-  check(stops[0].dispatch_id==='live-right' && stops[0].run_token==='token-right' &&
+  check(stops[0].dispatch_id==='live-right' && stops[0].run_token===right.turns[0].cancel_token &&
     stops[0].conversation_id==='ag' && !stops[0].all_history && selected()==='left','stop the row, keep reading');
 
   menuFor('left','side-list');
-  left.turns[0].cancel_token='replacement-token';
+  const nextRunToken=crypto.randomUUID().replaceAll('-','');
+  left.turns[0].cancel_token=nextRunToken;
   await refresh();
   check(stop.disabled && !del.disabled,'stale menu cannot target a replacement run');
   stop.click(); check(stops.length===1,'no stale stop');
@@ -370,7 +371,7 @@ async function run(){
   menuFor('left','task-options');
   check(!stop.disabled && !menu.hidden,'compact Codex menu');
   stop.click(); await until(()=>stops.length===2 && menu.hidden,'send Codex stop');
-  check(stops[1].dispatch_id==='live-left' && stops[1].run_token==='replacement-token','stop correct Codex turn');
+  check(stops[1].dispatch_id==='live-left' && stops[1].run_token===nextRunToken,'stop correct Codex turn');
   check(!calls.includes('delete_monitor_chat') && !calls.includes('set_monitor_executor'),'no delete or reroute');
 
 }
