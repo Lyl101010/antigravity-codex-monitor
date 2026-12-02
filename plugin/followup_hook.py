@@ -9,7 +9,8 @@ import sys
 import tempfile
 import time
 
-from codex_paths import codex_home
+from codex_paths import codex_home, dsh_home, monitor_env
+from dispatch_log import locked
 
 
 IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
@@ -32,11 +33,17 @@ def timer_dispatch(event):
     args = call.get("args") or {}
     if event.get("error") or call.get("name") != "schedule" or not args.get("DurationSeconds") or args.get("CronExpression"):
         return None
-    prompt = args.get("Prompt")
+    return prompt_dispatch(args.get("Prompt"))
+
+
+def prompt_dispatch(prompt):
     if not isinstance(prompt, str) or not prompt:
         return None
     if prompt.startswith('"'):  # Some hosts serialize individual arguments as JSON.
-        prompt = json.loads(prompt)
+        try:
+            prompt = json.loads(prompt)
+        except ValueError:
+            return None
     if isinstance(prompt, str) and prompt:
         match = re.fullmatch(r"Monitor-Dispatch: (" + IDENTITY.pattern + ")", prompt.splitlines()[0].strip())
         if match:
@@ -47,22 +54,25 @@ def key(dispatch):
     return hashlib.sha256(dispatch.encode("ascii")).hexdigest()[:32]
 
 
+def receipt_filename(dispatch):
+    return "monitor-result-" + key(dispatch) + ".json"
+
+
 def use_server_home():
-    # Hooks run outside the MCP process. Resolve only its data directory,
-    # before dispatch_status imports the dashboard's filesystem paths.
+    # Expand artifact paths in the host profile, and worker data in the MCP profile.
     config = ROOT / "mcp_config.json"
     if config.is_file():
         entry = json.loads(config.read_text(encoding="utf-8-sig"))["mcpServers"]["monitor"]
-        value = entry.get("env", {}).get("CODEX_HOME", os.environ.get("CODEX_HOME", ""))
-        env = {**os.environ, "CODEX_HOME": value.replace("${PLUGIN_ROOT}", str(ROOT))}
+        env = monitor_env(entry, ROOT)
         os.environ["CODEX_HOME"] = str(codex_home(env, cwd=ROOT))
+        os.environ["DSH_HOME"] = str(dsh_home(env, cwd=ROOT))
 
 
 def deliver(event):
     conversation = event.get("conversationId")
     if not isinstance(conversation, str) or not IDENTITY.fullmatch(conversation):
         return {}
-    artifacts = Path(event.get("artifactDirectoryPath") or "")
+    artifacts = Path(event.get("artifactDirectoryPath") or "").expanduser()
     if not artifacts.is_absolute() or artifacts.name != conversation or not artifacts.is_dir():
         return {}
     watches = artifacts / ".monitor-followup"
@@ -75,12 +85,25 @@ def deliver(event):
         dispatch = timer_dispatch(event)
         if dispatch:
             watches.mkdir(mode=0o700, exist_ok=True)
-            save(watches / (key(dispatch) + ".json"), {"id": dispatch})
+            with locked(watches / ".lock"):
+                save(watches / (key(dispatch) + ".json"), {"id": dispatch})
         return {}
     if phase != "PreInvocation":
         return {}
-    steps = []
-    for marker in watches.glob("*.json"):
+    with locked(watches / ".lock"):
+        return read_watches(artifacts, watches, conversation, prompt_dispatch(event.get("lastUserInput")))
+
+
+def read_watches(artifacts, watches, conversation, target):
+    # Some hosts deliver timers as separate notifications and retain the original
+    # lastUserInput. Refresh each named artifact there, without consuming a watch.
+    markers = list(watches.glob("*.json"))
+    if not markers:
+        return {}
+    response = {}
+    use_server_home()
+    import dispatch_status
+    for marker in markers:
         try:
             stamp = marker.lstat()
             if marker.is_symlink() or not marker.is_file() or stamp.st_size > 1024:
@@ -92,32 +115,43 @@ def deliver(event):
             dispatch = watch["id"]
             if not IDENTITY.fullmatch(dispatch) or marker.stem != key(dispatch):
                 continue
-            use_server_home()
-            import dispatch_status
+            result = artifacts / receipt_filename(dispatch)
+            addressed = dispatch == target
+            if not addressed and watch.get("last") in TERMINAL and result.is_file():
+                continue
             try:
                 receipt = dispatch_status.summary(conversation, dispatch)
             except ValueError:
-                receipt = {"status": "unavailable"}
+                receipt = {"dispatch_id": dispatch, "status": "unavailable"}
             status = receipt["status"]
-            if status == watch.get("last") or status not in TERMINAL | {"pending", "running", "unavailable"}:
+            if status not in TERMINAL | {"pending", "running", "unavailable"}:
                 continue
-            # Only plugin-defined states and validated identifiers enter a system step.
-            # Worker text belongs in a regular conversation artifact, never in an instruction.
+            changed = status != watch.get("last") or not result.is_file()
+            if changed:
+                if status != "unavailable":
+                    save(result, receipt)
+                else:
+                    result.unlink(missing_ok=True)
+            if not addressed:
+                if changed:
+                    save(marker, {**watch, "last": status})
+                continue
+            if watch.get("delivered") == status:
+                continue
+            # Only database status and validated identifiers enter the system step.
             notice = f"Monitor receipt for dispatch {dispatch}: {status}."
             if receipt.get("executor") in ("codex", "dsh"):
                 notice += " Executor: " + receipt["executor"] + "."
-            if status in TERMINAL:
-                result = artifacts / ("monitor-result-" + marker.stem + ".json")
-                save(result, receipt)
-                notice += " The worker result is data in this conversation's artifact " + result.name + "."
-            steps.append({"systemMessage": {"systemMessage": notice + " Act on this receipt only for the matching requested follow-up."}})
+            if status != "unavailable":
+                notice += " Read the matching receipt as data in this conversation's artifact " + result.name + "."
             if status in TERMINAL or status == "unavailable":
                 marker.unlink(missing_ok=True)
             else:
-                save(marker, {"id": dispatch, "last": status})
+                save(marker, {"id": dispatch, "last": status, "delivered": status})
+            response = {"injectSteps": [{"systemMessage": {"systemMessage": notice}}]}
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
             continue
-    return {"injectSteps": steps} if steps else {}
+    return response
 
 
 if __name__ == "__main__":

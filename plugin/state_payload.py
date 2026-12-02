@@ -45,6 +45,44 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
                     for ch in ev.get("changes", []):
                         if len(ch.get("diff", "")) > 2000:
                             ch["diff"] = ch["diff"][:2000] + "\n... (trimmed)"
+    if _payload_size(state) <= max_bytes:
+        return state
+
+    # Reserve room for every card before distributing log pages among them.
+    details = []
+    for session in sessions:
+        turns = session.get("turns", [])
+        for record in [session, *turns]:
+            for key in ("model", "model_display"):
+                value = record.get(key)
+                if isinstance(value, str) and len(value) > 160:
+                    record[key] = value[:159] + "…"
+        for turn in turns:
+            for key in ("prompt", "final_message"):
+                if key in turn:
+                    turn[key] = turn[key][:4000]
+            for field, marker in (("events", "omitted_events"), ("files", "omitted_files")):
+                records = turn.get(field)
+                if records:
+                    details.append((session, turn, field, marker, records))
+                    turn[field], turn[marker] = [], len(records)
+
+    if len(sessions) > 1 and _payload_size(state) > max_bytes:
+        # Long prompts and answers are also common in parallel reviews.
+        for session in sessions:
+            for turn in session.get("turns", []):
+                for key in ("prompt", "final_message"):
+                    if key in turn:
+                        turn[key] = turn[key][:160]
+
+    if len(sessions) > 1 and _payload_size(state) > max_bytes:
+        for session in sorted(sessions, key=lambda s: _session_priority(s, session_id, dispatch_id)):
+            turns = session.get("turns", [])
+            if len(turns) > 1:
+                session["turns"] = [t for t in turns if t is turns[-1] or (dispatch_id and t.get("dispatch_id") == dispatch_id)]
+                if _payload_size(state) <= max_bytes:
+                    break
+
     sizes = [_payload_size(s) + 2 for s in sessions]
     size = minimum + sum(sizes) - 2
     kept = set(range(len(sessions)))
@@ -54,47 +92,36 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
         kept.remove(index)
         size -= sizes[index]
     state["sessions"] = [s for i, s in enumerate(sessions) if i in kept]
-    if _payload_size(state) <= max_bytes:
+    room = max_bytes - _payload_size(state)
+    if room >= 0:
+        retained = {id(t) for s in state["sessions"] for t in s.get("turns", [])}
+        parts = [part for part in details if id(part[1]) in retained]
+        parts.sort(key=lambda part: (_session_priority(part[0], session_id, dispatch_id),
+                                     bool(dispatch_id and part[1].get("dispatch_id") == dispatch_id),
+                                     part[1].get("started_ms") or 0, part[2] == "events"), reverse=True)
+        # Preserve each turn's latest activity, then fill backwards from the selected log.
+        for tail_only in (True, False):
+            for _, turn, field, marker, records in parts:
+                end = turn.get(marker, 0)
+                start = end
+                while start:
+                    cost = _payload_size(records[start - 1]) + 2
+                    if cost > room:
+                        break
+                    room -= cost
+                    start -= 1
+                    if tail_only:
+                        break
+                if start < end:
+                    turn[field][:0] = records[start:end]
+                    if start:
+                        turn[marker] = start
+                    else:
+                        del turn[marker]
         return state
 
     session = state["sessions"][0]
     turns = session.get("turns", [])
-    for record in [session, *turns]:
-        for key in ("model", "model_display"):
-            value = record.get(key)
-            if isinstance(value, str) and len(value) > 160:
-                record[key] = value[:159] + "…"
-    details = []
-    for turn in turns:
-        for key in ("prompt", "final_message"):
-            if key in turn:
-                turn[key] = turn[key][:4000]
-        for field, marker in (("events", "omitted_events"), ("files", "omitted_files")):
-            records = turn.get(field, [])
-            if records:
-                details.append((turn, field, marker, records))
-                turn[field], turn[marker] = [], len(records)
-    base = _payload_size(state)
-    if base <= max_bytes:
-        # Spend the remaining bytes on the selected turn first, then the newest turns.
-        details.sort(key=lambda part: (bool(dispatch_id and part[0].get("dispatch_id") == dispatch_id),
-                                       part[0].get("started_ms") or 0, part[1] == "events"), reverse=True)
-        room = max_bytes - base
-        for turn, field, marker, records in details:
-            start = len(records)
-            while start:
-                cost = _payload_size(records[start-1]) + 2
-                if cost > room:
-                    break
-                room -= cost
-                start -= 1
-            turn[field] = records[start:]
-            if start:
-                turn[marker] = start
-            else:
-                del turn[marker]
-        return state
-
     if turns:
         target_turn = next((t for t in turns if dispatch_id and t.get("dispatch_id") == dispatch_id), turns[-1])
         session["turns"] = [target_turn]

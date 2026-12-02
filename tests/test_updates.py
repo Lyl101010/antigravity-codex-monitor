@@ -70,7 +70,13 @@ class UpdateTests(unittest.TestCase):
             pass
 
     def test_nested_history_survives_upgrade_uninstall_and_reinstall(self):
-        self.config["mcpServers"]["monitor"]["env"]["CODEX_HOME"] = "data/history"
+        self.check_retained_history("CODEX_HOME", "data/history")
+
+    def test_nested_dsh_home_survives_upgrade_uninstall_and_reinstall(self):
+        self.check_retained_history("DSH_HOME", "${PLUGIN_ROOT}/data/history")
+
+    def check_retained_history(self, variable, configured):
+        self.config["mcpServers"]["monitor"]["env"][variable] = configured
         (self.target / "mcp_config.json").write_text(json.dumps(self.config))
         home = self.target / "data/history"
         home.mkdir(parents=True)

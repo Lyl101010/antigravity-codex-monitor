@@ -12,7 +12,7 @@ import tempfile
 import threading
 
 from plugin import dsh_groups, updates
-from plugin.codex_paths import codex_home
+from plugin.codex_paths import codex_home, dsh_home, monitor_env
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_TARGET = Path.home() / '.gemini/config/plugins/antigravity-codex-monitor'
@@ -68,11 +68,6 @@ print(importlib.metadata.version("mcp"))
     return None
 
 
-def monitor_env(entry, target):
-    return {**os.environ, **{k: str(v).replace('${PLUGIN_ROOT}', str(target))
-                             for k, v in entry.get('env', {}).items()}}
-
-
 def executor_report(target, entry, script, python):
     result = subprocess.run([python, str(script)], env=monitor_env(entry, target), capture_output=True,
                             stdin=subprocess.DEVNULL, timeout=25, check=True)
@@ -96,11 +91,11 @@ def doctor(args):
 
 def check_target(target):
     target = target.expanduser().resolve()
-    default_home = (Path.home()/'.codex').resolve()
+    data_homes = (codex_home(), dsh_home(), (Path.home()/'.codex').resolve(), (Path.home()/'.dsh').resolve())
     if (
         target == target.parent or target == Path.home().resolve()
         or target == ROOT or target in ROOT.parents or ROOT in target.parents
-        or any(target == home or home in target.parents for home in (default_home, codex_home()))
+        or any(target == home or home in target.parents for home in data_homes)
     ):
         raise ValueError('Unsafe target directory')
     return target
@@ -127,11 +122,15 @@ def require_owned_plugin(target):
 
 def configured_homes(target, config):
     entry = config.get('mcpServers', {}).get('monitor', {})
-    active = codex_home(monitor_env(entry, target), cwd=target)
-    homes = {active, codex_home(cwd=target), (Path.home() / '.codex').resolve()}
+    service_env = monitor_env(entry, target)
+    homes = {(Path.home() / name).resolve() for name in ('.codex', '.dsh')}
+    for env in (service_env, os.environ):
+        for data_home in (codex_home, dsh_home):
+            path = data_home(env, cwd=target, resolve=False)
+            homes.update((path, path.resolve()))
     if any(target.is_relative_to(home) for home in homes):
-        raise ValueError('插件目录与 Codex 数据目录重叠，请将插件安装在独立目录。')
-    return active, {home for home in homes if home.is_relative_to(target)}
+        raise ValueError('插件目录与执行器数据目录重叠，请将插件安装在独立目录。')
+    return codex_home(service_env, cwd=target), {home for home in homes if home.is_relative_to(target)}
 
 
 def read_install_config(target):
@@ -153,7 +152,7 @@ def replace_locked_install(staged, target, finish=None, protected=()):
             if dest.resolve() != dest or not dest.is_relative_to(target):
                 raise ValueError(f'Unexpected linked plugin path: {rel}')
             if any(dest.is_relative_to(home) or home.is_relative_to(dest) for home in protected):
-                raise ValueError(f'插件文件与 Codex 数据目录重叠：{dest}。请先迁移数据目录。')
+                raise ValueError(f'插件文件与执行器数据目录重叠：{dest}。请先迁移数据目录。')
             original = None
             if dest.exists():
                 if src.read_bytes() == dest.read_bytes():

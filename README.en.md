@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English**
 
-[![Version](https://img.shields.io/badge/version-2.2.3-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.2.4-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -191,7 +191,7 @@ Add any of these under `mcpServers.monitor.env` in `~/.gemini/config/plugins/ant
 ```bash
 python3 install.py uninstall
 ```
-The default uninstall removes the plugin directory. When `CODEX_HOME` is inside it, the installer keeps the data subtree and MCP settings in place, lists the retained paths, and supports reinstalling in the same location.
+The default uninstall removes the plugin directory. When `CODEX_HOME` or `DSH_HOME` is inside it, upgrades and uninstall keep the data subtree and MCP settings in place, lists the retained paths, and supports reinstalling in the same location.
 
 ---
 

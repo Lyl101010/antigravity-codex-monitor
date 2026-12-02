@@ -28,6 +28,29 @@ print(json.dumps({"id":req["id"], "result":{"config":{"service_tier":"fast"}}}),
 """, encoding="utf-8")
             self.assertIs(await model_catalog.query([sys.executable, str(script)], Path(folder), read_speed=True), True)
 
+    async def test_speed_uses_the_reused_worker_checkout(self):
+        import dispatch_workspace
+        import subprocess
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CODEX_HOME=folder, GIT_CONFIG_COUNT="0",
+                ANTIGRAVITY_SCRATCH_DIR=str(Path(folder) / "scratch")):
+            project = Path(folder).resolve() / "repo"
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            config = project / ".codex/config.toml"
+            config.parent.mkdir()
+            config.write_text('service_tier="fast"')
+            with patch.object(model_catalog.executables, "executable", return_value=sys.executable):
+                self.assertEqual(model_catalog._configuration("room", str(project), catalog=False)[2], project)
+                self.assertFalse((Path(folder) / "scratch/worktrees").exists())
+                job = dict(id="first", mode="write", executor="codex", resume="", cwd=str(project), conversation="room")
+                checkout = dispatch_workspace.working_directory(job)
+                config.write_text('service_tier="default"')
+                key, _, speed_cwd, _ = model_catalog._configuration("room", str(project), catalog=False)
+                self.assertEqual(speed_cwd, checkout)
+                self.assertIn('"fast"', (speed_cwd / ".codex/config.toml").read_text())
+                (checkout / ".codex/config.toml").write_text('service_tier="default"')
+                self.assertNotEqual(key, model_catalog._configuration("room", str(project), catalog=False)[0])
+                self.assertEqual(model_catalog._configuration("room", str(project))[2], project)
+
     async def test_stdio_handshake_paging_and_filtering(self):
         with tempfile.TemporaryDirectory() as folder:
             script = Path(folder) / "fake_codex.py"

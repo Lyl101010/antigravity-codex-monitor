@@ -437,7 +437,7 @@ def context_state(conversation):
                 model_field = "requested_codex_model"
             if db.execute("PRAGMA user_version").fetchone()[0] >= 4:
                 default_model = saved_model(db)
-            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, id AS dispatch_id, cwd, substr(prompt,1,480) AS prompt, mode, {speed_field} AS codex_speed FROM jobs
+            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, {speed_field} AS codex_speed FROM jobs
                  WHERE conversation=? AND status='pending' ORDER BY created,rowid LIMIT 1""", (conversation,)).fetchone()
     executors = availability()
     available = [key for key, info in executors.items() if info["available"]]
@@ -514,7 +514,8 @@ def native_launches(conversation, requested, limit):
             where += " AND id=?"
             params.append(requested)
         rows = db.execute(f"""SELECT id,resume,prompt,cwd,started,status,trace FROM jobs WHERE {where}
-                              ORDER BY started DESC LIMIT ?""", (*params, limit))
+                              ORDER BY (status='running') DESC,
+                                       CASE WHEN status='running' THEN started ELSE updated END DESC, rowid DESC LIMIT ?""", (*params, limit))
         result = []
         for row in rows:
             trace = json.loads(row["trace"])
@@ -557,7 +558,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
             if version >= 3:
                 columns += ",requested_codex_model,launch_codex_model,codex_model_source"
         rows = {r["id"]: r for r in db.execute(f"""SELECT {columns} FROM jobs WHERE {where}
-                ORDER BY (status='running') DESC, started DESC LIMIT ?""", (*params, limit))}
+                ORDER BY (status='running') DESC, CASE WHEN status='running' THEN started ELSE updated END DESC, rowid DESC LIMIT ?""", (*params, limit))}
         for did in lookup - rows.keys():
             row = db.execute(f"SELECT {columns} FROM jobs WHERE {where} AND id=?", (*params, did)).fetchone()
             if row:
