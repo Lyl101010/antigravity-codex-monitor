@@ -866,7 +866,7 @@ ${dshLicense}
         </div>
         <span id="route-fast" hidden><span class="fast-group">
           <button type="button" class="fast-switch" role="switch" aria-label="派发给 Codex 的任务速度" aria-checked="false" data-fast>
-            <span class="fast-word">Codex Fast</span>${fastTrack()}
+            <span class="fast-word">下一单 Fast</span>${fastTrack()}
           </button><button type="button" class="speed-reset" data-reset-speed hidden title="随配置">随配置</button>
         </span></span>
         <button id="model-settings-btn" type="button" aria-haspopup="dialog" aria-controls="model-settings" hidden>

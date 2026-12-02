@@ -38,6 +38,21 @@ class ConversationDeletionTests(unittest.TestCase):
     def call(self, did, token="", scope="owner"):
         return deletion.result(dispatch_id=did, session_id=did, conversation_id=scope, confirmation=token)
 
+    def test_codex_deletion_uses_expanded_profile(self):
+        from io import StringIO
+        home = self.root / ".codex"
+        home.mkdir()
+        sid = "00000000-0000-4000-8000-000000000001"
+        self.job("profile-test", sid, executor="codex")
+        with patch.dict(os.environ, USERPROFILE=str(self.root), HOME=str(self.root), CODEX_HOME="~/.codex"), \
+                patch.object(routing, "executable", return_value=sys.executable), \
+                patch.object(deletion.subprocess, "Popen") as spawn:
+            proc = spawn.return_value.__enter__.return_value
+            proc.stdout = StringIO(json.dumps({"id":1, "result":{"codexHome":str(home)}}) + "\n"
+                                   + json.dumps({"id":2, "result":{}}) + "\n")
+            deletion.delete_codex(sid)
+            self.assertEqual(spawn.call_args.kwargs["env"]["CODEX_HOME"], str(home.resolve()))
+
     def test_confirm_rechecks_all_rounds_and_preserves_handoff_and_neighbor(self):
         sid = "session-one"
         self.job("first", sid)

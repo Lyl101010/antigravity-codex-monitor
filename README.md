@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![Version](https://img.shields.io/badge/version-2.2.2-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.2.3-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -14,7 +14,7 @@
 > **别再盲猜后台 CLI 在干嘛了。**  
 > 在 **Google Antigravity** 右侧栏里，把编码、重构、跑测试的活直接派给本机 **Codex CLI** 或 **DeepSeek Harness（DSH）**，像看直播一样盯着它敲命令、改 Diff、跑进度条和算 Token。
 
-任务状态从本机只读获取（0.8 秒同步），**不额外消耗模型额度**；走原生 MCP App 规范，**不改 `.asar`、不搞 CDP 注入**，Antigravity 客户端怎么升级都照样稳。
+任务状态从本机只读获取（0.8 秒同步），**面板刷新不额外消耗模型额度**；走原生 MCP App 规范，**不改 `.asar`、不搞 CDP 注入**，Antigravity 客户端怎么升级都照样稳。
 
 > 🤖 想让 AI 直接帮你装？看 [`INSTALL_SKILL.md`](./INSTALL_SKILL.md) 或直接跳到下方 [复制一句话一键安装](#方式一让-antigravity-帮你一键装推荐)。
 
@@ -49,9 +49,14 @@
 - **命令、代码、红绿 Diff 与用量一目了然**  
   随时展开正在跑的命令、PowerShell、代码/Markdown 读取与文件 Diff（自带语法高亮与红绿增删标记），还能核对派单方与执行方的真实模型、思考强度，以及输入/输出 Token 和缓存命中。
 - **Codex 双模式选模：默认稳走配置，按需解锁自选（v2.2）**  
-  默认「**跟随配置**」：走 `ANTIGRAVITY_MONITOR_CODEX_MODEL` 或本机 CLI 默认模型，并由服务端拦住 AI 擅自换模型。在宽栏顶栏「**Codex 模型**」（窄侧栏在 `Codex Fast` 右侧）切到「**允许按单指定**」后，可直接从本机 Codex 实时模型列表选一个跨对话持续生效的默认模型，也支持用户在对话或自定义规则里传 `codex_model` 临时覆盖当单（优先级：`单次参数 > 面板默认模型 > 环境变量 > CLI 默认`）。切换 DSH 保留选择，切回「跟随配置」暂停生效；**两种模式下，Antigravity 始终按任务智能分配 `effort`**。
+  默认「**跟随配置**」：走 `ANTIGRAVITY_MONITOR_CODEX_MODEL` 或本机 CLI 默认模型，并由服务端拦住 AI 擅自换模型。在宽栏顶栏「**Codex 模型**」（窄侧栏在 Fast 开关右侧）切到「**允许按单指定**」后，可直接从本机 Codex 实时模型列表选一个跨对话持续生效的默认模型，也支持用户在对话或自定义规则里传 `codex_model` 临时覆盖当单（优先级：`单次参数 > 面板默认模型 > 环境变量 > CLI 默认`）。切换 DSH 保留选择，切回「跟随配置」暂停生效；**两种模式下，Antigravity 始终按任务智能分配 `effort`**。
+- **随插件启用的协作规则**
+  新对话会加载插件自带的派单与验收规则。派单前明确范围，按实际工作目录验收代码或预览交付文件；用户说「先讲方案」或「暂停」时尊重当前指示。可以直接使用，也可以用自己的工作流补充。已有的全局规则由用户管理。
+- **派单后自动跟进**
+  在支持 `schedule` 的 Antigravity 对话中，派单规则会安排一次性定时器。点选执行器后，原对话按派单编号查看进度，任务结束后检查结果并汇报。首次读取状态时，若宿主提示授权，可以选择「在当前对话始终允许」这个只读工具。每单最多自动查询 20 次。定时唤醒由 Antigravity 智能体处理，按宿主的常规用量计。
+
 - **Codex 专属 Fast 速度开关**  
-  选 Codex 时，顶部能单独给下一笔任务设「Fast」「标准」或「随配置」（带粒子动效）；切去 DSH 自动收起控件，但帮你留着原来的 Codex 预设。
+  选 Codex 时，顶部能单独给下一笔任务设「Fast」「标准」或「随配置」（带粒子动效）；切去 DSH 自动收起控件，但帮你留着原来的 Codex 预设。手动选择只用于下一笔 Codex 派单，用完回到「随配置」；项目里长期配置的 Fast 仍会生效。
 - **先只读看方案、再无缝接着改，Git 安全副本自动护航**  
   同一个 Git 项目里，可以先让 Codex / DSH 只读查代码，拍板后直接无缝转入独立工作副本开写。第一次建副本会自动带走你**本地未提交的修改/删除/新文件**以及**已初始化的 Git 子模块**（还没首次 commit 的仓库需 Git 2.42+）。本机 Git 异常或子模块未就绪时会在启动前安全拦停，修好后用原派单编号就能重试；普通文件夹、只读任务不依赖 Git，未选项目时两种执行器共用一个临时目录。
 - **按对话隔离、不误触、随时「中止本单」或「删除对话」**  
@@ -208,7 +213,7 @@ python install.py verify
 ```bash
 python install.py uninstall
 ```
-只删除插件安装目录，绝不碰 `~/.codex/` 里的历史会话或你的任何项目代码。
+默认卸载会移除插件安装目录。若将 `CODEX_HOME` 放在插件目录内，卸载会保留数据所在的子目录与 MCP 配置，列出保留路径；以后可在原位置重新安装。
 
 ---
 

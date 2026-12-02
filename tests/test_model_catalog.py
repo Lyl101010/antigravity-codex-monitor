@@ -15,6 +15,19 @@ import routing
 
 
 class ModelCatalogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_speed_uses_native_project_config_read(self):
+        with tempfile.TemporaryDirectory() as folder:
+            script = Path(folder) / "codex.py"
+            script.write_text("""import json, os
+init = json.loads(input())
+print(json.dumps({"id": init["id"], "result": {}}), flush=True)
+assert json.loads(input())["method"] == "initialized"
+req = json.loads(input())
+assert req["method"] == "config/read" and os.path.samefile(req["params"]["cwd"], os.getcwd())
+print(json.dumps({"id":req["id"], "result":{"config":{"service_tier":"fast"}}}), flush=True)
+""", encoding="utf-8")
+            self.assertIs(await model_catalog.query([sys.executable, str(script)], Path(folder), read_speed=True), True)
+
     async def test_stdio_handshake_paging_and_filtering(self):
         with tempfile.TemporaryDirectory() as folder:
             script = Path(folder) / "fake_codex.py"
