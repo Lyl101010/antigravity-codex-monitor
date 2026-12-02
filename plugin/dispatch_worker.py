@@ -18,6 +18,14 @@ import run_models
 CODEX_MODEL = os.environ.get("ANTIGRAVITY_MONITOR_CODEX_MODEL", "").strip()
 
 
+def launch_model(job):
+    # Use the dispatch snapshot even if the panel or environment has since changed.
+    if "codex_model_source" in job.keys() and job["codex_model_source"]:
+        return job["launch_codex_model"] if job["codex_model_source"] != "cli" else None
+    # Older running jobs may predate model snapshots.
+    return CODEX_MODEL
+
+
 class EventJournal(list):
     """Keep the live view in order and write only appended or changed entries."""
     def __init__(self):
@@ -135,7 +143,7 @@ def dsh_command(cwd, env):
 
 def run_dsh(job, trace, diagnostics):
     cwd = dispatch_workspace.workspace_path(job["cwd"])
-    env = {**os.environ, "ANTIGRAVITY_MONITOR_DSH_EFFORT": job["effort"]}
+    env = {**routing.codex_environment(), "ANTIGRAVITY_MONITOR_DSH_EFFORT": job["effort"]}
     sandbox = routing.dispatch_sandbox(job["mode"])
     args = [*dsh_command(cwd, env), "headless"]
     if os.environ.get("ANTIGRAVITY_MONITOR_DSH_STORED_AUTH") == "1":
@@ -224,7 +232,7 @@ def run_codex(job, trace, diagnostics):
         prompt.write_text(job["prompt"], encoding="utf-8")
         for win, unix, value in [("-CodexPath", "--codex-path", cli),
                                  ("-DispatchId", "--dispatch-id", job["id"]), ("-TargetPath", "--target-path", job["cwd"]),
-                                 ("-Model", "--model", CODEX_MODEL), ("-Speed", "--speed", job["codex_speed"]),
+                                 ("-Model", "--model", launch_model(job)), ("-Speed", "--speed", job["codex_speed"]),
                                  ("-Sandbox", "--sandbox", routing.dispatch_sandbox(job["mode"])),
                                  ("-Mode", "--mode", job["mode"]), ("-Effort", "--effort", job["effort"]),
                                  ("-PromptFile", "--prompt-file", str(prompt)), ("-ResumeSessionId", "--resume", job["resume"])]:
@@ -232,7 +240,7 @@ def run_codex(job, trace, diagnostics):
                 args += [win if windows else unix, value]
         args.append("-InPlace" if windows else "--in-place")
         with subprocess.Popen(args, cwd=job["cwd"], stdout=subprocess.PIPE, stderr=diagnostics,
-                              env={**os.environ, "ANTIGRAVITY_MONITOR_PYTHON": sys.executable, "AGCM_WORKER_PID": str(os.getpid())},
+                              env={**routing.codex_environment(), "ANTIGRAVITY_MONITOR_PYTHON": sys.executable, "AGCM_WORKER_PID": str(os.getpid())},
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
             error_message = ""
             for line in child.stdout:
@@ -315,8 +323,6 @@ def main(job_id):
             trace["workdir"] = workdir
             if Path(workdir).is_relative_to(dispatch_workspace.scratch_root() / "worktrees"):
                 trace["workspace_kind"] = "worktree"
-            if job["executor"] == "codex" and CODEX_MODEL:
-                trace["model"] = CODEX_MODEL
             if native_dir and native_dir != Path(workdir):
                 trace["source_workdir"] = str(native_dir)
                 if job["executor"] == "dsh":

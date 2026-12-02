@@ -869,6 +869,10 @@ ${dshLicense}
             <span class="fast-word">Codex Fast</span>${fastTrack()}
           </button><button type="button" class="speed-reset" data-reset-speed hidden title="随配置">随配置</button>
         </span></span>
+        <button id="model-settings-btn" type="button" aria-haspopup="dialog" aria-controls="model-settings" hidden>
+          <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="m10 2 7 4v8l-7 4-7-4V6Zm-7 4 7 4 7-4m-7 4v8"/></svg>
+          <span class="model-entry-label"><span class="model-entry-brand">Codex </span>模型</span><span id="model-entry-value">跟随配置</span>
+        </button>
       </div>
       <div id="thread-meta" class="thread-meta"></div>
       <div class="header-controls">
@@ -939,11 +943,46 @@ ${dshLicense}
       <p data-delete-error role="alert" hidden></p>
       <div class="delete-actions"><button type="button" data-delete-cancel autofocus>取消</button><button type="button" data-delete-confirm disabled>永久删除</button></div>
     </dialog>
+    <dialog id="model-settings" class="choice" aria-labelledby="model-title">
+      <div class="choice-head"><h2 id="model-title">Codex 模型</h2>
+        <form method="dialog"><button class="choice-later">关闭</button></form></div>
+      <section class="model-group" aria-labelledby="model-policy-label">
+        <div class="model-group-heading">
+          <span id="model-policy-label">模型策略 <span class="model-scope">· 本机所有对话</span></span>
+          <span id="model-managed" class="model-badge" hidden>由环境配置管理</span>
+        </div>
+        <div id="model-policy" role="group" aria-labelledby="model-policy-label">
+          <button type="button" data-model-policy="inherit_only" aria-pressed="true">跟随配置</button>
+          <button type="button" data-model-policy="allow_override" aria-pressed="false">允许按单指定</button>
+        </div>
+      </section>
+      <section id="model-preset" class="model-group" aria-labelledby="model-preset-label" hidden>
+        <div class="model-group-heading" id="model-preset-label">默认 Codex 模型 · 本机所有对话</div>
+        <div id="model-picker">
+          <button id="model-picker-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="model-options" aria-labelledby="model-preset-label model-picker-value">
+            <span id="model-picker-value">跟随配置（不固定）</span>
+            <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>
+          </button>
+          <div id="model-options" role="listbox" aria-labelledby="model-preset-label" hidden></div>
+        </div>
+        <div id="model-preset-status" role="status"></div>
+        <div id="model-manual-tools">
+          <button id="model-manual-toggle" type="button" aria-expanded="false" aria-controls="model-manual">手动输入模型 ID</button>
+          <small id="catalog-status" role="status"></small>
+        </div>
+        <form id="model-manual" novalidate hidden>
+          <input id="model-id" aria-label="模型 ID" aria-describedby="model-status" placeholder="输入准确的模型 ID" maxlength="128" autocomplete="off" spellcheck="false" required>
+          <button type="submit">确认</button>
+        </form>
+      </section>
+      <p id="model-status" class="choice-notice" role="status" hidden></p>
+    </dialog>
     <dialog id="first-choice" class="choice" aria-labelledby="choice-title" aria-describedby="choice-summary">
       <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span>
         <button type="button" class="choice-later" id="defer-choice">稍后</button></div>
       <h2 id="choice-title" tabindex="-1" autofocus>这次任务派给谁？</h2>
       <p id="choice-summary" class="choice-summary"></p>
+      <p id="choice-model" class="choice-note" hidden></p>
       <p id="choice-worktree" class="choice-note" hidden>Git 项目首次派写会带上所选目录的本地改动，后续使用同一份工作副本。</p>
       <div class="choice-actions">
         <button type="button" data-pick="codex" class="choice-pick" aria-label="派给 Codex"><span class="pick-medal" id="choice-codex" aria-hidden="true"></span><span class="pick-name">派给 Codex<small>Codex CLI</small></span><span class="pick-arrow">${arrow}</span></button>
@@ -952,6 +991,7 @@ ${dshLicense}
       <div class="choice-foot"><span>本单 Codex 加速</span>${fastControl("本单 Codex Fast")}</div>
       <p class="choice-note">本对话会记住选择，之后可在顶栏改派。</p>
       <div id="choice-notice" class="choice-notice" role="status"></div>
+      <button id="cancel-pending" type="button" class="choice-later">撤销这笔待派单</button>
       <button type="button" data-retry class="retry-detect" hidden>重试检测</button>
     </dialog>
     <div id="route-notice" class="route-notice" role="status" hidden><span id="route-message"></span>

@@ -5,10 +5,15 @@ import os
 import re
 import json
 from pathlib import Path
+import platform
 import shlex
 import subprocess
 import sys
 import time
+if __package__:
+    from .codex_paths import codex_home
+else:
+    from codex_paths import codex_home
 
 
 def absolute(value):
@@ -133,8 +138,7 @@ def search_dirs(name, platform):
     yield from os.environ.get("PATH", os.defpath).split(os.pathsep)
     if name == "codex":
         yield os.environ.get("CODEX_INSTALL_DIR")
-        codex_home = absolute(os.environ.get("CODEX_HOME")) or Path.home() / ".codex"
-        current = codex_home / "packages/standalone/current"
+        current = codex_home() / "packages/standalone/current"
         yield current / "bin"
         yield current
     prefix = npm_prefix()
@@ -186,12 +190,62 @@ def executable(name):
                 return str(path)
     return None
 
+def codex_command(path, *, allow_custom=False):
+    """Bypass npm's batch interpreter and its implicit current-directory Node lookup."""
+    shim = Path(path)
+    if sys.platform != "win32" or shim.suffix.lower() not in (".cmd", ".bat"):
+        return [str(shim)]
+    if not shim.is_absolute():
+        raise ValueError("Codex 启动程序须为绝对路径")
+    with shim.open("rb") as stream:
+        body = stream.read(16385).lower().replace(b"/", b"\\")
+    # Global npm prefixes keep node_modules beside the shim. Local npm .bin
+    # shims point one level up to the package inside that same node_modules.
+    local = shim.parent.name.lower() == ".bin" and shim.parent.parent.name.lower() == "node_modules"
+    prefix = rb"\.\." if local else b"node_modules"
+    entry_ref = rb"(?:%~dp0|%dp0%)\\?" + prefix + rb"\\@openai\\codex\\bin\\codex\.(?:js|exe)(?=[\s\x22]|$)"
+    if shim.stem.lower() != "codex" or len(body) > 16384 or not re.search(entry_ref, body):
+        if allow_custom:
+            return [str(shim)]
+        raise ValueError("模型目录不支持此自定义批处理入口")
+    modules = shim.parent.parent if local else shim.parent / "node_modules"
+    package = modules / "@openai/codex"
+    for binary in (shim.with_suffix(".exe"), package / "bin/codex.exe"):
+        if binary.is_file():
+            return [str(binary)]
+    machine = platform.machine().lower()
+    arch = {"amd64": ("x64", "x86_64"), "x86_64": ("x64", "x86_64"),
+            "arm64": ("arm64", "aarch64"), "aarch64": ("arm64", "aarch64")}.get(machine)
+    if arch:
+        variant = "codex-win32-" + arch[0]
+        binary = Path("vendor") / (arch[1] + "-pc-windows-msvc") / "codex/codex.exe"
+        for root in (package / "node_modules/@openai" / variant, package.parent / variant, package):
+            if (root / binary).is_file():
+                return [str(root / binary)]
+    entry = package / "bin/codex.js"
+    # npm either colocates Node with its shim or uses a separately installed runtime.
+    # Never pass a bare program name or a relative PATH entry to CreateProcess.
+    if entry.is_file():
+        folders = [shim.parent]
+        if nvm := absolute(os.environ.get("NVM_SYMLINK")):
+            folders.append(nvm)
+        for key in ("ProgramW6432", "ProgramFiles"):
+            if folder := absolute(os.environ.get(key)):
+                folders.append(folder / "nodejs")
+        for folder in folders:
+            node = folder / "node.exe"
+            if node.is_file():
+                return [str(node), str(entry)]
+    raise ValueError("找不到与 npm Codex 配套的安全启动程序")
+
+
 @lru_cache(maxsize=16)
-def _probe(path, stamp, refresh):
+def _probe(name, path, stamp, refresh):
     try:
-        result = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
+        command = codex_command(path, allow_custom=True) if name == "codex" else [path]
+        result = subprocess.run([*command, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
                                 timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return {"available": False, "path": path, "reason": f"版本检测失败（{type(exc).__name__}）"}
     output = (result.stdout + b"\n" + result.stderr).decode("utf-8", "replace")
     version = next((line.strip()[:160] for line in output.splitlines() if re.search(r"\b\d+\.\d+(?:\.\d+)?\b", line)), "")
@@ -204,7 +258,7 @@ def probe(name):
     path = executable(name)
     try:
         if path:
-            return _probe(path, os.stat(path).st_mtime_ns, int(time.monotonic() // 60))
+            return _probe(name, path, os.stat(path).st_mtime_ns, int(time.monotonic() // 60))
     except OSError:
         pass
     return {"available": False, "path": path, "reason": f"未找到 {name} 命令，请检查安装或自定义路径"}

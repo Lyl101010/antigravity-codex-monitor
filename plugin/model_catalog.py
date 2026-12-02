@@ -1,0 +1,217 @@
+"""Read picker-visible models from the local Codex app-server over stdio."""
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+from functools import lru_cache
+
+import executables
+import routing
+from run_models import signature
+
+TIMEOUT = 8
+MAX_MODELS = 256
+MAX_EFFORTS = 16
+MAX_BYTES = 64 * 1024
+MAX_CONCURRENT = 4
+
+
+def project_directory(conversation):
+    routing.identity(conversation)
+    with routing.connection() as db:
+        if db is not None:
+            rows = db.execute("""SELECT cwd,json_extract(trace,'$.workdir') FROM jobs WHERE conversation=?
+                AND (status='pending' OR started IS NOT NULL)
+                AND (cwd!='' OR json_extract(trace,'$.workdir') IS NOT NULL)
+                ORDER BY (status='pending') DESC, CASE WHEN status='pending' THEN created END ASC,
+                         created DESC,rowid DESC LIMIT 16""", (conversation,))
+            for row in rows:
+                for directory in (row[1], row[0]):
+                    if directory and Path(directory).is_dir():
+                        return Path(directory)
+    return Path.cwd()
+
+
+async def _cleanup(process):
+    try:
+        process.stdin.close()
+        await asyncio.wait_for(process.wait(), 0.5)
+    except (asyncio.TimeoutError, OSError):
+        pass
+    finally:
+        try:
+            if os.name == "nt":
+                # The wrapper owns a kill-on-close Job containing all descendants.
+                if process.returncode is None:
+                    process.kill()
+            else:
+                # The group can still own the stdout pipe after its leader exits.
+                os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            # asyncio exposes no public close method for a subprocess StreamReader.
+            process.stdin.transport.abort()
+            process._transport.get_pipe_transport(1).close()
+        try:
+            await asyncio.wait_for(process.wait(), 1)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _finish(task):
+    """Keep ownership through repeated caller cancellation, then propagate it."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    result = task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
+
+
+async def query(command, cwd, env=None):
+    command = [*command, "app-server"]
+    if os.name == "nt":
+        # Use the interpreter itself so the asyncio PID owns the Job, even in a venv.
+        command = [sys._base_executable, "-I", str(Path(__file__).with_name("windows_job.py")), *command]
+    spawn = asyncio.create_task(asyncio.create_subprocess_exec(*command, cwd=cwd,
+        env=env if env is not None else routing.codex_environment(), start_new_session=os.name != "nt",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=subprocess.DEVNULL,
+        limit=2_000_000, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+    try:
+        process = await _finish(spawn)
+    except asyncio.CancelledError:
+        if not spawn.cancelled():
+            await _finish(asyncio.create_task(_cleanup(spawn.result())))
+        raise
+    async def send(message):
+        process.stdin.write(json.dumps(message).encode() + b"\n")
+        await process.stdin.drain()
+
+    async def request(number, method, params):
+        await send(dict(id=number, method=method, params=params))
+        while line := await process.stdout.readline():
+            reply = json.loads(line)
+            if not isinstance(reply, dict):
+                raise ValueError("模型目录响应格式无效")
+            if reply.get("id") == number:
+                if "error" in reply or not isinstance(reply.get("result"), dict):
+                    raise ValueError("Codex 拒绝了模型目录请求")
+                return reply["result"]
+        raise ValueError("Codex 提前关闭了模型目录连接")
+
+    try:
+        await request(1, "initialize", {"clientInfo": {"name": "antigravity-monitor",
+                                                      "title": "Codex Monitor", "version": "1"}})
+        await send({"method": "initialized"})
+        cursor = None
+        models = {}
+        size = len('{"models": []}')
+        for page in range(32):
+            result = await request(page + 2, "model/list", dict(cursor=cursor, limit=100, includeHidden=False))
+            if not isinstance(result.get("data"), list):
+                raise ValueError("模型目录格式无效")
+            for item in result["data"]:
+                if not isinstance(item, dict) or item.get("hidden"):
+                    continue
+                try:
+                    model = routing.normalize_model(item.get("model"))
+                except ValueError:
+                    continue
+                if model and model not in models:
+                    display = item.get("displayName")
+                    supported = item.get("supportedReasoningEfforts")
+                    supported = supported if isinstance(supported, list) else []
+                    efforts = [e["reasoningEffort"] for e in supported[:MAX_EFFORTS]
+                               if isinstance(e, dict) and isinstance(e.get("reasoningEffort"), str)
+                               and 0 < len(e["reasoningEffort"]) <= 64]
+                    row = dict(model=model, displayName=display[:160] if isinstance(display, str) else model,
+                               efforts=efforts)
+                    size += len(json.dumps(row)) + (2 if models else 0)
+                    if size > MAX_BYTES:
+                        return list(models.values())
+                    models[model] = row
+                    if len(models) >= MAX_MODELS:
+                        return list(models.values())
+            cursor = result.get("nextCursor")
+            if not cursor:
+                return list(models.values())
+        raise ValueError("模型目录页数超出限制")
+    finally:
+        await _finish(asyncio.create_task(_cleanup(process)))
+
+
+_cache = {}
+
+
+def _configuration(conversation):
+    cwd = project_directory(conversation)
+    cli = executables.executable("codex")  # Discovery only. Never run a custom batch version probe here.
+    if not cli:
+        raise ValueError("未找到 Codex CLI")
+    command = executables.codex_command(cli)
+    env = routing.codex_environment()
+    home = Path(env["CODEX_HOME"])
+    paths = [Path(cli), *map(Path, command), home / "config.toml", home / "auth.json", home / "models_cache.json",
+             *(parent / ".codex" / "config.toml" for parent in (cwd, *cwd.parents))]
+    stamps = tuple(signature(p) for p in paths)
+    digest = hashlib.sha256(repr(sorted(env.items())).encode("utf-8", "surrogatepass")).digest()
+    return (cli, tuple(command), cwd, home, stamps, digest), command, cwd, env
+
+
+@lru_cache(maxsize=1)
+def _resources(loop):
+    # The MCP server runs a single asyncio loop. Never reuse tasks across loop lifetimes.
+    return asyncio.Semaphore(MAX_CONCURRENT), asyncio.Semaphore(MAX_CONCURRENT), {}
+
+
+async def available_models(conversation):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + TIMEOUT
+    probes, slots, flights = _resources(loop)
+
+    async def lookup():
+        await probes.acquire()
+        probe = asyncio.create_task(asyncio.to_thread(_configuration, conversation))
+        def probe_done(task):
+            # Cancelling a caller cannot stop a stat/SQLite operation already in a thread.
+            probes.release()
+            if not task.cancelled():
+                task.exception()
+        probe.add_done_callback(probe_done)
+        key, command, cwd, env = await asyncio.shield(probe)
+        cached = _cache.get(key)
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
+
+        async def fetch():
+            async with slots:
+                models = await query(command, cwd, env)
+                if len(_cache) >= 32:
+                    _cache.pop(next(iter(_cache)))
+                _cache[key] = (time.monotonic() + 30, models)
+                return models
+
+        def finished(task):
+            if flights.get(key) is task:
+                del flights[key]
+            if not task.cancelled():
+                task.exception()  # A timed-out or disconnected panel may have left.
+
+        task = flights.get(key)
+        if task is None or task.done():
+            task = loop.create_task(asyncio.wait_for(fetch(), max(0, deadline - loop.time())))
+            flights[key] = task
+            task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
+    return await asyncio.wait_for(lookup(), max(0, deadline - loop.time()))

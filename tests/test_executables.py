@@ -49,6 +49,34 @@ class ExecutableTests(unittest.TestCase):
         with patch.dict(os.environ, CODEX_HOME=str(store)):
             self.assertEqual(executables.executable("codex"), str(cli))
 
+    def test_windows_npm_shims_resolve_without_current_directory_search(self):
+        prefix = self.root / "npm prefix"
+        entry = self.make_cli(prefix / "node_modules/@openai/codex/bin/codex.js")
+        project = self.make_cli("project/node.exe").parent
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(project)
+        with patch.object(sys, "platform", "win32"), patch.object(executables.platform, "machine", return_value="AMD64"):
+            for filename, reference in (("codex.cmd", r"%dp0%\node_modules\@openai\codex\bin\codex.js"),
+                                        ("codex.bat", r"%~dp0node_modules\@openai\codex\bin\codex.js")):
+                shim = self.make_cli(prefix / filename)
+                shim.write_text('@node "' + reference + '" %*\n', encoding="ascii")
+                with patch.dict(os.environ, PATH="."):
+                    with self.assertRaisesRegex(ValueError, "安全启动"):
+                        executables.codex_command(shim)
+                    node = self.make_cli(prefix / "node.exe")
+                    self.assertEqual(executables.codex_command(shim), [str(node), str(entry)])
+                    native = self.make_cli(prefix / "node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/codex/codex.exe")
+                    self.assertEqual(executables.codex_command(shim), [str(native)])
+                    node.unlink()
+                    native.unlink()
+                    colocated = self.make_cli(prefix / "codex.exe")
+                    self.assertEqual(executables.codex_command(shim), [str(colocated)])
+                    colocated.unlink()
+            local = self.make_cli(prefix / "node_modules/.bin/codex.cmd")
+            local.write_text(r'@"%dp0%\..\@openai\codex\bin\codex.exe" %*', encoding="ascii")
+            binary = self.make_cli(entry.with_suffix(".exe"))
+            self.assertEqual(executables.codex_command(local), [str(binary)])
+
     def test_windows_detects_registered_desktop_and_updated_user_path(self):
         cli = self.make_cli("custom DSH/resources/runtime/cli/bin/dsh.cmd")
         codex = self.make_cli("custom Codex/codex.exe")

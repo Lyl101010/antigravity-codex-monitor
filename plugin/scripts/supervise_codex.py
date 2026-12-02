@@ -14,6 +14,8 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dispatch_log as ledger
+from executables import codex_command
+from windows_job import protect_windows_children
 
 
 def interrupt_flag():
@@ -28,35 +30,6 @@ def process_group():
     if os.name == "nt":
         return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
     return {"start_new_session": True}
-
-
-def protect_windows_children():
-    # Put this supervisor in its own kill-on-close job before it starts the CLI.
-    # Windows then cleans up the whole descendant tree if the supervisor itself dies.
-    import ctypes
-    from ctypes import wintypes as wt
-
-    class BasicLimits(ctypes.Structure):
-        _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64), ("flags", wt.DWORD),
-                    ("min_working_set", ctypes.c_size_t), ("max_working_set", ctypes.c_size_t),
-                    ("active_processes", wt.DWORD), ("affinity", ctypes.c_size_t),
-                    ("priority", wt.DWORD), ("scheduling", wt.DWORD)]
-
-    class ExtendedLimits(ctypes.Structure):
-        _fields_ = [("basic", BasicLimits), ("io_counters", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.CreateJobObjectW.restype = wt.HANDLE
-    job = wt.HANDLE(kernel.CreateJobObjectW(None, None))
-    if not job:
-        return
-    limits = ExtendedLimits()
-    limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    if (kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
-            and kernel.AssignProcessToJobObject(job, wt.HANDLE(-1))):
-        # The handle is intentionally retained until the supervising process exits.
-        return
-    kernel.CloseHandle(job)  # Restricted hosts may already own a non-nestable job.
 
 
 def relay(args):
@@ -113,6 +86,11 @@ def launch_spec(args, prompt):
     env = os.environ
     if args == ["--powershell"]:
         spec = json.loads(env["AGCM_PS_SPEC"])
+        cli_command = codex_command(spec["cli"], allow_custom=True)
+        if cli_command != [spec["cli"]]:
+            spec["cli"] = cli_command[0]
+            spec["argv"] = [*cli_command[1:], *spec["argv"]]
+            env["AGCM_PS_SPEC"] = json.dumps(spec)
         # Use the same PowerShell argument binding for native programs and npm shims.
         command = [spec["shell"], "-NoProfile", "-NonInteractive", "-Command",
                    "$OutputEncoding=[Console]::InputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);"
@@ -176,7 +154,10 @@ def stream_child(child, stop, cancel, entry, path):
 def supervise(args):
     stop = interrupt_flag()
     if os.name == "nt":
-        protect_windows_children()
+        try:
+            protect_windows_children()
+        except OSError:
+            pass  # The dispatch supervisor also has an explicit tree termination fallback.
     length = int(sys.stdin.buffer.readline())
     prompt = sys.stdin.buffer.read(length)
     if len(prompt) != length:

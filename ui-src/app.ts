@@ -37,6 +37,9 @@ type Turn = {
   status: string;
   model: string;
   model_display?: string;
+  launch_codex_model?: string;
+  requested_codex_model?: string;
+  codex_model_source?: "request" | "panel" | "env" | "cli";
   dispatcher_model?: string;
   dispatcher_effort?: string;
   effort: string;
@@ -76,7 +79,10 @@ type DashboardState = {
   conversation_id?: string;
   route_executor?: Executor | null;
   next_codex_speed?: CodexSpeed;
-  pending_choice?: { dispatch_id: string; prompt: string; mode?: string; codex_speed?: CodexSpeed | null } | null;
+  codex_model_policy?: 'inherit_only' | 'allow_override';
+  model_policy_managed?: boolean;
+  default_codex_model?: string | null;
+  pending_choice?: { dispatch_id: string; prompt: string; mode?: string; requested_codex_model?: string | null; codex_speed?: CodexSpeed | null } | null;
   executors?: Availability;
   generated_at?: string;
   server_time_ms?: number;
@@ -91,7 +97,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.1.5' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.2.0' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -205,6 +211,14 @@ function conversationRow(session: Session, list: string, selectButton: string): 
     <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="3" r="1.35"/><circle cx="8" cy="8" r="1.35"/><circle cx="8" cy="13" r="1.35"/></svg></button></div>`;
 }
 
+function turnModel(turn?: Turn): string {
+  if (!turn) return '';
+  const actual = turn.model_display || turn.model;
+  const requested = turn.launch_codex_model;
+  if (actual && requested && actual !== requested) return '请求 ' + requested + ' / 运行记录 ' + actual;
+  return actual || (requested ? '请求 ' + requested : '');
+}
+
 function sessionMeta(session: Session): string {
   const started = session.turns[0]?.started_ms;
   const title = taskTitle(session);
@@ -231,7 +245,7 @@ function sessionMeta(session: Session): string {
       + (matching.length > 1 ? ':' + pad(date.getSeconds()) : '');
   }
   const last = session.turns.at(-1);
-  const model = last?.model_display || last?.model || session.model || '';
+  const model = last ? turnModel(last) : session.model || '';
   const rounds = session.turns.length + ' 轮' + (session.direction === 'local_codex' ? ' · 独立 Codex' : '');
   const modelHtml = model ? '<span class="model"><span class="long-model"> · ' + esc(model)
     + '</span><span class="short-model"> · ' + esc(model.replace(/^DeepSeek-/, 'DS-')) + '</span></span>' : '';
@@ -694,7 +708,17 @@ function syncRouteUi(executor?: Executor, status?: string): void {
   const pending = state.pending_choice;
   const bound = !!app && !!state.conversation_id && (!hostConversation && viewedConversation === null
     || state.conversation_id === (hostConversation || viewedConversation) || !!pending && !hostConversation);
-  const route = bound ? state.route_executor : null;
+  const available = (['codex', 'dsh'] as const).filter(key => state.executors?.[key].available);
+  const saved = state.route_executor;
+  const effective = saved && (!state.executors || available.includes(saved)) ? saved
+    : available.length === 1 ? available[0] : null;
+  const route = bound ? effective : null;
+  const requested = pending?.requested_codex_model;
+  const note = document.getElementById('choice-model');
+  if (note) {
+    note.hidden = !requested;
+    note.textContent = requested ? '本单指定 Codex 模型 · ' + requested : '';
+  }
   document.documentElement.setAttribute('data-route', route || 'neutral');
   const brand = document.getElementById('brand-executor');
   const medal = document.getElementById('brand-medal');
@@ -702,9 +726,15 @@ function syncRouteUi(executor?: Executor, status?: string): void {
     brand.textContent = executorLabel(route || undefined);
     medal.innerHTML = route === 'dsh' ? DSH_SVG : OPENAI_SVG;
   }
-  control.hidden = !bound || !route || !!pending;
-  const showCodexSpeed = !control.hidden && route === 'codex';
+  const showRoute = bound && !!route && !pending;
+  const showModels = bound && available.includes('codex') && route !== 'dsh' && !!state.codex_model_policy;
+  control.hidden = !showRoute && !showModels;
+  control.classList.toggle('model-only', !showRoute && showModels);
+  const showCodexSpeed = showRoute && route === 'codex';
   document.getElementById('route-fast')!.hidden = !showCodexSpeed;
+  if (document.getElementById('model-settings-btn')) {
+    syncModelSettings(showModels);
+  }
   const fast = pending?.codex_speed || state.next_codex_speed || 'inherit';
   const enabled = fast === 'fast' || (fast === 'inherit' && state.configured_fast === true);
   const speedDescription = fast === 'inherit' ? '随 Codex 配置' : '仅用于这笔 Codex 任务';
@@ -735,6 +765,7 @@ function syncRouteUi(executor?: Executor, status?: string): void {
   const dialog = document.getElementById('first-choice') as HTMLDialogElement;
   const reopen = document.getElementById('reopen-choice') as HTMLButtonElement;
   const waiting = !!pending && bound;
+  (document.getElementById('cancel-pending') as HTMLButtonElement).disabled = !waiting || choiceBusy;
   if (!pending) deferredDispatch = '';
   const show = waiting && deferredDispatch !== pending!.dispatch_id;
   reopen.hidden = !waiting || show;
@@ -744,7 +775,7 @@ function syncRouteUi(executor?: Executor, status?: string): void {
   document.querySelectorAll<HTMLButtonElement>('[data-route-pick], [data-pick]').forEach((btn) => {
     const key = (btn.dataset.pick || btn.dataset.routePick) as Executor;
     const info = state.executors?.[key];
-    btn.disabled = !bound || choiceBusy || info?.available === false;
+    btn.disabled = !bound || choiceBusy || info?.available === false || !!(btn.dataset.pick === 'dsh' && requested);
     if (btn.dataset.routePick) btn.setAttribute('aria-pressed', String(route === key));
     const destination = btn.dataset.routePick ? '下一个派发任务给 ' + executorLabel(key) : executorLabel(key);
     btn.title = info?.available === false ? info.reason || '不可用' : destination;
@@ -950,7 +981,7 @@ function render(focusedTurn?: Turn): void {
     const dirLabel = sess.direction === 'local_codex' ? '独立 Codex' : executorLabel(activeExecutor);
     const subBits = [
       dirLabel,
-      `${activeTurn?.model_display || activeTurn?.model || sess.model}${activeTurn?.effort || sess.effort ? ' · ' + (activeTurn?.effort || sess.effort) : ''}`,
+      `${activeTurn ? turnModel(activeTurn) : sess.model}${activeTurn?.effort ? ' · ' + activeTurn.effort : ''}`,
       `${sess.turns.length} 轮`,
     ];
     if (tok && typeof tok.total === 'number') subBits.push(usageSummary(tok));
@@ -1009,7 +1040,7 @@ function render(focusedTurn?: Turn): void {
 
       const executorName = executorLabel(executor);
       const dispatcherLabel = standalone ? '' : runLabel(t.dispatcher_model, t.dispatcher_effort, t.status);
-      const execLabel = runLabel(t.model_display || t.model || (sess.turns.length === 1 ? sess.model : ''), t.effort || (sess.turns.length === 1 ? sess.effort : ''), t.status, executor === 'codex' && ['priority', 'fast'].includes(t.service_tier || ''));
+      const execLabel = runLabel(turnModel(t), t.effort, t.status, executor === 'codex' && ['priority', 'fast'].includes(t.service_tier || ''));
       const executorAvatar = executor === 'dsh' ? DSH_SVG : OPENAI_SVG;
       const executorAvatarCls = 'avatar-cx';
       const executorOnRight = false;
@@ -1508,7 +1539,234 @@ function wireOverflowMenu(): void {
 }
 
 
+const inheritModelLabel = '跟随配置（不固定）';
+
+function modelOptions(): HTMLButtonElement[] {
+  return Array.from(document.getElementById('model-options')!.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+}
+
+function setModelListOpen(open: boolean, focusIndex?: number): void {
+  const trigger = document.getElementById('model-picker-btn')!;
+  document.getElementById('model-options')!.hidden = !open;
+  trigger.setAttribute('aria-expanded', String(open));
+  if (focusIndex !== undefined) modelOptions().at(focusIndex)?.focus();
+}
+
+function syncModelSelection(saved: string): void {
+  for (const option of modelOptions()) {
+    option.setAttribute('aria-selected', String(option.dataset.model === saved));
+  }
+}
+
+function syncModelSettings(available: boolean): void {
+  const trigger = document.getElementById('model-settings-btn') as HTMLButtonElement;
+  const dialog = document.getElementById('model-settings') as HTMLDialogElement;
+  const enabled = state.codex_model_policy === 'allow_override';
+  const saved = enabled ? state.default_codex_model || '' : '';
+  const label = saved || '跟随配置';
+  trigger.hidden = !available;
+  trigger.classList.toggle('has-preset', !!saved);
+  trigger.title = 'Codex 模型 · ' + label;
+  trigger.setAttribute('aria-label', trigger.title);
+  document.getElementById('model-entry-value')!.textContent = label;
+  if (!dialog.open) return;
+  if (!available || dialog.dataset.conversation !== state.conversation_id) { dialog.close(); return; }
+  for (const button of dialog.querySelectorAll<HTMLButtonElement>('[data-model-policy]')) {
+    button.setAttribute('aria-pressed', String(button.dataset.modelPolicy === state.codex_model_policy));
+    button.disabled = !!state.model_policy_managed;
+    button.setAttribute('aria-disabled', String(button.disabled || choiceBusy));
+  }
+  document.getElementById('model-managed')!.hidden = !state.model_policy_managed;
+  document.getElementById('model-preset')!.hidden = !enabled;
+  if (!enabled) {
+    setModelListOpen(false);
+    toggleManualModel(false);
+    if (dialog.dataset.queried) {
+      delete dialog.dataset.queried;
+      catalogRequest++;
+    }
+  }
+  const picker = document.getElementById('model-picker-btn')!;
+  picker.setAttribute('aria-disabled', String(choiceBusy));
+  document.getElementById('model-picker-value')!.textContent = saved || inheritModelLabel;
+  syncModelSelection(saved);
+  document.getElementById('model-preset-status')!.textContent = saved ? '当前默认：' + saved + '（跨对话持续生效）'
+    : '当前跟随配置（仅在单次传参时覆盖）';
+  const status = document.getElementById('model-status')!;
+  status.textContent = choiceBusy ? '正在保存…' : choiceError;
+  status.hidden = !status.textContent;
+  if (enabled && !dialog.dataset.queried) {
+    dialog.dataset.queried = '1';
+    void loadModelOptions(dialog);
+  }
+}
+
+type CatalogModel = {model: string; displayName?: string};
+
+function appendModelOptions(models: CatalogModel[]): void {
+  const options = document.getElementById('model-options')!;
+  for (const row of models) {
+    const option = document.createElement('button');
+    option.type = 'button';
+    option.tabIndex = -1;
+    option.setAttribute('role', 'option');
+    option.dataset.model = row.model;
+    const name = document.createElement('span');
+    name.textContent = row.displayName || row.model;
+    option.append(name);
+    if (row.model && row.displayName && row.displayName !== row.model) {
+      const id = document.createElement('small');
+      id.textContent = row.model;
+      option.append(id);
+    }
+    options.append(option);
+  }
+  syncModelSelection(state.default_codex_model || '');
+}
+
+function toggleManualModel(open: boolean): void {
+  const form = document.getElementById('model-manual')!;
+  if (open && form.hidden) {
+    const input = document.getElementById('model-id') as HTMLInputElement;
+    input.value = state.default_codex_model || '';
+    input.setAttribute('aria-invalid', 'false');
+  }
+  form.hidden = !open;
+  document.getElementById('model-manual-toggle')!.setAttribute('aria-expanded', String(open));
+}
+
+let catalogRequest = 0;
+async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
+  if (!app) return;
+  const request = ++catalogRequest;
+  const conversation = state.conversation_id;
+  const status = document.getElementById('catalog-status')!;
+  document.getElementById('model-options')!.replaceChildren();
+  appendModelOptions([{model: '', displayName: inheritModelLabel}]);
+  status.textContent = '正在读取本机模型…';
+  const current = () => dialog.open && request === catalogRequest && state.conversation_id === conversation;
+  try {
+    const reply = await app.callServerTool({name: 'list_codex_models', arguments: {conversation_id: conversation}});
+    if (!current()) return;
+    const models = reply.structuredContent?.models;
+    const rows = Array.isArray(models) ? models.filter((row): row is CatalogModel => typeof row?.model === 'string' && !!row.model) : [];
+    if (reply.isError || !rows.length) throw new Error();
+    appendModelOptions(rows);
+    status.textContent = '';
+  } catch {
+    if (!current()) return;
+    status.textContent = '模型目录暂不可用';
+    toggleManualModel(true);
+  }
+}
+
+function wireModelSettings(): void {
+  const trigger = document.getElementById('model-settings-btn');
+  const dialog = document.getElementById('model-settings') as HTMLDialogElement | null;
+  if (!trigger || !dialog) return;
+  const picker = document.getElementById('model-picker')!;
+  const pickerButton = document.getElementById('model-picker-btn')!;
+  const list = document.getElementById('model-options')!;
+  const input = document.getElementById('model-id') as HTMLInputElement;
+  trigger.onclick = () => {
+    if (trigger.hidden || !state.conversation_id) return;
+    delete dialog.dataset.queried;
+    dialog.dataset.conversation = state.conversation_id;
+    toggleManualModel(false);
+    setModelListOpen(false);
+    choiceError = '';
+    dialog.showModal();
+    syncModelSettings(true);
+  };
+  dialog.addEventListener('close', () => {
+    if (dialog.open) return;
+    catalogRequest++;
+    setModelListOpen(false);
+  });
+  document.getElementById('model-policy')!.addEventListener('click', event => {
+    const button = (event.target as Element).closest<HTMLButtonElement>('[data-model-policy]');
+    const policy = button?.dataset.modelPolicy;
+    if (policy && policy !== state.codex_model_policy && !button?.disabled) {
+      void submitSetting('set_codex_model_policy', {policy});
+    }
+  });
+  const openList = (fromEnd = false) => {
+    if (choiceBusy) return;
+    const selected = modelOptions().findIndex(option => option.dataset.model === (state.default_codex_model || ''));
+    setModelListOpen(true, selected >= 0 ? selected : fromEnd ? -1 : 0);
+  };
+  pickerButton.onclick = () => { if (list.hidden) openList(); else setModelListOpen(false); };
+  pickerButton.onkeydown = event => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    event.preventDefault();
+    event.stopPropagation();
+    openList(event.key === 'ArrowUp');
+  };
+  picker.addEventListener('keydown', event => {
+    if (list.hidden || !['Escape', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === 'Escape') {
+      setModelListOpen(false);
+      pickerButton.focus();
+      return;
+    }
+    const options = modelOptions();
+    const index = options.indexOf(document.activeElement as HTMLButtonElement);
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1
+      : Math.max(0, Math.min(options.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)));
+    options[next]?.focus();
+  });
+  const selectModel = (model: string) => {
+    if (choiceBusy) return;
+    setModelListOpen(false);
+    pickerButton.focus();
+    void submitSetting('set_default_codex_model', {model});
+  };
+  list.addEventListener('click', event => {
+    const option = (event.target as Element).closest<HTMLButtonElement>('[role="option"]');
+    if (option?.dataset.model !== undefined) selectModel(option.dataset.model);
+  });
+  const closeListOutside = (event: Event) => {
+    if (!list.hidden && !picker.contains(event.target as Node)) setModelListOpen(false);
+  };
+  document.addEventListener('pointerdown', closeListOutside);
+  dialog.addEventListener('focusin', closeListOutside);
+  document.getElementById('model-manual-toggle')!.onclick = () => {
+    const open = document.getElementById('model-manual')!.hidden;
+    toggleManualModel(open);
+    if (open) input.focus();
+  };
+  input.oninput = () => {
+    if (input.getAttribute('aria-invalid') === 'true') {
+      input.setAttribute('aria-invalid', 'false');
+      choiceError = '';
+      syncModelSettings(true);
+    }
+  };
+  (document.getElementById('model-manual') as HTMLFormElement).onsubmit = async event => {
+    event.preventDefault();
+    if (choiceBusy) return;
+    input.focus();
+    const model = input.value.replace(/^ +| +$/g, '');
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) {
+      choiceError = '模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-';
+      input.setAttribute('aria-invalid', 'true');
+      syncModelSettings(true);
+      return;
+    }
+    const conversation = state.conversation_id;
+    input.setAttribute('aria-invalid', 'false');
+    await submitSetting('set_default_codex_model', {model});
+    if (dialog.open && conversation === state.conversation_id && choiceError) {
+      input.setAttribute('aria-invalid', 'true');
+      input.focus();
+    }
+  };
+}
+
 function wireControls(): void {
+  wireModelSettings();
   wireOverflowMenu();
   wireConversationMenu(sid => {
     const session = state.sessions?.find(s => s.session_id === sid);
@@ -1600,6 +1858,9 @@ function wireControls(): void {
     };
     dialog.oncancel = (event) => { event.preventDefault(); later(); };
     document.getElementById('defer-choice')!.onclick = later;
+    document.getElementById('cancel-pending')!.onclick = () => {
+      if (state.pending_choice) void submitSetting('cancel_pending_dispatch', {dispatch_id: state.pending_choice.dispatch_id});
+    };
     document.getElementById('reopen-choice')!.onclick = () => { deferredDispatch = ''; render(); };
   }
   for (const [id, icon] of [['choice-source', GEMINI_SVG], ['choice-codex', OPENAI_SVG], ['choice-dsh', DSH_SVG]]) {

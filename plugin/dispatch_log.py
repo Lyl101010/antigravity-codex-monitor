@@ -10,10 +10,14 @@ import re
 import socket
 import tempfile
 import time
+if __package__:
+    from .codex_paths import codex_home
+else:
+    from codex_paths import codex_home
 
 
 def log_path():
-    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "codex-worker-dispatches.json"
+    return codex_home() / "codex-worker-dispatches.json"
 
 
 def stamp():

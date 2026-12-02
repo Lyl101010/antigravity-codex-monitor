@@ -311,7 +311,9 @@ class DispatchTests(unittest.TestCase):
         with patch.object(routing, "executable", side_effect=lambda name: name == "dsh"):
             with self.assertRaisesRegex(ValueError, "续接原会话需要 codex"):
                 routing.prepare("A", "resume", "continue", self.cwd, resume="codex-session")
-            self.assertEqual(routing.context_state("A")["route_executor"], "codex")
+            self.assertEqual(routing.context_state("A")["route_executor"], "dsh")
+            with routing.connection() as db:
+                self.assertEqual(routing.saved_executor(db, "A"), "codex")
             self.prepare("A", "fresh")
         self.assertEqual(routing.context_state("A")["route_executor"], "dsh")
         self.assertEqual(self.spawn.call_count, 2)
@@ -618,6 +620,146 @@ class DispatchTests(unittest.TestCase):
                 self.assertIn(str(PLUGIN / "dsh-effort.yml"), args)
                 self.assertEqual(self.spawn.call_args.kwargs["env"]["ANTIGRAVITY_MONITOR_DSH_EFFORT"], "medium")
 
+    def test_model_contract_and_managed_policy(self):
+        for empty in (None, "", " \t\n"):
+            self.assertIsNone(routing.normalize_model(empty))
+        self.assertEqual(routing.normalize_model(" Vendor/M:1.2_test-3 "), "Vendor/M:1.2_test-3")
+        for invalid in (False, "-flag", "x y", "x\n", "x\x00", "a" * 129, "a&b", "Ａ", "$(x)"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                routing.normalize_model(invalid)
+        def submit():
+            return routing.prepare("A", "model", "inspect", self.cwd, codex_model="Vendor/A")
+        with self.assertRaises(routing.ModelPolicyError) as error:
+            submit()
+        self.assertEqual(error.exception.code, "model_override_locked")
+        self.assertFalse(self.spawn.called)
+        routing.set_model_policy("allow_override")
+        self.assertEqual(routing.context_state("B")["codex_model_policy"], "allow_override")
+        with patch.dict(os.environ, {routing.POLICY_ENV: "inherit_only"}):
+            self.assertTrue(routing.context_state("A")["model_policy_managed"])
+            with self.assertRaisesRegex(ValueError, "由环境配置管理"):
+                routing.set_model_policy("allow_override")
+            with self.assertRaises(routing.ModelPolicyError):
+                submit()
+        submit()
+        self.assertEqual(routing.context_state("A")["pending_choice"]["requested_codex_model"], "Vendor/A")
+        with self.assertRaisesRegex(ValueError, "新.*dispatch_id"):
+            routing.prepare("A", "model", "inspect", self.cwd, codex_model="Vendor/B")
+        with self.assertRaises(routing.ModelPolicyError) as error:
+            routing.choose("A", "dsh", "model")
+        self.assertEqual(error.exception.code, "model_requires_codex")
+        with patch.dict(os.environ, {routing.POLICY_ENV: "inherit_only"}), self.assertRaises(routing.ModelPolicyError):
+            routing.choose("A", "codex", "model")
+        self.assertFalse(self.spawn.called)
+        routing.choose("A", "codex", "model")
+        routing.choose("A", "dsh")
+        with self.assertRaises(routing.ModelPolicyError) as error:
+            routing.prepare("A", "new", "inspect", self.cwd, codex_model="Vendor/A")
+        self.assertEqual(error.exception.code, "model_requires_codex")
+        with patch.dict(os.environ, {routing.POLICY_ENV: "inherit_only"}):
+            self.assertTrue(submit()["replayed"])
+        self.assertEqual(self.spawn.call_count, 1)
+
+    def test_persistent_model_across_dispatches_conversations_and_workspace_retry(self):
+        routing.set_model_policy("allow_override")
+        routing.set_default_model("Panel")
+        self.prepare("A", "first")
+        routing.choose("A", "dsh", "first")
+        self.assertEqual(routing.context_state("A")["default_codex_model"], "Panel")
+        self.assertEqual(routing.context_state("B")["default_codex_model"], "Panel")
+        routing.choose("A", "codex")
+        with patch.object(subprocess, "Popen", side_effect=OSError), self.assertRaises(OSError):
+            self.prepare("A", "second")
+        self.assertEqual(routing.context_state("A")["default_codex_model"], "Panel")
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_CODEX_MODEL="  Env Model  "):
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                list(pool.map(lambda i: self.prepare("A", i), ["one", "two"]))
+        with routing.connection() as db:
+            rows = db.execute("SELECT id,launch_codex_model,codex_model_source FROM jobs WHERE executor='codex'").fetchall()
+        self.assertEqual({tuple(row) for row in rows}, {("one", "Panel", "panel"), ("two", "Panel", "panel")})
+        self.prepare("A", "followup")
+        self.prepare("B", "three")
+        routing.choose("B", "codex", "three")
+        with routing.connection() as db:
+            rows = db.execute("SELECT id,launch_codex_model,codex_model_source FROM jobs WHERE id IN ('followup','three')")
+            self.assertEqual({tuple(row) for row in rows}, {("followup", "Panel", "panel"), ("three", "Panel", "panel")})
+        did = "one"
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET status='failed',trace=? WHERE id=?", ('{"failure_stage":"workspace"}', did))
+        routing.set_default_model("Next")
+        self.prepare("A", did)
+        self.assertEqual(routing.context_state("A")["default_codex_model"], "Next")
+        with routing.connection() as db:
+            self.assertEqual(db.execute("SELECT launch_codex_model FROM jobs WHERE id=?", (did,)).fetchone()[0], "Panel")
+        routing.prepare("A", "explicit", "inspect", self.cwd, codex_model="User")
+        self.assertEqual(routing.context_state("A")["default_codex_model"], "Next")
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET trace=? WHERE id='explicit'", ('{"session_id":"native"}',))
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_CODEX_MODEL=""):
+            routing.prepare("A", "resume", "again", self.cwd, resume="native")
+        with routing.connection() as db:
+            original, resumed = [db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
+                                  for key in ("explicit", "resume")]
+        self.assertEqual(original["codex_model_source"], "request")
+        self.assertEqual(resumed["codex_model_source"], "panel")
+        for job, model in ((original, "User"), (resumed, "Next")):
+            with patch.object(dispatch_worker, "CODEX_MODEL", "Changed"), patch.object(subprocess, "Popen") as cli:
+                cli.return_value.__enter__.return_value.wait.return_value = 0
+                dispatch_worker.run_codex(job, {"events": []}, None)
+                argv = cli.call_args.args[0]
+                flag = "-Model" if os.name == "nt" else "--model"
+                self.assertEqual(argv[argv.index(flag) + 1], model)
+                if job["resume"]:
+                    self.assertIn("native", argv)
+
+    def test_follow_configuration_suspends_saved_model_and_restores_it(self):
+        routing.set_model_policy("allow_override")
+        routing.set_default_model("Panel")
+        routing.set_model_policy("inherit_only")
+        env = "ANTIGRAVITY_MONITOR_CODEX_MODEL"
+        with patch.dict(os.environ, {env: "Env"}):
+            self.prepare("A", "env")
+            routing.choose("A", "codex", "env")
+        with patch.dict(os.environ, {env: ""}):
+            self.prepare("A", "cli")
+        routing.set_model_policy("allow_override")
+        self.prepare("A", "restored")
+        routing.set_default_model("")
+        with patch.dict(os.environ, {env: "Env"}):
+            self.prepare("A", "cleared")
+        with routing.connection() as db:
+            rows = db.execute("SELECT id,launch_codex_model,codex_model_source FROM jobs")
+            self.assertEqual({tuple(row) for row in rows}, {
+                ("env", "Env", "env"), ("cli", None, "cli"), ("restored", "Panel", "panel"), ("cleared", "Env", "env")})
+            cli_job = db.execute("SELECT * FROM jobs WHERE id='cli'").fetchone()
+        with patch.object(dispatch_worker, "CODEX_MODEL", "Changed"):
+            self.assertIsNone(dispatch_worker.launch_model(cli_job))
+
+    def test_turn_model_native_and_requested_survive_summary_and_compaction(self):
+        from state_payload import _fit_state
+        path = Path(self.cwd) / "native.jsonl"
+        events = [("turn_context", dict(turn_id="one", model="A")),
+                  ("event_msg", dict(type="task_complete", turn_id="one")),
+                  ("event_msg", dict(type="task_started", turn_id="two"))]
+        def turns(summary):
+            path.write_text("\n".join(json.dumps(dict(type=k, payload=v)) for k,v in events), encoding="utf-8")
+            return dashboard_server.parse_rollout(str(path), summary_only=summary)
+        routing.set_model_policy("allow_override")
+        routing.prepare("A", "job", "inspect", self.cwd, codex_model="B")
+        routing.choose("A", "codex", "job")
+        for summary in (False, True):
+            self.assertEqual([t["model"] for t in turns(summary)], ["A", ""])
+        events.append(("turn_context", dict(turn_id="two", model="C")))
+        for summary in (False, True):
+            native = turns(summary)
+            native[-1].update(dispatch_id="job", prompt="x" * 20000)
+            session = dict(dispatch_ids=["job"], turns=native)
+            routing.merge_sessions([session], 1, (), None, str, summary_only=summary)
+            compact = _fit_state({"sessions": [session]}, 1500, dispatch_id="job")
+            turn = compact["sessions"][0]["turns"][-1]
+            self.assertEqual((turn["launch_codex_model"], turn["model"], turn["requested_codex_model"]), ("B", "C", "B"))
+            self.assertEqual(native[0]["model"], "A")
+
     def test_codex_speed_is_per_dispatch_and_consumed_once(self):
         self.prepare("A", "first")
         routing.set_speed("A", "fast", "first")
@@ -654,7 +796,12 @@ class DispatchTests(unittest.TestCase):
             db.execute("INSERT INTO jobs (id,conversation,prompt,cwd,status,created) VALUES ('job','A','task',?,'pending',1)",
                        (self.cwd,))
         self.assertEqual(routing.context_state("A")["pending_choice"]["dispatch_id"], "job")
+        self.assertEqual(routing.context_state("A")["codex_model_policy"], "inherit_only")
+        with routing.connection() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 0)
         routing.set_speed("A", "fast", "job")
+        with routing.connection() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
         self.assertEqual(routing.context_state("A")["pending_choice"]["codex_speed"], "fast")
         routing.choose("A", "codex", "job")
         self.assertEqual(dashboard_server.build_state()["sessions"][0]["turns"][0]["codex_speed"], "fast")
@@ -672,6 +819,110 @@ class DispatchTests(unittest.TestCase):
         rollout.write_text("\n".join(json.dumps({"type": t, "payload": p}) for t, p in stream), encoding="utf8")
         turns = dashboard_server.parse_rollout(str(rollout))
         self.assertEqual([t.get("service_tier") for t in turns], [None, "priority", "default"])
+
+    def test_shared_sqlite_rejects_old_writer_and_preserves_pre_constraint_rows(self):
+        routing.set_model_policy("allow_override")
+        routing.prepare("A", "explicit", "inspect", self.cwd, codex_model="A")
+        insert = """INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,status,
+                    created,updated,requested_codex_model,executor,launch_codex_model)
+                    VALUES (?, 'A','task','','read-only','low','',?,1,1,'A',?,?)"""
+        with closing(sqlite3.connect(routing.database())) as old, old:
+            for name in ("insert", "update"):
+                old.execute("DROP TRIGGER jobs_model_" + name)
+            old.execute("PRAGMA user_version=4")
+            old.execute(insert, ("historical", "completed", "dsh", None))
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY="1"):
+            routing.migrate_existing_model_jobs()
+        with routing.connection() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
+        routing.migrate_existing_model_jobs()
+        with closing(sqlite3.connect(routing.database())) as old, old:
+            self.assertEqual(old.execute("SELECT executor FROM jobs WHERE id='historical'").fetchone(), ("dsh",))
+            for status, executor, launch in (("pending", "dsh", "A"), ("running", "codex", None)):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    old.execute(insert, ("invalid", status, executor, launch))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    old.execute("UPDATE jobs SET status=?,executor=?,launch_codex_model=? WHERE id='explicit'",
+                                (status, executor, launch))
+            old.execute("UPDATE jobs SET status='running', executor='codex', launch_codex_model='A' WHERE id='explicit'")
+            with self.assertRaises(sqlite3.IntegrityError):
+                old.execute("UPDATE jobs SET launch_codex_model=NULL WHERE id='explicit'")
+
+    def test_withdraw_pending_after_relock_and_executor_loss(self):
+        routing.set_model_policy("allow_override")
+        routing.prepare("A", "first", "task", self.cwd, codex_model="A")
+        self.prepare("A", "next")
+        routing.set_model_policy("inherit_only")
+        with patch.object(routing, "executable", return_value=None):
+            with self.assertRaises(ValueError):
+                routing.cancel_pending("B", "first")
+            receipt = routing.cancel_pending("A", "first")
+            self.assertEqual(receipt["status"], "aborted")
+            self.assertEqual(routing.context_state("A")["pending_choice"]["dispatch_id"], "next")
+            self.assertEqual(dashboard_server.build_state(conversation="A")["sessions"], [])
+        self.assertTrue(routing.prepare("A", "first", "task", self.cwd, codex_model="A")["replayed"])
+        with self.assertRaises(ValueError):
+            routing.choose("A", "codex", "first")
+        self.spawn.assert_not_called()
+        routing.choose("A", "dsh", "next")
+        with self.assertRaises(ValueError):
+            routing.cancel_pending("A", "next")
+
+    def test_model_compaction_preserves_bounded_native_names(self):
+        from state_payload import _fit_state, _payload_size
+        name = "树" * 10000
+        turn = dict(model=name, model_display=name, launch_codex_model="requested")
+        state = {"sessions": [dict(model=name, turns=[turn])]}
+        result = _fit_state(state, 2000)
+        self.assertLessEqual(_payload_size(result), 2000)
+        self.assertEqual(result["sessions"][0]["model"], name[:159] + "…")
+        self.assertEqual(turn, dict(model=name[:159] + "…", model_display=name[:159] + "…", launch_codex_model="requested"))
+
+    def test_rollout_thread_default_does_not_replace_turn_context(self):
+        path = Path(self.cwd) / "models.jsonl"
+        records = [
+            ("event_msg", dict(type="thread_settings_applied", thread_settings={"model": "initial"})),
+            ("turn_context", dict(turn_id="first", model="native")),
+            ("event_msg", dict(type="thread_settings_applied", thread_settings={"model": "new"})),
+            ("event_msg", dict(type="task_complete", turn_id="first")),
+            ("event_msg", dict(type="task_started", turn_id="second")),
+        ]
+        path.write_text("\n".join(json.dumps(dict(type=t, payload=p)) for t,p in records), encoding="utf-8")
+        for summary in (True, False):
+            turns = dashboard_server.parse_rollout(str(path), summary_only=summary)
+            self.assertEqual([t["model"] for t in turns], ["native", "new"])
+
+    def test_relative_and_tilde_home_agree_across_worker_and_project_cwd(self):
+        import runpy
+        import dispatch_log
+        import model_catalog
+        parent = Path(self.cwd)
+        project = parent / "project"
+        project.mkdir()
+        original = Path.cwd()
+        os.chdir(parent)
+        try:
+            for value in ("local-home", "~/tilde-home"):
+                with patch.dict(os.environ, CODEX_HOME=value, HOME=self.cwd, USERPROFILE=self.cwd), \
+                     patch.object(model_catalog.executables, "executable", return_value=sys.executable):
+                    home = parent / Path(value).name
+                    self.assertEqual(routing.database().parent, home)
+                    self.assertEqual(dispatch_log.log_path().parent, home)
+                    dashboard = runpy.run_path(str(PLUGIN / "dashboard_server.py"))
+                    self.assertEqual(dashboard["CODEX_HOME"], home)
+                    routing.prepare("A", "job", "task", str(project))
+                    key, _, cwd, env = model_catalog._configuration("A")
+                    self.assertEqual((key[3], cwd, env["CODEX_HOME"]), (home, project, str(home)))
+                    routing.choose("A", "codex", "job")
+                    self.assertEqual(self.spawn.call_args.kwargs["env"]["CODEX_HOME"], str(home))
+                    with routing.connection() as db:
+                        job = db.execute("SELECT * FROM jobs").fetchone()
+                    self.spawn.return_value.__enter__.return_value.wait.return_value = 0
+                    dispatch_worker.run_codex(job, {"events": []}, None)
+                    self.assertEqual(self.spawn.call_args.kwargs["env"]["CODEX_HOME"], str(home))
+                    self.assertEqual(self.spawn.call_args.kwargs["cwd"], str(project))
+        finally:
+            os.chdir(original)
 
     def test_dsh_events_pair_by_call_id_and_preserve_observed_exit(self):
         trace = {"events": []}

@@ -24,7 +24,7 @@ from functools import cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-CODEX_HOME = pathlib.Path(os.path.abspath(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")))
+CODEX_HOME = routing.codex_home()
 STATE_DB = CODEX_HOME / "state_missing.sqlite"
 
 
@@ -309,20 +309,21 @@ def parse_rollout(path_str, *, summary_only=False):
 
     turns = []
     current = None
-    last_model = ""
+    thread_model = ""
+    context_model = ""
     last_effort = ""
     next_tier = None
     last_cwd = ""
 
     def ensure_turn(turn_id, ts):
-        nonlocal current, next_tier
+        nonlocal current, next_tier, context_model
         if current is None or (turn_id and current.get("turn_id") != turn_id):
             current = {
                 "turn_id": turn_id or f"turn-{len(turns) + 1}",
                 "started_at": ts,
                 "ended_at": None,
                 "status": "running",
-                "model": last_model,
+                "model": thread_model,
                 "effort": last_effort,
                 "cwd": last_cwd,
                 "prompt": "",
@@ -335,6 +336,7 @@ def parse_rollout(path_str, *, summary_only=False):
             if next_tier:
                 current["service_tier"] = next_tier
                 next_tier = None
+            context_model = ""
             turns.append(current)
         return current
 
@@ -352,11 +354,11 @@ def parse_rollout(path_str, *, summary_only=False):
         pl = obj["payload"]
 
         if t == "turn_context":
-            last_model = pl.get("model") or last_model
             last_effort = pl.get("effort") or last_effort
             last_cwd = clean_path(pl.get("cwd") or last_cwd)
             tr = ensure_turn(pl.get("turn_id"), ts)
-            tr["model"] = last_model
+            if isinstance(pl.get("model"), str) and pl["model"]:
+                context_model = tr["model"] = pl["model"]
             if isinstance(pl.get("service_tier"), str):
                 tr["service_tier"] = pl["service_tier"]
             tr["effort"] = last_effort
@@ -370,7 +372,9 @@ def parse_rollout(path_str, *, summary_only=False):
                 tr["started_at"] = ts
             elif sub == "thread_settings_applied":
                 ts_obj = pl.get("thread_settings") or {}
-                last_model = ts_obj.get("model") or last_model
+                model = ts_obj.get("model")
+                if isinstance(model, str) and model:
+                    thread_model = model
                 last_effort = ts_obj.get("reasoning_effort") or last_effort
                 tier = ts_obj.get("service_tier")
                 if isinstance(tier, str):
@@ -379,7 +383,8 @@ def parse_rollout(path_str, *, summary_only=False):
                     else:
                         next_tier = tier
                 if current and current["status"] == "running":
-                    current["model"] = last_model
+                    if not context_model:
+                        current["model"] = thread_model
                     current["effort"] = last_effort
             elif sub in ("item_started", "item_completed"):
                 item = pl.get("item") or {}
@@ -598,7 +603,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
             for tr in turns:
                 tr["dispatcher_model"] = ""
 
-            model = th["model"] or next((t["model"] for t in reversed(turns) if t["model"]), "unknown")
+            model = turns[-1]["model"] if turns else th["model"] or "unknown"
             effort = th["effort"] or next((t["effort"] for t in reversed(turns) if t["effort"]), "")
             project_key, project_root, project, _ = repo_identity(th["cwd"])
             item = {
@@ -642,6 +647,8 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         dispatch_id = dispatch.get("dispatch_id") or ""
         turn["direction"] = "ag_to_codex"
         turn["dispatch_id"] = dispatch_id
+        if dispatch.get("model"):
+            turn["launch_codex_model"] = dispatch["model"]
         if dispatch.get("codex_speed") in routing.CODEX_SPEEDS:
             turn["codex_speed"] = dispatch["codex_speed"]
         turn["dispatcher_model"], turn["dispatcher_effort"] = run_models.split_model(
@@ -736,7 +743,8 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
             "ended_fmt": "-",
             "duration_s": None,
             "status": status,
-            "model": d.get("model") or "config default",
+            "model": "",
+            "launch_codex_model": d.get("model") or None,
             "dispatcher_model": dispatcher_model,
             "dispatcher_effort": dispatcher_effort,
             "effort": d.get("effort") or "",
@@ -841,13 +849,14 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
             session.update(turns=owned, conversation_id=conversation, status=last["status"],
                            dispatch_ids=[t["dispatch_id"] for t in owned if t.get("dispatch_id")])
         session["direction"] = session["turns"][-1]["direction"]
+        session["model"] = session["turns"][-1].get("model", "")
         visible_sessions.append(session)
     sessions = visible_sessions
     if query:
         workspace_names.apply_titles(sessions, sync=False)
         def matches(s):
             fields = [s.get(k) for k in ("session_id", "project", "display_title", "cwd", "model")]
-            fields.extend(t.get(k) for t in s["turns"] for k in ("prompt", "final_message", "dispatch_id", "model"))
+            fields.extend(t.get(k) for t in s["turns"] for k in ("prompt", "final_message", "dispatch_id", "model", "launch_codex_model"))
             return any(query in str(v).casefold() for v in fields if v)
         sessions = [s for s in sessions if matches(s)]
     sessions.sort(key=lambda s: (s.get("status") == "running", int(s.get("updated_ms") or 0)), reverse=True)

@@ -304,15 +304,23 @@ def verify(args):
         request(1,'initialize',{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'monitor-verify','version':'1.0'}})
         send({'jsonrpc':'2.0','method':'notifications/initialized'})
         tools = request(2,'tools/list',{})
-        names = {x['name'] for x in tools['tools']}
+        listed = {tool['name']: tool for tool in tools['tools']}
+        names = set(listed)
+        panel_tools = {'set_codex_model_policy', 'set_default_codex_model', 'list_codex_models',
+                       'cancel_pending_dispatch'}
         required = {'open_codex_monitor', 'get_codex_state', 'get_monitor_events', 'cancel_monitor_dispatch', 'delete_monitor_chat',
                     'confirm_monitor_dispatch', 'set_monitor_executor', 'set_codex_dispatch_speed',
-                    'check_monitor_update', 'install_monitor_update', 'dismiss_monitor_upgrade'}
+                    'check_monitor_update', 'install_monitor_update', 'dismiss_monitor_upgrade'} | panel_tools
         invalid = [name for name in names if len("mcp_antigravity-codex-monitor_monitor_" + name) > 64]
         if invalid:
             raise RuntimeError("MCP tool name exceeds the Antigravity host limit: " + ", ".join(sorted(invalid)))
         if not required <= names:
-            raise RuntimeError('Missing MCP tools')
+            raise RuntimeError('Missing MCP tools: ' + ', '.join(sorted(required - names)))
+        for name in sorted(panel_tools):
+            meta = listed[name].get('_meta') or {}
+            ui = meta.get('ui') if isinstance(meta, dict) else None
+            if not isinstance(ui, dict) or ui.get('visibility') != ['app']:
+                raise RuntimeError('Expected app-only visibility for ' + name)
         resource = request(3,'resources/read',{'uri':APP_URI})
         html = resource['contents'][0].get('text','')
         size = len(html.encode('utf-8'))

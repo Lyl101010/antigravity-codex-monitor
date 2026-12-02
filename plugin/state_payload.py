@@ -59,6 +59,11 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
 
     session = state["sessions"][0]
     turns = session.get("turns", [])
+    for record in [session, *turns]:
+        for key in ("model", "model_display"):
+            value = record.get(key)
+            if isinstance(value, str) and len(value) > 160:
+                record[key] = value[:159] + "…"
     details = []
     for turn in turns:
         for key in ("prompt", "final_message"):
@@ -105,6 +110,8 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
         return state
     for record in [session, *session.get("turns", [])]:
         for key in ("model", "model_display", "effort", "dispatcher_model", "dispatcher_effort"):
+            if record is not session and key in ("model", "model_display"):
+                continue  # Keep native per-turn identity alongside its launcher selection.
             if key in record:
                 record[key] = ""
     if _payload_size(state) <= max_bytes:

@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![Version](https://img.shields.io/badge/version-2.1.5-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.2.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -48,14 +48,14 @@
   Codex 橙金火花、DSH 蓝色扫光，结合任务描述、同类历史耗时和实时工作量估算节奏。开着「自动跟随」，命令列表滚再长，进度条都会稳稳吸顶；任务跑完拉满提亮，再放出总结。
 - **命令、代码、红绿 Diff 与用量一目了然**  
   随时展开正在跑的命令、PowerShell、代码/Markdown 读取与文件 Diff（自带语法高亮与红绿增删标记），还能核对派单方与执行方的真实模型、思考强度，以及输入/输出 Token 和缓存命中。
+- **Codex 双模式选模：默认稳走配置，按需解锁自选（v2.2）**  
+  默认「**跟随配置**」：走 `ANTIGRAVITY_MONITOR_CODEX_MODEL` 或本机 CLI 默认模型，并由服务端拦住 AI 擅自换模型。在宽栏顶栏「**Codex 模型**」（窄侧栏在 `Codex Fast` 右侧）切到「**允许按单指定**」后，可直接从本机 Codex 实时模型列表选一个跨对话持续生效的默认模型，也支持用户在对话或自定义规则里传 `codex_model` 临时覆盖当单（优先级：`单次参数 > 面板默认模型 > 环境变量 > CLI 默认`）。切换 DSH 保留选择，切回「跟随配置」暂停生效；**两种模式下，Antigravity 始终按任务智能分配 `effort`**。
 - **Codex 专属 Fast 速度开关**  
   选 Codex 时，顶部能单独给下一笔任务设「Fast」「标准」或「随配置」（带粒子动效）；切去 DSH 自动收起控件，但帮你留着原来的 Codex 预设。
 - **先只读看方案、再无缝接着改，Git 安全副本自动护航**  
   同一个 Git 项目里，可以先让 Codex / DSH 只读查代码，拍板后直接无缝转入独立工作副本开写。第一次建副本会自动带走你**本地未提交的修改/删除/新文件**以及**已初始化的 Git 子模块**（还没首次 commit 的仓库需 Git 2.42+）。本机 Git 异常或子模块未就绪时会在启动前安全拦停，修好后用原派单编号就能重试；普通文件夹、只读任务不依赖 Git，未选项目时两种执行器共用一个临时目录。
-- **按对话隔离、不误触、跑偏了随时「中止本单」**  
-  默认只看当前对话的任务，切到「全部历史」就能跨项目搜、看终端里单独跑的 Codex（窄栏也能搜）。确认弹窗一次只启动眼前这一单；任务跑偏直接在明细里点「中止本单」叫停，外部强关也会自动收尾，不再卡死在“执行中”。
-- **删除已结束的派单对话**
-  在对话行的「⋮」菜单中选择「永久删除此对话」。确认框会显示删除范围，包括关联的派发记录和本机聊天文件。Codex 派生的子对话也会一起删除。
+- **按对话隔离、不误触、随时「中止本单」或「删除对话」**  
+  默认只看当前对话的任务，切到「全部历史」就能跨项目搜、看终端里单独跑的 Codex（窄栏也能搜）。确认弹窗一次只启动眼前这一单，支持随时撤销待派单；任务跑偏点「中止本单」叫停，已结束的派单对话可在行尾 `⋮` 里一键永久删除（确认前清晰列出影响范围）。
 - **面板内一键检查更新，告别手动下 zip**  
   打开面板自动检查 GitHub 最新正式版（一直开着每 6 小时再查一次），只有你主动点了「更新到 v…」才会下载安装；正在跑任务会乖乖等你跑完，断网照常看本机历史。
 
@@ -193,6 +193,7 @@ python install.py verify
 | :--- | :--- | :--- |
 | `ANTIGRAVITY_MONITOR_CODEX_PATH` | 手动指定便携版 Codex CLI 的绝对路径 | 自动扫描 PATH 与常见安装目录 |
 | `ANTIGRAVITY_MONITOR_DSH_PATH` | 手动指定便携版 DSH CLI 的绝对路径 | 自动扫描 PATH 与常见安装目录 |
+| `ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY` | 覆盖面板策略：`inherit_only` 或 `allow_override` | 默认跟随配置，面板可切换 |
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL` | 仅为监控派单固定某个 Codex 模型 | 跟随本机 Codex CLI 默认配置 |
 | `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1` | 允许复用 DSH Desktop 已保存的登录凭据 | 默认关闭，按需开启 |
 | `ANTIGRAVITY_MONITOR_WRITE_SANDBOX=full-access` | 在受控环境中为写任务开放完整文件系统访问 | 默认 `workspace-write`（只读任务始终保持 `read-only`） |
@@ -243,6 +244,8 @@ antigravity-codex-monitor/
 │   ├── dispatch_workspace.py        # Git 工作副本、子模块与临时目录管理
 │   ├── dispatch_log.py              # 派单状态维护、中止与归档工具
 │   ├── executables.py               # 跨平台 Codex / DSH 路径自动探测
+│   ├── model_catalog.py             # 本机 Codex 实时模型目录拉取与缓存
+│   ├── conversation_delete.py       # 已结束派单对话清理模块
 │   ├── updates.py                   # 面板内检查更新与校验安装模块
 │   ├── ui/app.html                  # 预编译单文件前端（用户安装无需 Node.js）
 │   ├── scripts/                     # 启动监督脚本与跨平台封装 (ps1 / sh / py / mjs)

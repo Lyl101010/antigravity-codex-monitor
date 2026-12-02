@@ -10,6 +10,7 @@ import time
 from contextlib import contextmanager
 from functools import lru_cache
 from executables import ready_executable as executable
+from codex_paths import codex_home, codex_environment
 from dispatch_log import worker_alive
 import legacy_dispatch
 import run_models
@@ -32,8 +33,7 @@ def now_ms():
 
 
 def database():
-    home = pathlib.Path(os.environ.get("CODEX_HOME") or pathlib.Path.home() / ".codex")
-    return home / "antigravity-monitor.sqlite"
+    return codex_home() / "antigravity-monitor.sqlite"
 
 
 def availability():
@@ -83,6 +83,25 @@ def connection(write=False):
                 db.execute("""CREATE TABLE IF NOT EXISTS job_events (
                     job_id TEXT NOT NULL, seq INTEGER NOT NULL, event TEXT NOT NULL, PRIMARY KEY(job_id,seq))""")
                 db.execute("PRAGMA user_version=2")
+            if db.execute("PRAGMA user_version").fetchone()[0] < 3:
+                for column in ("requested_codex_model", "launch_codex_model", "codex_model_source"):
+                    db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
+                db.execute("CREATE TABLE model_policy (id INTEGER PRIMARY KEY CHECK(id=1), policy TEXT NOT NULL)")
+                db.execute("CREATE TABLE next_codex_model (conversation TEXT PRIMARY KEY, model TEXT NOT NULL)")
+                db.execute("PRAGMA user_version=3")
+            if db.execute("PRAGMA user_version").fetchone()[0] < 4:
+                # One-shot choices were never machine-wide defaults.
+                db.execute("ALTER TABLE model_policy ADD COLUMN model TEXT")
+                db.execute("DROP TABLE next_codex_model")
+                db.execute("PRAGMA user_version=4")
+            if db.execute("PRAGMA user_version").fetchone()[0] < 5:
+                # Other Monitor versions can write this database without calling freeze_model.
+                for name, operation in (("insert", "INSERT"), ("update", "UPDATE OF requested_codex_model, launch_codex_model, executor, status")):
+                    db.execute(f"""CREATE TRIGGER jobs_model_{name} BEFORE {operation} ON jobs
+                        WHEN NEW.requested_codex_model <> '' AND
+                          (NEW.executor = 'dsh' OR (NEW.status = 'running' AND NEW.launch_codex_model IS NULL))
+                        BEGIN SELECT RAISE(ABORT, 'invalid explicit Codex model dispatch'); END""")
+                db.execute("PRAGMA user_version=5")
             db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
         else:
             db.execute("BEGIN")
@@ -99,6 +118,100 @@ def identity(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", value):
         raise ValueError("缺少有效的对话或派单 ID")
     return value
+
+
+def migrate_existing_model_jobs():
+    """Protect explicit requests left pending by an earlier model-aware Monitor."""
+    if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
+        return
+    with connection() as db:
+        needs_guards = db is not None and 3 <= db.execute("PRAGMA user_version").fetchone()[0] < 5
+    if needs_guards:
+        with connection(write=True):
+            pass
+
+
+MODEL_POLICIES = ("inherit_only", "allow_override")
+POLICY_ENV = "ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY"
+
+
+class ModelPolicyError(ValueError):
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+def normalize_model(value):
+    if value is None or isinstance(value, str) and not value.strip():
+        return None
+    if isinstance(value, str):
+        value = value.strip(" ")
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value):
+        raise ValueError("模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-")
+    return value
+
+
+def model_policy(db):
+    if POLICY_ENV in os.environ:
+        return "allow_override" if os.environ[POLICY_ENV] == "allow_override" else "inherit_only"
+    if db is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 3:
+        row = db.execute("SELECT policy FROM model_policy WHERE id=1").fetchone()
+        if row:
+            return row[0]
+    return "inherit_only"
+
+
+def require_override(db):
+    if model_policy(db) != "allow_override":
+        guide = (f"请将 {POLICY_ENV} 设为 allow_override 后重载 Monitor。" if POLICY_ENV in os.environ
+                 else "请在面板的 Codex 模型设置中开启「允许按单指定」。")
+        raise ModelPolicyError("model_override_locked", "Codex 模型当前跟随配置。" + guide)
+
+
+def set_model_policy(policy):
+    if policy not in MODEL_POLICIES:
+        raise ValueError("无效的 Codex 模型策略")
+    if POLICY_ENV in os.environ:
+        raise ValueError("模型策略由环境配置管理")
+    with connection(True) as db:
+        db.execute("""INSERT INTO model_policy (id,policy) VALUES (1,?)
+                      ON CONFLICT(id) DO UPDATE SET policy=excluded.policy""", (policy,))
+
+
+def saved_model(db):
+    row = db.execute("SELECT model FROM model_policy WHERE id=1").fetchone()
+    return row[0] if row else None
+
+
+def set_default_model(model):
+    model = normalize_model(model)
+    with connection(True) as db:
+        require_override(db)
+        db.execute("""INSERT INTO model_policy (id,policy,model) VALUES (1,'inherit_only',?)
+                      ON CONFLICT(id) DO UPDATE SET model=excluded.model""", (model,))
+
+
+def freeze_model(db, job, executor, retry):
+    requested = job["requested_codex_model"]
+    if requested or (retry and job["codex_model_source"] == "panel"):
+        require_override(db)
+    if executor != "codex":
+        if requested:
+            raise ModelPolicyError("model_requires_codex", "本单指定了 Codex 模型，请切换到 Codex 或移除模型参数。")
+        return
+    if retry and job["codex_model_source"]:
+        return
+    panel_model = saved_model(db) if model_policy(db) == "allow_override" else None
+    env_model = os.environ.get("ANTIGRAVITY_MONITOR_CODEX_MODEL", "").strip()
+    if requested:
+        source, model = "request", requested
+    elif panel_model:
+        source, model = "panel", panel_model
+    elif env_model:
+        source, model = "env", env_model
+    else:
+        source, model = "cli", None
+    db.execute("UPDATE jobs SET codex_model_source=?,launch_codex_model=? WHERE id=?", (source, model, job["id"]))
 
 
 def check_resume(db, conversation, session, executor):
@@ -127,7 +240,8 @@ def start_job(db, job_id, executor, *, retry=False):
     import updates
     if updates.monitor.local_state()["reload_required"]:
         raise ValueError("Monitor 已更新，请重新加载 Monitor MCP 后用原派单编号重试。")
-    job = db.execute("SELECT conversation,resume FROM jobs WHERE id=?", (job_id,)).fetchone()
+    job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    freeze_model(db, job, executor, retry)
     check_resume(db, job["conversation"], job["resume"], executor)
     if executor == "codex" and not retry:
         conversation, requested = db.execute(
@@ -141,6 +255,7 @@ def start_job(db, job_id, executor, *, retry=False):
                (executor, stamp, stamp, job_id))
     # The worker obtains its row after this write transaction commits.
     worker = subprocess.Popen([sys.executable, str(ROOT / "dispatch_worker.py"), job_id],
+                     env=codex_environment(),
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=os.name != "nt",
                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -166,9 +281,10 @@ def failed_before_launch(raw_trace):
     return message.startswith("Command '['git', '-C', ") and "'worktree', 'add', '--detach'" in message
 
 
-def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", resume="", codex_speed=None):
+def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", resume="", codex_speed=None, codex_model=None):
     identity(conversation)
     identity(job_id)
+    codex_model = normalize_model(codex_model)
     if codex_speed is not None and codex_speed not in CODEX_SPEEDS:
         raise ValueError("无效的 Codex 速度")
     if resume:
@@ -185,11 +301,11 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
     # Version probes can start external programs. They must not hold the job ledger's write lock.
     available = [key for key in EXECUTORS if executable(key)]
     with connection(True) as db:
-        spec = (conversation, prompt, cwd, mode, effort, resume)
-        old = db.execute("SELECT conversation,prompt,cwd,mode,effort,resume,status,executor,trace FROM jobs WHERE id=?",
+        spec = (conversation, prompt, cwd, mode, effort, resume, codex_model)
+        old = db.execute("SELECT conversation,prompt,cwd,mode,effort,resume,requested_codex_model,status,executor,trace FROM jobs WHERE id=?",
                          (job_id,)).fetchone()
         if old:
-            if tuple(old[:6]) != spec:
+            if tuple(old[:len(spec)]) != spec:
                 raise ValueError("该派单 ID 已用于其他任务；提交新一轮时请生成新的 dispatch_id")
             if old["status"] == "failed" and failed_before_launch(old["trace"]):
                 if old["executor"] not in available:
@@ -200,18 +316,23 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
                 return _dispatch_receipt(db, conversation, job_id, replayed=True)
         else:
             stamp = now_ms()
-            db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,status,created,updated,requested_speed)
-                          VALUES (?,?,?,?,?,?,?,'pending',?,?,?)""", (job_id, *spec, stamp, stamp, codex_speed))
+            db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,requested_codex_model,status,created,updated,requested_speed)
+                          VALUES (?,?,?,?,?,?,?,?,'pending',?,?,?)""", (job_id, *spec, stamp, stamp, codex_speed))
         route = saved_executor(db, conversation)
         if not available:
             raise ValueError("未检测到 Codex 或 DSH，请安装并配置其中一个执行器后重试派单")
         if old and len(available) > 1:
+            if codex_model:
+                require_override(db)
             return _dispatch_receipt(db, conversation, job_id, replayed=True)
-        if route in available:
+        effective = effective_executor(route, available)
+        if effective and effective == route:
             start_job(db, job_id, route)
-        elif len(available) == 1:
-            start_selected(db, conversation, available[0], job_id)
+        elif effective:
+            start_selected(db, conversation, effective, job_id)
         else:
+            if codex_model:
+                require_override(db)
             return _dispatch_receipt(db, conversation, job_id, replayed=old is not None)
         return _dispatch_receipt(db, conversation, job_id, replayed=False)
 
@@ -231,6 +352,23 @@ def saved_executor(db, conversation):
 def start_selected(db, conversation, executor, job_id):
     start_job(db, job_id, executor)
     db.execute("INSERT OR REPLACE INTO routes VALUES (?,?)", (conversation, executor))
+
+
+def effective_executor(saved, available):
+    if saved in available:
+        return saved
+    return available[0] if len(available) == 1 else None
+
+
+def cancel_pending(conversation, job_id):
+    identity(conversation)
+    identity(job_id)
+    with connection(True) as db:
+        changed = db.execute("""UPDATE jobs SET status='aborted',updated=?
+            WHERE conversation=? AND id=? AND status='pending'""", (now_ms(), conversation, job_id)).rowcount
+        if not changed:
+            raise ValueError("当前对话已无这笔待派单，请刷新面板。")
+        return _dispatch_receipt(db, conversation, job_id, replayed=False)
 
 
 def choose(conversation, executor, job_id=""):
@@ -315,8 +453,10 @@ def context_state(conversation):
     identity(conversation)
     route = pending = None
     next_speed = "inherit"
+    default_model = None
     with connection() as db:
         route = saved_executor(db, conversation)
+        policy = model_policy(db)
         if db is not None:
             # A read-only open must also work before the first write migrates an older database.
             speed_field = "NULL"
@@ -324,11 +464,19 @@ def context_state(conversation):
                 queued = db.execute("SELECT speed FROM next_codex_speed WHERE conversation=?", (conversation,)).fetchone()
                 next_speed = queued[0] if queued else "inherit"
                 speed_field = "requested_speed"
-            pending = db.execute(f"""SELECT id AS dispatch_id, substr(prompt,1,480) AS prompt, mode, {speed_field} AS codex_speed FROM jobs
+            model_field = "NULL"
+            if db.execute("PRAGMA user_version").fetchone()[0] >= 3:
+                model_field = "requested_codex_model"
+            if db.execute("PRAGMA user_version").fetchone()[0] >= 4:
+                default_model = saved_model(db)
+            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, id AS dispatch_id, substr(prompt,1,480) AS prompt, mode, {speed_field} AS codex_speed FROM jobs
                  WHERE conversation=? AND status='pending' ORDER BY created,rowid LIMIT 1""", (conversation,)).fetchone()
+    executors = availability()
+    available = [key for key, info in executors.items() if info["available"]]
     return {"conversation_id": conversation, "next_codex_speed": next_speed, "configured_fast": configured_fast(),
-            "route_executor": route,
-            "pending_choice": dict(pending) if pending else None, "executors": availability()}
+            "codex_model_policy": policy, "model_policy_managed": POLICY_ENV in os.environ,
+            "default_codex_model": default_model, "route_executor": effective_executor(route, available),
+            "pending_choice": dict(pending) if pending else None, "executors": executors}
 
 
 def reap_interrupted():
@@ -410,18 +558,33 @@ def native_launches(conversation, requested, limit):
         return result
 
 
+def turn_model_fields(row, trace):
+    if row["executor"] != "codex":
+        return {}
+    if "codex_model_source" in row.keys() and row["codex_model_source"]:
+        return {key: row[key] for key in ("requested_codex_model", "launch_codex_model", "codex_model_source") if row[key]}
+    # Old workers used trace.model for the launcher argument.
+    return {"launch_codex_model": trace["model"]} if trace.get("model") else {}
+
+
 def merge_sessions(sessions, limit, requested, repo_identity, format_time, conversation="", *, summary_only=False):
     with connection() as db:
         if db is None:
             return
         ids = {did for s in sessions for did in s.get("dispatch_ids", [])}
         lookup = ids | {value for value in requested if value}
-        where = "status!='pending'" + (" AND conversation=?" if conversation else "")
+        # Withdrawn pending jobs retain their idempotency receipt but never had a run.
+        where = "status!='pending' AND started IS NOT NULL" + (" AND conversation=?" if conversation else "")
         params = (conversation,) if conversation else ()
         columns = "*"
         if summary_only:
             columns = ("id,conversation,prompt,cwd,mode,effort,resume,executor,status,created,started,updated,"
                        "json_remove(trace,'$.events','$.files','$.pending_files') AS trace")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version >= 1:
+                columns += ",codex_speed"
+            if version >= 3:
+                columns += ",requested_codex_model,launch_codex_model,codex_model_source"
         rows = {r["id"]: r for r in db.execute(f"""SELECT {columns} FROM jobs WHERE {where}
                 ORDER BY (status='running') DESC, started DESC LIMIT ?""", (*params, limit))}
         for did in lookup - rows.keys():
@@ -437,6 +600,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                 trace = traces[row["id"]]
                 if row["executor"] == "codex" and not t.get("final_message") and trace.get("final_message"):
                     t["final_message"] = trace["final_message"]
+                t.update(turn_model_fields(row, trace))
                 t.update(run_models.labels(row, trace))
                 if trace.get("workspace_kind"):
                     t["workspace_kind"] = trace["workspace_kind"]
@@ -471,13 +635,14 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
         started, updated, status = row["started"], row["updated"], row["status"]
         events = trace.get("events", [])
         turn = dict(turn_id=did, dispatch_id=did, conversation_id=row["conversation"], executor=row["executor"],
-                    native_session_id=trace.get("resume_session_id") or trace.get("session_id", ""), model=trace.get("model", ""), effort=row["effort"] if row["executor"] == "codex" else "",
+                    native_session_id=trace.get("resume_session_id") or trace.get("session_id", ""), model="", effort=row["effort"] if row["executor"] == "codex" else "",
                     cwd=cwd, workspace_kind=trace.get("workspace_kind"), prompt=row["prompt"], final_message=trace.get("final_message", ""), status=status,
                     started_ms=started, started_fmt=format_time(started), ended_fmt=format_time(updated) if status != "running" else "",
                     last_event_ms=trace.get("last_event_ms"), duration_s=(updated-started)/1000 if status != "running" else None,
                     events=events, files=trace.get("files", []), cmd_count=sum(e["kind"] == "command" and e.get("is_shell", True) for e in events), tokens=None)
         if row["executor"] == "codex" and "codex_speed" in row.keys():
             turn["codex_speed"] = row["codex_speed"]
+        turn.update(turn_model_fields(row, trace))
         turn.update(run_models.labels(row, trace))
         sessions.append(dict(session_id=did, dispatch_ids=[did], direction="ag_to_" + row["executor"], conversation_id=row["conversation"], executor=row["executor"],
                              cwd=cwd, project=project, project_root=project_root, project_key=project_key,

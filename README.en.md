@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English**
 
-[![Version](https://img.shields.io/badge/version-2.1.5-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.2.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -48,14 +48,14 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
   Amber for Codex, blue for DSH. Pace adapts to the task description, similar completed runs, and observed work. With auto-follow enabled, the bar stays pinned above long command lists and briefly brightens on completion before revealing the summary.
 - **Live Commands, Highlighted Diffs & Token Breakdown**  
   Expand live shell/PowerShell output, syntax-highlighted source & Markdown reads, and red/green diffs. Check the real dispatcher and executor model, reasoning effort, and input/output/cache token totals at a glance.
+- **Two-Mode Codex Model Control (v2.2)**  
+  Defaults to **Follow configuration** (`ANTIGRAVITY_MONITOR_CODEX_MODEL` or local CLI default, blocking accidental model overrides). Switch to **Allow per-dispatch override** in the toolbar's Codex model settings (next to Codex Fast in narrow panes) to pick a persistent default across all local conversations from your live Codex CLI catalog, or pass an explicit `codex_model` for a single dispatch (`param > panel default > env > CLI default`). DSH preserves the selection, returning to **Follow configuration** suspends it, and **Antigravity keeps auto-selecting `effort` in both modes**.
 - **Per-Task Codex Fast Toggle**  
   Choose Fast, standard, or CLI-configured speed for the next Codex task (complete with particle motion). Switching to DSH neatly hides the toggle while keeping your next Codex preset intact.
 - **Read-Only → Write Resumes & Safe Git Checkouts**  
   Start with a read-only inspection in a Git repo and continue seamlessly in an isolated writable worktree. The initial checkout carries over your **uncommitted edits/deletions/new files** as well as **initialized Git submodules** (Git 2.42+ required before a repo's first commit). If Git is missing or a submodule isn't ready, write tasks pause safely before launching so you can retry with the same dispatch ID once fixed; plain folders and read-only runs don't require Git, and no-project conversations share one scratch directory across both executors.
-- **Conversation-Scoped History & One-Click Cancel**  
-  Opens on the current conversation by default; switch to **All History** to search across projects or inspect standalone Codex runs (even in narrow panes). Each confirmation starts only the task in front of you, and running Codex tasks can be stopped anytime via **Cancel** with automatic recovery for external stops.
-- **Delete a completed dispatch conversation**
-  Open the conversation row’s **⋮** menu and choose **永久删除此对话**. Review the scope of the deletion before confirming. Deleting a Codex conversation also removes its spawned child conversations.
+- **Conversation-Scoped History, One-Click Cancel & Cleanup**  
+  Opens on the current conversation by default; switch to **All History** to search across projects or inspect standalone Codex runs (even in narrow panes). Confirmations launch only the active task (with a cancel option for pending dispatches), running Codex turns can be stopped anytime via **Cancel**, and finished conversations can be permanently deleted from their **`⋮`** menu with a clear scope preview.
 - **Opt-In In-Panel Updates**  
   Checks GitHub Releases on open (and every 6 hours while open). Nothing downloads until you click **Update to v…**; active tasks finish safely first, and local history stays readable offline.
 
@@ -171,6 +171,7 @@ Add any of these under `mcpServers.monitor.env` in `~/.gemini/config/plugins/ant
 | :--- | :--- | :--- |
 | `ANTIGRAVITY_MONITOR_CODEX_PATH` | Absolute path to a portable Codex CLI binary | Auto-detected |
 | `ANTIGRAVITY_MONITOR_DSH_PATH` | Absolute path to a portable DSH CLI binary | Auto-detected |
+| `ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY` | Override the panel policy with `inherit_only` or `allow_override` | Follow configuration, editable in the panel |
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL` | Pin a Codex model for monitor dispatches only | Uses local Codex CLI config |
 | `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1` | Opt in to credentials saved in DSH Desktop | Disabled |
 | `ANTIGRAVITY_MONITOR_WRITE_SANDBOX=full-access` | Allow full filesystem access for write tasks in controlled environments | `workspace-write` (read tasks stay `read-only`) |

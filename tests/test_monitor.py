@@ -670,6 +670,8 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(title, 'Poll Codex State')
                 self.assertTrue(description)
                 self.assertEqual(meta, {'ui': {'visibility': ['app']}})
+                for name in ("set_codex_model_policy", "set_default_codex_model", "list_codex_models", "cancel_pending_dispatch"):
+                    self.assertEqual(server.mcp.tools[name][2], {"ui": {"visibility": ["app"]}})
                 self.assertEqual(server.mcp.resources[app_uri], (
                     'Codex Monitor UI', 'text/html;profile=mcp-app', {'ui': {'prefersBorder': False}},
                 ))
@@ -960,11 +962,42 @@ class MonitorTests(unittest.TestCase):
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            fake.write_text('''import json,sys\nfor line in sys.stdin:\n m=json.loads(line); method=m.get("method"); i=m.get("id")\n if i is None: continue\n if method=="initialize": result={}\n elif method=="tools/list": result={"tools":[{"name":"open_codex_monitor"},{"name":"get_codex_state"},{"name":"get_monitor_events"},{"name":"cancel_monitor_dispatch"},{"name":"delete_monitor_chat"},{"name":"check_monitor_update"},{"name":"install_monitor_update"},{"name":"dismiss_monitor_upgrade"},{"name":"confirm_monitor_dispatch"},{"name":"set_monitor_executor"},{"name":"set_codex_dispatch_speed"}]}\n elif method=="tools/call": result={"structuredContent":{"sessions":[]}}\n else: result={"contents":[{"text":"<html>ok</html>"}]}\n print(json.dumps({"jsonrpc":"2.0","id":i,"result":result}),flush=True)\n''',encoding='utf-8')
+            panel_names = ["set_codex_model_policy", "set_default_codex_model", "list_codex_models", "cancel_pending_dispatch"]
+            tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_monitor_events",
+                     "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
+                     "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "set_monitor_executor", "set_codex_dispatch_speed")]
+            tools.extend({"name": name, "_meta": {"ui": {"visibility": ["app"]}}} for name in panel_names)
+            listing = fake.with_suffix(".json")
+            listing.write_text(json.dumps(tools), encoding="utf-8")
+            fake.write_text('''import json, sys
+from pathlib import Path
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    method = msg["method"]
+    if method == "initialize":
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": json.loads(Path(__file__).with_suffix(".json").read_text(encoding="utf-8"))}
+    elif method == "tools/call":
+        assert msg["params"]["name"] == "get_codex_state"
+        result = {"structuredContent":{"sessions":[]}}
+    else:
+        result = {"contents":[{"text":"<html>ok</html>"}]}
+    print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}),flush=True)
+''', encoding="utf-8")
             config['mcpServers']['monitor']['args'] = [str(fake)]
             (target/'mcp_config.json').write_text(json.dumps(config),encoding='utf-8')
             args.panel_only = True  # The fake server supplies panel resources only.
             self.assertTrue(installer.verify(args)['verified'])
+            for name in panel_names:
+                others = [tool for tool in tools if tool["name"] != name]
+                for extra in ([], [{"name": name}], [{"name": name, "_meta": {"ui": {"visibility": ["model", "app"]}}}]):
+                    listing.write_text(json.dumps(others + extra), encoding="utf-8")
+                    with self.subTest(name=name, extra=extra), self.assertRaisesRegex(RuntimeError, name):
+                        installer.verify(args)
+            listing.write_text(json.dumps(tools), encoding="utf-8")
             fake.write_text(fake.read_text(encoding='utf-8').replace('{"sessions":[]}', '{"error":"bad state"}'), encoding='utf-8')
             with self.assertRaisesRegex(RuntimeError, '任务状态'):
                 installer.verify(args)
@@ -1101,7 +1134,7 @@ class MonitorTests(unittest.TestCase):
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.1.5')
+        self.assertEqual(manifest['version'],'2.2.0')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1428,7 +1461,14 @@ context.state = {sessions:[{session_id:'s',status:'running',turns:[job]}]};
 context.app = {};
 context.document.querySelectorAll = selector => selector === 'details[data-key]' ?
   ['cancel','worktree'].map(k=>({dataset:{key:'dispatch:job:'+k},open:true})) : [];
+job.launch_codex_model = 'Requested-B';
+job.model = 'Observed-C';
 context.render();
+assert.ok(feed.innerHTML.includes('请求 Requested-B / 运行记录 Observed-C'));
+delete job.model;
+context.render();
+assert.ok(feed.innerHTML.includes('请求 Requested-B'));
+assert.ok(!feed.innerHTML.includes('Observed-C'));
 assert.match(feed.innerHTML, /data-key="dispatch:job:cancel" open/);
 assert.match(feed.innerHTML, /data-key="dispatch:job:worktree" open/);
 assert.match(feed.innerHTML, /2 个文件/);
@@ -1556,16 +1596,33 @@ function fixture({ web = false, search = '', controls = false } = {}) {
     'live-text': labels, 'side-search': input, 'follow-btn': follow,
     'chat-feed': feed, 'chat-scroll': { scrollTo: () => scrolls.push('bottom') },
   };
-  const picks = [];
+  const picks = [], policyButtons = [];
+  let focused;
+  const element = () => ({
+    dataset:{}, attrs:{}, events:{}, children:[], classList:{toggle(){}},
+    addEventListener(name,fn){this.events[name]=fn}, focus(){focused=this},
+    setAttribute(name,value){this.attrs[name]=value},
+    replaceChildren(){this.children=[]}, append(child){this.children.push(child)},
+    querySelectorAll(){return this.children},
+  });
   if (controls) {
     for (const id of ['route-control','route-fast','menu-reset','full-access-note','first-choice','choice-summary','defer-choice',
-                      'reopen-choice','choice-notice','route-notice','route-message','mixed-route']) nodes[id] = {};
+                      'cancel-pending','reopen-choice','choice-notice','route-notice','route-message','mixed-route']) nodes[id] = element();
     Object.assign(nodes['first-choice'], {open: false, showModal() { this.open = true; }, close() { this.open = false; }});
     nodes['reopen-choice'].focus = () => {};
     nodes['route-control'].querySelector = () => null;
     for (const key of ['codex','dsh']) {
       picks.push({dataset: {routePick:key}, setAttribute() {}}, {dataset:{pick:key}, setAttribute() {}});
     }
+    for (const id of ['choice-model','model-settings-btn','model-entry-value','model-preset','model-managed',
+                      'model-policy','model-status','model-preset-status','model-id','model-picker','model-picker-btn',
+                      'model-picker-value','model-manual','model-manual-toggle','catalog-status',
+                      'model-options','model-settings']) nodes[id] = element();
+    policyButtons.push(...['inherit_only','allow_override'].map(modelPolicy => Object.assign(element(), {dataset:{modelPolicy}})));
+    Object.assign(nodes['model-settings'], {
+      showModal(){this.open=true}, close(){this.open=false;this.events.close()},
+      querySelectorAll(){return policyButtons},
+    });
     nodes.fast = {setAttribute(k,v) { this[k]=v; }, getAttribute(k) { return this[k]; }};
   }
   const bridge = { connect: async () => {}, close: async () => {}, getHostContext: () => ({}), callServerTool: (args) => new Promise((resolve) => requests.push({ args, resolve })) };
@@ -1579,12 +1636,12 @@ function fixture({ web = false, search = '', controls = false } = {}) {
     window, location: { search }, URLSearchParams, App: function () { return bridge; },
     fetch: async (url) => ({ ok: url.startsWith('/api/state?'), json: async () => ({ sessions: [] }) }),
     setInterval: (_fn, delay) => intervals.push(delay),
-    document: { addEventListener() {}, createElement: () => ({}), querySelector: () => null, getElementById: (id) => nodes[id], querySelectorAll: (s) => s.includes('#side-search') ? [input] : s.includes('[data-route-pick]') ? picks : controls && s === '[data-fast]' ? [nodes.fast] : [], documentElement: { setAttribute() {} } },
+    document: { addEventListener() {}, createElement: element, get activeElement() {return focused}, querySelector: () => null, getElementById: (id) => nodes[id], querySelectorAll: (s) => s.includes('#side-search') ? [input] : s.includes('[data-route-pick]') ? picks : controls && s === '[data-fast]' ? [nodes.fast] : [], documentElement: { setAttribute() {} } },
   });
   vm.runInContext(code + '\nif(app){bindHost(app);connected=true;}', context);
   const read = (expression) => vm.runInContext(expression, context);
   const query = (value) => { input.value = value; input.oninput(); };
-  return { read, bridge, query, input, follow, badge, feed, scrolls, intervals, requests, nodes, picks };
+  return { read, bridge, query, input, follow, badge, feed, scrolls, intervals, requests, nodes, picks, policyButtons };
 }
 
 function turn(turn_id, status, dispatch_id) {
@@ -1598,7 +1655,8 @@ function session(session_id, project, turns) {
   const panel = fixture({controls: true});
   panel.read('wireControls()');
   const {nodes, picks} = panel;
-  const bound = {sessions: [], conversation_id:'chat-A', write_sandbox:'full-access', configured_fast:true};
+  const bound = {sessions: [], conversation_id:'chat-A', write_sandbox:'full-access', configured_fast:true, codex_model_policy:'inherit_only',
+                 executors:{codex:{available:true},dsh:{available:true}}};
   const pending = {...bound, pending_choice:{dispatch_id:'first',prompt:'Read project'}};
   const reply = async (data) => {
     panel.requests.at(-1).resolve({structuredContent: data});
@@ -1606,9 +1664,22 @@ function session(session_id, project, turns) {
   };
   panel.read('pollNow()');
   assert.equal(panel.requests.at(-1).args.arguments.conversation_id, undefined);
-  await reply(pending);
+  await reply(bound);
+  assert.equal(nodes['route-control'].hidden, false);
+  assert.equal(nodes['route-fast'].hidden, true);
+  assert.equal(nodes['model-settings-btn'].hidden, false);
+  nodes['model-settings-btn'].onclick();
+  assert.equal(nodes['model-settings'].open, true);
+  nodes['model-settings'].close();
+  panel.read('applyIncoming('+JSON.stringify(pending)+')');
   assert.equal(nodes['first-choice'].open, true);
-  assert.equal(nodes['route-control'].hidden, true);
+  nodes['cancel-pending'].onclick();
+  assert.equal(panel.requests.at(-1).args.name, 'cancel_pending_dispatch');
+  assert.equal(panel.requests.at(-1).args.arguments.dispatch_id, 'first');
+  assert.equal(panel.requests.at(-1).args.arguments.conversation_id, 'chat-A');
+  await reply(bound);
+  assert.equal(nodes['first-choice'].open, false);
+  panel.read('applyIncoming('+JSON.stringify(pending)+')');
   nodes['defer-choice'].onclick();
   panel.read('applyIncoming(state)');
   assert.equal(nodes['first-choice'].open, false);
@@ -1635,6 +1706,84 @@ function session(session_id, project, turns) {
   assert.equal(nodes['route-fast'].hidden, false);
   assert.equal(nodes['menu-reset'].hidden, false);
   assert.equal(nodes.fast['aria-checked'], 'false');
+  assert.equal(nodes['model-settings-btn'].hidden, false);
+  nodes['model-settings-btn'].onclick();
+  assert.equal(nodes['model-settings'].open, true);
+  assert.equal(nodes['model-preset'].hidden, true);
+  const allow = panel.policyButtons[1];
+  nodes['model-policy'].events.click({target:{closest:()=>allow}});
+  assert.equal(panel.requests.at(-1).args.name, 'set_codex_model_policy');
+  const unlocked = {...saved, route_executor:'codex', codex_model_policy:'allow_override'};
+  await reply(unlocked);
+  assert.equal(allow.attrs['aria-pressed'], 'true');
+  assert.equal(panel.requests.at(-1).args.name, 'list_codex_models');
+  await reply({models:[{model:'vendor/A',displayName:'Example A'},{model:'vendor/B',displayName:'Example B'}]});
+  const picker = nodes['model-picker-btn'];
+  const list = nodes['model-options'];
+  const [inherit, modelA, modelB] = list.children;
+  assert.equal(inherit.children[0].textContent, '跟随配置（不固定）');
+  assert.deepEqual(modelA.children.map(e=>e.textContent), ['Example A','vendor/A']);
+  const chooseModel = option => list.events.click({target:{closest:()=>option}});
+  picker.onclick();
+  assert.equal(list.hidden, false);
+  chooseModel(modelA);
+  assert.equal(panel.requests.at(-1).args.arguments.model, 'vendor/A');
+  await reply({...unlocked,default_codex_model:'vendor/A'});
+  assert.equal(nodes['model-preset-status'].textContent, '当前默认：vendor/A（跨对话持续生效）');
+  assert.equal(nodes['model-settings-btn'].title, 'Codex 模型 · vendor/A');
+  picker.onclick();
+  assert.equal(list.children.length, 3);
+  assert.equal(modelA.attrs['aria-selected'], 'true');
+  nodes['model-picker'].events.keydown({key:'ArrowDown',preventDefault(){},stopPropagation(){}});
+  assert.equal(panel.read('document.activeElement.dataset.model'), 'vendor/B');
+  chooseModel(modelB);
+  assert.equal(panel.requests.at(-1).args.arguments.model, 'vendor/B');
+  await reply({...unlocked,default_codex_model:'vendor/B'});
+  nodes['model-manual-toggle'].onclick();
+  assert.equal(nodes['model-id'].value, 'vendor/B');
+  nodes['model-id'].value = 'draft';
+  panel.read("applyIncoming({...state,default_codex_model:'updated'})");
+  assert.equal(nodes['model-id'].value, 'draft');
+  nodes['model-manual-toggle'].onclick();
+  nodes['model-manual-toggle'].onclick();
+  assert.equal(nodes['model-id'].value, 'updated');
+  nodes['model-id'].value = '-invalid';
+  nodes['model-manual'].onsubmit({preventDefault(){}});
+  assert.equal(panel.read("document.activeElement === document.getElementById('model-id')"), true);
+  assert.equal(nodes['model-id'].attrs['aria-invalid'], 'true');
+  assert.match(nodes['model-status'].textContent, /模型 ID/);
+  assert.match(fs.readFileSync('../plugin/ui/app.html','utf8'), /id="model-id"[^>]*aria-describedby="model-status"/);
+  picker.onclick();
+  nodes['model-picker'].events.keydown({key:'Escape',preventDefault(){},stopPropagation(){}});
+  assert.equal(list.hidden, true);
+  assert.equal(nodes['model-settings'].open, true);
+  picker.onclick();
+  chooseModel(inherit);
+  assert.equal(panel.requests.at(-1).args.arguments.model, '');
+  await reply({...unlocked,default_codex_model:null});
+  assert.equal(nodes['model-preset-status'].textContent, '当前跟随配置（仅在单次传参时覆盖）');
+  nodes['model-settings'].close();
+  nodes['model-settings-btn'].onclick();
+  await reply({models:[],error:'offline'});
+  assert.equal(nodes['model-manual'].hidden, false);
+  nodes['model-id'].value = 'manual/A';
+  nodes['model-manual'].onsubmit({preventDefault(){}});
+  assert.equal(panel.requests.at(-1).args.arguments.model, 'manual/A');
+  await reply({...unlocked,default_codex_model:'manual/A'});
+  panel.read("applyIncoming({...state,codex_model_policy:'inherit_only'})");
+  assert.equal(nodes['model-settings-btn'].title, 'Codex 模型 · 跟随配置');
+  panel.read("applyIncoming({...state,codex_model_policy:'allow_override',route_executor:'dsh'})");
+  assert.equal(nodes['model-settings'].open, false);
+  assert.equal(nodes['model-settings-btn'].hidden, true);
+  panel.read("applyIncoming({...state,route_executor:'codex',executors:{codex:{available:false},dsh:{available:true}}})");
+  assert.equal(nodes['model-settings-btn'].hidden, true);
+  panel.read("applyIncoming({...state,route_executor:'dsh',executors:{codex:{available:true},dsh:{available:false}},model_policy_managed:true})");
+  assert.equal(nodes['model-settings-btn'].hidden, false);
+  nodes['model-settings-btn'].onclick();
+  assert.equal(nodes['model-managed'].hidden, false);
+  assert.equal(allow.disabled, true);
+  await reply({models:[]});
+  assert.equal(nodes['model-id'].value, 'manual/A');
   const f = fixture();
   f.read('wireControls()');
   const send = (sessions, extra = {}) => f.bridge.ontoolresult({ structuredContent: { sessions, ...extra } });
