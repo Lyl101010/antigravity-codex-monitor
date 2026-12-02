@@ -16,6 +16,7 @@ type TurnEvent =
   | { kind: 'command'; call_id?: string; tool?: string; is_shell?: boolean; phase?: 'waiting' | 'returned' | 'error' | 'interrupted'; started_ms?: number; ts: string; cmd: string; exit_code: number | null; duration_s: number | null; output: string }
   | { kind: 'file_change'; ts: string; changes: DiffChange[] };
 type TokenStats = { input?: number; cached?: number; output?: number; reasoning?: number; total: number; scope?: 'request' | 'session' | 'turn' };
+type TextField = 'prompt' | 'final_message';
 type Turn = {
   direction?: string;
   workspace_kind?: string;
@@ -46,6 +47,8 @@ type Turn = {
   cwd: string;
   prompt: string;
   final_message: string;
+  prompt_revision?: string;
+  final_message_revision?: string;
   events: TurnEvent[];
   files: FileSummary[];
   cmd_count: number;
@@ -99,7 +102,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.2.4' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.2.5' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -277,6 +280,13 @@ function commandActivity(ev: CommandEvent): string {
   return ev.phase === 'waiting' || (!ev.phase && ev.exit_code == null) ? cmd + '（等待结果）' : '已执行：' + cmd;
 }
 
+const fileKinds = new Map([
+  ['add', {label:'新建', mark:'+', css:'k-add'}],
+  ['delete', {label:'删除', mark:'−', css:'k-del'}],
+  ['write', {label:'写入', mark:'写入', css:'k-write'}],
+]);
+const updatedFile = {label:'修改', mark:'~', css:'k-upd'};
+
 function latestTaskActivity(s: Session): {text: string; waiting?: boolean} {
   const t = s.turns.at(-1);
   const events = t?.events || [];
@@ -297,7 +307,7 @@ function latestTaskActivity(s: Session): {text: string; waiting?: boolean} {
     if (ev.kind === 'command') return {text: commandActivity(ev)};
     if (ev.kind === 'file_change' && ev.changes.length) {
       const file = ev.changes[0];
-      const action = file.kind === 'add' ? '新建' : file.kind === 'delete' ? '删除' : '修改';
+      const action = (fileKinds.get(file.kind) || updatedFile).label;
       return {text: action + '文件：' + relPath(file.path, s.cwd) + (ev.changes.length > 1 ? ' 等 ' + ev.changes.length + ' 个文件' : '')};
     }
     if (ev.kind === 'commentary') {
@@ -1055,6 +1065,24 @@ function innerScrollers(feed: HTMLElement): Map<string, HTMLElement> {
   return nodes;
 }
 
+const expandedTurnTexts = new Map<string, {text?: string; loading?: boolean; error?: boolean}>();
+
+function turnTextKey(sessionId: string, turn: Turn, field: TextField): string {
+  return JSON.stringify([sessionId, turn.turn_id, turn.dispatch_id, field, turn[`${field}_revision`]]);
+}
+
+function turnText(sessionId: string, turn: Turn, field: TextField) {
+  const revision = turn[`${field}_revision`];
+  if (!revision) return {text:turn[field], button:''};
+  const key = turnTextKey(sessionId, turn, field);
+  const saved = expandedTurnTexts.get(key);
+  if (saved?.text !== undefined) return {text:saved.text, button:''};
+  const name = field === 'prompt' ? '派单内容' : '答复';
+  const label = saved?.loading ? '正在加载完整' + name + '…' : saved?.error ? '加载失败，点击重试' : '仅显示部分内容 · 查看完整' + name;
+  const button = `<button type="button" class="older-events" data-text-field="${field}" data-turn="${esc(turn.turn_id)}"${saved?.loading ? ' disabled' : ''}>${label}</button>`;
+  return {text:turn[field], button};
+}
+
 function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessions || []), migrated = false): void {
   const scroller = document.getElementById('chat-scroll');
   const prevScrollTop = scroller?.scrollTop ?? 0;
@@ -1191,6 +1219,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   if (!feedEl) return;
   const previousSid = lastRenderedSid;
   const sameTask = !!sess && sess.session_id === previousSid;
+  if (!sameTask) expandedTurnTexts.clear();
   const captureInner = () => new Map([...innerScrollers(feedEl)].map(([key, el]) => [key, el.scrollTop]));
   if (!sameTask && previousSid) {
     if (scroller) taskScrollPositions.set(previousSid, prevScrollTop);
@@ -1299,8 +1328,10 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       const executorOnRight = false;
 
       // --- 1. Dispatcher bubble (left if Codex, right if Antigravity) ---
-      const promptLines = (t.prompt || '').trim().split('\n');
-      const isLongPrompt = promptLines.length > 7 || (t.prompt || '').length > 420;
+      const prompt = turnText(sess.session_id, t, 'prompt');
+      const reply = turnText(sess.session_id, t, 'final_message');
+      const promptLines = (prompt.text || '').trim().split('\n');
+      const isLongPrompt = promptLines.length > 7 || (prompt.text || '').length > 420;
       const previewLines = promptLines.slice(0, 6).join('\n');
       const previewText = previewLines.length > 420 ? previewLines.slice(0, 420).replace(/[\uD800-\uDBFF]$/, '') + '…' : previewLines;
       const pKey = `${tKey}:fullprompt`;
@@ -1331,11 +1362,11 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
                 isLongPrompt
                   ? `<div class="rich-body">${formatRichText(previewText)}</div>
                      <details class="more-prompt" data-key="${esc(pKey)}" ${promptOpen ? 'open' : ''}>
-                       <summary>${promptOpen ? '收起完整派单内容' : `展开完整派单内容（共 ${promptLines.length} 行）`}</summary>
-                       <pre class="prompt-full">${esc(t.prompt)}</pre>
+                       <summary>${promptOpen ? '收起派单内容' : `展开${prompt.button ? '已载入的' : '完整'}派单内容（共 ${promptLines.length} 行）`}</summary>
+                       <pre class="prompt-full">${esc(prompt.text)}</pre>
                      </details>`
-                  : `<div class="rich-body">${formatRichText(t.prompt || '(等待指令)')}</div>`
-              }
+                  : `<div class="rich-body">${formatRichText(prompt.text || (prompt.button ? '' : '(等待指令)'))}</div>`
+              }${prompt.button}
             </div>
           </div>
         </div>`;
@@ -1435,17 +1466,17 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
             return (ev.changes || [])
               .map((ch, cIdx) => {
                 const cKey = `${eKey}:f:${cIdx}`;
-                const kLabel = ch.kind === 'add' ? '新建' : ch.kind === 'delete' ? '删除' : '修改';
-                const kCls = ch.kind === 'add' ? 'k-add' : ch.kind === 'delete' ? 'k-del' : 'k-upd';
+                const type = fileKinds.get(ch.kind) || updatedFile;
+                const missingDiff = ch.kind === 'write' ? 'DSH 未提供原文件状态，无法区分新建或覆盖。' : '本次工具记录未附逐行差异。';
                 return `
                   <div class="step">
                     <details class="step-box" data-key="${esc(cKey)}" ${expandedKeys.has(cKey) ? 'open' : ''}>
                       <summary>
-                        <span class="file-kind ${kCls}">${kLabel}</span>
+                        <span class="file-kind ${type.css}">${type.label}</span>
                         <span class="file-name">${esc(relPath(ch.path, sess.cwd))}</span>
-                        <span class="diff-hint">${ch.diff ? '查看变更 ▾' : '文件已更新'}</span>
+                        <span class="diff-hint">${ch.diff ? '查看变更 ▾' : ch.kind === 'write' ? '查看记录 ▾' : '文件已更新'}</span>
                       </summary>
-                      ${ch.diff ? `<pre class="diff-view"><code>${diffRows(ch.diff, ch.path)}</code></pre>` : '<div class="diff-view">本次工具记录未附逐行差异。</div>'}
+                      ${ch.diff ? `<pre class="diff-view"><code>${diffRows(ch.diff, ch.path)}</code></pre>` : `<div class="diff-view">${missingDiff}</div>`}
                     </details>
                   </div>`;
               })
@@ -1460,9 +1491,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           ? `<div class="touched-row">
               ${dedupFiles
                 .map((f) => {
-                  const kLabel = f.kind === 'add' ? '+' : f.kind === 'delete' ? '−' : '~';
-                  const kCls = f.kind === 'add' ? 'k-add' : f.kind === 'delete' ? 'k-del' : 'k-upd';
-                  return `<span class="touched-chip"><span class="chip-mark ${kCls}">${kLabel}</span><span>${esc(relPath(f.path, sess.cwd))}</span></span>`;
+                  const type = fileKinds.get(f.kind) || updatedFile;
+                  return `<span class="touched-chip"><span class="chip-mark ${type.css}">${type.mark}</span><span>${esc(relPath(f.path, sess.cwd))}</span></span>`;
                 })
                 .join('')}
             </div>`
@@ -1516,9 +1546,9 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               }
 
               ${
-                !isRun && t.final_message
+                !isRun && (reply.text || reply.button)
                   ? `<div class="reply-card ${executorOnRight ? 'reply-right' : 'reply-left'}">
-                      <div class="rich-body">${formatRichText(t.final_message)}</div>
+                      <div class="rich-body">${formatRichText(reply.text)}</div>${reply.button}
                       ${fileChipsHtml}
                     </div>`
                   : isRun && (executor !== 'dsh' || (!waitingCall && t.events.length > 0))
@@ -1718,6 +1748,49 @@ async function loadEarlier(button: HTMLButtonElement): Promise<void> {
   }
 }
 
+async function loadTurnText(button: HTMLButtonElement): Promise<void> {
+  const field = button.dataset.textField;
+  const session = state.sessions?.find(s => s.session_id === selectedSid);
+  const turn = session?.turns.find(t => t.turn_id === button.dataset.turn);
+  if (!session || !turn || (field !== 'prompt' && field !== 'final_message')) return;
+  const revision = turn[`${field}_revision`];
+  if (!revision) return;
+  const key = turnTextKey(session.session_id, turn, field);
+  if (expandedTurnTexts.get(key)?.loading) return;
+  const loading = {loading:true};
+  expandedTurnTexts.set(key, loading);
+  const epoch = stateEpoch;
+  const scope = {conversation_id:hostConversation || viewedConversation || state.conversation_id || '', all_history:allHistory};
+  const params = {session_id:session.session_id, turn_id:turn.turn_id, dispatch_id:turn.dispatch_id || '', field, revision};
+  const chunks: string[] = [];
+  render();
+  try {
+    let start = 0;
+    while (true) {
+      let page: {text?: unknown; next?: unknown} | undefined;
+      if (isWebMode) {
+        const response = await fetch('/api/text?' + new URLSearchParams({...params, start:String(start)}));
+        if (response.ok) page = await response.json();
+      } else if (app) {
+        const response = await app.callServerTool({name:'get_monitor_text', arguments:{...params, ...scope, start}});
+        if (!response.isError) page = response.structuredContent;
+      }
+      if (epoch !== stateEpoch || expandedTurnTexts.get(key) !== loading) return;
+      if (!page || typeof page.text !== 'string' || !page.text.length) throw Error();
+      chunks.push(page.text);
+      if (page.next === null) break;
+      if (typeof page.next !== 'number' || !Number.isSafeInteger(page.next) || page.next <= start) throw Error();
+      start = page.next;
+    }
+    expandedTurnTexts.set(key, {text:chunks.join('')});
+  } catch {
+    if (expandedTurnTexts.get(key) === loading) expandedTurnTexts.set(key, {error:true});
+  } finally {
+    if (expandedTurnTexts.get(key) === loading) expandedTurnTexts.delete(key);
+    if (selectedSid === session.session_id) render();
+  }
+}
+
 async function connectHost(): Promise<void> {
   if (!app || connecting || Date.now() < retryAfter) return;
   connecting = true;
@@ -1750,7 +1823,8 @@ async function pollNow(): Promise<void> {
     if (isWebMode) {
       const params = new URLSearchParams({last_fingerprint: lastFingerprint, query: searchQuery,
         session_id: pinnedTarget?.sessionId || selectedSid || '', dispatch_id: pinnedTarget?.dispatchId || ''});
-      if (viewedConversation != null) params.set('conversation_id', viewedConversation);
+      const deckConversation = viewedConversation ?? (searchQuery ? state.conversation_id : undefined);
+      if (deckConversation != null) params.set('conversation_id', deckConversation);
       const resp = await fetch('/api/state?' + params, { cache: 'no-store' });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       data = await resp.json();
@@ -2141,6 +2215,8 @@ function wireControls(): void {
       }).then(() => { stop.textContent = '正在中止…'; }).catch(error => { stop.textContent = String(error.message || '中止失败，请重试'); stop.disabled = false; });
       return;
     }
+    const text = (event.target as Element).closest<HTMLButtonElement>('button[data-text-field]');
+    if (text) { void loadTurnText(text); return; }
     const older = (event.target as Element).closest<HTMLButtonElement>('.older-events[data-before]');
     if (older) { void loadEarlier(older); return; }
     const trace = (event.target as Element).closest('summary.trace-summary')?.parentElement as HTMLDetailsElement | null;

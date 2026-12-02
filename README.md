@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![Version](https://img.shields.io/badge/version-2.2.4-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.2.5-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -47,7 +47,7 @@
 - **会自己算节奏的双色进度条**  
   Codex 橙金火花、DSH 蓝色扫光，结合任务描述、同类历史耗时和实时工作量估算节奏。开着「自动跟随」，命令列表滚再长，进度条都会稳稳吸顶；任务跑完拉满提亮，再放出总结。
 - **命令、代码、红绿 Diff 与用量一目了然**  
-  随时展开正在跑的命令、PowerShell、代码/Markdown 读取与文件 Diff（自带语法高亮与红绿增删标记），还能核对派单方与执行方的真实模型、思考强度，以及输入/输出 Token 和缓存命中。
+  随时展开正在跑的命令、PowerShell、代码/Markdown 读取与文件 Diff（自带语法高亮与红绿增删标记），还能核对派单方与执行方的真实模型、思考强度，以及输入/输出 Token 和缓存命中。日志较长时，面板会标出尚未显示的派单内容或答复。点击「查看完整」即可读到末尾。
 - **Codex 双模式选模：默认稳走配置，按需解锁自选（v2.2）**  
   默认「**跟随配置**」：走 `ANTIGRAVITY_MONITOR_CODEX_MODEL` 或本机 CLI 默认模型，并由服务端拦住 AI 擅自换模型。在宽栏顶栏「**Codex 模型**」（窄侧栏在 Fast 开关右侧）切到「**允许按单指定**」后，可直接从本机 Codex 实时模型列表选一个跨对话持续生效的默认模型，也支持用户在对话或自定义规则里传 `codex_model` 临时覆盖当单（优先级：`单次参数 > 面板默认模型 > 环境变量 > CLI 默认`）。切换 DSH 保留选择，切回「跟随配置」暂停生效；**两种模式下，Antigravity 始终按任务智能分配 `effort`**。
 - **随插件启用的协作规则**

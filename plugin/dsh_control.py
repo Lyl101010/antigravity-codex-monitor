@@ -1,13 +1,17 @@
 """Run-scoped panel cancellation for a single DSH headless process tree."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import os
 from pathlib import Path
+import select
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import uuid
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch_log
 
 
@@ -37,11 +41,73 @@ def request_stop(token):
         flag.write(b"1")
 
 
-def command(args):
+def command(args, flag):
+    return [sys._base_executable, "-I", __file__, str(os.getpid()), flag.stem, *args]
+
+
+@contextmanager
+def exit_probe(pid):
+    """Observe an owned POSIX child's exit without releasing its process-group ID."""
+    if hasattr(os, "waitid"):
+        yield lambda: os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        return
+    # CPython on macOS exposes kqueue instead of waitid.
+    with closing(select.kqueue()) as queue:
+        event = select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                              fflags=select.KQ_NOTE_EXIT)
+        try:
+            queue.control([event], 0, 0)
+        except ProcessLookupError:
+            yield lambda: True  # The child exited before registration and is still waitable.
+        else:
+            yield lambda: queue.control(None, 1, 0)
+
+
+def supervise(owner, token, args):
     if os.name == "nt":
-        # This wrapper holds a kill-on-close Job containing DSH and its descendants.
-        return [sys._base_executable, "-I", str(Path(__file__).with_name("windows_job.py")), *args]
-    return args
+        from windows_job import protect_windows_children
+        protect_windows_children()
+        run = {"run_token": token, "run_host": socket.gethostname()}
+        path = dispatch_log.log_path()
+        if dispatch_log.active(path, run) is not True:
+            return 130
+        child = subprocess.Popen(args)
+        while dispatch_log.active(path, run) is True:
+            try:
+                return child.wait(timeout=.2)
+            except subprocess.TimeoutExpired:
+                pass
+        return 130  # Exiting closes the Job handle, terminating every descendant.
+
+    stopping = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda *_: stopping.set())
+    if os.getppid() != owner or stopping.is_set():
+        return 130
+    child = subprocess.Popen(args, start_new_session=True)
+    completed = False
+    try:
+        with exit_probe(child.pid) as exited:
+            while os.getppid() == owner and not stopping.is_set():
+                if exited():
+                    completed = True
+                    break
+                stopping.wait(.15)
+    finally:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError as exc:
+            if sys.platform != "darwin":
+                raise
+            # Darwin can report EPERM while the last group member is exiting.
+            try:
+                child.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                raise exc from None
+        child.wait()
+    return child.returncode if completed else 130
 
 
 def stop_tree(child):
@@ -49,7 +115,7 @@ def stop_tree(child):
         if os.name == "nt":
             child.kill()
         else:
-            os.killpg(child.pid, signal.SIGKILL)
+            child.terminate()  # The supervisor owns and reaps the CLI group.
     except ProcessLookupError:
         pass
 
@@ -70,7 +136,7 @@ def watch(child, flag):
                 finished.wait(0.2)
         except OSError as exc:
             errors.append(exc)
-            child.kill()
+            stop_tree(child)
 
     watcher = threading.Thread(target=monitor, daemon=True)
     watcher.start()
@@ -84,3 +150,11 @@ def watch(child, flag):
         watcher.join()
     if errors:
         raise errors[0]
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(supervise(int(sys.argv[1]), sys.argv[2], sys.argv[3:]))
+    except (OSError, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(1)

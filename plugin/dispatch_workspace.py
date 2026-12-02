@@ -373,7 +373,7 @@ def seed_submodules(repo, target, scope, covered, entries, *, migrate):
 
 def snapshot_patch(repo, revision, scope, *, cached=False):
     # git apply strips a single component. Never inherit a user's diff path prefixes or submodule display format.
-    return git(repo, "--literal-pathspecs", "diff", *(["--cached"] if cached else []),
+    return git(repo, "--literal-pathspecs", "diff", *(["--cached"] if cached else []), "--no-color", "--unified=3",
                "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--ignore-submodules=dirty",
                "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", revision, "--", scope).stdout
 

@@ -53,8 +53,60 @@ def request_title(workspace_id, previous, title):
     atomic_write(path, content)
 
 
-def desktop_change(plugin, enable=True):
-    profile = home() / "profiles" / "desktop"
+GROUP_START = "# BEGIN antigravity-codex-monitor workspace groups"
+GROUP_END = "# END antigravity-codex-monitor workspace groups"
+
+
+def insert_desktop_group(text, plugin, newline):
+    # Locate only the root collection. Keep the user's YAML entries, comments,
+    # quoting and encoding intact, even when upgrading an older installation
+    # whose Python environment has no YAML parser.
+    path = (plugin / "scripts/dsh-workspaces.mjs").resolve().as_posix()
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        content = line.lstrip(" \t")
+        if re.match(r"---(?=\s|$)", content):
+            content = content[3:].lstrip(" \t")
+        # A sequence may have an explicit tag and/or an anchor before it.
+        content = re.sub(r"^(?:(?:&[^\s,\[\]{}]+|!<[^>]+>|![^\s]*)[ \t]+)*", "", content)
+        value = content.strip()
+        if not value or value.startswith(("#", "%")) or re.fullmatch(r"(?:&\S+|!\S*)", value):
+            offset += len(line)
+            continue
+        if value.startswith("["):
+            # A trailing comma is valid even when the original flow list is empty.
+            pos = offset + len(line) - len(content) + 1
+            entry = {"insert": [{"id": "antigravity-monitor-workspaces", "name": path,
+                                 "inject": ["workspaceRegistry", "sessionController"]}]}
+            addition = newline.join((" " + GROUP_START + " (flow)", json.dumps(entry, ensure_ascii=False) + ",",
+                                     GROUP_END + " (flow)", ""))
+            return text[:pos] + addition + text[pos:]
+        if re.match(r"-(?:\s|$)", value):
+            indent = " " * (len(line) - len(content))
+            # Keep explicit document boundaries after the new block item.
+            end = re.search(r"(?m)^(?:\.\.\.|---)(?=\s|$)", text[offset:])
+            pos = offset + end.start() if end else len(text)
+            # With an unterminated last line, a new newline could change the
+            # value of a trailing YAML block scalar. Insert before the list.
+            if not end and not text.endswith("\n"):
+                pos = offset
+            item = (GROUP_START, indent + "- insert:", indent + "    - id: antigravity-monitor-workspaces",
+                    indent + "      name: " + json.dumps(path, ensure_ascii=False),
+                    indent + "      inject: [workspaceRegistry, sessionController]", GROUP_END, "")
+            return text[:pos] + newline.join(item) + text[pos:]
+        if re.match(r"\.\.\.(?:\s|$)", value):
+            break
+        raise ValueError("DSH 桌面配置的根节点须为补丁列表，请检查 cordis.patch.yml。")
+    # An empty document (possibly comments or a document header) is an empty
+    # patch list. Leave that list in place when the bridge is later removed.
+    prefix = text[:offset]
+    if prefix and not prefix.endswith("\n"):
+        prefix += newline
+    return insert_desktop_group(prefix + "[]" + newline + text[offset:], plugin, newline)
+
+
+def desktop_change(plugin, enable=True, *, data_home=None):
+    profile = (data_home if data_home is not None else home()) / "profiles" / "desktop"
     if not profile.is_dir():
         return False
     patch = profile / "cordis.patch.yml"
@@ -68,23 +120,13 @@ def desktop_change(plugin, enable=True):
     except UnicodeError as exc:
         raise ValueError(f"请将 DSH 配置保存为 UTF-8 或带 BOM 的 UTF-16：{patch}") from exc
     newline = "\r\n" if "\r\n" in text else "\n"
-    start = "# BEGIN antigravity-codex-monitor workspace groups"
-    end = "# END antigravity-codex-monitor workspace groups"
-    clean = re.sub(r"(?m)^" + re.escape(start) + r"\r?\n[\s\S]*?^" + re.escape(end) + r"(?:\r?\n|$)", "", text)
-    result = clean
+    start, end = re.escape(GROUP_START), re.escape(GROUP_END)
+    clean = re.sub(r"(?m) " + start + r" \(flow\)\r?\n[\s\S]*?^" + end + r" \(flow\)(?:\r?\n|$)", "", text)
+    clean = re.sub(r"(?m)^" + start + r"\r?\n[\s\S]*?^" + end + r"(?:\r?\n|$)", "", clean)
     if not enable and clean == text:
         return patch, original, raw
-    if enable:
-        # The launcher also ships empty patch lists with leading YAML comments.
-        if [s.split("#", 1)[0].strip() for s in clean.splitlines() if s.split("#", 1)[0].strip()] == ["[]"]:
-            result = re.sub(r"(?m)^([ \t]*)\[\]([ \t]*(?:#[^\r\n]*)?)", r"\1\2", clean)
-        path = (plugin / "scripts/dsh-workspaces.mjs").resolve().as_posix()
-        name = json.dumps(path, ensure_ascii=False)
-        if result and not result.endswith("\n"):
-            result += newline
-        result += newline.join((start, "- insert:", "    - id: antigravity-monitor-workspaces",
-                                "      name: " + name, "      inject: [workspaceRegistry, sessionController]", end, ""))
-    elif not any(s.strip() and not s.lstrip().startswith("#") for s in result.splitlines()):
+    result = insert_desktop_group(clean, plugin, newline) if enable else clean
+    if not enable and not any(s.strip() and not s.lstrip().startswith("#") for s in result.splitlines()):
         result = result.rstrip() + newline + "[]" + newline
     return patch, original, bom + result.encode(encoding)
 
@@ -100,5 +142,5 @@ def publish_desktop(change):
     return True
 
 
-def configure_desktop(plugin, enable=True):
-    return publish_desktop(desktop_change(plugin, enable))
+def configure_desktop(plugin, enable=True, *, data_home=None):
+    return publish_desktop(desktop_change(plugin, enable, data_home=data_home))

@@ -13,6 +13,7 @@ from typing import NamedTuple
 
 import dispatch_log
 import dsh_groups
+import followup_hook
 import legacy_dispatch
 import routing
 
@@ -65,8 +66,8 @@ def delete_codex(sid):
                 # A retry can arrive after native deletion but before the monitor commit.
                 detail = str(error.get("message", ""))
                 if not (sid in detail and ("not found" in detail.lower() or "no rollout found" in detail.lower())
-                        and not any(p for name in ("sessions", "archived_sessions")
-                                    for p in (routing.database().parent / name).rglob(f"*{sid}.jsonl"))):
+                        and not any(p.name.endswith((".jsonl", ".jsonl.zst")) for name in ("sessions", "archived_sessions")
+                                    for p in (routing.database().parent / name).rglob(f"*{sid}.jsonl*"))):
                     raise ValueError("Codex 删除失败：" + (detail or "请刷新后重试"))
         finally:
             timer.cancel()
@@ -247,12 +248,21 @@ def deletion(dispatch_id, session_id, conversation_id="", all_history=False, con
             raise ValueError("这段对话已有变化，请重新打开删除菜单确认")
         if native:
             (delete_codex if executor == "codex" else delete_dsh)(native)
+        followup_hook.remove_receipts(db, group)
         retired = [(launcher_key(r),) for r in launches if isinstance(r, dict) and r.get("dispatch_id") in group]
         if retired:
             db.execute("CREATE TABLE IF NOT EXISTS deleted_launchers(record TEXT PRIMARY KEY)")
             db.executemany("INSERT OR IGNORE INTO deleted_launchers VALUES(?)", retired)
+        ids = [(did,) for did in group]
+        db.execute("CREATE TABLE IF NOT EXISTS retained_route_owners(conversation TEXT PRIMARY KEY)")
+        db.executemany("""INSERT OR IGNORE INTO retained_route_owners
+            SELECT conversation FROM jobs JOIN routes USING(conversation) WHERE id=? AND started IS NOT NULL""", ids)
         for table, key in (("job_events", "job_id"), ("jobs", "id")):
-            db.executemany(f"DELETE FROM {table} WHERE {key}=?", [(did,) for did in group])
+            db.executemany(f"DELETE FROM {table} WHERE {key}=?", ids)
+        if followup_hook.has_directory_index(db):
+            db.executemany("""DELETE FROM followup_directories WHERE conversation=? AND
+                NOT EXISTS (SELECT 1 FROM jobs WHERE conversation=followup_directories.conversation)""",
+                           [(owner,) for owner in {entry.owner for entry in group.values()}])
     # Job removal and the exact JSON records to retire have committed together.
     # Recovery can safely finish after a crash or sharing violation.
     if retired:

@@ -241,6 +241,8 @@ def start_job(db, job_id, executor, *, retry=False):
         speed = requested or (queued[0] if queued else "inherit")
         db.execute("UPDATE jobs SET codex_speed=? WHERE id=?", (speed, job_id))
         db.execute("DELETE FROM next_codex_speed WHERE conversation=?", (conversation,))
+    if retry:
+        db.execute("DELETE FROM job_events WHERE job_id=?", (job_id,))
     stamp = now_ms()
     db.execute("UPDATE jobs SET executor=?,status='running',started=?,updated=? WHERE id=?",
                (executor, stamp, stamp, job_id))
@@ -329,8 +331,14 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
 
 
 def has_dispatched(db, conversation):
-    return bool(db is not None and db.execute("SELECT 1 FROM jobs WHERE conversation=? AND started IS NOT NULL LIMIT 1",
-                                              (conversation,)).fetchone()) or bool(legacy_dispatch.conversation_launches(conversation))
+    if db is not None:
+        if db.execute("SELECT 1 FROM jobs WHERE conversation=? AND started IS NOT NULL LIMIT 1", (conversation,)).fetchone():
+            return True
+        # A confirmed deletion may have removed the last run that proved this route.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='retained_route_owners'").fetchone():
+            if db.execute("SELECT 1 FROM retained_route_owners WHERE conversation=?", (conversation,)).fetchone():
+                return True
+    return bool(legacy_dispatch.conversation_launches(conversation))
 
 
 def saved_executor(db, conversation):

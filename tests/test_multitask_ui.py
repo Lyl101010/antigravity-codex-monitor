@@ -203,7 +203,7 @@ window.addEventListener('message', e=>{
   if(method==='tools/call') {
     calls.push(params.name);
     if(params.name==='get_codex_state') {polls++; lastLimit=params.arguments.limit;}
-    result={content:[],structuredContent:params.name==='get_codex_state'?snapshot:{installed_version:'2.2.4'}};
+    result={content:[],structuredContent:params.name==='get_codex_state'?snapshot:{installed_version:'2.2.5'}};
     if(params.name==='cancel_monitor_dispatch') {
       stops.push(params.arguments);
       result={content:[],structuredContent:{requested:true}};
