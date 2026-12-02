@@ -43,7 +43,7 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
 ## Highlights in 2.x
 
 - **Codex & DSH in One Panel**  
-  Only have one executor installed? Your first task in a new conversation starts immediately with no extra prompt. Have both? Pick once per conversation and switch anytime from the header.
+  Only have one executor installed? Your first task in a new conversation starts immediately with no extra prompt. Have both? Pick once per conversation and switch anytime from the header. Both executors run write tasks with full access by default, including files outside the workspace. Read-only dispatches use read-only permissions.
 - **Adaptive Executor-Colored Progress Bars**  
   Amber for Codex, blue for DSH. Pace adapts to the task description, similar completed runs, and observed work. With auto-follow enabled, the bar stays pinned above long command lists and briefly brightens on completion before revealing the summary.
 - **Live Commands, Highlighted Diffs & Token Breakdown**  
@@ -53,14 +53,14 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
 - **Built-in collaboration rules**
   Enabling the plugin loads scoped dispatch and acceptance guidance in new conversations. The host respects plan-only and pause requests, checks the worker’s actual directory and previews exported deliverables when appropriate. Existing global rules remain user-managed.
 - **Automatic dispatch follow-up**
-  In an Antigravity conversation with the built-in `schedule` tool, the dispatch skill sets one-shot timers and checks the individual job. If the host requests permission for the read-only status tool, allowing it for the current conversation enables unattended checks. It reports back after verification or on failure and stops after at most 20 checks. Agent wake-ups use normal host model usage.
+  With Antigravity's built-in scheduler and the plugin's follow-up hook enabled, choosing an executor is enough. Each wake delivers a scoped receipt to the original conversation. It reads the terminal result from its own artifacts, verifies the deliverable and reports back. Automatic follow-up needs no separate status-tool approval. Each dispatch has at most 20 checks. Wake-ups use normal host model usage. The panel remains available if the hook is disabled.
 
 - **Per-Task Codex Fast Toggle**  
   Choose Fast, standard, or CLI-configured speed for the next Codex task (complete with particle motion). Switching to DSH neatly hides the toggle while keeping your next Codex preset intact. A manual choice is consumed by the next Codex dispatch. Inherited speed follows the CLI configuration for the project.
 - **Read-Only → Write Resumes & Safe Git Checkouts**  
   Start with a read-only inspection in a Git repo and continue seamlessly in an isolated writable worktree. The initial checkout carries over your **uncommitted edits/deletions/new files** as well as **initialized Git submodules** (Git 2.42+ required before a repo's first commit). If Git is missing or a submodule isn't ready, write tasks pause safely before launching so you can retry with the same dispatch ID once fixed; plain folders and read-only runs don't require Git, and no-project conversations share one scratch directory across both executors.
 - **Conversation-Scoped History, One-Click Cancel & Cleanup**  
-  Opens on the current conversation by default; switch to **All History** to search across projects or inspect standalone Codex runs (even in narrow panes). Confirmations launch only the active task (with a cancel option for pending dispatches), running Codex turns can be stopped anytime via **Cancel**, and finished conversations can be permanently deleted from their **`⋮`** menu with a clear scope preview.
+  Opens on the current conversation by default; switch to **All History** to search across projects or inspect standalone Codex runs (even in narrow panes). Confirmations launch only the active task (with a cancel option for pending dispatches), you can stop a running Codex or DSH dispatch from its row’s **`⋮` → 立即终止本单** menu, and finished conversations can be permanently deleted from their **`⋮`** menu with a clear scope preview.
 - **Opt-In In-Panel Updates**  
   Checks GitHub Releases on open (and every 6 hours while open). Nothing downloads until you click **Update to v…**; active tasks finish safely first, and local history stays readable offline.
 
@@ -179,7 +179,7 @@ Add any of these under `mcpServers.monitor.env` in `~/.gemini/config/plugins/ant
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY` | Override the panel policy with `inherit_only` or `allow_override` | Follow configuration, editable in the panel |
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL` | Pin a Codex model for monitor dispatches only | Uses local Codex CLI config |
 | `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1` | Opt in to credentials saved in DSH Desktop | Disabled |
-| `ANTIGRAVITY_MONITOR_WRITE_SANDBOX=full-access` | Allow full filesystem access for write tasks in controlled environments | `workspace-write` (read tasks stay `read-only`) |
+| `ANTIGRAVITY_MONITOR_WRITE_SANDBOX` | Codex and DSH write tasks use full access by default. Set `workspace-write` to restrict them to the workspace. Upgrades preserve explicit settings. | `full-access` (read-only dispatches use `read-only`) |
 
 **Manual CLI cancellation & archiving** (run inside the installed plugin directory):
 - Stop a running Codex dispatch: `python3 dispatch_log.py --cancel DISPATCH_ID` (or use the in-panel Cancel control)

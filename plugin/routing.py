@@ -10,7 +10,7 @@ import time
 from contextlib import contextmanager
 from executables import ready_executable as executable
 from codex_paths import codex_home, codex_environment
-from dispatch_log import worker_alive
+from dispatch_log import lease_path, worker_alive
 import legacy_dispatch
 import run_models
 
@@ -36,7 +36,7 @@ def availability():
 def dispatch_sandbox(mode):
     if mode == "read-only":
         return "read-only"
-    sandbox = os.environ.get("ANTIGRAVITY_MONITOR_WRITE_SANDBOX", "workspace-write")
+    sandbox = os.environ.get("ANTIGRAVITY_MONITOR_WRITE_SANDBOX", "full-access")
     if sandbox not in ("workspace-write", "full-access"):
         raise ValueError("ANTIGRAVITY_MONITOR_WRITE_SANDBOX must be workspace-write or full-access")
     return sandbox
@@ -526,8 +526,11 @@ def native_launches(conversation, requested, limit):
         return result
 
 
-def turn_model_fields(row, trace):
-    if row["executor"] != "codex":
+def turn_worker_fields(row, trace):
+    if row["executor"] == "dsh":
+        run = trace.get("dsh_control") or {}
+        if row["status"] == "running" and lease_path(database(), run):
+            return {"cancel_token": run["run_token"]}
         return {}
     if "codex_model_source" in row.keys() and row["codex_model_source"]:
         return {key: row[key] for key in ("requested_codex_model", "launch_codex_model", "codex_model_source") if row[key]}
@@ -568,7 +571,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                 trace = traces[row["id"]]
                 if row["executor"] == "codex" and not t.get("final_message") and trace.get("final_message"):
                     t["final_message"] = trace["final_message"]
-                t.update(turn_model_fields(row, trace))
+                t.update(turn_worker_fields(row, trace))
                 t.update(run_models.labels(row, trace))
                 if trace.get("workspace_kind"):
                     t["workspace_kind"] = trace["workspace_kind"]
@@ -610,7 +613,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                     events=events, files=trace.get("files", []), cmd_count=sum(e["kind"] == "command" and e.get("is_shell", True) for e in events), tokens=None)
         if row["executor"] == "codex" and "codex_speed" in row.keys():
             turn["codex_speed"] = row["codex_speed"]
-        turn.update(turn_model_fields(row, trace))
+        turn.update(turn_worker_fields(row, trace))
         turn.update(run_models.labels(row, trace))
         sessions.append(dict(session_id=did, dispatch_ids=[did], direction="ag_to_" + row["executor"], conversation_id=row["conversation"], executor=row["executor"],
                              cwd=cwd, project=project, project_root=project_root, project_key=project_key,

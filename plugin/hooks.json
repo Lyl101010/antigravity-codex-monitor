@@ -12,5 +12,26 @@
         ]
       }
     ]
+  },
+  "monitor-followup": {
+    "PostToolUse": [
+      {
+        "matcher": "^schedule$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./followup_hook.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python ./followup_hook.py",
+        "timeout": 5
+      }
+    ]
   }
 }

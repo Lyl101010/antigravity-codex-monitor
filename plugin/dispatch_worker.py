@@ -1,4 +1,5 @@
 """Run one claimed dispatch outside the lifetime of its MCP panel."""
+from contextlib import ExitStack, nullcontext
 import difflib
 import json
 import os
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+import dsh_control
 import dispatch_workspace
 import workspace_names
 import dsh_groups
@@ -141,7 +143,7 @@ def dsh_command(cwd, env):
     return [cli]
 
 
-def run_dsh(job, trace, diagnostics):
+def run_dsh(job, trace, diagnostics, control=None):
     cwd = dispatch_workspace.workspace_path(job["cwd"])
     env = {**routing.codex_environment(), "ANTIGRAVITY_MONITOR_DSH_EFFORT": job["effort"]}
     sandbox = routing.dispatch_sandbox(job["mode"])
@@ -153,13 +155,15 @@ def run_dsh(job, trace, diagnostics):
              "danger-full-access" if sandbox == "full-access" else sandbox, "--approval-policy", "never"]
     if job["resume"]:
         args += ["--session-id", job["resume"]]
-    with tempfile.TemporaryFile() as task:
+    with tempfile.TemporaryFile() as task, (nullcontext(control) if control else dsh_control.live_run()) as (_, flag):
         task.write(job["prompt"].encode("utf-8"))
         task.seek(0)
-        with subprocess.Popen([*args, "-"], stdin=task, stdout=subprocess.PIPE, stderr=diagnostics, cwd=cwd,
-                              env=env,
+        if flag.stat().st_size:
+            return "aborted"
+        with subprocess.Popen(dsh_control.command([*args, "-"]), stdin=task, stdout=subprocess.PIPE, stderr=diagnostics, cwd=cwd,
+                              env=env, start_new_session=os.name != "nt",
                               encoding="utf-8", errors="replace",
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child, dsh_control.watch(child, flag) as stopped:
             for line in child.stdout:
                 try:
                     record = json.loads(line)
@@ -172,7 +176,6 @@ def run_dsh(job, trace, diagnostics):
                     except OSError:
                         correct = False
                     if not correct:
-                        child.terminate()
                         raise ValueError(f"DSH 启动目录与派单不符：期望 {cwd}，实际 {actual}")
                 if isinstance(record, dict) and project_event(trace, record, routing.now_ms()):
                     save(job, trace)
@@ -185,7 +188,7 @@ def run_dsh(job, trace, diagnostics):
                         except OSError as error:
                             trace["events"].append(dict(kind="commentary", ts="", text=f"DSH 工作区登记失败：{error}"))
             code = child.wait()
-    if trace.get("reason") in ("aborted", "cancelled"):
+    if stopped.is_set() or trace.get("reason") in ("aborted", "cancelled"):
         return "aborted"
     return "completed" if code == 0 and trace.get("reason") == "completed" else "failed"
 
@@ -313,8 +316,12 @@ def main(job_id):
             return
         db.execute("UPDATE jobs SET trace=? WHERE id=?", (json.dumps({"worker": os.getpid()}), job_id))
     trace = {"events": EventJournal(), "worker": os.getpid()}
-    with tempfile.TemporaryFile() as diagnostics:
+    with tempfile.TemporaryFile() as diagnostics, ExitStack() as resources:
         try:
+            if job["executor"] == "dsh":
+                control = resources.enter_context(dsh_control.live_run())
+                trace["dsh_control"] = control[0]
+                save(job, trace)
             native_dir = None
             if job["resume"] and job["mode"] == "write":
                 requested = dispatch_workspace.workspace_path(job["cwd"]).resolve() if job["cwd"] else None
@@ -329,7 +336,10 @@ def main(job_id):
                     job = dsh_handoff(job, trace)
             save(job, trace)
             job = dict(job, cwd=workdir)
-            status = run_dsh(job, trace, diagnostics) if job["executor"] == "dsh" else run_codex(job, trace, diagnostics)
+            if job["executor"] == "dsh":
+                status = run_dsh(job, trace, diagnostics, control)
+            else:
+                status = run_codex(job, trace, diagnostics)
             if status == "failed":
                 diagnostics.seek(max(0, diagnostics.seek(0, 2)-1600))
                 message = diagnostics.read().decode("utf-8", errors="replace").strip()
@@ -343,6 +353,7 @@ def main(job_id):
         for i, event in enumerate(trace["events"]):
             if event.get("phase") == "waiting":
                 edit_event(trace["events"], i)["phase"] = "interrupted"
+        trace.pop("dsh_control", None)
         try:
             trace.update(run_models.labels(job, trace))
         finally:

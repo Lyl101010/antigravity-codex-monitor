@@ -18,9 +18,11 @@
   border: 1px solid var(--border); border-radius: 11px; background: var(--surface);
   box-shadow: 0 7px 23px #15130f22, 0 2px 4px #15130f0c;
 }
-#conversation-menu button { display: flex; gap: 9px; align-items: center; padding: 7px 10px; cursor: pointer;
+#conversation-menu button { width: 100%; display: flex; gap: 9px; align-items: center; padding: 7px 10px; cursor: pointer;
   color: var(--crimson); background: transparent; border: 0; border-radius: 7px; font: 500 12px/1.5 var(--sans); }
-#conversation-menu button:hover { background: var(--crimson-soft); }
+#conversation-menu button:enabled:hover { background: var(--crimson-soft); }
+#conversation-menu button:disabled { color: var(--ink-2); opacity: .55; cursor: default; }
+#conversation-menu [data-stop-error] { max-width: 230px; margin: 4px 10px; color: var(--crimson); font-size: 12px; }
 #conversation-menu svg { width: 15px; height: 15px; }
 #delete-dialog { box-sizing: border-box; width: min(354px,calc(100% - 28px)); max-height: calc(100% - 28px);
   padding: 23px; overflow: auto; color: var(--ink); background: var(--surface); border: 1px solid var(--border);

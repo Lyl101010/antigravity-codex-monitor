@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 import uuid
@@ -776,6 +777,81 @@ class MonitorTests(unittest.TestCase):
         ledger.mark_legacy_ended("old", path)
         self.assertEqual(next(r for r in ledger.read(path) if r["dispatch_id"] == "old")["status"], "aborted")
 
+    def test_panel_stops_only_the_selected_silent_dsh_process_tree(self):
+        server = self.load_server()
+        project = self.path / "project"
+        project.mkdir()
+        fixture = self.path / "dsh_fixture.py"
+        fixture.write_text("""import json, os, pathlib, subprocess, sys, time
+if '--version' in sys.argv:
+    print('dsh 1.0.0')
+    sys.exit()
+if sys.argv[1] == 'child':
+    name = sys.argv[2]
+else:
+    name = sys.stdin.read().strip()
+    child = subprocess.Popen([sys.executable, __file__, 'child', name])
+    pathlib.Path(name + '.pids').write_text(f'{os.getpid()} {child.pid}')
+deadline = time.monotonic() + 25
+while time.monotonic() < deadline and not pathlib.Path(name + '.finish').exists():
+    time.sleep(.05)
+if sys.argv[1] != 'child':
+    child.wait(timeout=5)
+    print(json.dumps({'type':'final','reason':{'kind':'completed'},'text':'done'}))
+""", encoding="utf-8")
+        cli = self.path / ("dsh.cmd" if os.name == "nt" else "dsh")
+        script = ('@"%DSH_TEST_PYTHON%" "%DSH_TEST_FIXTURE%" %*' if os.name == "nt" else
+                  '#!/bin/sh\nexec "$DSH_TEST_PYTHON" "$DSH_TEST_FIXTURE" "$@"')
+        cli.write_text(script + "\n", encoding="utf-8")
+        cli.chmod(0o755)
+        def wait(check):
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if result := check():
+                    return result
+                time.sleep(.05)
+            self.fail("Timed out waiting for the DSH test dispatch")
+
+        def turn(name):
+            state = self.dashboard.build_state(1, include_dispatch_id=name, conversation="owner")
+            return next(t for s in state["sessions"] for t in s["turns"] if t["dispatch_id"] == name)
+
+        popen = subprocess.Popen
+        workers = []
+        def launch(args, **kwargs):
+            process = popen(args, **kwargs)
+            if len(args) > 1 and str(args[1]).endswith("dispatch_worker.py"):
+                workers.append(process)
+            return process
+
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_DSH_PATH=str(cli),
+                        ANTIGRAVITY_MONITOR_CODEX_PATH=str(self.path/"missing"),
+                        DSH_TEST_PYTHON=sys.executable, DSH_TEST_FIXTURE=str(fixture)), patch.object(subprocess, "Popen", launch):
+            try:
+                for name in ("first", "other"):
+                    receipt = server.routing.prepare("owner", name, name, str(project), "read-only")
+                    self.assertEqual(receipt["status"], "running")
+                for name in ("first", "other"):
+                    wait(lambda: (project / (name + ".pids")).is_file() and (project / (name + ".pids")).stat().st_size)
+                token, other = (turn(n)["cancel_token"] for n in ("first", "other"))
+                self.assertTrue(server.cancel_monitor_dispatch("first", token, "wrong").isError)
+                self.assertTrue(server.cancel_monitor_dispatch("first", other, "owner").isError)
+                result = server.cancel_monitor_dispatch("first", token, "owner")
+                self.assertTrue(result.structuredContent["requested"])
+                wait(lambda: turn("first")["status"] == "aborted")
+                self.assertTrue(server.cancel_monitor_dispatch("first", token, "owner").isError)
+                for pid in map(int, (project / "first.pids").read_text().split()):
+                    wait(lambda: not server.routing.worker_alive(pid))
+                self.assertEqual(turn("other")["status"], "running")
+                self.assertTrue(all(server.routing.worker_alive(int(pid)) for pid in (project / "other.pids").read_text().split()))
+                (project / "other.finish").touch()
+                wait(lambda: turn("other")["status"] == "completed")
+            finally:
+                for name in ("first", "other"):
+                    (project / (name + ".finish")).touch()
+                for process in workers:
+                    process.wait(timeout=15)
+
     def test_long_trace_retains_recent_events_and_can_read_earlier_pages(self):
         server = self.load_server()
         events = [{"kind":"commentary", "text":str(i)+"测"*2700, "ts":""} for i in range(210)]
@@ -1223,6 +1299,7 @@ pathlib.Path(os.environ["TEST_RESULT"]).write_text(json.dumps({
 sys.exit(int(os.environ.get("TEST_EXIT", "0")))
 ''', encoding='utf-8')
         env = {key:value for key, value in os.environ.items() if not key.startswith('MONITOR_')}
+        env.pop('ANTIGRAVITY_MONITOR_WRITE_SANDBOX', None)
         env.update(TEST_PYTHON=Path(sys.executable).as_posix(), TEST_STUB=stub.as_posix(),
                    TEST_BIN=bin_dir.as_posix(), TEST_RESULT=result.as_posix(), TEST_GIT_ROOT=target.as_posix())
         return bin_dir, target, prompt, result, env
@@ -1274,7 +1351,7 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
         generated = []
         for extra_args in ([], [target_flag, '', sandbox_flag, '']):
             with self.subTest(extra_args=extra_args):
-                target = launch(extra_args, None, 'workspace-write', ['-s', 'workspace-write'], env)
+                target = launch(extra_args, None, 'full-access', ['--dangerously-bypass-approvals-and-sandbox'], env)
                 self.assertEqual(target.parent, (scratch/'codex-tasks').resolve())
                 self.assertRegex(target.name, r'^task-\d{8}-\d{6}-[0-9a-f]{8}$')
                 generated.append(target)
@@ -1296,6 +1373,8 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
         self.assertFalse(child.exists())
         launch([target_flag, child.as_posix(), sandbox_flag, 'full-access'], child, 'full-access',
                ['--dangerously-bypass-approvals-and-sandbox'], env)
+        launch([target_flag, child.as_posix()], child, 'workspace-write', ['-s', 'workspace-write'],
+               dict(env, ANTIGRAVITY_MONITOR_WRITE_SANDBOX='workspace-write'))
         exact = self.path/'new scratch root'
         launch([target_flag, exact.as_posix(), mode_flag, 'read-only'], exact, 'read-only',
                ['-s', 'read-only'], dict(env, ANTIGRAVITY_SCRATCH_DIR=str(exact)))
@@ -1379,7 +1458,7 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
                     'exec bash plugin/scripts/run-codex.sh "$@"',
                     'launcher', '--prompt-file', prompt.as_posix()]
         command = launcher + ['--target-path', Path(os.path.relpath(target, ROOT)).as_posix(), '--model', 'test-model']
-        options = ['-s', 'workspace-write', '-c', 'model_reasoning_effort="medium"']
+        options = ['--dangerously-bypass-approvals-and-sandbox', '-c', 'model_reasoning_effort="medium"']
         generated = self.check_launcher(command, result, env,
                                         ['exec', '-C', str(target), *options, '--worktree', '-m', 'test-model', '--json', '-'])
         portable = self.path / 'outside PATH [codex]'
@@ -1413,7 +1492,7 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
         launcher = [shutil.which('powershell'), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
                     str(ROOT/'plugin/scripts/run-codex.ps1'), '-PromptFile', str(prompt)]
         command = launcher + ['-TargetPath', str(target), '-Model', 'test-model']
-        options = ['-s', 'workspace-write', '-c', 'model_reasoning_effort="medium"']
+        options = ['--dangerously-bypass-approvals-and-sandbox', '-c', 'model_reasoning_effort="medium"']
         self.check_launcher(command, result, env,
                             ['exec', '-C', str(target), *options, '--worktree', '-m', 'test-model', '--json', '-'])
         portable = self.path / 'outside PATH [codex].cmd'
@@ -1454,7 +1533,7 @@ const feed = {querySelectorAll: () => []};
 const context = {
   window: {matchMedia: () => ({matches:true})},
   document: { getElementById: (id) => id === 'chat-feed' ? feed : null, querySelectorAll: () => [] },
-  app: null, expandedKeys: new Set(), userToggledTraces: new Map(), earlierEvents: new Map(),
+  app: null, refreshConversationMenu: undefined, expandedKeys: new Set(), userToggledTraces: new Map(), earlierEvents: new Map(),
   GEMINI_SVG: '', OPENAI_SVG: '', DSH_SVG: '', autoFollow: false, searchQuery: '', selectedSid: null,
   pinnedTarget: null, runningAtPinRelease: null,
 };
