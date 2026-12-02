@@ -26,7 +26,14 @@ case "$mode" in read-only|write) ;; *) exit 2;; esac
 case "$effort" in low|medium|high|xhigh) ;; *) exit 2;; esac
 case "$speed" in inherit|fast|standard) ;; *) printf 'Invalid Codex speed: %s\n' "$speed" >&2; exit 2;; esac
 case "$sandbox" in
-  '') if [[ "$mode" == write ]]; then sandbox=workspace-write; else sandbox=read-only; fi;;
+  '') sandbox=read-only
+      if [[ "$mode" == write ]]; then
+        sandbox=${ANTIGRAVITY_MONITOR_WRITE_SANDBOX-full-access}
+        case "$sandbox" in
+          workspace-write|full-access) ;;
+          *) printf 'ANTIGRAVITY_MONITOR_WRITE_SANDBOX must be workspace-write or full-access\n' >&2; exit 2;;
+        esac
+      fi;;
   read-only|workspace-write|full-access) ;;
   *) printf 'Sandbox must be read-only, workspace-write, or full-access\n' >&2; exit 2;;
 esac

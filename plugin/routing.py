@@ -36,7 +36,7 @@ def availability():
 def dispatch_sandbox(mode):
     if mode == "read-only":
         return "read-only"
-    sandbox = os.environ.get("ANTIGRAVITY_MONITOR_WRITE_SANDBOX", "workspace-write")
+    sandbox = os.environ.get("ANTIGRAVITY_MONITOR_WRITE_SANDBOX", "full-access")
     if sandbox not in ("workspace-write", "full-access"):
         raise ValueError("ANTIGRAVITY_MONITOR_WRITE_SANDBOX must be workspace-write or full-access")
     return sandbox

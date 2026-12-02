@@ -1223,6 +1223,7 @@ pathlib.Path(os.environ["TEST_RESULT"]).write_text(json.dumps({
 sys.exit(int(os.environ.get("TEST_EXIT", "0")))
 ''', encoding='utf-8')
         env = {key:value for key, value in os.environ.items() if not key.startswith('MONITOR_')}
+        env.pop('ANTIGRAVITY_MONITOR_WRITE_SANDBOX', None)
         env.update(TEST_PYTHON=Path(sys.executable).as_posix(), TEST_STUB=stub.as_posix(),
                    TEST_BIN=bin_dir.as_posix(), TEST_RESULT=result.as_posix(), TEST_GIT_ROOT=target.as_posix())
         return bin_dir, target, prompt, result, env
@@ -1274,7 +1275,7 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
         generated = []
         for extra_args in ([], [target_flag, '', sandbox_flag, '']):
             with self.subTest(extra_args=extra_args):
-                target = launch(extra_args, None, 'workspace-write', ['-s', 'workspace-write'], env)
+                target = launch(extra_args, None, 'full-access', ['--dangerously-bypass-approvals-and-sandbox'], env)
                 self.assertEqual(target.parent, (scratch/'codex-tasks').resolve())
                 self.assertRegex(target.name, r'^task-\d{8}-\d{6}-[0-9a-f]{8}$')
                 generated.append(target)
@@ -1296,6 +1297,8 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
         self.assertFalse(child.exists())
         launch([target_flag, child.as_posix(), sandbox_flag, 'full-access'], child, 'full-access',
                ['--dangerously-bypass-approvals-and-sandbox'], env)
+        launch([target_flag, child.as_posix()], child, 'workspace-write', ['-s', 'workspace-write'],
+               dict(env, ANTIGRAVITY_MONITOR_WRITE_SANDBOX='workspace-write'))
         exact = self.path/'new scratch root'
         launch([target_flag, exact.as_posix(), mode_flag, 'read-only'], exact, 'read-only',
                ['-s', 'read-only'], dict(env, ANTIGRAVITY_SCRATCH_DIR=str(exact)))
@@ -1379,7 +1382,7 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
                     'exec bash plugin/scripts/run-codex.sh "$@"',
                     'launcher', '--prompt-file', prompt.as_posix()]
         command = launcher + ['--target-path', Path(os.path.relpath(target, ROOT)).as_posix(), '--model', 'test-model']
-        options = ['-s', 'workspace-write', '-c', 'model_reasoning_effort="medium"']
+        options = ['--dangerously-bypass-approvals-and-sandbox', '-c', 'model_reasoning_effort="medium"']
         generated = self.check_launcher(command, result, env,
                                         ['exec', '-C', str(target), *options, '--worktree', '-m', 'test-model', '--json', '-'])
         portable = self.path / 'outside PATH [codex]'
@@ -1413,7 +1416,7 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
         launcher = [shutil.which('powershell'), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
                     str(ROOT/'plugin/scripts/run-codex.ps1'), '-PromptFile', str(prompt)]
         command = launcher + ['-TargetPath', str(target), '-Model', 'test-model']
-        options = ['-s', 'workspace-write', '-c', 'model_reasoning_effort="medium"']
+        options = ['--dangerously-bypass-approvals-and-sandbox', '-c', 'model_reasoning_effort="medium"']
         self.check_launcher(command, result, env,
                             ['exec', '-C', str(target), *options, '--worktree', '-m', 'test-model', '--json', '-'])
         portable = self.path / 'outside PATH [codex].cmd'

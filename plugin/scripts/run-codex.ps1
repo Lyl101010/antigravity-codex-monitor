@@ -10,7 +10,12 @@ param(
     [string]$CodexPath=''
 )
 $ErrorActionPreference = 'Stop'
-if (-not $Sandbox) { $Sandbox = if ($Mode -eq 'write') { 'workspace-write' } else { 'read-only' } }
+if (-not $Sandbox) {
+    $Sandbox = if ($Mode -eq 'read-only') { 'read-only' }
+        elseif ($null -eq $env:ANTIGRAVITY_MONITOR_WRITE_SANDBOX) { 'full-access' }
+        elseif ($env:ANTIGRAVITY_MONITOR_WRITE_SANDBOX -cin @('workspace-write','full-access')) { $env:ANTIGRAVITY_MONITOR_WRITE_SANDBOX }
+        else { throw 'ANTIGRAVITY_MONITOR_WRITE_SANDBOX must be workspace-write or full-access' }
+}
 if ($Mode -eq 'read-only' -and $Sandbox -ne 'read-only') { throw 'Read-only mode requires the read-only sandbox' }
 if ($PSBoundParameters.ContainsKey('DispatchId')) {
     if (-not $DispatchId -or $DispatchId -match '[\s\p{Cc}]' -or

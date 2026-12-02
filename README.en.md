@@ -43,7 +43,7 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
 ## Highlights in 2.x
 
 - **Codex & DSH in One Panel**  
-  Only have one executor installed? Your first task in a new conversation starts immediately with no extra prompt. Have both? Pick once per conversation and switch anytime from the header.
+  Only have one executor installed? Your first task in a new conversation starts immediately with no extra prompt. Have both? Pick once per conversation and switch anytime from the header. Both executors run write tasks with full access by default, including files outside the workspace. Read-only dispatches use read-only permissions.
 - **Adaptive Executor-Colored Progress Bars**  
   Amber for Codex, blue for DSH. Pace adapts to the task description, similar completed runs, and observed work. With auto-follow enabled, the bar stays pinned above long command lists and briefly brightens on completion before revealing the summary.
 - **Live Commands, Highlighted Diffs & Token Breakdown**  
@@ -179,7 +179,7 @@ Add any of these under `mcpServers.monitor.env` in `~/.gemini/config/plugins/ant
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY` | Override the panel policy with `inherit_only` or `allow_override` | Follow configuration, editable in the panel |
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL` | Pin a Codex model for monitor dispatches only | Uses local Codex CLI config |
 | `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1` | Opt in to credentials saved in DSH Desktop | Disabled |
-| `ANTIGRAVITY_MONITOR_WRITE_SANDBOX=full-access` | Allow full filesystem access for write tasks in controlled environments | `workspace-write` (read tasks stay `read-only`) |
+| `ANTIGRAVITY_MONITOR_WRITE_SANDBOX` | Codex and DSH write tasks use full access by default. Set `workspace-write` to restrict them to the workspace. Upgrades preserve explicit settings. | `full-access` (read-only dispatches use `read-only`) |
 
 **Manual CLI cancellation & archiving** (run inside the installed plugin directory):
 - Stop a running Codex dispatch: `python3 dispatch_log.py --cancel DISPATCH_ID` (or use the in-panel Cancel control)

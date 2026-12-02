@@ -639,22 +639,32 @@ class DispatchTests(unittest.TestCase):
         self.assertTrue(successor["prompt"].endswith(job["prompt"]))
         self.assertEqual(trace["handoff_from"], "session-a")
 
-    def test_private_write_sandbox_reaches_both_launchers_and_resumes(self):
-        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_WRITE_SANDBOX="full-access"):
-            for mode, expected in [("write", "full-access"), ("read-only", "read-only")]:
-                job = dict(id="job", prompt="task", cwd=self.cwd, mode=mode, effort="low", codex_speed="fast", resume="prior")
-                with patch.object(dispatch_worker, "CODEX_MODEL", ""), patch.object(subprocess, "Popen") as launcher:
-                    launcher.return_value.__enter__.return_value.wait.return_value = 0
-                    dispatch_worker.run_codex(job, {"events": []}, None)
-                    args = launcher.call_args.args[0]
-                    self.assertEqual(args[args.index("-Sandbox" if os.name == "nt" else "--sandbox") + 1], expected)
-                    self.assertNotIn("-Model" if os.name == "nt" else "--model", args)
-                    self.assertEqual(launcher.call_args.kwargs["cwd"], self.cwd)
-                with patch.object(dispatch_worker, "save"):
-                    dispatch_worker.run_dsh(job, {}, None)
-                    args = self.spawn.call_args.args[0]
-                    self.assertEqual(args[args.index("--permission-mode") + 1],
-                                     "danger-full-access" if mode == "write" else "read-only")
+    def test_write_sandbox_reaches_both_executors_on_launch_and_resume(self):
+        variable = "ANTIGRAVITY_MONITOR_WRITE_SANDBOX"
+        for configured in (None, "workspace-write", "full-access"):
+            for mode in ("write", "read-only"):
+                for resume in ("", "prior"):
+                    with self.subTest(configured=configured, mode=mode, resume=resume), patch.dict(os.environ):
+                        if configured is None:
+                            os.environ.pop(variable, None)
+                        else:
+                            os.environ[variable] = configured
+                        expected = (configured or "full-access") if mode == "write" else "read-only"
+                        job = dict(id="job", prompt="task", cwd=self.cwd, mode=mode, effort="low",
+                                   codex_speed="fast", resume=resume)
+                        with patch.object(dispatch_worker, "CODEX_MODEL", ""), patch.object(subprocess, "Popen") as launcher:
+                            launcher.return_value.__enter__.return_value.wait.return_value = 0
+                            dispatch_worker.run_codex(job, {"events": []}, None)
+                            args = launcher.call_args.args[0]
+                            self.assertEqual(args[args.index("-Sandbox" if os.name == "nt" else "--sandbox") + 1], expected)
+                            self.assertNotIn("-Model" if os.name == "nt" else "--model", args)
+                            self.assertEqual(launcher.call_args.kwargs["cwd"], self.cwd)
+                        with patch.object(dispatch_worker, "save"):
+                            dispatch_worker.run_dsh(job, {}, None)
+                            args = self.spawn.call_args.args[0]
+                            self.assertEqual(args[args.index("--permission-mode") + 1],
+                                             "danger-full-access" if expected == "full-access" else expected)
+                            self.assertEqual(args[args.index("--approval-policy") + 1], "never")
 
     def test_dsh_stored_auth_only_applies_when_enabled_for_monitor(self):
         job = dict(id="job", prompt="task", cwd=self.cwd, mode="read-only", resume="", effort="medium")

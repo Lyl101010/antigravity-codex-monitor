@@ -43,7 +43,7 @@
 ## 2.x 都有哪些好用功能
 
 - **Codex & DSH 双执行器，想用谁就切谁**  
-  电脑只装了 Codex 或只装了 DSH？新对话首单**不弹窗，直接开跑**。两个都装了？首单挑一次，同一对话后面自动记住，随时在顶部一键切换下一单用谁。
+  电脑只装了 Codex 或只装了 DSH？新对话首单**不弹窗，直接开跑**。两个都装了？首单挑一次，同一对话后面自动记住，随时在顶部一键切换下一单用谁。两种执行器默认以完全访问运行写任务，可访问工作区以外的文件。只读派单使用只读权限。
 - **会自己算节奏的双色进度条**  
   Codex 橙金火花、DSH 蓝色扫光，结合任务描述、同类历史耗时和实时工作量估算节奏。开着「自动跟随」，命令列表滚再长，进度条都会稳稳吸顶；任务跑完拉满提亮，再放出总结。
 - **命令、代码、红绿 Diff 与用量一目了然**  
@@ -201,7 +201,7 @@ python install.py verify
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY` | 覆盖面板策略：`inherit_only` 或 `allow_override` | 默认跟随配置，面板可切换 |
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL` | 仅为监控派单固定某个 Codex 模型 | 跟随本机 Codex CLI 默认配置 |
 | `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1` | 允许复用 DSH Desktop 已保存的登录凭据 | 默认关闭，按需开启 |
-| `ANTIGRAVITY_MONITOR_WRITE_SANDBOX=full-access` | 在受控环境中为写任务开放完整文件系统访问 | 默认 `workspace-write`（只读任务始终保持 `read-only`） |
+| `ANTIGRAVITY_MONITOR_WRITE_SANDBOX` | Codex 和 DSH 写任务默认完全访问。设为 `workspace-write` 可限制在工作区内，已有设置在升级时保留 | `full-access`（只读派单使用 `read-only`） |
 
 **命令行手动中止 / 归档旧记录**（在插件安装目录执行）：
 - 中止运行中的 Codex 派单：`python dispatch_log.py --cancel <派单编号>`（也可直接在面板执行明细里点「中止本单」）
