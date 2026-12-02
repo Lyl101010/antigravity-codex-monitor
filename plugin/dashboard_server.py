@@ -7,7 +7,8 @@ import dsh_control
 import workspace_names
 import legacy_dispatch
 import run_models
-from state_payload import _fit_state, event_page, MAX_PAYLOAD_BYTES
+from rollout_compat import is_user_context, legacy_item, message_text
+from state_payload import _fit_state, event_page, turn_text_page, MAX_PAYLOAD_BYTES
 
 import argparse
 import hashlib
@@ -21,7 +22,7 @@ import threading
 import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
-from functools import cache
+from functools import cache, lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -127,9 +128,32 @@ def strip_discipline_footer(text):
     return text[:idx].strip() if idx != -1 else text.strip()
 
 
+def existing_rollout(path):
+    """Codex keeps the logical .jsonl path in SQLite after cold-file compression."""
+    plain = path.with_suffix("") if path.name.endswith(".jsonl.zst") else path
+    if plain.is_file() or plain.suffix != ".jsonl":
+        return plain
+    compressed = plain.with_suffix(".jsonl.zst")
+    return compressed if compressed.is_file() else plain
+
+
+def rollout_files(directory):
+    for path in directory.glob("rollout-*.jsonl*"):
+        if path.suffix == ".jsonl" or (path.name.endswith(".jsonl.zst") and not path.with_suffix("").is_file()):
+            yield path
+
+
+def open_rollout(path):
+    if path.name.endswith(".jsonl.zst"):
+        if run_models.zstd is None:
+            raise OSError("Zstandard support is unavailable")
+        return run_models.zstd.open(path, "rt", encoding="utf-8", errors="replace")
+    return path.open(encoding="utf-8", errors="replace")
+
+
 def read_session_header(path):
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as f:
+        with open_rollout(path) as f:
             line = f.readline()
         if not line:
             return None
@@ -147,12 +171,27 @@ def read_session_header(path):
         return None
 
 
-def collect_exec_threads(limit=30, include_session_ids=(), scan_sessions=True):
-    threads, _ = _collect_exec_threads(limit, include_session_ids, scan_sessions)
+@lru_cache(maxsize=128)
+def find_unindexed_rollout(directory, session_id, time_window):
+    # Native rollout filenames end in the session ID. Cache lookups briefly so
+    # polling a selected job without a native session only walks history once.
+    if not re.fullmatch(r"[\w-]{1,128}", session_id):
+        return None
+    for path in directory.glob(f"*/*/*/rollout-*{session_id}.jsonl*"):
+        if path.suffix == ".jsonl" or path.name.endswith(".jsonl.zst"):
+            actual = existing_rollout(path)
+            header = read_session_header(actual)
+            if header and header["source"] == "exec" and header["session_id"] == session_id:
+                return actual
+    return None
+
+
+def collect_exec_threads(limit=30, include_session_ids=(), scan_sessions=True, *, focus_session_id=""):
+    threads, _ = _collect_exec_threads(limit, include_session_ids, scan_sessions, focus_session_id=focus_session_id)
     return threads
 
 
-def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_lookahead=0):
+def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_lookahead=0, focus_session_id=""):
     include_session_ids = set(include_session_ids)
     by_sid = {}
     latest_omitted_ms = float("-inf")
@@ -182,8 +221,9 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
                         placeholders = ",".join("?" for _ in batch)
                         rows += con.execute(query + f" AND id IN ({placeholders})", batch).fetchall()
             for r in rows:
-                rp = clean_path(r[1])
-                mtime = pathlib.Path(rp).stat().st_mtime if rp and pathlib.Path(rp).is_file() else (r[4] or 0)
+                rp = str(existing_rollout(pathlib.Path(clean_path(r[1])))) if r[1] else ""
+                stamp = run_models.signature(pathlib.Path(rp)) if rp else None
+                mtime = stamp[1] / 1e9 if stamp else (r[4] or 0)
                 by_sid[r[0]] = {
                     "session_id": r[0],
                     "rollout_path": rp,
@@ -206,35 +246,40 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
         day_dirs = [SESSIONS_DIR / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}" for day in (now - timedelta(days=delta) for delta in range(3))]
     else:
         day_dirs = [p for p in SESSIONS_DIR.glob("*/*/*") if p.is_dir()]
-    for day_dir in day_dirs:
-        if not day_dir.is_dir():
+    def discovered_files():
+        for directory in day_dirs:
+            yield from rollout_files(directory)
+        if focus_session_id and focus_session_id not in by_sid and state_db.is_file() and limit >= 0:
+            match = find_unindexed_rollout(SESSIONS_DIR, focus_session_id, int(time.monotonic() // 30))
+            if match is not None:
+                yield existing_rollout(match)
+
+    for fp in discovered_files():
+        try:
+            st = fp.stat()
+        except OSError:
             continue
-        for fp in day_dir.glob("rollout-*.jsonl"):
-            try:
-                st = fp.stat()
-            except OSError:
-                continue
-            hdr = read_session_header(fp)
-            if not hdr or hdr.get("source") != "exec":
-                continue
-            sid = hdr["session_id"]
-            if not sid:
-                continue
-            if sid in by_sid:
-                by_sid[sid]["updated_at"] = max(by_sid[sid]["updated_at"], st.st_mtime)
-                if not by_sid[sid]["rollout_path"]:
-                    by_sid[sid]["rollout_path"] = str(fp)
-            else:
-                by_sid[sid] = {
-                    "session_id": sid,
-                    "rollout_path": str(fp),
-                    "cwd": hdr["cwd"],
-                    "created_at": hdr["created_at"],
-                    "updated_at": st.st_mtime,
-                    "model": "",
-                    "effort": "",
-                    "tokens_used": 0,
-                }
+        hdr = read_session_header(fp)
+        if not hdr or hdr.get("source") != "exec":
+            continue
+        sid = hdr["session_id"]
+        if not sid:
+            continue
+        if sid in by_sid:
+            by_sid[sid]["updated_at"] = max(by_sid[sid]["updated_at"], st.st_mtime)
+            if not by_sid[sid]["rollout_path"]:
+                by_sid[sid]["rollout_path"] = str(fp)
+        else:
+            by_sid[sid] = {
+                "session_id": sid,
+                "rollout_path": str(fp),
+                "cwd": hdr["cwd"],
+                "created_at": hdr["created_at"],
+                "updated_at": st.st_mtime,
+                "model": "",
+                "effort": "",
+                "tokens_used": 0,
+            }
 
     ordered = sorted(by_sid.values(), key=lambda x: float(x.get("updated_at") or 0), reverse=True)
     if limit < 0:
@@ -293,18 +338,19 @@ def format_cmd(item):
 
 def rollout_lines(path, summary_only):
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as stream:
+        with open_rollout(path) as stream:
             for line in stream:
                 if not summary_only or any(marker in line for marker in (
                         '"turn_context"', '"task_started"', '"task_complete"', '"turn_aborted"',
-                        '"thread_settings_applied"', '"UserMessage"', '"AgentMessage"')):
+                        '"thread_settings_applied"', '"UserMessage"', '"AgentMessage"', '"session_meta"',
+                        '"user_message"', '"agent_message"', '"message"')):
                     yield line
-    except OSError:
+    except (OSError, EOFError, getattr(run_models.zstd, "ZstdError", OSError)):
         return
 
 
 def parse_rollout(path_str, *, summary_only=False):
-    p = pathlib.Path(path_str)
+    p = existing_rollout(pathlib.Path(path_str))
     if not p.is_file():
         return []
 
@@ -315,10 +361,27 @@ def parse_rollout(path_str, *, summary_only=False):
     last_effort = ""
     next_tier = None
     last_cwd = ""
+    paginated = False
+    shell_calls = {}
+    raw_messages = {}
+    anonymous_turn = False
 
-    def ensure_turn(turn_id, ts):
-        nonlocal current, next_tier, context_model
-        if current is None or (turn_id and current.get("turn_id") != turn_id):
+    def ensure_turn(turn_id, ts, *, new=False):
+        nonlocal current, next_tier, context_model, anonymous_turn
+        if (turn_id and anonymous_turn and current["status"] == "running"
+                and not (current["prompt"] or current["final_message"] or current["events"])):
+            # The raw user input can precede the first record bearing the real ID.
+            messages = raw_messages.pop(current["turn_id"], None)
+            if messages:
+                raw_messages[turn_id] = messages
+            current["turn_id"] = turn_id
+            anonymous_turn = False
+        if current is None or new or (turn_id and current.get("turn_id") != turn_id):
+            if new and current and current["status"] == "running":
+                # Old rollouts can omit task_complete. A later user turn proves
+                # the previous turn ended, but does not record its outcome.
+                current["status"] = "unverified"
+            anonymous_turn = not turn_id
             current = {
                 "turn_id": turn_id or f"turn-{len(turns) + 1}",
                 "started_at": ts,
@@ -354,10 +417,50 @@ def parse_rollout(path_str, *, summary_only=False):
         ts = obj.get("timestamp")
         pl = obj["payload"]
 
+        if t == "session_meta":
+            paginated = pl.get("history_mode") == "paginated"
+            continue
+
+        # Early Codex releases had no turn_id, and often did not persist
+        # task_started/task_complete. Context and agent messages can repeat inside
+        # one turn. A subsequent genuine user input starts the next one.
+        if not paginated and t == "event_msg" and pl.get("type") == "user_message":
+            text = pl.get("message")
+            if (pl.get("kind") in ("environment_context", "user_instructions")
+                    or not isinstance(text, str) or is_user_context(text)):
+                continue
+            if anonymous_turn and not pl.get("turn_id") and current["prompt"]:
+                ensure_turn(None, ts, new=True)
+
+        # Legacy files store raw tool calls and their outputs separately. The newer
+        # paginated format includes those records too, alongside authoritative items.
+        raw_shell = t == "response_item" and pl.get("type") in ("function_call", "local_shell_call", "function_call_output")
+        if not paginated and t in ("response_item", "event_msg"):
+            if t == "response_item" and pl.get("type") == "message":
+                role = pl.get("role")
+                if role in ("user", "assistant") and pl.get("phase") != "commentary":
+                    text = message_text(pl)
+                    if role == "user" and text and not is_user_context(text):
+                        previous = raw_messages.get(current["turn_id"], {}) if current else {}
+                        boundary = anonymous_turn and (
+                            current["status"] != "running" or current["final_message"] or previous.get("assistant"))
+                        ensure_turn(None, ts, new=bool(boundary))
+                    elif role == "user":
+                        continue
+                    if text and current:
+                        messages = raw_messages.setdefault(current["turn_id"], {})
+                        if role == "assistant" or role not in messages:
+                            messages[role] = text
+                continue
+            event = legacy_item(t, pl, shell_calls, summary_only)
+            if event is not None:
+                t, pl = "event_msg", event
+
         if t == "turn_context":
             last_effort = pl.get("effort") or last_effort
             last_cwd = clean_path(pl.get("cwd") or last_cwd)
-            tr = ensure_turn(pl.get("turn_id"), ts)
+            tid = pl.get("turn_id")
+            tr = ensure_turn(tid, ts, new=anonymous_turn and not tid and current["status"] != "running")
             if isinstance(pl.get("model"), str) and pl["model"]:
                 context_model = tr["model"] = pl["model"]
             if isinstance(pl.get("service_tier"), str):
@@ -369,7 +472,8 @@ def parse_rollout(path_str, *, summary_only=False):
             sub = pl.get("type")
             if sub == "task_started":
                 tid = (pl.get("turn_attribution") or {}).get("turn_id") or pl.get("turn_id")
-                tr = ensure_turn(tid, ts)
+                tr = ensure_turn(tid, ts, new=anonymous_turn and not tid and
+                                 (current["status"] != "running" or bool(current["prompt"] and current["final_message"])))
                 tr["started_at"] = ts
             elif sub == "thread_settings_applied":
                 ts_obj = pl.get("thread_settings") or {}
@@ -394,13 +498,11 @@ def parse_rollout(path_str, *, summary_only=False):
                 tr = ensure_turn(pl.get("turn_id"), ts)
                 itype = item.get("type")
                 if itype == "UserMessage":
-                    texts = [c.get("text", "") for c in (item.get("content") or []) if isinstance(c, dict)]
-                    full = "\n".join(x for x in texts if x).strip()
+                    full = message_text(item)
                     if full and not tr["prompt"]:
                         tr["prompt"] = strip_discipline_footer(full)
                 elif itype == "AgentMessage":
-                    texts = [c.get("text", "") or c.get("Text", "") for c in (item.get("content") or []) if isinstance(c, dict)]
-                    msg = "\n".join(x for x in texts if x).strip()
+                    msg = message_text(item)
                     if msg:
                         if item.get("phase") == "commentary":
                             if summary_only:
@@ -424,6 +526,8 @@ def parse_rollout(path_str, *, summary_only=False):
                         out = out[:4000] + "\n... (truncated)"
                     call_id = item.get("id")
                     command = next((e for e in reversed(tr["events"]) if call_id and e.get("call_id") == call_id), None)
+                    if raw_shell and command and command.get("phase") != "waiting":
+                        continue  # An exec_command_end already supplied the exit status and output.
                     if command is None:
                         command = dict(kind="command", call_id=call_id, is_shell=True, ts=fmt_ts(ts),
                                        started_ms=pl.get("started_at_ms") or to_epoch_ms(ts), cmd=cmd_str)
@@ -436,6 +540,12 @@ def parse_rollout(path_str, *, summary_only=False):
                              "error" if status in ("failed", "declined") or code not in (0, None) else "returned")
                     command.update(phase=phase, exit_code=code, duration_s=dur_s, output=out)
                 elif itype == "FileChange":
+                    if item.get("status") in ("failed", "declined") or item.get("success") is False:
+                        reason = "文件补丁被拒绝" if item.get("status") == "declined" else "文件补丁执行失败"
+                        detail = str(item.get("stderr") or "").strip()[:4000]
+                        tr["events"].append(dict(kind="commentary", started_ms=to_epoch_ms(ts), ts=fmt_ts(ts),
+                                                 text=reason + ("\n" + detail if detail else "")))
+                        continue
                     changes = item.get("changes") or {}
                     file_items = []
                     for fpath, meta in changes.items():
@@ -447,7 +557,8 @@ def parse_rollout(path_str, *, summary_only=False):
                                 diff = str(meta["unified_diff"])
                             elif meta.get("content"):
                                 raw_lines = str(meta["content"]).splitlines()
-                                diff = "\n".join("+" + ln for ln in raw_lines[:180])
+                                marker = "-" if kind == "delete" else "+"
+                                diff = "\n".join(marker + ln for ln in raw_lines[:180])
                                 if len(raw_lines) > 180:
                                     diff += f"\n... (+{len(raw_lines) - 180} more lines)"
                         if len(diff) > 10000:
@@ -500,6 +611,11 @@ def parse_rollout(path_str, *, summary_only=False):
                     tr["final_message"] = pl["last_agent_message"]
 
     for tr in turns:
+        messages = raw_messages.get(tr["turn_id"], {})
+        if not tr["prompt"] and messages.get("user"):
+            tr["prompt"] = strip_discipline_footer(messages["user"])
+        if not tr["final_message"] and messages.get("assistant"):
+            tr["final_message"] = messages["assistant"]
         if tr["status"] != "running":
             for event in tr["events"]:
                 if event.get("phase") == "waiting":
@@ -513,11 +629,41 @@ def parse_rollout(path_str, *, summary_only=False):
     return turns
 
 
-def match_launcher_turn(turns, dispatch, started_ms, claimed, *, completed, scoped):
+def dispatch_windows(dispatches, sessions):
+    """Include older and out-of-page dispatches when several runs share one native session."""
+    windows = {}
+    for dispatch in dispatches:
+        did, sid = dispatch.get("dispatch_id"), dispatch.get("session_id")
+        if sid not in sessions:
+            continue
+        session_windows = windows.setdefault(sid, {})
+        started = to_epoch_ms(dispatch.get("started_at"))
+        ended = to_epoch_ms(dispatch.get("ended_at"))
+        if did and started and (ended is not None or dispatch.get("status") == "running"):
+            session_windows[did] = (started, ended, strip_discipline_footer(dispatch.get("prompt_preview") or ""))
+    if windows:
+        with routing.connection() as db:
+            if db is not None:
+                rows = db.execute("""SELECT id,started,CASE WHEN status!='running' THEN updated END,substr(prompt,1,4000),
+                    coalesce(nullif(json_extract(trace,'$.session_id'),''),nullif(json_extract(trace,'$.resume_session_id'),''),resume) AS sid
+                    FROM jobs WHERE executor='codex' AND started IS NOT NULL AND sid IN (SELECT value FROM json_each(?))""",
+                    (json.dumps(list(windows)),))
+                for did, started, ended, prompt, sid in rows:
+                    windows.setdefault(sid, {})[did] = (started, ended, strip_discipline_footer(prompt))
+    return windows
+
+
+def matches_preview(prompt, preview):
+    return prompt == preview or len(preview) == 4000 and prompt.startswith(preview)
+
+
+def match_launcher_turn(turns, dispatch, started_ms, claimed, windows, *, completed, scoped):
     """A successful exit belongs to one turn, even when the native session was resumed."""
-    if not started_ms and not completed:
-        return turns[-1] if turns else None
     sid = dispatch.get("session_id")
+    did = dispatch.get("dispatch_id")
+    own_window = windows.get(did)
+    if not started_ms and not completed and not windows:
+        return turns[-1] if turns else None
     preview = strip_discipline_footer(dispatch.get("prompt_preview") or "")
     end_ms = to_epoch_ms(dispatch.get("ended_at")) if completed else None
     if completed and not (started_ms or preview):
@@ -526,6 +672,8 @@ def match_launcher_turn(turns, dispatch, started_ms, claimed, *, completed, scop
     for turn in turns:
         native_start = turn["started_ms"]
         if native_start is None or (sid, turn["turn_id"]) in claimed:
+            continue
+        if own_window and (native_start < own_window[0] or (own_window[1] is not None and native_start > own_window[1])):
             continue
         if started_ms and (native_start < started_ms - 5000 or (to_epoch_ms(turn["ended_at"]) or started_ms) < started_ms):
             continue
@@ -536,15 +684,22 @@ def match_launcher_turn(turns, dispatch, started_ms, claimed, *, completed, scop
             continue
         candidates.append(turn)
     if preview:
-        exact = [t for t in candidates if t["prompt"] == preview or
-                 (len(preview) >= 4000 and t["prompt"].startswith(preview))]
+        exact = [t for t in candidates if matches_preview(t["prompt"], preview)]
         if exact or scoped:
             candidates = exact
-        elif completed:
+        elif completed or dispatch.get("from_job"):
             candidates = [t for t in candidates if started_ms and not t["prompt"]]
-    if completed:
-        return candidates[0] if len(candidates) == 1 else None
-    return min(candidates, key=lambda t: (abs(t["started_ms"] - started_ms), t["started_ms"] < started_ms), default=None)
+    if completed or dispatch.get("from_job"):
+        turn = candidates[0] if len(candidates) == 1 else None
+    else:
+        turn = min(candidates, key=lambda t: (abs(t["started_ms"] - started_ms), t["started_ms"] < started_ms), default=None)
+    if turn:
+        stamp, prompt = turn["started_ms"], turn["prompt"]
+        for other, (start, end, other_prompt) in windows.items():
+            if other != did and start <= stamp and (end is None or stamp <= end):
+                if not prompt or not other_prompt or matches_preview(prompt, other_prompt):
+                    return None
+    return turn
 
 
 def dispatch_session_ids(dispatches, session_id, dispatch_id):
@@ -584,13 +739,13 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
     else:
         own_ids = set()
     if selection is not None:
-        target_sids = selection[0]
-        native_limit = 0
-    elif conversation and not any(not item.session for item in legacy):
-        native_limit = 0
+        threads, latest_omitted_ms = selection[0], selection[3]
     else:
         native_limit = -1 if query else limit
-    threads, latest_omitted_ms = _collect_exec_threads(native_limit, target_sids, db_lookahead=1)
+        if conversation and not any(not item.session for item in legacy):
+            native_limit = 0
+        threads, latest_omitted_ms = _collect_exec_threads(native_limit, target_sids, db_lookahead=1,
+                                                          focus_session_id=include_session_id)
 
     sessions = []
     by_sid = {}
@@ -637,6 +792,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         if missing_sids:
             added_threads = collect_exec_threads(limit=0, include_session_ids=missing_sids)
             add_rollout_sessions(added_threads)
+            threads.extend(added_threads)
 
     matched_turns = set()
     completed_launchers = []
@@ -673,6 +829,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
             turn["status"] = "failed"
 
     dispatches.sort(key=lambda d: to_epoch_ms(d.get("started_at")) or 0, reverse=True)
+    windows = dispatch_windows(dispatches, by_sid)
     for d in dispatches:
         status = d.get("status")
         try:
@@ -695,7 +852,8 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
                     restored_projects.add(sid)
             rollout_turns = session["turns"]
             completed = status == "completed" and not d.get("from_job")
-            turn = match_launcher_turn(rollout_turns, d, d_ms, matched_turns, completed=completed, scoped=bool(conversation))
+            turn = match_launcher_turn(rollout_turns, d, d_ms, matched_turns, windows.get(sid, {}),
+                                       completed=completed, scoped=bool(conversation))
             if turn is not None and (sid, turn["turn_id"]) not in matched_turns:
                 matched_turns.add((sid, turn["turn_id"]))
                 attach(session, turn, d, status)
@@ -873,8 +1031,10 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         sids = {s["session_id"] for s in visible}
         dids = {did for s in visible for did in s["dispatch_ids"]}
         relevant = [d for d in dispatches if d.get("session_id") in sids or d.get("dispatch_id") in dids]
+        # The full search can find old, unindexed files outside the normal scan window.
+        hits = [thread for thread in threads if thread["session_id"] in sids]
         return build_state(limit, include_session_id, include_dispatch_id, conversation=conversation,
-                           selection=(sids, dids, relevant))
+                           selection=(hits, dids, relevant, latest_omitted_ms))
     workspace_names.apply_titles(visible, sync=os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") != "1")
     return {
         "history_version": 3,
@@ -916,7 +1076,8 @@ def compute_fingerprint(include_session_id="", include_dispatch_id=""):
         if include_session_id or include_dispatch_id:
             dispatches = load_dispatches()
             target_sids = dispatch_session_ids(dispatches, include_session_id, include_dispatch_id)
-            for thread in collect_exec_threads(limit=0, include_session_ids=target_sids, scan_sessions=False):
+            for thread in collect_exec_threads(limit=0, include_session_ids=target_sids, scan_sessions=False,
+                                               focus_session_id=include_session_id):
                 if not thread["rollout_path"]:
                     continue
                 path = pathlib.Path(thread["rollout_path"])
@@ -927,13 +1088,13 @@ def compute_fingerprint(include_session_id="", include_dispatch_id=""):
                     pass
     now = datetime.now()
     if state_db.is_file():
-        day_dirs = [SESSIONS_DIR / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}" for day in (now - timedelta(days=delta) for delta in range(2))]
+        day_dirs = [SESSIONS_DIR / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}" for day in (now - timedelta(days=delta) for delta in range(3))]
     else:
         day_dirs = [p for p in SESSIONS_DIR.glob("*/*/*") if p.is_dir()]
     for day_dir in day_dirs:
         if not day_dir.is_dir():
             continue
-        for fp in sorted(day_dir.glob("rollout-*.jsonl")):
+        for fp in sorted(rollout_files(day_dir)):
             try:
                 st = fp.stat()
                 parts.append(f"{fp.name}:{st.st_mtime_ns}:{st.st_size}")
@@ -1018,12 +1179,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if url.path == "/api/update":
             self.update_json(updates.update_result(updates.monitor.check))
             return
-        if url.path in ("/api/state", "/api/history"):
+        if url.path in ("/api/state", "/api/history", "/api/text"):
             opts = parse_qs(url.query, keep_blank_values=True)
             get = lambda key: opts.get(key, [""])[0]
             query = get("query")[:240]
             sid, did = get("session_id")[:128], get("dispatch_id")[:128]
-            if url.path == "/api/history":
+            if url.path == "/api/text":
+                try:
+                    data = turn_text_page(build_state(1, sid, did), sid, get("turn_id"), did, get("field"),
+                                          get("revision"), int(get("start")), MAX_PAYLOAD_BYTES)
+                except ValueError:
+                    self.send_error(400)
+                    return
+            elif url.path == "/api/history":
                 try:
                     before = int(get("before"))
                     data = event_page(build_state(1, sid, did), sid, get("turn_id"), before, MAX_PAYLOAD_BYTES)
@@ -1039,7 +1207,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 else:
                     data = build_state(25, sid, did, query=query)
                     if selected is None:
-                        selected = next((row["conversation_id"] for row in data["sessions"] if row.get("conversation_id")), "")
+                        initial = build_state(25) if query.strip() else data
+                        selected = next((row["conversation_id"] for row in initial["sessions"] if row.get("conversation_id")), "")
                     if selected:
                         try:
                             routing.identity(selected)

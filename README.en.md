@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English**
 
-[![Version](https://img.shields.io/badge/version-2.2.4-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.2.5-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -47,7 +47,7 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
 - **Adaptive Executor-Colored Progress Bars**  
   Amber for Codex, blue for DSH. Pace adapts to the task description, similar completed runs, and observed work. With auto-follow enabled, the bar stays pinned above long command lists and briefly brightens on completion before revealing the summary.
 - **Live Commands, Highlighted Diffs & Token Breakdown**  
-  Expand live shell/PowerShell output, syntax-highlighted source & Markdown reads, and red/green diffs. Check the real dispatcher and executor model, reasoning effort, and input/output/cache token totals at a glance.
+  Expand live shell/PowerShell output, syntax-highlighted source & Markdown reads, and red/green diffs. Check the real dispatcher and executor model, reasoning effort, and input/output/cache token totals at a glance. When long logs shorten a prompt or reply in the panel, use the inline button to read the full text.
 - **Two-Mode Codex Model Control (v2.2)**  
   Defaults to **Follow configuration** (`ANTIGRAVITY_MONITOR_CODEX_MODEL` or local CLI default, blocking accidental model overrides). Switch to **Allow per-dispatch override** in the toolbar's Codex model settings (next to Codex Fast in narrow panes) to pick a persistent default across all local conversations from your live Codex CLI catalog, or pass an explicit `codex_model` for a single dispatch (`param > panel default > env > CLI default`). DSH preserves the selection, returning to **Follow configuration** suspends it, and **Antigravity keeps auto-selecting `effort` in both modes**.
 - **Built-in collaboration rules**

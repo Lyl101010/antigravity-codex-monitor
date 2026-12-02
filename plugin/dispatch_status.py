@@ -29,6 +29,36 @@ def _job(conversation, dispatch_id):
     raise ValueError("当前对话找不到这笔派单，请核对派单编号。")
 
 
+def _codex_turn(job, dispatch_id):
+    sid = job["session_id"]
+    for thread in dashboard_server.collect_exec_threads(0, [sid], scan_sessions=False):
+        if thread["session_id"] != sid or not thread["rollout_path"]:
+            continue
+        turns = dashboard_server.parse_rollout(thread["rollout_path"], summary_only=True)
+        candidates = [t for t in turns if job["started"] <= (t.get("started_ms") or 0) <= job["updated"]
+                      and (t["status"] not in ("completed", "aborted", "failed") or t["status"] == job["status"])]
+        if not candidates:
+            return None
+        with routing.connection() as db:
+            row = db.execute("SELECT prompt FROM jobs WHERE id=? AND started=?", (dispatch_id, job["started"])).fetchone() if db else None
+            if not row:
+                return None
+            prompt = dashboard_server.strip_discipline_footer(row[0])
+            matches = [t for t in candidates if not t["prompt"] or t["prompt"] == prompt]
+            if len(matches) != 1:
+                return None
+            turn = matches[0]
+            # Two workers can resume the same native session at once. A timestamp
+            # alone (or an identical prompt) cannot attribute this turn to either one.
+            peers = db.execute("""SELECT prompt FROM jobs WHERE id<>? AND executor='codex'
+                AND started<=? AND (updated>=? OR status='running')
+                AND (resume=? OR json_extract(trace,'$.session_id')=?)""",
+                (dispatch_id, turn["started_ms"], turn["started_ms"], sid, sid))
+            if any(not turn["prompt"] or dashboard_server.strip_discipline_footer(peer[0]) == prompt for peer in peers):
+                return None
+            return turn
+
+
 def summary(conversation, dispatch_id):
     routing.identity(conversation)
     routing.identity(dispatch_id)
@@ -46,15 +76,11 @@ def summary(conversation, dispatch_id):
     reply = job["reply"] or ""
     if terminal and job["session_id"] and job["started"]:
         if job["executor"] == "codex":
-            for thread in dashboard_server.collect_exec_threads(0, [job["session_id"]], scan_sessions=False):
-                if thread["session_id"] != job["session_id"] or not thread["rollout_path"]:
-                    continue
-                turns = dashboard_server.parse_rollout(thread["rollout_path"], summary_only=True)
-                matches = [t for t in turns if job["started"] <= (t.get("started_ms") or 0) <= job["updated"]]
-                if len(matches) == 1:
-                    model = matches[0].get("model") or None
-                    source = "recorded" if model else None
-                    reply = reply or matches[0].get("final_message") or ""
+            turn = _codex_turn(job, dispatch_id)
+            if turn:
+                model = turn.get("model") or None
+                source = "recorded" if model else None
+                reply = reply or turn.get("final_message") or ""
         elif job["executor"] == "dsh" and not model:
             model = run_models.dsh(job, {"session_id": job["session_id"]})[0] or None
             source = "recorded" if model else None

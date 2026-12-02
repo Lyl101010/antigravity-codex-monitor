@@ -2,3 +2,6 @@
     - id: monitor-dispatch-effort
       name: ./scripts/dsh-effort.mjs
       inject: [llm]
+    - id: monitor-dispatch-files
+      name: ./scripts/dsh-file-changes.mjs
+      inject: [tools]

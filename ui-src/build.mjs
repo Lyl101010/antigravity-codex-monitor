@@ -651,6 +651,7 @@ div.trace-summary { cursor: default; }
 }
 .k-add { background: var(--sage-soft); color: var(--sage); }
 .k-upd { background: var(--ag-soft); color: var(--ag-accent); }
+.k-write { background: var(--surface-subtle); color: var(--ink-2); }
 .k-del { background: var(--crimson-soft); color: var(--crimson); }
 .diff-hint { font-size: 10.5px; color: var(--ink-3); flex-shrink: 0; }
 

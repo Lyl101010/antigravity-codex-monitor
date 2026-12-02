@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import sys
 import tempfile
 import time
 if __package__:
@@ -28,11 +29,20 @@ def worker_alive(pid):
     if os.name != "nt":
         try:
             os.kill(pid, 0)
-            return True
         except ProcessLookupError:
             return False
         except PermissionError:
             return True
+        if sys.platform == "linux":
+            # kill(0) also succeeds for an exited child awaiting its parent's wait().
+            # The comm field can contain spaces and closing parentheses.
+            try:
+                fields = Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split(maxsplit=1)
+                if fields and fields[0] in (b"Z", b"X", b"x"):
+                    return False
+            except OSError:
+                pass  # Restricted or unavailable procfs: retain the signal check.
+        return True
     import ctypes
     from ctypes import wintypes
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)

@@ -14,7 +14,7 @@ import model_catalog
 import conversation_delete
 import routing
 import updates
-from state_payload import _fit_state, _payload_size, event_page, MAX_PAYLOAD_BYTES
+from state_payload import _fit_state, _payload_size, event_page, turn_text_page, MAX_PAYLOAD_BYTES
 import dashboard_server as dashboard_server_loader
 from mcp.types import CallToolResult, TextContent
 
@@ -244,6 +244,19 @@ def get_monitor_events(session_id: str, turn_id: str, before: int, conversation_
         snapshot = dashboard_server_loader.build_state(1, session_id, dispatch_id, conversation=scope)
         page = event_page(snapshot, session_id, turn_id, before, MAX_PAYLOAD_BYTES)
         return CallToolResult(content=[TextContent(type="text", text="history")], structuredContent=page)
+    except Exception as exc:
+        return _state_error(exc)
+
+
+@mcp.tool(name="get_monitor_text", title="读取完整派单或答复", meta=APP_ONLY_META,
+          description="Read a bounded text page for the selected turn and revision.")
+def get_monitor_text(session_id: str, turn_id: str, field: str, revision: str, start: int,
+                     conversation_id: str = "", all_history: bool = False, dispatch_id: str = "") -> CallToolResult:
+    try:
+        scope = "" if all_history else routing.identity(conversation_id)
+        snapshot = dashboard_server_loader.build_state(1, session_id, dispatch_id, conversation=scope)
+        page = turn_text_page(snapshot, session_id, turn_id, dispatch_id, field, revision, start, MAX_PAYLOAD_BYTES)
+        return CallToolResult(content=[TextContent(type="text", text="text page")], structuredContent=page)
     except Exception as exc:
         return _state_error(exc)
 

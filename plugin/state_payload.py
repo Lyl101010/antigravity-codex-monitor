@@ -1,4 +1,5 @@
 """Size-limited monitor snapshots shared by the MCP resource and local web preview."""
+import hashlib
 import json
 
 MAX_PAYLOAD_BYTES = 750_000
@@ -21,6 +22,20 @@ def _session_priority(session, session_id, dispatch_id):
 
 def _payload_size(payload):
     return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+def _text_revision(text):
+    return hashlib.blake2s(text.encode("utf-8", errors="replace"), digest_size=8).hexdigest()
+
+
+def _clip_turn_text(turn, limit):
+    for key in ("prompt", "final_message"):
+        value = turn.get(key, "")
+        if len(value) > limit:
+            marker = key + "_revision"
+            if marker not in turn:
+                turn[marker] = _text_revision(value)
+            turn[key] = value[:limit]
 
 
 def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
@@ -58,9 +73,7 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
                 if isinstance(value, str) and len(value) > 160:
                     record[key] = value[:159] + "…"
         for turn in turns:
-            for key in ("prompt", "final_message"):
-                if key in turn:
-                    turn[key] = turn[key][:4000]
+            _clip_turn_text(turn, 4000)
             for field, marker in (("events", "omitted_events"), ("files", "omitted_files")):
                 records = turn.get(field)
                 if records:
@@ -71,9 +84,8 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
         # Long prompts and answers are also common in parallel reviews.
         for session in sessions:
             for turn in session.get("turns", []):
-                for key in ("prompt", "final_message"):
-                    if key in turn:
-                        turn[key] = turn[key][:160]
+                # Leave space for the revision that lets the panel recover the full text.
+                _clip_turn_text(turn, 112)
 
     if len(sessions) > 1 and _payload_size(state) > max_bytes:
         for session in sorted(sessions, key=lambda s: _session_priority(s, session_id, dispatch_id)):
@@ -127,7 +139,8 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
         session["turns"] = [target_turn]
         if _payload_size(state) <= max_bytes:
             return state
-        for key in ("prompt", "final_message", "cwd", "started_at", "ended_at", "started_fmt", "ended_fmt"):
+        _clip_turn_text(target_turn, 0)
+        for key in ("cwd", "started_at", "ended_at", "started_fmt", "ended_fmt"):
             if key in target_turn:
                 target_turn[key] = ""
     for key in ("cwd", "project", "project_key", "project_root", "display_title", "updated_fmt"):
@@ -143,7 +156,34 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
                 record[key] = ""
     if _payload_size(state) <= max_bytes:
         return state
+    if "server_time_ms" in state:
+        state.pop("generated_at", None)
+        if _payload_size(state) <= max_bytes:
+            return state
     raise ValueError("Dashboard session exceeds its byte budget")
+
+
+def turn_text_page(snapshot, session_id, turn_id, dispatch_id, field, revision, start, max_bytes):
+    if field not in ("prompt", "final_message"):
+        raise ValueError("无效的任务文本类型")
+    turn = next((t for s in snapshot["sessions"] if s["session_id"] == session_id
+                 for t in s["turns"] if t["turn_id"] == turn_id and
+                 (not dispatch_id or t.get("dispatch_id") == dispatch_id)), None)
+    if turn is None:
+        raise ValueError("找不到当前范围内的这轮任务")
+    value = turn.get(field, "")
+    if not revision or _text_revision(value) != revision:
+        raise ValueError("任务文本已更新，请刷新后重试")
+    if not 0 <= start < len(value):
+        raise ValueError("无效的文本起始位置")
+    # Even an escaped control character occupies at most six UTF-8 bytes in JSON.
+    available = max_bytes - _payload_size({"text": "", "next": len(value)}) - 4
+    count = min(64_000, available // 6)
+    if count < 1:
+        raise ValueError("Dashboard text page exceeds its byte budget")
+    end = min(start + count, len(value))
+    return {"text": value[start:end].encode("utf-8", errors="replace").decode("utf-8"),
+            "next": end if end < len(value) else None}
 
 
 def event_page(snapshot, session_id, turn_id, before, max_bytes):

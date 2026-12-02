@@ -11,6 +11,8 @@ import time
 
 from codex_paths import codex_home, dsh_home, monitor_env
 from dispatch_log import locked
+import routing
+import run_models
 
 
 IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
@@ -58,6 +60,72 @@ def receipt_filename(dispatch):
     return "monitor-result-" + key(dispatch) + ".json"
 
 
+def has_directory_index(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE name='followup_directories'").fetchone()
+
+
+def register_directory(db, conversation, directory):
+    db.execute("""CREATE TABLE IF NOT EXISTS followup_directories (
+        conversation TEXT, directory TEXT, PRIMARY KEY(conversation,directory))""")
+    db.execute("INSERT OR IGNORE INTO followup_directories VALUES (?,?)", (conversation, str(directory)))
+
+
+def remember_existing_directory(conversation, directory):
+    # An older hook may already have consumed the last marker in a custom host directory.
+    with routing.connection() as db:
+        if db is None or not db.execute("SELECT 1 FROM jobs WHERE conversation=? LIMIT 1", (conversation,)).fetchone():
+            return
+        if has_directory_index(db) and db.execute(
+                "SELECT 1 FROM followup_directories WHERE conversation=? AND directory=?",
+                (conversation, str(directory))).fetchone():
+            return
+    with routing.connection(True) as db:
+        if db.execute("SELECT 1 FROM jobs WHERE conversation=? LIMIT 1", (conversation,)).fetchone():
+            register_directory(db, conversation, directory)
+
+
+def remove_owned_json(path, field, dispatch):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 128 * 1024:
+        return
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeError):
+        return
+    if isinstance(document, dict) and document.get(field) == dispatch:
+        path.unlink(missing_ok=True)
+
+
+def remove_receipts(db, group):
+    # Called under the job writer lock. Take the watch lock in the same order as timer registration.
+    roots = set(run_models.brain_roots())
+    if tuple(ROOT.parts[-4:]) == (".gemini", "config", "plugins", "antigravity-codex-monitor"):
+        roots.update(ROOT.parents[2] / product / "brain" for product in ("antigravity", "antigravity-cli"))
+    by_owner = {}
+    for dispatch, entry in group.items():
+        if IDENTITY.fullmatch(entry.owner) and IDENTITY.fullmatch(dispatch):
+            by_owner.setdefault(entry.owner, []).append(dispatch)
+    indexed = has_directory_index(db)
+    for owner, dispatches in by_owner.items():
+        directories = {root.resolve() / owner for root in roots}
+        if indexed:
+            directories.update(Path(row[0]) for row in db.execute(
+                "SELECT directory FROM followup_directories WHERE conversation=?", (owner,)))
+        for directory in directories:
+            if not directory.is_absolute() or directory.name != owner or directory.resolve() != directory:
+                continue
+            watches = directory / ".monitor-followup"
+            if not watches.exists() and not watches.is_symlink():
+                for dispatch in dispatches:
+                    remove_owned_json(directory / receipt_filename(dispatch), "dispatch_id", dispatch)
+                continue
+            if not watches.is_dir() or watches.resolve() != watches or (watches / ".lock").is_symlink():
+                continue
+            with locked(watches / ".lock"):
+                for dispatch in dispatches:
+                    remove_owned_json(directory / receipt_filename(dispatch), "dispatch_id", dispatch)
+                    remove_owned_json(watches / (key(dispatch) + ".json"), "id", dispatch)
+
+
 def use_server_home():
     # Expand artifact paths in the host profile, and worker data in the MCP profile.
     config = ROOT / "mcp_config.json"
@@ -75,6 +143,9 @@ def deliver(event):
     artifacts = Path(event.get("artifactDirectoryPath") or "").expanduser()
     if not artifacts.is_absolute() or artifacts.name != conversation or not artifacts.is_dir():
         return {}
+    artifacts = artifacts.resolve()
+    if artifacts.name != conversation:
+        return {}
     watches = artifacts / ".monitor-followup"
     phase = event.get("hookEventName")
     if phase == "PreInvocation" and not watches.is_dir():
@@ -84,12 +155,20 @@ def deliver(event):
     if phase == "PostToolUse":
         dispatch = timer_dispatch(event)
         if dispatch:
-            watches.mkdir(mode=0o700, exist_ok=True)
-            with locked(watches / ".lock"):
-                save(watches / (key(dispatch) + ".json"), {"id": dispatch})
+            use_server_home()
+            with routing.connection(True) as db:
+                job = db.execute("SELECT conversation FROM jobs WHERE id=?", (dispatch,)).fetchone()
+                if job:  # A late timer cannot recreate artifacts after deletion.
+                    if job[0] == conversation:
+                        register_directory(db, conversation, artifacts)
+                    watches.mkdir(mode=0o700, exist_ok=True)
+                    with locked(watches / ".lock"):
+                        save(watches / (key(dispatch) + ".json"), {"id": dispatch})
         return {}
     if phase != "PreInvocation":
         return {}
+    use_server_home()
+    remember_existing_directory(conversation, artifacts)
     with locked(watches / ".lock"):
         return read_watches(artifacts, watches, conversation, prompt_dispatch(event.get("lastUserInput")))
 
@@ -101,7 +180,6 @@ def read_watches(artifacts, watches, conversation, target):
     if not markers:
         return {}
     response = {}
-    use_server_home()
     import dispatch_status
     for marker in markers:
         try:

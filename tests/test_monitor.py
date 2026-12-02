@@ -704,7 +704,7 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(title, 'Poll Codex State')
                 self.assertTrue(description)
                 self.assertEqual(meta, {'ui': {'visibility': ['app']}})
-                for name in ("set_codex_model_policy", "set_default_codex_model", "list_codex_models", "cancel_pending_dispatch"):
+                for name in ("set_codex_model_policy", "set_default_codex_model", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"):
                     self.assertEqual(server.mcp.tools[name][2], {"ui": {"visibility": ["app"]}})
                 self.assertEqual(server.mcp.resources[app_uri], (
                     'Codex Monitor UI', 'text/html;profile=mcp-app', {'ui': {'prefersBorder': False}},
@@ -728,6 +728,33 @@ class MonitorTests(unittest.TestCase):
             self.assertTrue(asyncio.run(server.list_codex_models("A", cwd="relative")).isError)
         self.assertNotIn("catalog_cwd", server.open_codex_monitor(conversation_id="B").structuredContent)
         self.assertFalse(server.routing.database().exists())
+
+    def test_parallel_identical_resumes_keep_only_proven_result_in_task_cards(self):
+        server = self.load_server()
+        stamp = "2026-11-26T10:00:03Z"
+        self.write_rollout("shared", (stamp, "turn_context", {"turn_id":"B-turn","model":"native-B"}),
+            (stamp, "event_msg", {"type":"item_completed","turn_id":"B-turn","item":{"type":"UserMessage","content":[{"text":"same"}]}}),
+            (stamp, "event_msg", {"type":"task_complete","turn_id":"B-turn","last_agent_message":"B answer"}))
+        start = self.dashboard.to_epoch_ms(stamp) - 3000
+        with server.routing.connection(True) as db:
+            for did, status, duration, reply in (("B","completed",5000,"B answer"), ("A","failed",5500,"")):
+                db.execute("""INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,executor,status,created,started,updated,trace)
+                    VALUES(?, 'chat', 'same', '', 'read-only', 'low', 'shared', 'codex', ?, ?, ?, ?, ?)""",
+                    (did, status, start, start, start + duration, json.dumps({"session_id":"shared","final_message":reply})))
+        def turns(**args):
+            return {t["dispatch_id"]: t for s in self.dashboard.build_state(conversation="chat", **args)["sessions"]
+                    for t in s["turns"] if t.get("dispatch_id")}
+        for result in (turns(), turns(limit=1, include_dispatch_id="A"), turns(query="same")):
+            self.assertEqual((result["A"]["status"], result["A"]["final_message"], result["A"]["model"]), ("failed", "", ""))
+        self.assertEqual(turns()["B"]["final_message"], "B answer")
+        with server.routing.connection(True) as db:
+            db.execute("UPDATE jobs SET conversation='other' WHERE id='B'")
+        scoped = turns(limit=1)
+        self.assertEqual(list(scoped), ["A"])
+        self.assertEqual(scoped["A"]["final_message"], "")
+        with server.routing.connection(True) as db:
+            db.execute("UPDATE jobs SET prompt='different' WHERE id='B'")
+        self.assertEqual(turns()["A"]["model"], "native-B")
 
     def test_scoped_history_filters_native_turns_before_return_and_labels_independent_runs(self):
         server = self.load_server()
@@ -1104,7 +1131,7 @@ if sys.argv[1] != 'child':
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            panel_names = ["set_codex_model_policy", "set_default_codex_model", "list_codex_models", "cancel_pending_dispatch"]
+            panel_names = ["set_codex_model_policy", "set_default_codex_model", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"]
             tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
                      "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "set_monitor_executor", "set_codex_dispatch_speed")]
@@ -1277,7 +1304,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.2.4')
+        self.assertEqual(manifest['version'],'2.2.5')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1646,6 +1673,15 @@ for (const [status, events] of [['running', []], ['completed', []],
     assert.ok(feed.innerHTML.includes(status === 'running' ? 'aria-valuetext="执行中"' : 'aria-valuenow="100"'));
   }
 }
+const file = {kind:'write', path:'prior.txt', diff:''};
+const written = {turn_id:'write-turn', executor:'dsh', status:'completed', events:[{kind:'file_change', changes:[file]}], files:[file]};
+const session = {session_id:'uncertain-write', cwd:'/project', executor:'dsh', status:'completed', turns:[written]};
+assert.equal(context.latestTaskActivity({...session, status:'running'}).text, '写入文件：prior.txt');
+context.state = {sessions:[session]};
+context.render();
+assert.match(feed.innerHTML, /class="file-kind k-write">写入</);
+assert.match(feed.innerHTML, /class="chip-mark k-write">写入</);
+assert.match(feed.innerHTML, /DSH 未提供原文件状态，无法区分新建或覆盖。/);
 '''
         subprocess.run([shutil.which('node'), '-e', script], cwd=ROOT/'ui-src', check=True, timeout=10)
 

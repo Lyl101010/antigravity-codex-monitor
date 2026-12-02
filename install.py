@@ -152,7 +152,7 @@ def replace_locked_install(staged, target, finish=None, protected=()):
             if dest.resolve() != dest or not dest.is_relative_to(target):
                 raise ValueError(f'Unexpected linked plugin path: {rel}')
             if any(dest.is_relative_to(home) or home.is_relative_to(dest) for home in protected):
-                raise ValueError(f'插件文件与执行器数据目录重叠：{dest}。请先迁移数据目录。')
+                raise ValueError(f'插件文件与需要保留的目录重叠：{dest}。请先迁移该目录。')
             original = None
             if dest.exists():
                 if src.read_bytes() == dest.read_bytes():
@@ -223,8 +223,19 @@ def install_locked(args, target, config=None, *, protected=()):
     launch_args = monitor.get('args', [])
     if server_script not in launch_args:
         launch_args = [server_script] + [flag for flag in launch_args if flag == '--enable-http']
+    # A virtualenv's python can resolve to the system binary. Preserve the
+    # environment at its launch path as well as a runtime reached via a symlink.
+    protected = set(protected)
+    for command in (configured, py['path']):
+        if isinstance(command, str) and Path(command).is_absolute():
+            executable = Path(command)
+            for path in (executable, executable.parent.resolve() / executable.name, executable.resolve()):
+                if path.is_relative_to(target) and path != target:
+                    protected.add(target / path.relative_to(target).parts[0])
     monitor.update(command=py['path'], args=launch_args)
-    change = dsh_groups.desktop_change(target) if target == DEFAULT_TARGET.resolve() else None
+    service_env = monitor_env(monitor, target)
+    desktop_home = dsh_home(service_env, cwd=target, resolve=False)
+    change = dsh_groups.desktop_change(target, data_home=desktop_home) if target == DEFAULT_TARGET.resolve() else None
     def finish():
         if expected:
             verify(argparse.Namespace(target_dir=target, python=py['path'], panel_only=True))
@@ -284,7 +295,7 @@ def install_locked(args, target, config=None, *, protected=()):
     grouped = bool(change)
     if grouped:
         try:
-            subprocess.run([py['path'], str(target / 'workspace_names.py')], check=True, env=monitor_env(monitor, target))
+            subprocess.run([py['path'], str(target / 'workspace_names.py')], check=True, env=service_env, cwd=target)
         except (OSError, subprocess.SubprocessError) as exc:
             warning = f"插件已安装，已有工作区名称同步失败：{exc}"
     return {'installed':str(target), 'version':version, 'major_upgrade':notice, 'python':py, 'warning':warning, 'standalone_skill_conflict':info['standalone_skill_conflict'], 'dsh_desktop_groups':grouped}
@@ -330,7 +341,7 @@ def verify(args):
         listed = {tool['name']: tool for tool in tools['tools']}
         names = set(listed)
         panel_tools = {'set_codex_model_policy', 'set_default_codex_model', 'list_codex_models',
-                       'cancel_pending_dispatch'}
+                       'cancel_pending_dispatch', 'get_monitor_text'}
         required = {'open_codex_monitor', 'get_codex_state', 'get_dispatch_status', 'get_monitor_events', 'cancel_monitor_dispatch', 'delete_monitor_chat',
                     'confirm_monitor_dispatch', 'set_monitor_executor', 'set_codex_dispatch_speed',
                     'check_monitor_update', 'install_monitor_update', 'dismiss_monitor_upgrade'} | panel_tools
@@ -384,15 +395,20 @@ def uninstall_locked(target):
         require_owned_plugin(target)
         if retained_install(target):
             return {'uninstalled': str(target), 'warning': None}
-        active, protected = configured_homes(target, read_install_config(target))
-        if protected:
-            # Preserve the containing top-level directories, including any linked data
-            # inside them. Keep the MCP settings for reinstall into the same location.
-            keep = {target / home.relative_to(target).parts[0] for home in protected}
-            keep.update(target / name for name in ('plugin.json', 'mcp_config.json', RETAINED_MANIFEST))
-            with updates.idle_dispatches(active):
-                if target == DEFAULT_TARGET.resolve():
-                    dsh_groups.configure_desktop(target, enable=False)
+        config = read_install_config(target)
+        active, protected = configured_homes(target, config)
+        with updates.idle_dispatches(active):
+            if target == DEFAULT_TARGET.resolve():
+                entry = config.get('mcpServers', {}).get('monitor', {})
+                desktop_home = dsh_home(monitor_env(entry, target), cwd=target, resolve=False)
+                try:
+                    dsh_groups.configure_desktop(target, enable=False, data_home=desktop_home)
+                except ValueError as exc:
+                    warning = f"已保留原 DSH 配置，请手动移除 antigravity-monitor workspace groups 分组段。{exc}"
+            if protected:
+                # Retain the top-level directories containing history, including links.
+                keep = {target / home.relative_to(target).parts[0] for home in protected}
+                keep.update(target / name for name in ('plugin.json', 'mcp_config.json', RETAINED_MANIFEST))
                 for path in target.iterdir():
                     if path not in keep:
                         if path.is_dir() and not path.is_symlink():
@@ -402,13 +418,8 @@ def uninstall_locked(target):
                 manifest = target / 'plugin.json'
                 if manifest.exists():
                     manifest.replace(target / RETAINED_MANIFEST)
-            return {'uninstalled': str(target), 'preserved_data': sorted(map(str, protected)), 'warning': None}
-        if target == DEFAULT_TARGET.resolve():
-            try:
-                dsh_groups.configure_desktop(target, enable=False)
-            except ValueError as exc:
-                warning = f"已保留原 DSH 配置，请手动移除 antigravity-monitor workspace groups 分组段。{exc}"
-        shutil.rmtree(target)
+                return {'uninstalled': str(target), 'preserved_data': sorted(map(str, protected)), 'warning': warning}
+            shutil.rmtree(target)
     return {'uninstalled':str(target), 'warning':warning}
 
 

@@ -1,6 +1,5 @@
 """Run one claimed dispatch outside the lifetime of its MCP panel."""
 from contextlib import ExitStack, nullcontext
-import difflib
 import json
 import os
 from pathlib import Path
@@ -10,6 +9,7 @@ import sys
 import tempfile
 
 import dsh_control
+import dsh_file_changes
 import dispatch_workspace
 import workspace_names
 import dsh_groups
@@ -77,15 +77,16 @@ def project_event(trace, record, stamp):
         args = args if isinstance(args, dict) else {}
         command = args.get("command")
         file_path = args.get("file_path")
-        if tool in ("edit", "write") and isinstance(file_path, str):
-            diff = ""
-            if tool == "edit" and not record.get("truncated") and all(isinstance(args.get(k), str) for k in ("old_string", "new_string")):
-                lines = difflib.unified_diff(args["old_string"].splitlines(), args["new_string"].splitlines(), lineterm="")
-                diff = "\n".join(list(lines)[2:])
-            trace.setdefault("pending_files", {})[call_id] = {"path": file_path, "kind": "update", "diff": diff}
+        if tool in ("edit", "write", "apply_patch"):
+            trace.setdefault("pending_files", {})[call_id] = {"input": args, "truncated": bool(record.get("truncated"))}
         trace["events"].append(dict(kind="command", call_id=call_id, tool=tool,
                                     cmd=command or (f"{tool} {file_path}" if file_path else tool), is_shell=isinstance(command, str), started_ms=stamp, phase="waiting",
                                     ts="", exit_code=None, duration_s=None, output=""))
+    elif kind == "monitor_file_changes":
+        pending = trace.get("pending_files", {}).get(record.get("callId"))
+        if pending is not None and trace.get("session_id") == record.get("sessionId") and isinstance(record.get("changes"), list):
+            pending["committed"] = record["changes"]
+        return False  # Publish with the corresponding ordinary headless receipt.
     elif kind == "tool_result":
         events = trace["events"]
         event = next((edit_event(events, i) for i in range(len(events)-1, -1, -1)
@@ -102,10 +103,12 @@ def project_event(trace, record, stamp):
         failed = record.get("status") == "error"
         event.update(output=output or str((record.get("error") or {}).get("code", "")), exit_code=code,
                      phase="error" if failed else "returned", duration_s=round((stamp-event["started_ms"])/1000, 1))
-        change = trace.get("pending_files", {}).pop(event["call_id"], None)
-        if change and not failed and code in (None, 0):
-            trace["events"].append({"kind": "file_change", "ts": "", "changes": [change]})
-            trace.setdefault("files", []).append({"path": change["path"], "kind": change["kind"]})
+        pending = trace.get("pending_files", {}).pop(event["call_id"], None)
+        if pending and not failed and code in (None, 0):
+            changes = dsh_file_changes.confirmed(pending, event["tool"], output, trace.get("workdir"), record.get("truncated"))
+            if changes:
+                trace["events"].append({"kind": "file_change", "ts": "", "changes": changes})
+                trace.setdefault("files", []).extend({"path": row["path"], "kind": row["kind"]} for row in changes)
     elif kind == "text" and record.get("text"):
         trace["events"].append(dict(kind="commentary", ts="", text=str(record["text"])))
     elif kind == "final":
@@ -160,7 +163,7 @@ def run_dsh(job, trace, diagnostics, control=None):
         task.seek(0)
         if flag.stat().st_size:
             return "aborted"
-        with subprocess.Popen(dsh_control.command([*args, "-"]), stdin=task, stdout=subprocess.PIPE, stderr=diagnostics, cwd=cwd,
+        with subprocess.Popen(dsh_control.command([*args, "-"], flag), stdin=task, stdout=subprocess.PIPE, stderr=diagnostics, cwd=cwd,
                               env=env, start_new_session=os.name != "nt",
                               encoding="utf-8", errors="replace",
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child, dsh_control.watch(child, flag) as stopped:
