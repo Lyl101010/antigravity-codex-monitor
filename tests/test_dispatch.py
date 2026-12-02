@@ -24,11 +24,31 @@ import run_models
 
 
 class DispatchTests(unittest.TestCase):
+    def test_single_dispatch_status_is_scoped_bounded_and_read_only(self):
+        import dispatch_status
+        self.prepare("A", "watch")
+        with self.assertRaises(ValueError):
+            dispatch_status.summary("B", "watch")
+        self.assertEqual(dispatch_status.summary("A", "watch")["status"], "pending")
+        with routing.connection(True) as db:
+            db.execute("""UPDATE jobs SET executor='codex', status='completed', started=1, trace=? WHERE id='watch'""",
+                       (json.dumps({"final_message":"好"*5000,"workdir":self.cwd,"events":[{"text":"private log"}]}),))
+        result = dispatch_status.summary("A", "watch")
+        self.assertEqual((result["status"], result["workdir"], len(result["final_message"])), ("completed", self.cwd, 4000))
+        self.assertTrue(result["truncated"])
+        self.assertNotIn("private log", json.dumps(result))
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET status='running', updated=0, trace=? WHERE id='watch'", ('{"worker":1234}',))
+        with patch.object(routing, "worker_alive", return_value=False):
+            self.assertEqual(dispatch_status.summary("A", "watch")["status"], "aborted")
+        with routing.connection() as db:
+            self.assertEqual(db.execute("SELECT status FROM jobs WHERE id='watch'").fetchone()[0], "running")
+
     def test_monitor_hook_binds_direct_and_wrapped_calls(self):
         import runpy
         bind = runpy.run_path(str(PLUGIN / 'scripts/conversation.py'))['bind']
         hook = json.loads((PLUGIN / 'hooks.json').read_text())['monitor-conversation']['PreToolUse'][0]
-        for tool in ('open_codex_monitor', 'set_monitor_executor'):
+        for tool in ('open_codex_monitor', 'set_monitor_executor', 'get_dispatch_status'):
             direct = 'mcp_antigravity-codex-monitor_monitor_' + tool
             self.assertIsNotNone(re.search(hook['matcher'], direct))
             event = dict(conversationId='chat-a', toolCall=dict(name=direct, args={}))
@@ -440,11 +460,8 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(routing.context_state("A")["route_executor"], "dsh")
         self.assertEqual(routing.context_state("B")["route_executor"], "codex")
 
-    def test_fast_switch_reads_the_configured_tier_and_per_task_override(self):
-        config = Path(self.cwd) / "config.toml"
-        config.write_text('service_tier = "priority"\n', encoding="utf8")
+    def test_fast_switch_sets_per_task_override(self):
         self.prepare("A", "first")
-        self.assertTrue(routing.context_state("A")["configured_fast"])
         routing.set_speed("A", "standard", "first")
         self.assertEqual(routing.context_state("A")["pending_choice"]["codex_speed"], "standard")
 

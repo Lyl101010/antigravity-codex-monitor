@@ -98,7 +98,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.2.2' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.2.3' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -738,12 +738,14 @@ function syncRouteUi(executor?: Executor, status?: string): void {
     syncModelSettings(showModels);
   }
   const fast = pending?.codex_speed || state.next_codex_speed || 'inherit';
+  const unknown = fast === 'inherit' && state.configured_fast == null;
   const enabled = fast === 'fast' || (fast === 'inherit' && state.configured_fast === true);
   const speedDescription = fast === 'inherit' ? '随 Codex 配置' : '仅用于这笔 Codex 任务';
   document.querySelectorAll<HTMLButtonElement>('[data-fast]').forEach((btn) => {
     btn.disabled = !bound || choiceBusy || state.executors?.codex.available === false;
+    btn.dataset.speedUnknown = String(unknown);
     btn.setAttribute('aria-checked', String(enabled));
-    btn.title = `Codex Fast · ${enabled ? '开' : '关'}（${speedDescription}）`;
+    btn.title = `Codex Fast · ${unknown ? '待确认' : enabled ? '开' : '关'}（${speedDescription}）`;
   });
   document.querySelectorAll<HTMLButtonElement>('[data-reset-speed]').forEach((btn) => {
     btn.hidden = fast === 'inherit';
@@ -752,7 +754,7 @@ function syncRouteUi(executor?: Executor, status?: string): void {
   const toolbarFast = control.querySelector?.<HTMLButtonElement>('#route-fast [data-fast]');
   if (toolbarFast) {
     toolbarFast.dataset.source = fast;
-    toolbarFast.title = speedHint(fast, enabled);
+    toolbarFast.title = unknown ? '下一单跟随 Codex 配置，当前速度待确认。点击可指定 Fast。' : speedHint(fast, enabled);
     toolbarFast.setAttribute('aria-label', toolbarFast.title);
   }
   const menuReset = document.getElementById('menu-reset') as HTMLButtonElement | null;
@@ -815,7 +817,7 @@ async function submitSetting(name: string, args: Record<string, string>): Promis
   render();
   try {
     const res = await app.callServerTool({
-      name, arguments: { ...args, conversation_id: conversation },
+      name, arguments: { ...args, conversation_id: conversation, ...(conversation === hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}) },
     });
     if (epoch !== stateEpoch) return;
     if (res.isError || !isDashboardState(res.structuredContent)) {
@@ -1460,6 +1462,7 @@ async function pollNow(): Promise<void> {
         name: 'get_codex_state',
         arguments: {
           ...(hostConversation || viewedConversation ? { conversation_id: hostConversation || viewedConversation } : {}),
+          ...(hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}),
           last_fingerprint: lastFingerprint, all_history: allHistory, query: searchQuery, refresh_executors: sentRefresh,
           limit: 15,
           session_id: pinnedTarget?.sessionId || (runningAtPinRelease ? selectedSid || '' : ''),

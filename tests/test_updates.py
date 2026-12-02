@@ -69,6 +69,26 @@ class UpdateTests(unittest.TestCase):
         with updates.idle_dispatches(home):
             pass
 
+    def test_nested_history_survives_upgrade_uninstall_and_reinstall(self):
+        self.config["mcpServers"]["monitor"]["env"]["CODEX_HOME"] = "data/history"
+        (self.target / "mcp_config.json").write_text(json.dumps(self.config))
+        home = self.target / "data/history"
+        home.mkdir(parents=True)
+        marker = home / "sample.jsonl"
+        marker.write_bytes(b"preserve history")
+        def run(*args):
+            result = subprocess.run([sys.executable, str(ROOT / "install.py"), *args,
+                "--target-dir", str(self.target), "--json"], capture_output=True, text=True, timeout=45)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(marker.read_bytes(), b"preserve history")
+            return json.loads(result.stdout)
+        run("install", "--force")
+        self.assertEqual(run("uninstall")["preserved_data"], [str(home)])
+        self.assertFalse((self.target / "plugin.json").exists())
+        run("uninstall")
+        run("install")
+        self.assertTrue((self.target / "plugin.json").is_file())
+
     def test_force_install_uses_configured_profile_for_tilde_home(self):
         profile = self.base / "monitor-profile"
         home = profile / ".codex"

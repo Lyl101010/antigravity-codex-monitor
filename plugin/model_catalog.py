@@ -8,7 +8,9 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from threading import Lock
 
 import executables
 import routing
@@ -87,7 +89,7 @@ async def _finish(task):
     return result
 
 
-async def query(command, cwd, env=None):
+async def query(command, cwd, env=None, *, read_speed=False):
     command = [*command, "app-server"]
     if os.name == "nt":
         # Use the interpreter itself so the asyncio PID owns the Job, even in a venv.
@@ -122,6 +124,14 @@ async def query(command, cwd, env=None):
         await request(1, "initialize", {"clientInfo": {"name": "antigravity-monitor",
                                                       "title": "Codex Monitor", "version": "1"}})
         await send({"method": "initialized"})
+        if read_speed:
+            result = await request(2, "config/read", {"cwd": str(cwd), "includeLayers": False})
+            config = result.get("config")
+            if not isinstance(config, dict):
+                raise ValueError("Codex 配置响应无效")
+            profile = (config.get("profiles") or {}).get(config.get("profile")) or {}
+            tier = profile.get("service_tier", config.get("service_tier"))
+            return tier in ("priority", "fast")
         cursor = None
         models = {}
         size = len('{"models": []}')
@@ -162,7 +172,7 @@ async def query(command, cwd, env=None):
 _cache = {}
 
 
-def _configuration(conversation, cwd=""):
+def _configuration(conversation, cwd="", *, catalog=True):
     cwd = project_directory(conversation, cwd)
     cli = executables.executable("codex")  # Discovery only. Never run a custom batch version probe here.
     if not cli:
@@ -170,11 +180,48 @@ def _configuration(conversation, cwd=""):
     command = executables.codex_command(cli)
     env = routing.codex_environment()
     home = Path(env["CODEX_HOME"])
-    paths = [Path(cli), *map(Path, command), home / "config.toml", home / "auth.json", home / "models_cache.json",
+    paths = [Path(cli), *map(Path, command), home / "config.toml",
              *(parent / ".codex" / "config.toml" for parent in (cwd, *cwd.parents))]
+    if catalog:
+        paths.extend((home / "auth.json", home / "models_cache.json"))
     stamps = tuple(signature(p) for p in paths)
     digest = hashlib.sha256(repr(sorted(env.items())).encode("utf-8", "surrogatepass")).digest()
     return (cli, tuple(command), cwd, home, stamps, digest), command, cwd, env
+
+
+# Dashboard polling is synchronous. Only cold/changed projects start a bounded
+# background read, so a slow CLI never blocks dispatch or the 800 ms poll.
+_speed_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="codex-speed")
+_speed_lock = Lock()
+_speed_cache = {}
+_speed_pending = set()
+
+
+def _refresh_speed(key, command, project, env):
+    try:
+        value = asyncio.run(asyncio.wait_for(query(command, project, env, read_speed=True), TIMEOUT))
+    except Exception:
+        value = None  # Unsupported, unavailable or malformed CLI configuration.
+    with _speed_lock:
+        _speed_pending.discard(key)
+        if len(_speed_cache) >= 32 and key not in _speed_cache:
+            _speed_cache.pop(next(iter(_speed_cache)))
+        _speed_cache[key] = (time.monotonic() + (300 if value is not None else 15), value)
+
+
+def configured_fast(conversation, cwd=""):
+    if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
+        return None
+    try:
+        key, command, project, env = _configuration(conversation, cwd, catalog=False)
+    except (OSError, ValueError):
+        return None
+    with _speed_lock:
+        expires, value = _speed_cache.get(key, (0, None))
+        if expires <= time.monotonic() and key not in _speed_pending and len(_speed_pending) < 2:
+            _speed_pending.add(key)
+            _speed_pool.submit(_refresh_speed, key, command, project, env)
+        return value
 
 
 @lru_cache(maxsize=1)

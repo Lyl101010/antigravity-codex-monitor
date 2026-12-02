@@ -106,8 +106,15 @@ def check_target(target):
     return target
 
 
+RETAINED_MANIFEST = '.monitor-retained.json'
+
+
+def retained_install(target):
+    return not (target / 'plugin.json').exists() and (target / RETAINED_MANIFEST).is_file()
+
+
 def require_owned_plugin(target):
-    manifest = target/'plugin.json'
+    manifest = target / (RETAINED_MANIFEST if retained_install(target) else 'plugin.json')
     if manifest.is_file():
         try:
             data = json.loads(manifest.read_text(encoding='utf-8-sig'))
@@ -118,7 +125,21 @@ def require_owned_plugin(target):
     raise ValueError(f'Refusing to modify a directory without an owned {PLUGIN_NAME} manifest')
 
 
-def replace_locked_install(staged, target, finish=None):
+def configured_homes(target, config):
+    entry = config.get('mcpServers', {}).get('monitor', {})
+    active = codex_home(monitor_env(entry, target), cwd=target)
+    homes = {active, codex_home(cwd=target), (Path.home() / '.codex').resolve()}
+    if any(target.is_relative_to(home) for home in homes):
+        raise ValueError('插件目录与 Codex 数据目录重叠，请将插件安装在独立目录。')
+    return active, {home for home in homes if home.is_relative_to(target)}
+
+
+def read_install_config(target):
+    path = target / 'mcp_config.json'
+    return json.loads(path.read_text(encoding='utf-8-sig')) if path.is_file() else {}
+
+
+def replace_locked_install(staged, target, finish=None, protected=()):
     # Windows hosts can hold the plugin directory as their working directory.
     # In that case its files can still be replaced atomically, one at a time.
     saved = staged.parent / 'rollback'
@@ -131,6 +152,8 @@ def replace_locked_install(staged, target, finish=None):
             dest = target / rel
             if dest.resolve() != dest or not dest.is_relative_to(target):
                 raise ValueError(f'Unexpected linked plugin path: {rel}')
+            if any(dest.is_relative_to(home) or home.is_relative_to(dest) for home in protected):
+                raise ValueError(f'插件文件与 Codex 数据目录重叠：{dest}。请先迁移数据目录。')
             original = None
             if dest.exists():
                 if src.read_bytes() == dest.read_bytes():
@@ -156,18 +179,16 @@ def install(args):
     target = check_target(args.target_dir)
     target.parent.mkdir(parents=True, exist_ok=True)
     with updates.install_lock(target):
-        if args.force and target.exists():
+        if target.exists() and (args.force or retained_install(target)):
             require_owned_plugin(target)
-            config_file = target / 'mcp_config.json'
-            config = json.loads(config_file.read_text(encoding='utf-8-sig')) if config_file.is_file() else {}
-            entry = config.get('mcpServers', {}).get('monitor', {})
-            env = monitor_env(entry, target)
-            with updates.idle_dispatches(codex_home(env, cwd=target)):
-                return install_locked(args, target, config)
+            config = read_install_config(target)
+            active, protected = configured_homes(target, config)
+            with updates.idle_dispatches(active):
+                return install_locked(args, target, config, protected=protected)
         return install_locked(args, target)
 
 
-def install_locked(args, target, config=None):
+def install_locked(args, target, config=None, *, protected=()):
     previous = updates.installed_version(target)
     version = updates.installed_version(ROOT / 'plugin')
     expected = getattr(args, 'update_from', None)
@@ -177,7 +198,7 @@ def install_locked(args, target, config=None):
     notice = updates.major_notice(previous, version)
     if target.exists():
         require_owned_plugin(target)
-        if not args.force:
+        if not args.force and not retained_install(target):
             raise FileExistsError('Target exists; use --force to replace it')
     if notice:
         print(f"大版本更新 v{previous} → v{version}。{notice['message']}", file=sys.stderr, flush=True)
@@ -231,9 +252,11 @@ def install_locked(args, target, config=None):
         backup = None
         if target.exists():
             require_owned_plugin(target)
-            if not args.force:
-                raise FileExistsError('Target exists; use --force to replace it')
-            backup = Path(staging + '.backup')
+            if protected or retained_install(target):
+                replace_locked_install(staged, target, finish, protected)
+                (target / RETAINED_MANIFEST).unlink(missing_ok=True)
+            else:
+                backup = Path(staging + '.backup')
         published = False
         try:
             if backup:
@@ -306,7 +329,7 @@ def verify(args):
         names = set(listed)
         panel_tools = {'set_codex_model_policy', 'set_default_codex_model', 'list_codex_models',
                        'cancel_pending_dispatch'}
-        required = {'open_codex_monitor', 'get_codex_state', 'get_monitor_events', 'cancel_monitor_dispatch', 'delete_monitor_chat',
+        required = {'open_codex_monitor', 'get_codex_state', 'get_dispatch_status', 'get_monitor_events', 'cancel_monitor_dispatch', 'delete_monitor_chat',
                     'confirm_monitor_dispatch', 'set_monitor_executor', 'set_codex_dispatch_speed',
                     'check_monitor_update', 'install_monitor_update', 'dismiss_monitor_upgrade'} | panel_tools
         invalid = [name for name in names if len("mcp_antigravity-codex-monitor_monitor_" + name) > 64]
@@ -357,6 +380,27 @@ def uninstall_locked(target):
     warning = None
     if target.exists():
         require_owned_plugin(target)
+        if retained_install(target):
+            return {'uninstalled': str(target), 'warning': None}
+        active, protected = configured_homes(target, read_install_config(target))
+        if protected:
+            # Preserve the containing top-level directories, including any linked data
+            # inside them. Keep the MCP settings for reinstall into the same location.
+            keep = {target / home.relative_to(target).parts[0] for home in protected}
+            keep.update(target / name for name in ('plugin.json', 'mcp_config.json', RETAINED_MANIFEST))
+            with updates.idle_dispatches(active):
+                if target == DEFAULT_TARGET.resolve():
+                    dsh_groups.configure_desktop(target, enable=False)
+                for path in target.iterdir():
+                    if path not in keep:
+                        if path.is_dir() and not path.is_symlink():
+                            shutil.rmtree(path)
+                        else:
+                            path.unlink()
+                manifest = target / 'plugin.json'
+                if manifest.exists():
+                    manifest.replace(target / RETAINED_MANIFEST)
+            return {'uninstalled': str(target), 'preserved_data': sorted(map(str, protected)), 'warning': None}
         if target == DEFAULT_TARGET.resolve():
             try:
                 dsh_groups.configure_desktop(target, enable=False)

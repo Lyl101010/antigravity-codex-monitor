@@ -8,20 +8,11 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
-from functools import lru_cache
 from executables import ready_executable as executable
 from codex_paths import codex_home, codex_environment
 from dispatch_log import worker_alive
 import legacy_dispatch
 import run_models
-
-try:
-    import tomllib
-except ImportError:  # Python 3.10
-    try:
-        import tomli as tomllib
-    except ImportError:
-        tomllib = None
 
 ROOT = pathlib.Path(__file__).resolve().parent
 EXECUTORS = ("codex", "dsh")
@@ -412,29 +403,6 @@ def set_speed(conversation, speed, job_id=""):
             db.execute("INSERT OR REPLACE INTO next_codex_speed VALUES (?,?)", (conversation, speed))
 
 
-@lru_cache(maxsize=4)
-def _configured_fast(path, stamp):
-    if tomllib is None:
-        return None
-    try:
-        with path.open("rb") as stream:
-            config = tomllib.load(stream)
-        profile = config.get("profiles", {}).get(config.get("profile"), {})
-        return profile.get("service_tier", config.get("service_tier")) in ("priority", "fast")
-    except (OSError, ValueError, AttributeError):
-        return None
-
-
-def configured_fast():
-    path = database().parent / "config.toml"
-    try:
-        return _configured_fast(path, path.stat().st_mtime_ns)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return None
-
-
 def overview_conversation():
     """A reopened global pane first recovers a pending dispatch, then the last dispatched job."""
     with connection() as db:
@@ -469,11 +437,11 @@ def context_state(conversation):
                 model_field = "requested_codex_model"
             if db.execute("PRAGMA user_version").fetchone()[0] >= 4:
                 default_model = saved_model(db)
-            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, id AS dispatch_id, substr(prompt,1,480) AS prompt, mode, {speed_field} AS codex_speed FROM jobs
+            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, id AS dispatch_id, cwd, substr(prompt,1,480) AS prompt, mode, {speed_field} AS codex_speed FROM jobs
                  WHERE conversation=? AND status='pending' ORDER BY created,rowid LIMIT 1""", (conversation,)).fetchone()
     executors = availability()
     available = [key for key, info in executors.items() if info["available"]]
-    return {"conversation_id": conversation, "next_codex_speed": next_speed, "configured_fast": configured_fast(),
+    return {"conversation_id": conversation, "next_codex_speed": next_speed,
             "codex_model_policy": policy, "model_policy_managed": POLICY_ENV in os.environ,
             "default_codex_model": default_model, "route_executor": effective_executor(route, available),
             "pending_choice": dict(pending) if pending else None, "executors": executors}

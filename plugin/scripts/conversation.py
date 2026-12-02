@@ -15,7 +15,7 @@ def bind(event):
         tool = args.get("ToolName")
         if server not in ('antigravity-codex-monitor_monitor', '"antigravity-codex-monitor_monitor"'):
             return result
-        if tool not in ('open_codex_monitor', 'set_monitor_executor', '"open_codex_monitor"', '"set_monitor_executor"'):
+        if tool not in ('open_codex_monitor', 'set_monitor_executor', 'get_dispatch_status', '"open_codex_monitor"', '"set_monitor_executor"', '"get_dispatch_status"'):
             return result
         nested = args.get("Arguments", {})
         encoded = isinstance(nested, str)

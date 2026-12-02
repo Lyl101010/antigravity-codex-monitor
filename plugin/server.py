@@ -3,10 +3,12 @@ import hashlib
 import json
 import os
 import pathlib
+import sqlite3
 import sys
 import threading
 import time
 
+import dispatch_status
 import model_catalog
 import conversation_delete
 import routing
@@ -54,6 +56,17 @@ APP_ONLY_META = {"ui": {"visibility": ["app"]}}
 mcp = _MCPServer("antigravity-codex-monitor")
 
 
+def _panel_context(conversation, cwd=""):
+    context = routing.context_state(conversation)
+    if context:
+        if cwd:
+            context["catalog_cwd"] = cwd
+        if context["executors"]["codex"]["available"] and (context["pending_choice"] or context["route_executor"] != "dsh"):
+            pending_cwd = (context["pending_choice"] or {}).get("cwd")
+            context["configured_fast"] = model_catalog.configured_fast(conversation, pending_cwd or cwd)
+    return context
+
+
 def _fingerprint(limit, session_id, dispatch_id, context=None):
     args = (session_id, dispatch_id) if session_id or dispatch_id else ()
     files = dashboard_server_loader.compute_fingerprint(*args)
@@ -92,7 +105,7 @@ def _state_error(exc):
 @mcp.tool(
     name="open_codex_monitor",
     title="antigravity-codex-monitor",
-    description="Open or restore the current conversation monitor. Submit prompt and a fresh dispatch_id for each requested run, even for identical work after switching executor. Reuse an ID only to recover the same submission; check dispatch_receipt for its actual executor and status. Include cwd when available. A new conversation starts with the sole detected executor, or waits for a panel choice if both are detected. Choose effort for each dispatch or resume: low for mechanical work, medium for everyday tasks, high for difficult changes, xhigh for critical algorithms or concurrency. Optional codex_speed (fast, standard or inherit) applies to this Codex task only. Omit codex_model unless the user or their explicit routing rule supplies the exact Codex model ID and overrides are enabled. Never guess an ID from speed or cost. Pass the current Antigravity conversation_id on submission and route changes, including inside call_mcp_tool.Arguments. The hook also binds the host conversation when available.",
+    description="Open or restore the current conversation monitor. Submit prompt and a fresh dispatch_id for each requested run, even for identical work after switching executor. Reuse an ID only to recover the same submission; check dispatch_receipt for its actual executor and status. Include cwd when available. A new conversation starts with the sole detected executor, or waits for a panel choice if both are detected. Choose effort for each dispatch or resume: low for mechanical work, medium for everyday tasks, high for difficult changes, xhigh for critical algorithms or concurrency. Optional codex_speed (fast, standard or inherit) applies to this Codex task only. Omit codex_model unless the user or their explicit routing rule supplies the exact Codex model ID and overrides are enabled. Never guess an ID from speed or cost. Pass the current Antigravity conversation_id on submission and route changes, including inside call_mcp_tool.Arguments. The hook also binds the host conversation when available. For pending or running receipts follow the codex-worker Skill: arm a host one-shot schedule and check get_dispatch_status until terminal.",
     meta=PANE_META,
 )
 def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation_id: str = "", prompt: str = "",
@@ -101,11 +114,9 @@ def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation
                        codex_model: str | None = None) -> CallToolResult:
     if prompt:
         return _route_result(lambda: routing.prepare(conversation_id, dispatch_id, prompt, cwd, mode,
-                                                     effort, resume_session_id, codex_speed, codex_model), conversation_id)
+                                                     effort, resume_session_id, codex_speed, codex_model), conversation_id, cwd=cwd)
     try:
-        context = routing.context_state(conversation_id)
-        if conversation_id and cwd:
-            context["catalog_cwd"] = cwd
+        context = _panel_context(conversation_id, cwd)
         state = _compact_state(session_id=session_id, dispatch_id=dispatch_id, opened_at_ms=int(time.time() * 1000),
                                context=context or None, conversation=conversation_id, empty=not conversation_id)
     except Exception as exc:
@@ -120,6 +131,18 @@ def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation
     )
 
 
+@mcp.tool(name="get_dispatch_status", title="读取本单进度", meta={"ui": {"visibility": ["model", "app"]}},
+          annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+          description="Read one dispatch in the current Antigravity conversation. Returns its status, executor, model when known, workdir, and a bounded terminal reply. Use this tool on scheduled follow-ups.")
+def get_dispatch_status(dispatch_id: str, conversation_id: str = "") -> CallToolResult:
+    try:
+        result = dispatch_status.summary(conversation_id, dispatch_id)
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False))],
+                              structuredContent=result)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], structuredContent={"error": str(exc)}, isError=True)
+
+
 @mcp.tool(
     name="get_codex_state",
     title="Poll Codex State",
@@ -128,13 +151,13 @@ def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation
 )
 def get_codex_state(last_fingerprint: str = "", limit: int = 15, session_id: str = "", dispatch_id: str = "",
                     conversation_id: str = "", all_history: bool = False, query: str = "",
-                    refresh_executors: bool = False) -> CallToolResult:
+                    refresh_executors: bool = False, cwd: str = "") -> CallToolResult:
     try:
         if refresh_executors:
             import executables
             executables.refresh()
         cid = conversation_id or (routing.overview_conversation() if all_history else "")
-        context = routing.context_state(cid) or {}
+        context = _panel_context(cid, cwd) or {}
         scope = "" if all_history else cid
         query = query.strip()[:240]
         context["history_scope"] = "all" if all_history else "current"
@@ -235,13 +258,13 @@ def _dispatch_message(receipt, route):
     return f"派单 {job_id}：{actual}。"
 
 
-def _route_result(action, conversation_id, focus_dispatch_id=""):
+def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd=""):
     try:
         if not conversation_id:
             raise ValueError("缺少当前反重力对话的 conversation_id。请在工具参数中补上当前对话 ID 后重试；提交任务时沿用原 dispatch_id。")
         routing.identity(conversation_id)
         receipt = action()
-        context = routing.context_state(conversation_id)
+        context = _panel_context(conversation_id, cwd)
         if receipt:
             context["dispatch_receipt"] = receipt
         target = receipt["dispatch_id"] if receipt else focus_dispatch_id
@@ -267,14 +290,14 @@ def _route_result(action, conversation_id, focus_dispatch_id=""):
 
 @mcp.tool(name="set_codex_model_policy", title="设置 Codex 模型策略", meta=APP_ONLY_META,
           description="Set the persistent local Codex model override policy.")
-def set_codex_model_policy(policy: str, conversation_id: str) -> CallToolResult:
-    return _route_result(lambda: routing.set_model_policy(policy), conversation_id)
+def set_codex_model_policy(policy: str, conversation_id: str, cwd: str = "") -> CallToolResult:
+    return _route_result(lambda: routing.set_model_policy(policy), conversation_id, cwd=cwd)
 
 
 @mcp.tool(name="set_default_codex_model", title="设置本机默认 Codex 模型", meta=APP_ONLY_META,
           description="Set or clear the persistent default Codex model for all local conversations.")
-def set_default_codex_model(model: str, conversation_id: str) -> CallToolResult:
-    return _route_result(lambda: routing.set_default_model(model), conversation_id)
+def set_default_codex_model(model: str, conversation_id: str, cwd: str = "") -> CallToolResult:
+    return _route_result(lambda: routing.set_default_model(model), conversation_id, cwd=cwd)
 
 
 @mcp.tool(name="list_codex_models", title="读取 Codex 模型目录", meta=APP_ONLY_META,
@@ -291,26 +314,26 @@ async def list_codex_models(conversation_id: str, cwd: str = "") -> CallToolResu
 
 @mcp.tool(name="set_codex_dispatch_speed", title="设置单次 Codex 速度", meta=APP_ONLY_META,
           description="Change a pending dispatch or the next Codex dispatch in this conversation.")
-def set_codex_dispatch_speed(speed: str, conversation_id: str, dispatch_id: str = "") -> CallToolResult:
-    return _route_result(lambda: routing.set_speed(conversation_id, speed, dispatch_id), conversation_id)
+def set_codex_dispatch_speed(speed: str, conversation_id: str, dispatch_id: str = "", cwd: str = "") -> CallToolResult:
+    return _route_result(lambda: routing.set_speed(conversation_id, speed, dispatch_id), conversation_id, cwd=cwd)
 
 
 @mcp.tool(name="cancel_pending_dispatch", title="撤销这笔待派单", meta=APP_ONLY_META,
           description="Withdraw this conversation's dispatch while it is still pending.")
-def cancel_pending_dispatch(dispatch_id: str, conversation_id: str) -> CallToolResult:
-    return _route_result(lambda: routing.cancel_pending(conversation_id, dispatch_id), conversation_id)
+def cancel_pending_dispatch(dispatch_id: str, conversation_id: str, cwd: str = "") -> CallToolResult:
+    return _route_result(lambda: routing.cancel_pending(conversation_id, dispatch_id), conversation_id, cwd=cwd)
 
 
 @mcp.tool(name="confirm_monitor_dispatch", title="确认首次派单", meta=APP_ONLY_META,
           description="Start the selected pending dispatch once.")
-def confirm_monitor_dispatch(dispatch_id: str, executor: str, conversation_id: str) -> CallToolResult:
-    return _route_result(lambda: routing.choose(conversation_id, executor, dispatch_id), conversation_id, dispatch_id)
+def confirm_monitor_dispatch(dispatch_id: str, executor: str, conversation_id: str, cwd: str = "") -> CallToolResult:
+    return _route_result(lambda: routing.choose(conversation_id, executor, dispatch_id), conversation_id, dispatch_id, cwd=cwd)
 
 
 @mcp.tool(name="set_monitor_executor", title="更改后续执行器", meta={"ui": {"visibility": ["model", "app"]}},
           description="Set codex or dsh for future dispatches in this Antigravity conversation.")
-def set_monitor_executor(executor: str, conversation_id: str = "") -> CallToolResult:
-    return _route_result(lambda: routing.choose(conversation_id, executor), conversation_id)
+def set_monitor_executor(executor: str, conversation_id: str = "", cwd: str = "") -> CallToolResult:
+    return _route_result(lambda: routing.choose(conversation_id, executor), conversation_id, cwd=cwd)
 
 
 @mcp.resource(

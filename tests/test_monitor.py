@@ -580,7 +580,7 @@ class MonitorTests(unittest.TestCase):
                 self.tools = {}
                 self.resources = {}
 
-            def tool(self, *, name, title, description, meta):
+            def tool(self, *, name, title, description, meta, annotations=None):
                 self.tools[name] = (title, description, meta)
                 return lambda handler: handler
 
@@ -965,7 +965,7 @@ class MonitorTests(unittest.TestCase):
         skill = self.path/'.gemini/config/skills/codex-worker'
         skill.mkdir(parents=True)
         args = types.SimpleNamespace(target_dir=target, python=sys.executable, force=False)
-        with patch.object(installer.Path,'home',return_value=self.path), patch.object(installer,'discover_python',return_value={'path':sys.executable,'mcp_version':'test'}), patch.object(installer,'check_target',side_effect=lambda x:x):
+        with patch.dict(os.environ, CODEX_HOME=str(self.path/'history')), patch.object(installer.Path,'home',return_value=self.path), patch.object(installer,'discover_python',return_value={'path':sys.executable,'mcp_version':'test'}), patch.object(installer,'check_target',side_effect=lambda x:x):
             self.assertTrue(installer.doctor(args)['standalone_skill_conflict'])
             installer.install(args)
             config = json.loads((target/'mcp_config.json').read_text(encoding='utf-8'))
@@ -980,7 +980,7 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
             panel_names = ["set_codex_model_policy", "set_default_codex_model", "list_codex_models", "cancel_pending_dispatch"]
-            tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_monitor_events",
+            tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
                      "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "set_monitor_executor", "set_codex_dispatch_speed")]
             tools.extend({"name": name, "_meta": {"ui": {"visibility": ["app"]}}} for name in panel_names)
@@ -1117,7 +1117,8 @@ for line in sys.stdin:
         args = types.SimpleNamespace(target_dir=target, python=None, force=True)
         info = {'python': {'path': sys.executable}, 'standalone_skill_conflict': False}
         with patch.object(installer, 'check_target', return_value=target), patch.object(installer, 'doctor', return_value=info), \
-             patch.object(installer, 'discover_python', return_value={'path': previous}) as probe:
+             patch.object(installer, 'discover_python', return_value={'path': previous}) as probe, \
+             patch.dict(os.environ, CODEX_HOME=str(self.path/'history')):
             installer.install(args)
             probe.assert_called_once_with(previous)
         self.assertEqual(json.loads((target/'mcp_config.json').read_bytes()), config)
@@ -1151,7 +1152,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.2.2')
+        self.assertEqual(manifest['version'],'2.2.3')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1686,6 +1687,7 @@ function session(session_id, project, turns) {
   });
   openPickerProject('chat-A', '/projects/one');
   pickerPanel.read('pollNow()');
+  assert.equal(pickerPanel.requests.at(-1).args.arguments.cwd, '/projects/one');
   pickerPanel.requests.at(-1).resolve({structuredContent: {...bound, codex_model_policy:'allow_override'}});
   await new Promise(resolve => setImmediate(resolve));
   pickerPanel.nodes['model-settings-btn'].onclick();

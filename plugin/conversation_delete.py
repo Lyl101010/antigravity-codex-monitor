@@ -31,7 +31,7 @@ def delete_codex(sid):
     cli = routing.executable("codex")
     if not cli:
         raise ValueError("请安装支持删除会话的 Codex CLI 后再试")
-    with subprocess.Popen([cli, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    with subprocess.Popen([cli, "app-server"], env=routing.codex_environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
         timer = threading.Timer(25, proc.kill)
