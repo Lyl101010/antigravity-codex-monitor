@@ -247,6 +247,17 @@ class DispatchTests(unittest.TestCase):
         self.assertIsNone(state["route_executor"])
         self.assertEqual(state["pending_choice"]["dispatch_id"], "one")
 
+    def test_prepare_and_confirm_do_not_hold_the_writer_while_probing(self):
+        with routing.connection(True):
+            pass
+        def probe(name):
+            with closing(sqlite3.connect(routing.database(), timeout=0)) as other_worker:
+                other_worker.execute("BEGIN IMMEDIATE")
+            return name
+        with patch.object(routing, "executable", side_effect=probe):
+            self.prepare("chat", "job")
+            self.assertEqual(routing.choose("chat", "codex", "job")["status"], "running")
+
     def test_single_executor_starts_once_and_is_remembered_per_conversation(self):
         for executor in routing.EXECUTORS:
             with self.subTest(executor=executor):
@@ -536,6 +547,46 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual((first["phase"], first["duration_s"], first["output"]), ("returned", 4.0, "ok"))
         self.assertEqual((note["kind"], second["phase"], second["exit_code"]), ("commentary", "error", 3))
 
+    def test_codex_stdout_answer_survives_missing_rollout(self):
+        self.prepare("room", "job")
+        routing.choose("room", "codex", "job")
+        with routing.connection() as db:
+            job = db.execute("SELECT * FROM jobs WHERE id='job'").fetchone()
+        child = self.spawn.return_value.__enter__.return_value
+        child.stdout = [json.dumps(dict(type="item.completed", item=dict(type="agent_message", text=text, phase=phase))).encode()
+                        for text, phase in [("thinking", "commentary"), ("stream answer", "final_answer")]]
+        child.wait.return_value = 0
+        trace = {"events": dispatch_worker.EventJournal()}
+        with tempfile.TemporaryFile() as diagnostics:
+            status = dispatch_worker.run_codex(job, trace, diagnostics)
+        dispatch_worker.save(job, trace, status)
+        sessions = []
+        routing.merge_sessions(sessions, 10, (), lambda cwd: ("project", cwd, "project", False), str)
+        self.assertEqual(sessions[0]["turns"][0]["final_message"], "stream answer")
+        for native, expected in [("", "stream answer"), ("native answer", "native answer")]:
+            turn = dict(dispatch_id="job", events=[], final_message=native, status="completed")
+            routing.merge_sessions([dict(dispatch_ids=["job"], turns=[turn])], 1, (), None, str)
+            self.assertEqual(turn["final_message"], expected)
+
+    def test_dsh_handoff_carries_only_the_selected_session_into_the_checkout(self):
+        for chat, did, sid, answer in [("room", "original", "session-a", "first finding"),
+                                       ("room", "next", "session-a", "second finding"),
+                                       ("room", "other", "session-b", "unrelated answer")]:
+            self.prepare(chat, did)
+            routing.choose(chat, "dsh", did)
+            with routing.connection(True) as db:
+                db.execute("UPDATE jobs SET status='completed',trace=? WHERE id=?",
+                           (json.dumps(dict(session_id=sid, final_message=answer)), did))
+        trace = dict(events=[])
+        job = dict(conversation="room", resume="session-a", prompt="apply the findings")
+        successor = dispatch_worker.dsh_handoff(job, trace)
+        self.assertEqual(successor["resume"], "")
+        self.assertIn("first finding", successor["prompt"])
+        self.assertIn("second finding", successor["prompt"])
+        self.assertNotIn("unrelated answer", successor["prompt"])
+        self.assertTrue(successor["prompt"].endswith(job["prompt"]))
+        self.assertEqual(trace["handoff_from"], "session-a")
+
     def test_private_write_sandbox_reaches_both_launchers_and_resumes(self):
         with patch.dict(os.environ, ANTIGRAVITY_MONITOR_WRITE_SANDBOX="full-access"):
             for mode, expected in [("write", "full-access"), ("read-only", "read-only")]:
@@ -643,6 +694,233 @@ class DispatchTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("git"), "requires Git")
 class GitWorkspaceTests(unittest.TestCase):
+    def test_staged_module_layout_matches_git_after_add_rename_remove_and_expansion(self):
+        git = dispatch_workspace.git
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
+                GIT_ALLOW_PROTOCOL="file", ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+            root = Path(tmp).resolve()
+            library, repo = root / "library", root / "parent"
+            def commit(path):
+                git(path, "add", ".")
+                git(path, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+            for path in (library, repo):
+                path.mkdir()
+                git(path, "init", "-q")
+                (path / "entry").write_bytes(b"content")
+            commit(library)
+            docs = repo / "docs"
+            docs.mkdir()
+            (docs / "guide").touch()
+            for name in ("old", "removed"):
+                git(repo, "submodule", "add", "-q", library, "libs/" + name)
+            commit(repo)
+            git(repo, "mv", "libs/old", "libs/renamed module")
+            git(repo, "rm", "-q", "libs/removed")
+            git(repo, "submodule", "add", "-q", library, "libs/新模块")
+            # git records the staged manifest separately from its working copy.
+            with (repo / ".gitmodules").open("ab") as f:
+                f.write(b"\n# locally edited manifest\n")
+            expected_files = git(repo, "ls-files", "--stage", "-z", "--", "libs", ".gitmodules").stdout
+            expected_status = git(repo, "submodule", "status").stdout
+            visit = ("submodule", "foreach", "--quiet", 'echo "$sm_path"')
+            expected_visited = git(repo, *visit).stdout
+            for chat, scope in (("fresh", repo), ("expand", docs), ("subdir", repo / "libs")):
+                job = dict(id="test", conversation=chat, executor="codex", cwd=str(scope), mode="write", resume="")
+                folder = dispatch_workspace.working_directory(job)
+                checkout = folder if scope == repo else folder.parent
+                if scope == docs:
+                    (folder / "guide").write_bytes(b"worker")
+                    dispatch_workspace.working_directory(dict(job, cwd=str(repo / "libs")))
+                    self.assertEqual((folder / "guide").read_bytes(), b"worker")
+                self.assertEqual(git(checkout, "ls-files", "--stage", "-z", "--", "libs", ".gitmodules").stdout,
+                                 expected_files)
+                self.assertEqual(git(checkout, "submodule", "status").stdout, expected_status)
+                self.assertEqual(git(checkout, *visit).stdout, expected_visited)
+                self.assertIn("locally edited manifest", (checkout / ".gitmodules").read_text(encoding="utf-8"))
+                self.assertEqual((checkout / "libs/新模块/entry").read_bytes(), b"content")
+            self.assertEqual(git(repo, "ls-files", "--stage", "-z", "--", "libs", ".gitmodules").stdout,
+                             expected_files)
+
+            # Registering a later submodule must not discard a worker's staged files under that path.
+            future = repo / "future"
+            future.mkdir()
+            (future / "entry").write_bytes(b"base")
+            commit(repo)
+            job = dict(job, conversation="overlap", cwd=str(docs))
+            copy = dispatch_workspace.working_directory(job).parent
+            (copy / "future/entry").write_bytes(b"staged by worker")
+            git(copy, "add", "future/entry")
+            git(repo, "rm", "-rq", "future")
+            git(repo, "submodule", "add", "-q", library, "future")
+            with self.assertRaisesRegex(ValueError, "已暂存"):
+                dispatch_workspace.working_directory(dict(job, cwd=str(repo / "libs")))
+            self.assertEqual(git(copy, "show", ":future/entry").stdout, b"staged by worker")
+
+    def test_snapshot_keeps_patch_paths_when_git_hides_prefixes(self):
+        git = dispatch_workspace.git
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
+                ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+            repo = Path(tmp).resolve() / "project"
+            repo.mkdir()
+            git(repo, "init", "-q")
+            git(repo, "config", "diff.noprefix", "true")
+            for directory in (repo, repo / "first", repo / "second"):
+                directory.mkdir(exist_ok=True)
+                (directory / "note.txt").write_bytes(b"same base\n")
+            git(repo, "add", ".")
+            git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+            for name in ("first", "second"):
+                source = repo / name
+                (source / "note.txt").write_bytes(name.encode())
+                job = dict(id=name, conversation="room", cwd=str(source), mode="write", resume="")
+                result = dispatch_workspace.working_directory(job)
+                self.assertEqual((result / "note.txt").read_bytes(), name.encode())
+                self.assertEqual((result.parent / "note.txt").read_text(), "same base\n")
+            self.assertEqual((result.parent / "first/note.txt").read_bytes(), b"first")
+
+    def test_local_submodule_snapshots_and_retry(self):
+        git = dispatch_workspace.git
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
+                GIT_ALLOW_PROTOCOL="file",
+                ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+            root = Path(tmp).resolve()
+            leaf, library, project = (root / n for n in ("leaf", "library", "project"))
+            def commit(directory):
+                git(directory, "add", ".")
+                git(directory, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+            for repo in (leaf, library, project):
+                repo.mkdir()
+                git(repo, "init", "-q")
+                (repo / "tracked").write_bytes(b"base")
+            commit(leaf)
+            git(library, "submodule", "add", "-q", leaf, "nested")
+            commit(library)
+            (project / "docs").mkdir()
+            (project / "docs/readme").touch()
+            git(project, "submodule", "add", "-q", library, "libs/my module")
+            commit(project)
+            module = project / "libs/my module"
+            (module / "tracked").write_bytes(b"edited locally")
+            (module / "new").write_bytes(b"untracked")
+            self.assertTrue((module / ".git").is_file())
+            job = dict(id="docs", conversation="room", cwd=str(project / "docs"), mode="write", resume="")
+            checkout = dispatch_workspace.working_directory(job).parent
+            whole = dict(job, id="root", cwd=str(project))
+            with self.assertRaisesRegex(ValueError, "nested"):
+                dispatch_workspace.working_directory(whole)
+            git(module, "submodule", "update", "--init", "nested")
+            (module / "nested/tracked").write_bytes(b"nested working edit")
+            git(module, "mv", "nested", "renamed nested")
+            self.assertEqual(dispatch_workspace.working_directory(whole), checkout)
+            copy = checkout / "libs/my module"
+            self.assertEqual((copy / "tracked").read_bytes(), b"edited locally")
+            self.assertEqual((copy / "new").read_bytes(), b"untracked")
+            self.assertEqual((copy / "renamed nested/tracked").read_bytes(), b"nested working edit")
+            self.assertEqual(git(checkout, "submodule", "status", "--recursive").stdout,
+                             git(project, "submodule", "status", "--recursive").stdout)
+            self.assertTrue((copy / ".git").is_dir())
+            self.assertFalse(git(copy, "remote").stdout.strip())
+            (copy / "tracked").write_bytes(b"worker edit")
+            (copy / "new").unlink()
+            self.assertEqual(dispatch_workspace.working_directory(whole), checkout)
+            self.assertFalse((copy / "new").exists())
+            self.assertEqual((copy / "tracked").read_bytes(), b"worker edit")
+            self.assertEqual((module / "tracked").read_bytes(), b"edited locally")
+            self.assertEqual((module / "new").read_bytes(), b"untracked")
+
+            # Resume directly in an older worktree that has only the empty submodule placeholder.
+            legacy = checkout.parent / dispatch_workspace.digest("old\0" + os.path.normcase(str(project)))
+            dispatch_workspace.create_checkout(project, legacy)
+            self.assertFalse((legacy / "libs/my module/tracked").exists())
+            (legacy / "tracked").write_bytes(b"legacy worker edit")
+            resumed = dict(whole, conversation="old", executor="codex", resume="native", mode="read-only")
+            self.assertEqual(dispatch_workspace.working_directory(resumed, resume_directory=legacy), legacy)
+            self.assertEqual((legacy / "libs/my module/tracked").read_bytes(), b"edited locally")
+            self.assertEqual((legacy / "tracked").read_bytes(), b"legacy worker edit")
+            self.assertEqual(git(legacy, "submodule", "foreach", "--recursive", "--quiet", 'echo "$sm_path"').stdout,
+                             git(project, "submodule", "foreach", "--recursive", "--quiet", 'echo "$sm_path"').stdout)
+
+            # A preview that had already copied files must not undo subsequent worker edits during migration.
+            with closing(sqlite3.connect(checkout.parent / "worktrees.sqlite")) as db:
+                db.execute("DELETE FROM submodule_layouts WHERE target=?", (str(checkout),))
+                db.commit()
+            (copy / "renamed nested").rename(copy / "archived-by-worker")
+            (copy / "renamed nested").mkdir()
+            self.assertEqual(dispatch_workspace.working_directory(whole), checkout)
+            self.assertFalse((copy / "renamed nested/tracked").exists())
+            self.assertEqual((copy / "archived-by-worker/tracked").read_bytes(), b"nested working edit")
+            self.assertEqual((copy / "tracked").read_bytes(), b"worker edit")
+
+    def test_promotion_and_sibling_scopes_preserve_source_and_worker_edits(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
+                ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+            repo = Path(tmp).resolve() / "worktrees" / "user-selected" / "project"
+            a, b = repo / "a", repo / "b [new]"
+            a.mkdir(parents=True)
+            b.mkdir()
+            for path in (a / "readme", b / "readme", b / "removed", b / "worker-edit"):
+                path.write_bytes(b"committed")
+            dispatch_workspace.git(repo, "init", "-q")
+            dispatch_workspace.git(repo, "add", ".")
+            dispatch_workspace.git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                   "commit", "-qm", "init")
+            (a / "readme").write_bytes(b"local a")
+            (b / "readme").write_bytes(b"local b")
+            (b / "new").write_bytes(b"new")
+            (b / "removed").unlink()
+            (b / "worker-edit").write_bytes(b"source edit")
+            job = dict(id="read", conversation="room", executor="dsh", cwd=str(a), mode="read-only", resume="")
+            self.assertEqual(dispatch_workspace.working_directory(job), a)
+            write = dict(job, id="write", mode="write", resume="native")
+            first = dispatch_workspace.working_directory(write, resume_directory=a)
+            self.assertNotEqual(first, a)
+            self.assertEqual(dispatch_workspace.working_directory(dict(write, executor="codex"), resume_directory=a), first)
+            self.assertEqual((first / "readme").read_bytes(), b"local a")
+            (first / "readme").write_bytes(b"worker a")
+            other = first.parent / b.name
+            (other / "worker-edit").write_bytes(b"worker b")
+            self.assertFalse((other / "new").exists())
+            next_job = dict(job, id="sibling", cwd=str(b), mode="write")
+            self.assertEqual(dispatch_workspace.working_directory(next_job), other)
+            self.assertEqual((other / "readme").read_bytes(), b"local b")
+            self.assertEqual((other / "new").read_bytes(), b"new")
+            self.assertFalse((other / "removed").exists())
+            self.assertEqual((other / "worker-edit").read_bytes(), b"worker b")
+            (other / "new").unlink()
+            (repo / "new-at-root").write_bytes(b"root")
+            full = dispatch_workspace.working_directory(dict(next_job, cwd=str(repo)))
+            self.assertEqual((full / "new-at-root").read_bytes(), b"root")
+            self.assertFalse((other / "new").exists())
+            self.assertEqual((first / "readme").read_bytes(), b"worker a")
+            self.assertEqual((a / "readme").read_bytes(), b"local a")
+
+    def test_pre_upgrade_checkout_keeps_visited_scope_when_opening_parent(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
+                ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+            repo = Path(tmp).resolve() / "source"
+            sub = repo / "first"
+            sub.mkdir(parents=True)
+            (sub / "tracked").write_text("base")
+            dispatch_workspace.git(repo, "init", "-q")
+            dispatch_workspace.git(repo, "add", ".")
+            dispatch_workspace.git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                   "commit", "-qm", "base")
+            (sub / "untracked").touch()
+            (repo / "next").touch()
+            parent = dispatch_workspace.scratch_root() / "worktrees"
+            parent.mkdir(parents=True)
+            checkout = parent / dispatch_workspace.digest("chat\0" + os.path.normcase(str(repo)))
+            dispatch_workspace.create_checkout(repo, checkout, Path("first"))
+            (checkout / "first" / "untracked").unlink()
+            trace = json.dumps({"workdir": str(checkout / "first")})
+            with routing.connection(True) as db:
+                db.execute("""INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,status,created,started,updated,trace)
+                    VALUES('old','chat','test',?,'write','low','','completed',1,1,1,?)""", (str(sub), trace))
+            job = dict(id="next", conversation="chat", mode="write", cwd=str(repo), resume="")
+            self.assertEqual(dispatch_workspace.working_directory(job), checkout)
+            self.assertTrue((checkout / "next").exists())
+            self.assertFalse((checkout / "first" / "untracked").exists())
+
     def test_copied_asset_link_resolves_to_the_isolated_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve() / "project"

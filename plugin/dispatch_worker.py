@@ -250,6 +250,12 @@ def run_codex(job, trace, diagnostics):
                 if isinstance(record, dict) and record.get("type") == "thread.started" and record.get("thread_id"):
                     trace["session_id"] = record["thread_id"]
                     save(job, trace)
+                if isinstance(record, dict) and record.get("type") == "item.completed":
+                    item = record.get("item")
+                    if (isinstance(item, dict) and item.get("type") == "agent_message"
+                            and item.get("phase") != "commentary" and isinstance(item.get("text"), str) and item["text"]):
+                        trace["final_message"] = item["text"]
+                        save(job, trace)
                 stamp = routing.now_ms()
                 if isinstance(record, dict) and project_codex_command(trace, record, stamp):
                     trace["last_event_ms"] = stamp
@@ -261,6 +267,31 @@ def run_codex(job, trace, diagnostics):
     if code in (130, 137, 143, -1073741510, 3221225786) or code < 0:
         return "aborted"
     return "completed" if code == 0 else "failed"
+
+
+def dsh_handoff(job, trace):
+    # DSH binds a native session to its original cwd. Start its writable successor in the
+    # checkout with the conversation's prior prompts and answers, without editing DSH history.
+    recent = []
+    remaining = 64_000
+    with routing.connection() as db:
+        turns = db.execute("""SELECT prompt, json_extract(trace,'$.final_message') AS reply FROM jobs
+            WHERE conversation=? AND executor='dsh' AND json_extract(trace,'$.session_id')=?
+            ORDER BY started DESC, rowid DESC""", (job["conversation"], job["resume"]))
+        for turn in turns:
+            entry = f"任务\n{turn['prompt']}\n回复\n{turn['reply'] or ''}"
+            if len(entry) > remaining:
+                recent.append("（较早内容已省略）" + entry[len(entry) - remaining:])
+                break
+            recent.append(entry)
+            remaining -= len(entry) + 2
+            if remaining <= 0:
+                break
+    history = "\n\n".join(reversed(recent))
+    trace["handoff_from"] = job["resume"]
+    trace["events"].append(dict(kind="commentary", ts="", text="已在 Git 工作副本新开 DSH 会话，接续原会话的任务和回复。"))
+    prompt = f"以下是原会话记录。本轮在当前 Git 工作副本内工作，历史项目路径对应副本中的同一位置。\n{history}\n\n本轮任务\n{job['prompt']}"
+    return dict(job, resume="", prompt=prompt)
 
 
 def main(job_id):
@@ -276,12 +307,20 @@ def main(job_id):
     trace = {"events": EventJournal(), "worker": os.getpid()}
     with tempfile.TemporaryFile() as diagnostics:
         try:
-            workdir = str(dispatch_workspace.working_directory(job))
+            native_dir = None
+            if job["resume"] and job["mode"] == "write":
+                requested = dispatch_workspace.workspace_path(job["cwd"]).resolve() if job["cwd"] else None
+                native_dir = dispatch_workspace.previous_directory(job, dispatch_workspace.scratch_root(), requested) or requested
+            workdir = str(dispatch_workspace.working_directory(job, resume_directory=native_dir))
             trace["workdir"] = workdir
             if Path(workdir).is_relative_to(dispatch_workspace.scratch_root() / "worktrees"):
                 trace["workspace_kind"] = "worktree"
             if job["executor"] == "codex" and CODEX_MODEL:
                 trace["model"] = CODEX_MODEL
+            if native_dir and native_dir != Path(workdir):
+                trace["source_workdir"] = str(native_dir)
+                if job["executor"] == "dsh":
+                    job = dsh_handoff(job, trace)
             save(job, trace)
             job = dict(job, cwd=workdir)
             status = run_dsh(job, trace, diagnostics) if job["executor"] == "dsh" else run_codex(job, trace, diagnostics)

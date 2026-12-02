@@ -1101,7 +1101,7 @@ class MonitorTests(unittest.TestCase):
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.1.3')
+        self.assertEqual(manifest['version'],'2.1.4')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1421,6 +1421,21 @@ const shell = {tool:'pwsh', is_shell:true, cmd:'Get-ChildItem -Force'};
 assert.match(context.highlightCommand(shell), /class="hljs-built_in">Get-ChildItem/);
 assert.match(context.renderCommandOutput(shell,'@@ -1 +1 @@\n-old\n+new'), /class="diff-line diff-add"/);
 assert.doesNotMatch(context.renderCommandOutput(shell,'- logging\n+ another log'), /diff-add/);
+const longPrompt = 'a'.repeat(419) + '🌱' + 'b'.repeat(150);
+const job = {turn_id:'t', dispatch_id:'job', cancel_token:'token', workspace_kind:'worktree',
+  cwd:'/repo', status:'running', prompt:longPrompt, events:[], files:['Parser.py','parser.py'].map(path=>({path,kind:'update'}))};
+context.state = {sessions:[{session_id:'s',status:'running',turns:[job]}]};
+context.app = {};
+context.document.querySelectorAll = selector => selector === 'details[data-key]' ?
+  ['cancel','worktree'].map(k=>({dataset:{key:'dispatch:job:'+k},open:true})) : [];
+context.render();
+assert.match(feed.innerHTML, /data-key="dispatch:job:cancel" open/);
+assert.match(feed.innerHTML, /data-key="dispatch:job:worktree" open/);
+assert.match(feed.innerHTML, /2 个文件/);
+assert.ok(feed.innerHTML.includes('<p>' + 'a'.repeat(419) + '…</p>'));
+assert.ok(feed.innerHTML.includes('<pre class="prompt-full">' + longPrompt + '</pre>'));
+context.app = null;
+context.document.querySelectorAll = () => [];
 assert.equal(context.formatRichText('hello\n- \nnext'), '<p>hello<br />-<br />next</p>');
 assert.equal(context.formatRichText('hello\n* \nnext'), '<p>hello<br />*<br />next</p>');
 assert.match(context.formatRichText('hello\n- item\n  - sub\nnext'), /<li class="nested-li">sub<\/li><\/ul><p>next<\/p>/);

@@ -70,11 +70,11 @@ def previous_directory(job, root, requested=None):
     with routing.connection() as db:
         rows = db.execute("""SELECT id, executor, cwd, trace FROM jobs
                              WHERE conversation=? AND id!=? AND started IS NOT NULL
-                             ORDER BY CASE WHEN ? != '' AND resume = '' THEN 0 ELSE 1 END,
-                                      started DESC, rowid DESC""", (job["conversation"], job["id"], resume)).fetchall() if db else []
+                             ORDER BY started DESC, rowid DESC""", (job["conversation"], job["id"])).fetchall() if db else []
     legacy = None
     native = legacy_codex_directory(resume, include_missing=True) if resume and job["executor"] == "codex" else None
     recorded = workspace_path(native).resolve() if native else None
+    isolated = None
     aliases = set()
     for row in rows:
         trace = json.loads(row["trace"])
@@ -91,11 +91,15 @@ def previous_directory(job, root, requested=None):
             continue
         if resume and row["cwd"]:
             aliases.add(workspace_path(row["cwd"]).resolve())
+        if resume and trace.get("source_workdir"):
+            aliases.add(workspace_path(trace["source_workdir"]).resolve())
         path = path or row["cwd"]
         if path:
             path = workspace_path(workspace_path(path).resolve())
             if resume:
                 recorded = recorded or path
+                if trace.get("workspace_kind") == "worktree":
+                    isolated = isolated or path
                 aliases.add(path)
             elif path.is_dir() and path != root:
                 return path
@@ -108,6 +112,7 @@ def previous_directory(job, root, requested=None):
                 original = workspace_path(launch["target_root"]).resolve()
                 aliases.add(original)
                 recorded = recorded or original
+    recorded = isolated or recorded
     if recorded is not None:
         if not recorded.is_dir():
             raise ValueError(f"续跑会话的工作目录已不存在：{recorded}")
@@ -148,8 +153,8 @@ def git_root(cwd, *, writing=False):
     return None
 
 
-def git(repo, *args, check=True):
-    result = subprocess.run(["git", "-C", str(repo), *map(str, args)], capture_output=True)
+def git(repo, *args, check=True, input_data=None):
+    result = subprocess.run(["git", "-C", str(repo), *map(str, args)], input=input_data, capture_output=True)
     if check and result.returncode:
         raise ValueError(result.stderr.decode("utf-8", "replace").strip() or f"Git 退出码 {result.returncode}")
     return result
@@ -192,6 +197,162 @@ def copy_project_files(repo, destination, scope, *, untracked_only=False):
             shutil.copy2(source, dest)
 
 
+def checkout_base(repo):
+    # A worker can have committed its own changes since the checkout was created.
+    history = git(repo, "reflog", "show", "--format=%H", "HEAD", check=False).stdout.splitlines()
+    if history:
+        return history[-1].decode("ascii")
+    head = git(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", check=False).stdout.strip()
+    return head.decode("ascii")
+
+
+def module_entries(repo, revision=None):
+    """Read only gitlinks and their manifest, from an index or its original commit."""
+    if revision == "":
+        return {}
+    listing = (git(repo, "ls-tree", "-r", "-z", revision) if revision is not None
+               else git(repo, "ls-files", "--stage", "-z"))
+    entries = {}
+    for record in listing.stdout.split(b"\0"):
+        if not (record.startswith(b"160000 ") or record.endswith(b"\t.gitmodules")):
+            continue
+        header, path = record.split(b"\t", 1)
+        mode, second, third = header.split()
+        if mode != b"160000" and path != b".gitmodules":
+            continue
+        if revision is None and third != b"0":
+            raise ValueError(f"请先解决子模块的合并冲突：{repo / os.fsdecode(path)}")
+        oid = third if revision is not None else second
+        entries[os.fsdecode(path)] = (mode + b" " + oid).decode("ascii")
+    return entries
+
+
+def module_manifest(repo):
+    path = repo / ".gitmodules"
+    if path.is_symlink():
+        raise ValueError(f"子模块清单不是普通文件：{path}")
+    if not path.exists():
+        return None
+    return git(repo, "hash-object", "--", ".gitmodules").stdout.decode("ascii").strip()
+
+
+def prepare_submodules(repo, target, base, scope, covered, previous=None, *, migrate=False, module_clone=False):
+    # Git's registration is repository-wide, even when only a subdirectory is selected.
+    desired = module_entries(repo)
+    current = module_entries(target)
+    original = previous["index"] if previous is not None else module_entries(target, base)
+    before = (previous["manifest"] if previous is not None else
+              (original[".gitmodules"].split()[1] if ".gitmodules" in original else None))
+    manifest = module_manifest(repo)
+    local = module_manifest(target)
+    update_manifest = manifest != before and local != manifest
+    if update_manifest and local != before:
+        raise ValueError(f"原项目与工作副本都修改了子模块清单，已保留工作副本：{target / '.gitmodules'}")
+
+    removals, additions, new_links = [], [], set()
+    for name in sorted(original.keys() | desired.keys()):
+        old, new = original.get(name), desired.get(name)
+        if new == old or new == current.get(name):
+            continue
+        if current.get(name) != old:
+            raise ValueError(f"原项目与工作副本都修改了子模块登记，已保留工作副本：{target / name}")
+        path = os.fsencode(name)
+        if old:
+            removals.append(b"0 " + b"0" * len(old.split()[1]) + b"\t" + path + b"\0")
+        if new:
+            if new.startswith("160000 ") and name not in current:
+                new_links.add(Path(name))
+            if name == ".gitmodules":
+                oid = new.split()[1]
+                if git(target, "cat-file", "-e", oid, check=False).returncode:
+                    blob = git(repo, "cat-file", "blob", oid).stdout
+                    git(target, "hash-object", "-w", "--stdin", input_data=blob)
+            additions.append(new.encode("ascii") + b"\t" + path + b"\0")
+    if new_links:
+        # update-index can replace a whole directory with one gitlink. Keep staged worker files.
+        staged = git(target, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=ACMTU",
+                     "-z", *([base] if base else []), "--").stdout
+        for raw in staged.split(b"\0"):
+            if raw:
+                path = Path(os.fsdecode(raw))
+                if path in new_links or any(parent in new_links for parent in path.parents):
+                    raise ValueError(f"子模块与工作副本里已暂存的文件冲突，已保留文件：{target / path}")
+    # Only seed registrations we own. A module removed or staged differently by a worker stays that way.
+    to_seed = {name: entry for name, entry in desired.items()
+               if current.get(name) == entry or original.get(name) != entry}
+    seed_submodules(repo, target, scope, covered, to_seed, migrate=migrate)
+    if removals or additions:
+        git(target, "update-index", "-z", "--index-info", input_data=b"".join(removals + additions))
+    if update_manifest:
+        dest = target / ".gitmodules"
+        if manifest is None:
+            dest.unlink(missing_ok=True)
+        else:
+            with tempfile.TemporaryDirectory(dir=target) as staging:
+                staged = Path(staging) / "manifest"
+                shutil.copy2(repo / ".gitmodules", staged)
+                staged.replace(dest)
+    # Nested copies have private Git configs. Without an active pathspec Git reports
+    # their populated children as uninitialized. Never change the parent's shared config.
+    if module_clone and (target / ".git").is_dir() and any(v.startswith("160000 ") for v in to_seed.values()):
+        if git(target, "config", "--local", "--get-all", "submodule.active", check=False).returncode == 1:
+            git(target, "config", "--local", "submodule.active", ".")
+    return {"index": desired, "manifest": manifest}
+
+
+def seed_submodules(repo, target, scope, covered, entries, *, migrate):
+    for name, registration in entries.items():
+        relative = Path(name)
+        if not registration.startswith("160000 "):
+            continue
+        visited = any(relative.is_relative_to(old) for old in covered)
+        if (visited and not migrate) or (not visited and not relative.is_relative_to(scope)):
+            continue
+        source = repo / relative
+        dest = target / relative
+        if (relative.is_absolute() or ".." in relative.parts or
+                source.resolve() != source or dest.resolve() != dest):
+            raise ValueError(f"无效的子模块目录：{relative}")
+        if visited and not ((dest / ".git").exists() and (source / ".git").exists()):
+            continue  # Its content was seeded before the upgrade; retain later deletions.
+        if not source.exists():  # A locally removed module has no working files to copy.
+            continue
+        if not (source / ".git").exists() or git_root(source) != source:
+            raise ValueError(f"子模块尚未就绪：{source}。请先在原项目初始化该子模块，再重试原派单。")
+        if dest.is_dir() and any(dest.iterdir()):
+            if git_root(dest) == dest:
+                # Upgrade nested registrations in copies created by an older Monitor.
+                prepare_submodules(source, dest, checkout_base(dest), Path("."),
+                                   {Path(".")} if visited else set(), migrate=visited, module_clone=True)
+                continue
+            raise ValueError(f"工作副本的子模块目录已有文件，已保留：{dest}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".module-") as staging:
+            clone = Path(staging) / "checkout"
+            try:
+                # Use only the local repository, with independent objects, index and working files.
+                git(repo, "clone", "--local", "--no-hardlinks", "--dissociate", "--no-checkout", "--origin", "origin",
+                    "--no-recurse-submodules", "--", source, clone)
+                revision = git(source, "rev-parse", "--verify", "HEAD^{commit}").stdout.decode("ascii").strip()
+                git(clone, "update-ref", "--no-deref", "HEAD", revision)
+                git(clone, "remote", "remove", "origin")
+                git(clone, "read-tree", revision)
+                copy_project_files(source, clone, Path("."))
+                prepare_submodules(source, clone, revision, Path("."), set(), module_clone=True)
+                if dest.is_dir():
+                    dest.rmdir()  # Git creates an empty placeholder for a gitlink.
+                clone.rename(dest)
+            except (ValueError, OSError) as exc:
+                raise ValueError(f"未能建立子模块的本地工作副本 {source}：{exc}") from exc
+
+
+def snapshot_patch(repo, revision, scope, *, cached=False):
+    # git apply strips a single component. Never inherit a user's diff path prefixes or submodule display format.
+    return git(repo, "--literal-pathspecs", "diff", *(["--cached"] if cached else []),
+               "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--ignore-submodules=dirty",
+               "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", revision, "--", scope).stdout
+
+
 def create_checkout(repo, target, scope=Path(".")):
     head = git(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", check=False)
     if head.returncode == 0:
@@ -202,8 +363,7 @@ def create_checkout(repo, target, scope=Path(".")):
             stage = Path(staging) / "checkout"
             git(repo, "worktree", "add", "--detach", stage, revision)
             try:
-                changes = git(repo, "--literal-pathspecs", "diff", "--binary", "--no-ext-diff", "--no-textconv",
-                              "--no-renames", revision, "--", scope).stdout
+                changes = snapshot_patch(repo, revision, scope)
                 if changes:
                     applied = subprocess.run(["git", "-C", str(stage), "apply", "--whitespace=nowarn", "-"],
                                              input=changes, capture_output=True)
@@ -236,12 +396,56 @@ def create_checkout(repo, target, scope=Path(".")):
                 git(repo, "worktree", "remove", "--force", stage)
 
 
-def working_directory(job):
+def prior_scopes(target, conversation):
+    # Older versions did not store coverage. Recover the directories already handed to workers.
+    with routing.connection() as db:
+        if db is None:
+            return set()
+        rows = db.execute("SELECT json_extract(trace,'$.workdir') FROM jobs WHERE conversation=?", (conversation,))
+        paths = (workspace_path(row[0]) for row in rows if row[0])
+        return {path.relative_to(target) for path in paths if path.is_relative_to(target)}
+
+
+def extend_checkout(repo, target, scope, covered, base):
+    # Build the newly selected scope off to the side. Git applies the combined tracked/untracked
+    # delta in one operation, leaving the live checkout untouched if the patch does not apply.
+    def names(tree, *args):
+        result = git(tree, "--literal-pathspecs", *args, "--", scope).stdout
+        return {Path(os.fsdecode(name)) for name in result.split(b"\0") if name}
+
+    diff_names = ("--name-only", "--no-renames", "-z")
+    dirty = names(target, "diff", *diff_names, base)
+    dirty.update(names(target, "diff", "--cached", *diff_names, base))
+    dirty.update(names(target, "ls-files", "--others", "--exclude-standard", "-z"))
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".seed-") as staging:
+        snapshot = Path(staging) / "snapshot"
+        create_checkout(repo, snapshot, scope)
+        try:
+            # create_checkout already filtered ignored files using the source project's rules.
+            git(snapshot, "--literal-pathspecs", "add", "-f", "-A", "--", scope)
+            candidates = names(snapshot, "diff", "--cached", *diff_names, base)
+            keep = [p for p in candidates if p in dirty or any(p.is_relative_to(old) for old in covered)]
+            if keep:
+                # Reset protected paths only in the disposable index. NUL input handles arbitrary names.
+                subprocess.run(["git", "-C", str(snapshot), "--literal-pathspecs", "restore", "--staged",
+                                "--source", base, "--pathspec-from-file=-", "--pathspec-file-nul"],
+                               input=b"".join(os.fsencode(p.as_posix()) + b"\0" for p in keep), check=True, capture_output=True)
+            patch = snapshot_patch(snapshot, base, scope, cached=True)
+            if patch:
+                result = subprocess.run(["git", "-C", str(target), "apply", "--whitespace=nowarn", "-"],
+                                        input=patch, capture_output=True)
+                if result.returncode:
+                    raise ValueError(result.stderr.decode("utf-8", "replace").strip())
+        finally:
+            git(repo, "worktree", "remove", "--force", snapshot)
+
+
+def working_directory(job, *, resume_directory=None):
     root = scratch_root()
     conversation = job["conversation"]
     cwd = workspace_path(workspace_path(job["cwd"]).resolve()) if job["cwd"] else None
     if job["resume"]:
-        cwd = previous_directory(job, root, cwd) or cwd
+        cwd = resume_directory or previous_directory(job, root, cwd) or cwd
         if cwd is None:
             raise ValueError("找不到续跑会话的工作目录，请传入该轮记录的 cwd")
     elif cwd is None or cwd == root:
@@ -249,17 +453,34 @@ def working_directory(job):
         if cwd is None:
             cwd = root / "conversations" / ("chat-" + digest(conversation))
             cwd.mkdir(parents=True, exist_ok=True)
-    reuse = job["resume"] or scratch_session(cwd, root)
+    reuse = scratch_session(cwd, root)
     writing = job["mode"] == "write"
-    if reuse and not writing:
+    parent = root / "worktrees"
+    if not writing and (reuse or (job["resume"] and not cwd.is_relative_to(parent))):
         return cwd
     repo = git_root(cwd, writing=writing)
     if repo is None or reuse:
         return cwd
-    parent = root / "worktrees"
-    if (repo.parent in (parent, root / "dsh-tasks")
-            or repo.is_relative_to(routing.database().parent / "worktrees")):
+    managed = repo.parent == parent
+    if managed:
+        # A resumed worker may point directly at a checkout created before submodules were seeded.
+        for field in git(repo, "worktree", "list", "--porcelain", "-z").stdout.split(b"\0"):
+            if field.startswith(b"worktree "):
+                source = workspace_path(os.fsdecode(field[9:])).resolve()
+                if repo.name == digest(conversation + "\0" + os.path.normcase(str(source))) and source.is_dir():
+                    cwd, repo = source / cwd.relative_to(repo), source
+                    break
+        else:
+            return cwd
+    elif job["resume"] and not writing:
         return cwd
+    # A user may explicitly select a Codex Desktop worktree as their project. Only reuse a
+    # legacy CLI checkout when the launch record shows that it was isolated from its target.
+    if job["resume"] and job["executor"] == "codex" and repo.is_relative_to(routing.database().parent / "worktrees"):
+        launches = load_codex_dispatches(routing.database().with_name("codex-worker-dispatches.json"))
+        if any(row.get("session_id") == job["resume"] and row.get("target_root")
+               and not workspace_path(row["target_root"]).resolve().is_relative_to(repo) for row in launches):
+            return cwd
     target = parent / digest(conversation + "\0" + os.path.normcase(str(repo)))
     if job["mode"] == "read-only" and not target.exists():
         return cwd
@@ -267,20 +488,59 @@ def working_directory(job):
     # Serialize checkout creation across worker processes, without locking the dispatch database.
     with closing(sqlite3.connect(parent / "worktrees.sqlite", timeout=120)) as lock:
         lock.execute("BEGIN IMMEDIATE")
-        if not target.exists():
-            create_checkout(repo, target, cwd.relative_to(repo))
+        lock.execute("CREATE TABLE IF NOT EXISTS coverage (target TEXT, scope TEXT, base TEXT, PRIMARY KEY(target,scope))")
+        lock.execute("CREATE TABLE IF NOT EXISTS submodule_scopes (target TEXT, scope TEXT, PRIMARY KEY(target,scope))")
+        lock.execute("CREATE TABLE IF NOT EXISTS submodule_layouts (target TEXT PRIMARY KEY, layout TEXT NOT NULL)")
+        relative = cwd.relative_to(repo)
+        fresh = not target.exists()
+        if fresh:
+            create_checkout(repo, target, relative)
+            lock.execute("DELETE FROM coverage WHERE target=?", (str(target),))
+            lock.execute("DELETE FROM submodule_scopes WHERE target=?", (str(target),))
+            lock.execute("DELETE FROM submodule_layouts WHERE target=?", (str(target),))
         elif git_root(target) != target or not (target / ".git").is_file():
             raise ValueError(f"会话的 Git 工作树不可用：{target}")
-        relative = cwd.relative_to(repo)
         workdir = target / relative
         if not workdir.resolve().is_relative_to(target):
             raise ValueError(f"任务路径超出会话工作树：{relative}")
-        # A selected empty or untracked subdirectory may not exist in HEAD.
+        rows = lock.execute("SELECT scope,base FROM coverage WHERE target=?", (str(target),)).fetchall()
+        covered = {Path(row[0]) for row in rows}
+        if rows:
+            base = rows[0][1]
+        else:
+            base = checkout_base(target)
+            if not fresh:
+                covered = prior_scopes(target, conversation)
+        if not base:
+            covered.add(Path("."))  # An unborn checkout is seeded from the full working tree.
+        if not fresh and not managed and not any(relative.is_relative_to(old) for old in covered):
+            extend_checkout(repo, target, relative, covered, base)
         if not workdir.exists():
             workdir.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=workdir.parent) as staging:
-                seed = Path(staging) / "files"
-                seed.mkdir()
-                copy_project_files(repo, seed, relative)
-                seed.rename(workdir)
+            if relative in covered or (base and git(target, "--literal-pathspecs", "ls-tree", base, "--", relative).stdout):
+                # The worker may have removed this directory. Restore only a usable cwd.
+                workdir.mkdir()
+            else:
+                with tempfile.TemporaryDirectory(dir=workdir.parent) as staging:
+                    seed = Path(staging) / "files"
+                    seed.mkdir()
+                    copy_project_files(repo, seed, relative)
+                    seed.rename(workdir)
+        covered.add(relative)
+        lock.executemany("INSERT OR IGNORE INTO coverage VALUES (?,?,?)",
+                         ((str(target), str(scope), base) for scope in covered))
+        module_scopes = {Path(row[0]) for row in lock.execute(
+            "SELECT scope FROM submodule_scopes WHERE target=?", (str(target),))}
+        saved = lock.execute("SELECT layout FROM submodule_layouts WHERE target=?", (str(target),)).fetchone()
+        if saved is None or not any(relative.is_relative_to(old) for old in module_scopes):
+            try:
+                layout = prepare_submodules(repo, target, base, relative, module_scopes,
+                                            json.loads(saved[0]) if saved else None, migrate=saved is None)
+            except (OSError, ValueError):
+                # The parent snapshot is already published. Only retry the unfinished module copies.
+                lock.commit()
+                raise
+            lock.execute("INSERT OR IGNORE INTO submodule_scopes VALUES (?,?)", (str(target), str(relative)))
+            lock.execute("INSERT OR REPLACE INTO submodule_layouts VALUES (?,?)", (str(target), json.dumps(layout)))
+        lock.commit()
     return workdir
