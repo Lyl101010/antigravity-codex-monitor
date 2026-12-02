@@ -123,13 +123,21 @@ python3 install.py verify
 
 *(On Windows, use `python` if `python3` is unavailable. To verify only the MCP panel without checking executors, run `python3 install.py verify --panel-only`.)*
 
-Once verified, **reload the Monitor MCP service** in Antigravity (or restart Antigravity).
+### Restart Monitor MCP in Antigravity
+
+After installing or updating the plugin, or after changing its MCP configuration, restart the service to load the changes.
+
+1. In the Antigravity app sidebar, open **Customizations**, then select **Installed**.
+2. Scroll to **MCP Servers** and find `antigravity-codex-monitor_monitor`.
+3. Open the **⋮** menu on that row and select **Restart**. Once the service reconnects, reopen the Monitor panel.
+
+If the service is missing from the list, quit Antigravity completely and reopen it. [Antigravity MCP guide](https://antigravity.google/docs/mcp?app=antigravity)
 
 ---
 
 ## Updating Monitor
 
-Starting in v2.1.1, opening the panel checks this project's latest stable GitHub release. An open panel checks again every six hours. Checks close together share a result. To check manually, select **检查更新 (Check for updates)** in the wide toolbar or **⋯ → 检查版本更新** in the narrow panel. Select **更新到 v… (Update)** to download and install the exact version shown. If a task is active, the panel waits. Close the panel or select **取消等待 (Cancel waiting)** to cancel the wait. Reload Monitor MCP or restart Antigravity after installation. Your local task history remains available offline.
+Starting in v2.1.1, opening the panel checks this project's latest stable GitHub release. An open panel checks again every six hours. Checks close together share a result. To check manually, select **检查更新 (Check for updates)** in the wide toolbar or **⋯ → 检查版本更新** in the narrow panel. Select **更新到 v… (Update)** to download and install the exact version shown. If a task is active, the panel waits. Close the panel or select **取消等待 (Cancel waiting)** to cancel the wait. After installation, [restart Monitor MCP](#restart-monitor-mcp-in-antigravity) to load the update. Your local task history remains available offline.
 
 ### First upgrade from v1.x or v2.0.0–v2.1.0
 
@@ -147,7 +155,7 @@ python3 install.py install --force
 python3 install.py verify
 ```
 
-Then reload the **Monitor MCP** service or restart Antigravity.
+Once verification succeeds, [restart Monitor MCP](#restart-monitor-mcp-in-antigravity) to load the update.
 
 ---
 

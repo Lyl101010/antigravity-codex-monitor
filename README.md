@@ -143,13 +143,21 @@ python install.py verify
 
 *(macOS / Linux 如果默认命令是 `python3`，把上面的 `python` 换成 `python3`；只想先验收面板不测执行器，可以把最后一步换成 `python install.py verify --panel-only`。)*
 
-装完后，在 Antigravity 里**重新加载 Monitor MCP 服务**（或重启一次 Antigravity）即可开始使用。
+### 在 Antigravity 中重启 Monitor MCP
+
+首次安装、更新插件或修改 MCP 配置后，按下面的步骤让更改生效。
+
+1. 在 Antigravity 主窗口的左侧栏点 **Customizations（自定义）**，再点 **Installed（已安装）**。
+2. 向下找到 **MCP Servers**，在列表中找到 `antigravity-codex-monitor_monitor`。
+3. 点这一行右侧的 **⋮**，选择 **Restart（重启）**。等服务重新连接，再打开 Monitor 面板。
+
+如果列表里找不到这项服务，完全退出 Antigravity 再打开即可。[Antigravity 官方操作说明](https://antigravity.google/docs/mcp?app=antigravity)
 
 ---
 
 ## 更新 Monitor
 
-从 v2.1.1 起，打开面板时会自动向本项目的 GitHub Releases 查询最新正式版。面板持续打开时每 6 小时再查一次，短时间内重复打开会合并查询。也可以手动检查，宽屏点顶栏的「检查更新」，窄侧栏点「⋯」里的「检查版本更新」。发现新版后，点「更新到 v…」才会下载安装包。有任务在跑时会等待，关闭面板或点「取消等待」可取消这次等待。安装成功后重新加载 Monitor MCP，或重启 Antigravity 使用新版。断网时仍可照常查看本机任务。
+从 v2.1.1 起，打开面板时会自动向本项目的 GitHub Releases 查询最新正式版。面板持续打开时每 6 小时再查一次，短时间内重复打开会合并查询。也可以手动检查，宽屏点顶栏的「检查更新」，窄侧栏点「⋯」里的「检查版本更新」。发现新版后，点「更新到 v…」才会下载安装包。有任务在跑时会等待，关闭面板或点「取消等待」可取消这次等待。安装成功后，按[重启 Monitor MCP 的步骤](#在-antigravity-中重启-monitor-mcp)加载新版。断网时仍可照常查看本机任务。
 
 ### 从 v1.x 或 v2.0.0–v2.1.0 首次升级
 
@@ -171,7 +179,7 @@ python install.py install --force
 python install.py verify
 ```
 
-看到验收通过后，在 Antigravity 里**重新加载 Monitor MCP 服务**或重启一次 Antigravity 就切到新版了。
+验收通过后，按[重启 Monitor MCP 的步骤](#在-antigravity-中重启-monitor-mcp)加载新版。
 
 ---
 
