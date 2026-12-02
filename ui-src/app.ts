@@ -743,7 +743,7 @@ function syncRouteUi(executor?: Executor, status?: string): void {
   const speedDescription = fast === 'inherit' ? '随 Codex 配置' : '仅用于这笔 Codex 任务';
   document.querySelectorAll<HTMLButtonElement>('[data-fast]').forEach((btn) => {
     btn.disabled = !bound || choiceBusy || state.executors?.codex.available === false;
-    btn.dataset.speedUnknown = String(unknown);
+    btn.setAttribute('data-speed-unknown', String(unknown));
     btn.setAttribute('aria-checked', String(enabled));
     btn.title = `Codex Fast · ${unknown ? '待确认' : enabled ? '开' : '关'}（${speedDescription}）`;
   });

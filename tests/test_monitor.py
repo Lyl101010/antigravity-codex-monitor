@@ -41,6 +41,12 @@ class MonitorTests(unittest.TestCase):
         self.addCleanup(home.stop)
         self.env = patch.dict(os.environ, {'CODEX_HOME': str(self.path)})
         self.env.start()
+        # Dashboard unit tests own short-lived project trees. Native CLI reads are
+        # exercised separately; keep subprocesses out of these mocked host tests.
+        import model_catalog
+        speed = patch.object(model_catalog, "configured_fast", return_value=False)
+        self.speed = speed.start()
+        self.addCleanup(speed.stop)
         self.dashboard = load('dashboard_server', ROOT/'plugin/dashboard_server.py')
 
     def tearDown(self):
@@ -681,8 +687,10 @@ class MonitorTests(unittest.TestCase):
         server = self.load_server()
         project = self.path / "project"
         project.mkdir()
-        opened = server.open_codex_monitor(conversation_id="A", cwd=str(project)).structuredContent
+        with patch.object(server.routing, "executable", return_value=sys.executable):
+            opened = server.open_codex_monitor(conversation_id="A", cwd=str(project)).structuredContent
         self.assertEqual(opened["catalog_cwd"], str(project))
+        self.speed.assert_called_with("A", str(project))
         async def query(command, cwd, env):
             return [{"model": cwd.name}]
         with patch.object(server.model_catalog, "query", query), \
@@ -794,6 +802,7 @@ class MonitorTests(unittest.TestCase):
         (target / "plugin.json").write_text('{"name":"antigravity-codex-monitor","version":"old"}', encoding="utf-8")
         args = types.SimpleNamespace(target_dir=target, python=None, force=True)
         with patch.dict(os.environ, DSH_HOME=str(self.path / "dsh")), patch.object(installer, "DEFAULT_TARGET", target), \
+             patch.dict(os.environ, CODEX_HOME=str(self.path/"history")), \
              patch.object(installer, "check_target", return_value=target), patch.object(installer, "doctor", return_value={
                  "python":{"path":sys.executable}, "standalone_skill_conflict":False}):
             for bom, codec in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
