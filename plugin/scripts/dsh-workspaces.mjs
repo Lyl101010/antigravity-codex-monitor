@@ -24,12 +24,25 @@ async function drain(ctx, pending, failures) {
   let summaries;
   for (const name of names) {
     const renameRequest = /^name-([\da-f-]{36})-[\da-f]{16}\.json$/i.exec(name);
-    if (!renameRequest && !/^session-[\w-]+\.json$/.test(name)) continue;
+    const removed = /^removed-(session-[\w-]+)\.json$/.exec(name);
+    if (!removed && !renameRequest && !/^session-[\w-]+\.json$/.test(name)) continue;
     const failed = failures.get(name);
     if (failed && Date.now() < failed.next) continue;
     const file = join(pending, name);
     try {
       const { session, cwd, title, workspace: id, previous } = JSON.parse(await readFile(file, 'utf8'));
+      if (removed) {
+        if (session !== removed[1]) throw new Error('Session ID mismatch');
+        for (const workspace of ctx.workspaceRegistry.list()) {
+          if (workspace.sessionIds.includes(session)) await workspace.detachSession(session);
+        }
+        if (ctx.workspaceRegistry.pinnedSessionIds.includes(session)) await ctx.workspaceRegistry.unpinSession(session);
+        if (ctx.workspaceRegistry.archivedSessionIds.includes(session)) await ctx.workspaceRegistry.unarchiveSession(session);
+        ctx.emit('api-session/removed', session);
+        await unlink(file);
+        failures.delete(name);
+        continue;
+      }
       if (renameRequest) {
         if (renameRequest[1] !== id) throw new Error('Workspace ID mismatch');
         const workspace = ctx.workspaceRegistry.get(id);

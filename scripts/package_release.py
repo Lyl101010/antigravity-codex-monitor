@@ -10,6 +10,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("revision")
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--notes-file", type=Path, help="Markdown used for the GitHub Release, for rate-limited panels")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     sha = subprocess.check_output(["git", "rev-parse", "--verify", f"{args.revision}^{{commit}}"], cwd=root, text=True).strip()
@@ -24,7 +25,9 @@ def main():
              "browser_download_url": f"https://github.com/Lyl101010/{name}/releases/download/{tag}/{archive.name}",
              "digest": "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest()}
     metadata = {"tag_name": tag, "draft": False, "prerelease": False, "assets": [asset]}
-    (args.destination / "monitor-update.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+    if args.notes_file:
+        metadata["body"] = args.notes_file.read_text(encoding="utf-8-sig")
+    (args.destination / "monitor-update.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

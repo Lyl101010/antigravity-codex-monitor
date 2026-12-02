@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English**
 
-[![Version](https://img.shields.io/badge/version-2.1.4-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.1.5-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -54,6 +54,8 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
   Start with a read-only inspection in a Git repo and continue seamlessly in an isolated writable worktree. The initial checkout carries over your **uncommitted edits/deletions/new files** as well as **initialized Git submodules** (Git 2.42+ required before a repo's first commit). If Git is missing or a submodule isn't ready, write tasks pause safely before launching so you can retry with the same dispatch ID once fixed; plain folders and read-only runs don't require Git, and no-project conversations share one scratch directory across both executors.
 - **Conversation-Scoped History & One-Click Cancel**  
   Opens on the current conversation by default; switch to **All History** to search across projects or inspect standalone Codex runs (even in narrow panes). Each confirmation starts only the task in front of you, and running Codex tasks can be stopped anytime via **Cancel** with automatic recovery for external stops.
+- **Delete a completed dispatch conversation**
+  Open the conversation row’s **⋮** menu and choose **永久删除此对话**. Review the scope of the deletion before confirming. Deleting a Codex conversation also removes its spawned child conversations.
 - **Opt-In In-Panel Updates**  
   Checks GitHub Releases on open (and every 6 hours while open). Nothing downloads until you click **Update to v…**; active tasks finish safely first, and local history stays readable offline.
 
@@ -139,6 +141,7 @@ After installing, updating, or changing `mcp_config.json`, apply the changes in 
 ### Already on `v2.1.1+`: One-Click In-Panel Update
 - **Auto-check**: Opening the panel checks GitHub's latest stable release (and rechecks every 6 hours while open; local history stays available offline).
 - **Manual check**: Click **检查更新 (Check for updates)** in the wide toolbar, or **`⋯` → 检查版本更新** in narrow panes.
+- From v2.1.5, the update dialog shows up to four highlights and a link to the matching GitHub Release. Choose **稍后再更新 (Later)** or press Esc to dismiss it. A manual check reopens the offer.
 - **Safe install**: Downloads only after you click **更新到 v… (Update)** and waits if a task is running (with a **Cancel waiting** option). Afterward, [restart Monitor MCP](#restart-monitor-mcp-in-antigravity).
 
 ### First Upgrade from `v1.x` or `v2.0.0–v2.1.0`

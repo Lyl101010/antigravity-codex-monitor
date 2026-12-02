@@ -2,6 +2,7 @@ import {
   App,
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
+import { wireConversationMenu, type DeleteReply } from './conversation-menu';
 import { wireUpdates, type UpdateAction, type UpdateState } from './updates';
 import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from './highlighting';
 
@@ -90,7 +91,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.1.4' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.1.5' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -194,6 +195,14 @@ function taskTitle(session: Session): string {
   const shortened = firstLine.replace(/^请(?=.{2})/u, '')
     .replace(/^在当前工作目录中[，,]\s*(?=(?:读取|检查|定位)(?:文件|README))/u, '');
   return shortened || firstLine || executorLabel(session.executor) + ' 任务';
+}
+
+function conversationRow(session: Session, list: string, selectButton: string): string {
+  if (!session.dispatch_ids?.length) return selectButton;
+  return `<div class="conversation-row">${selectButton}<button type="button" class="conversation-more"
+    data-more-session="${esc(session.session_id)}" data-list="${list}" aria-label="${esc(taskTitle(session))} · 更多操作"
+    aria-haspopup="menu" aria-controls="conversation-menu" aria-expanded="false" title="更多操作">
+    <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="3" r="1.35"/><circle cx="8" cy="8" r="1.35"/><circle cx="8" cy="13" r="1.35"/></svg></button></div>`;
 }
 
 function sessionMeta(session: Session): string {
@@ -750,7 +759,8 @@ function syncRouteUi(executor?: Executor, status?: string): void {
   document.getElementById('route-notice')!.hidden = waiting || !message;
   document.getElementById('route-message')!.textContent = message;
   document.querySelectorAll<HTMLButtonElement>('[data-retry]').forEach((btn) => { btn.hidden = !reason; });
-  if (show && !dialog.open) {
+  const releaseDialog = document.getElementById('release-dialog') as HTMLDialogElement | null;
+  if (show && !dialog.open && !releaseDialog?.open) {
     dialog.showModal();
   } else if (!show && dialog.open) {
     dialog.close();
@@ -839,10 +849,10 @@ function render(focusedTurn?: Turn): void {
     const menu = document.getElementById('task-options')!;
     const html = groups.map((g, i) => `<details class="task-section" data-key="proj:${esc(g.key)}" ${groupOpen(g, i) ? 'open' : ''}>
       <summary class="task-group" aria-label="${esc(g.name)}" title="${esc(g.root)}">${PROJECT_ICONS}<span class="proj-name">${esc(g.name)}</span><span class="proj-count">${g.sessions.length}</span></summary>
-      ${g.sessions.map(s => `<button type="button" class="task-option" data-sid="${esc(s.session_id)}" aria-current="${s.session_id === selectedSid}" title="${esc(taskTitle(s))}">
+      ${g.sessions.map(s => conversationRow(s, 'task-options', `<button type="button" class="task-option" data-sid="${esc(s.session_id)}" aria-current="${s.session_id === selectedSid}" title="${esc(taskTitle(s))}">
         <span class="task-avatar">${avatar(s)}</span><span class="task-copy"><span class="task-title">${esc(taskTitle(s))}</span>
         <small>${sessionMeta(s)}</small></span>
-        <span class="task-tick" aria-hidden="true">${s.session_id === selectedSid ? '✓' : ''}</span></button>`).join('')}</details>`).join('');
+        <span class="task-tick" aria-hidden="true">${s.session_id === selectedSid ? '✓' : ''}</span></button>`)).join('')}</details>`).join('');
     if (html !== compactListHtml) {
       const previous = document.activeElement as HTMLElement | null;
       const focused = previous?.closest<HTMLButtonElement>('.task-option')?.dataset.sid;
@@ -869,14 +879,14 @@ function render(focusedTurn?: Turn): void {
               .map((s) => {
                 const firstPrompt = taskTitle(s);
                 const dirIcons = s.direction === 'local_codex' ? '<span class="dir-icons" title="独立 Codex">' + MINI_OPENAI_SVG + '</span>' : `<span class="dir-icons" title="Antigravity → ${executorLabel(s.executor)}">${MINI_GEMINI_SVG}${MINI_ARROW_SVG}${s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}</span>`;
-                return `
+                return conversationRow(s, 'side-list', `
                   <button class="side-item ${s.session_id === selectedSid ? 'active' : ''}" data-executor="${s.executor || 'codex'}" data-sid="${esc(s.session_id)}">
                     <div class="side-item-head">
                       <span class="side-title">${esc(firstPrompt)}</span>
                       ${s.status === 'running' ? '<span class="status-dot running"></span>' : '<span class="status-dot done"></span>'}
                     </div>
                     <div class="side-meta">${dirIcons}<span class="side-meta-txt">${sessionMeta(s)}</span></div>
-                  </button>`;
+                  </button>`);
               })
               .join('');
 
@@ -1500,6 +1510,33 @@ function wireOverflowMenu(): void {
 
 function wireControls(): void {
   wireOverflowMenu();
+  wireConversationMenu(sid => {
+    const session = state.sessions?.find(s => s.session_id === sid);
+    const did = session?.dispatch_ids?.[0];
+    if (!session || !did) return;
+    return {session_id:sid, dispatch_id:did, title:taskTitle(session),
+      conversation_id:hostConversation || viewedConversation || state.conversation_id || '', all_history:isWebMode || allHistory};
+  }, async ({title, ...ids}, confirmation) => {
+    const args = {...ids, confirmation};
+    let result: DeleteReply | undefined;
+    if (isWebMode) {
+      const response = await fetch('/api/conversation/delete', {method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'delete'}, body:JSON.stringify(args)});
+      result = await response.json();
+    } else if (app && connected) {
+      const reply = await app.callServerTool({name:'delete_monitor_chat', arguments:args});
+      result = reply.structuredContent as DeleteReply | undefined;
+    }
+    if (!result || result.error) throw Error(result?.error || '请重新加载 Monitor MCP 后重试');
+    return result;
+  }, (target, ids) => {
+    stateEpoch++;
+    state.sessions = state.sessions?.filter(s => s.session_id !== target.session_id && !ids.some(id => matchesDispatch(s, id)));
+    if (pinnedTarget?.sessionId === target.session_id || ids.includes(pinnedTarget?.dispatchId || '')) pinnedTarget = null;
+    lastFingerprint = '';
+    render();
+    void pollNow();
+  });
   const codexIcon = document.getElementById('route-codex-icon');
   if (codexIcon) codexIcon.innerHTML = MINI_OPENAI_SVG;
   document.addEventListener?.('click', event => {
@@ -1595,7 +1632,7 @@ function wireControls(): void {
     picker.onkeydown = event => {
       if (event.key === 'Escape' && picker.open) { event.preventDefault(); close(); return; }
       if ((event.target as HTMLElement).matches('input,select') || !['ArrowDown','ArrowUp','Home','End'].includes(event.key)) return;
-      const items = [...menu.querySelectorAll<HTMLElement>('.task-group, .task-section[open] > .task-option')];
+      const items = [...menu.querySelectorAll<HTMLElement>('.task-group, .task-section[open] .task-option')];
       if (!items.length) return;
       event.preventDefault();
       const wasOpen = picker.open;
@@ -1608,10 +1645,10 @@ function wireControls(): void {
       else items[(idx + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
     };
     picker.addEventListener('focusout', event => {
-      if (event.relatedTarget && !picker.contains(event.relatedTarget as Node)) picker.open = false;
+      if (event.relatedTarget && !(event.relatedTarget as Element).closest('#conversation-menu,#delete-dialog') && !picker.contains(event.relatedTarget as Node)) picker.open = false;
     });
     document.addEventListener('pointerdown', event => {
-      if (picker.open && !picker.contains(event.target as Node)) picker.open = false;
+      if (picker.open && !(event.target as Element).closest('#conversation-menu,#delete-dialog') && !picker.contains(event.target as Node)) picker.open = false;
     });
   }
   const searches = [...document.querySelectorAll<HTMLInputElement>('#side-search, #picker-search')];
@@ -1804,6 +1841,16 @@ async function boot(): Promise<void> {
   }
   render();
   releasePanel = wireUpdates(updateRequest);
+  const releaseDialog = document.getElementById('release-dialog')!;
+  releaseDialog.onclose = () => { if (state.pending_choice) render(); };
+  const releaseLink = document.getElementById('release-link') as HTMLAnchorElement;
+  releaseLink.onclick = event => {
+    if (!app?.getHostCapabilities()?.openLinks) return;
+    event.preventDefault();
+    void app.openLink({url: releaseLink.href}).then(result => {
+      if (result.isError) window.open(releaseLink.href, '_blank', 'noopener,noreferrer');
+    }, () => window.open(releaseLink.href, '_blank', 'noopener,noreferrer'));
+  };
 
   try {
     const saved = localStorage.getItem('ag_cx_theme');

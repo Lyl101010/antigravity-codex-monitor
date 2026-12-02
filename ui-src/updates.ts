@@ -2,6 +2,7 @@ type Notice = {from_version: string; to_version: string; message: string};
 export type UpdateState = {
   installed_version: string;
   available_version?: string;
+  release_highlights?: string[];
   reload_required?: boolean;
   upgrade_notice?: Notice | null;
   major_update?: Notice | null;
@@ -18,6 +19,9 @@ export function wireUpdates(call: Call) {
   const message = document.getElementById('release-message')!;
   const toast = document.getElementById('release-toast')!;
   const button = document.getElementById('release-action') as HTMLButtonElement;
+  const dialog = document.getElementById('release-dialog') as HTMLDialogElement;
+  const notes = document.getElementById('release-notes')!;
+  const installButton = document.getElementById('release-install') as HTMLButtonElement;
   const migration = document.getElementById('major-upgrade')!;
   const migrationTitle = document.getElementById('major-title')!;
   const migrationBody = document.getElementById('major-message')!;
@@ -31,6 +35,40 @@ export function wireUpdates(call: Call) {
   let waiting = '';
   let retry = 0;
   let waitId = 0;
+  let offerPending = false;
+  let deferredVersion = '';
+  const preferenceKey = 'ag_monitor_deferred_release';
+  try { deferredVersion = localStorage.getItem(preferenceKey) || ''; } catch { /* Storage is optional in the host. */ }
+
+  function showOffer(): void {
+    const version = state.available_version;
+    if (!offerPending || !version || document.hidden || (!dialog.open && document.querySelector('dialog[open]'))) return;
+    offerPending = false;
+    document.getElementById('release-current')!.textContent = '当前 v' + state.installed_version;
+    document.getElementById('release-title')!.textContent = 'v' + version;
+    const link = document.getElementById('release-link') as HTMLAnchorElement;
+    link.href = 'https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v' + encodeURIComponent(version);
+    const highlights = state.release_highlights || [];
+    notes.replaceChildren(...highlights.map(text => {
+      const item = document.createElement('li');
+      item.textContent = text;
+      return item;
+    }));
+    notes.hidden = !highlights.length;
+    document.getElementById('release-empty')!.hidden = !!highlights.length;
+    const major = document.getElementById('release-major')!;
+    major.textContent = state.major_update?.message || '';
+    major.hidden = !major.textContent;
+    installButton.textContent = '更新到 v' + version;
+    if (!dialog.open) dialog.showModal();
+  }
+
+  function deferOffer(): void {
+    deferredVersion = state.available_version || '';
+    try { localStorage.setItem(preferenceKey, deferredVersion); } catch { /* Keep the choice for this panel. */ }
+    offerPending = false;
+    dialog.close();
+  }
 
   function showCheckToast(text: string): void {
     window.clearTimeout(toastTimer);
@@ -57,16 +95,14 @@ export function wireUpdates(call: Call) {
       migrationBody.textContent = notice.message;
     }
     const available = state.available_version;
-    bar.hidden = !available && !actionError && !state.reload_required && !waiting && !installing;
+    bar.hidden = !actionError && !state.reload_required && !waiting && !installing;
     const reload = '已安装 v' + state.installed_version + '。重新加载 Monitor MCP 或重启 Antigravity 后生效。';
-    const major = state.major_update;
-    const discovery = major ? '大版本更新 · ' + major.message : '有新的 Monitor 正式版';
     message.textContent = installing ? '正在下载、安装并验证新版…'
       : waiting ? '任务还在运行。完成后将更新到 v' + waiting + '，等待期间请保持面板打开。'
-      : state.reload_required ? reload : actionError || (available ? discovery : '');
+      : state.reload_required ? reload : actionError;
     button.hidden = installing || !!state.reload_required || (!waiting && !available);
     button.disabled = installing;
-    button.textContent = waiting ? '取消等待' : '更新到 v' + (available || '');
+    button.textContent = waiting ? '取消等待' : '查看更新';
   }
 
   async function check(manual = false): Promise<void> {
@@ -81,6 +117,10 @@ export function wireUpdates(call: Call) {
       if (snapshot !== revision) return;
       state = next;
       actionError = '';
+      offerPending = !!next.available_version && !next.reload_required && !next.check_error
+        && (manual || dialog.open || next.available_version !== deferredVersion);
+      if (dialog.open && !offerPending) dialog.close();
+      showOffer();
       if (manual) {
         const current = !next.available_version && !next.reload_required;
         showCheckToast(next.check_error || (current ? '已是最新正式版 v' + next.installed_version : ''));
@@ -126,9 +166,18 @@ export function wireUpdates(call: Call) {
     if (waiting) {
       cancelWaiting();
     } else if (state.available_version) {
-      void apply(state.available_version);
+      offerPending = true;
+      showOffer();
     }
   };
+  document.getElementById('release-later')!.onclick = deferOffer;
+  dialog.oncancel = event => { event.preventDefault(); deferOffer(); };
+  installButton.onclick = () => {
+    if (!dialog.open || !state.available_version) return;
+    dialog.close();
+    void apply(state.available_version);
+  };
+  document.addEventListener('close', showOffer, true);
   dismiss.onclick = async () => {
     const notice = state.upgrade_notice;
     if (!notice) return;
@@ -147,6 +196,7 @@ export function wireUpdates(call: Call) {
   }
   window.setInterval(() => void check(), SIX_HOURS);
   document.addEventListener('visibilitychange', () => {
+    showOffer();
     if (!document.hidden && Date.now() - lastCheck >= SIX_HOURS) void check();
   });
   window.addEventListener('pagehide', cancelWaiting);

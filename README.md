@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![Version](https://img.shields.io/badge/version-2.1.4-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.1.5-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -54,6 +54,8 @@
   同一个 Git 项目里，可以先让 Codex / DSH 只读查代码，拍板后直接无缝转入独立工作副本开写。第一次建副本会自动带走你**本地未提交的修改/删除/新文件**以及**已初始化的 Git 子模块**（还没首次 commit 的仓库需 Git 2.42+）。本机 Git 异常或子模块未就绪时会在启动前安全拦停，修好后用原派单编号就能重试；普通文件夹、只读任务不依赖 Git，未选项目时两种执行器共用一个临时目录。
 - **按对话隔离、不误触、跑偏了随时「中止本单」**  
   默认只看当前对话的任务，切到「全部历史」就能跨项目搜、看终端里单独跑的 Codex（窄栏也能搜）。确认弹窗一次只启动眼前这一单；任务跑偏直接在明细里点「中止本单」叫停，外部强关也会自动收尾，不再卡死在“执行中”。
+- **删除已结束的派单对话**
+  在对话行的「⋮」菜单中选择「永久删除此对话」。确认框会显示删除范围，包括关联的派发记录和本机聊天文件。Codex 派生的子对话也会一起删除。
 - **面板内一键检查更新，告别手动下 zip**  
   打开面板自动检查 GitHub 最新正式版（一直开着每 6 小时再查一次），只有你主动点了「更新到 v…」才会下载安装；正在跑任务会乖乖等你跑完，断网照常看本机历史。
 
@@ -158,6 +160,7 @@ python install.py verify
 ### 已经在 `v2.1.1` 及以上版本：面板里点一下就行
 - **自动查新版**：打开面板会自动查一次 GitHub 最新正式版，持续开着则每 6 小时再查一次（短时间重复打开会合并查询；断网照常看本机历史）。
 - **手动查入口**：宽屏点顶栏「**检查更新**」，窄侧栏点右上角 **`⋯`** →「**检查版本更新**」。
+- 从 v2.1.5 起，发现新版会弹出最多四条更新要点，可点「完整发布说明」查看对应 GitHub Release。点「稍后再更新」或按 Esc 可退出，之后手动检查即可再打开。
 - **安全更新**：只有你点了「**更新到 v…**」才会下载安装；有任务在跑时会先等待（可随时点「取消等待」）。装完后按[上方 3 步重启 Monitor MCP](#在-antigravity-中重启-monitor-mcp) 即可。
 
 ### 从 `v1.x` 或 `v2.0.0–v2.1.0` 首次升级（最后一次手动升）

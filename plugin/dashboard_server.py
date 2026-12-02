@@ -1,3 +1,4 @@
+import conversation_delete
 import routing
 import updates
 import dispatch_workspace
@@ -246,6 +247,7 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
 
 
 def recover_launchers():
+    conversation_delete.recover_launcher_cleanup(DISPATCH_LOG)
     rows = dispatch_log.running(DISPATCH_LOG)
     if not rows:
         return
@@ -946,11 +948,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path not in ("/api/update/install", "/api/update/dismiss"):
+        deleting = self.path == "/api/conversation/delete"
+        if not deleting and self.path not in ("/api/update/install", "/api/update/dismiss"):
             self.send_error(404)
             return
         if (self.headers.get("Origin") != "http://" + self.headers["Host"]
-                or self.headers.get("X-Monitor-Action") != "update"
+                or self.headers.get("X-Monitor-Action") != ("delete" if deleting else "update")
                 or self.headers.get_content_type() != "application/json"):
             self.send_error(403)
             return
@@ -961,7 +964,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
                 raise ValueError("无效的更新请求")
-            if self.path.endswith("/install"):
+            if deleting:
+                result = conversation_delete.result(session_id=data.get("session_id"), dispatch_id=data.get("dispatch_id"),
+                                                    all_history=True, confirmation=data.get("confirmation", ""))
+            elif self.path.endswith("/install"):
                 result = updates.update_result(updates.monitor.install, data.get("version"))
             else:
                 result = updates.update_result(updates.monitor.acknowledge, data.get("from_version"), data.get("to_version"))

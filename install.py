@@ -305,9 +305,12 @@ def verify(args):
         send({'jsonrpc':'2.0','method':'notifications/initialized'})
         tools = request(2,'tools/list',{})
         names = {x['name'] for x in tools['tools']}
-        required = {'open_codex_monitor', 'get_codex_state', 'get_monitor_events', 'cancel_monitor_dispatch',
+        required = {'open_codex_monitor', 'get_codex_state', 'get_monitor_events', 'cancel_monitor_dispatch', 'delete_monitor_chat',
                     'confirm_monitor_dispatch', 'set_monitor_executor', 'set_codex_dispatch_speed',
                     'check_monitor_update', 'install_monitor_update', 'dismiss_monitor_upgrade'}
+        invalid = [name for name in names if len("mcp_antigravity-codex-monitor_monitor_" + name) > 64]
+        if invalid:
+            raise RuntimeError("MCP tool name exceeds the Antigravity host limit: " + ", ".join(sorted(invalid)))
         if not required <= names:
             raise RuntimeError('Missing MCP tools')
         resource = request(3,'resources/read',{'uri':APP_URI})
