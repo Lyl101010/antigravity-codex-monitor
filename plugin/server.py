@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 
+import conversation_delete
 import routing
 import updates
 from state_payload import _fit_state, _payload_size, event_page, MAX_PAYLOAD_BYTES
@@ -190,6 +191,16 @@ def cancel_monitor_dispatch(dispatch_id: str, run_token: str, conversation_id: s
         return CallToolResult(content=[TextContent(type="text", text="已请求中止该任务")], structuredContent={"requested": True})
     except (OSError, ValueError) as exc:
         return CallToolResult(content=[TextContent(type="text", text=str(exc))], structuredContent={"error": str(exc)}, isError=True)
+
+
+@mcp.tool(name="delete_monitor_chat", title="永久删除此对话", meta=APP_ONLY_META,
+          description="Prepare or confirm deletion of one monitor-dispatched conversation.")
+async def delete_monitor_chat(dispatch_id: str, session_id: str, conversation_id: str = "",
+                                      all_history: bool = False, confirmation: str = "") -> CallToolResult:
+    result = await asyncio.to_thread(conversation_delete.result, dispatch_id=dispatch_id, session_id=session_id,
+                                     conversation_id=conversation_id, all_history=all_history, confirmation=confirmation)
+    return CallToolResult(content=[TextContent(type="text", text=result.get("error") or "已处理删除请求")],
+                          structuredContent=result, isError="error" in result)
 
 
 @mcp.tool(name="get_monitor_events", title="读取更早执行记录", meta=APP_ONLY_META,

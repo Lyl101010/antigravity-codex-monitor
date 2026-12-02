@@ -179,6 +179,22 @@ const css = `
 .update-bar button:focus-visible { outline: 2px solid var(--ag-accent); outline-offset: 2px; }
 .major-upgrade { background: var(--ag-soft); }
 .major-upgrade strong { display: block; }
+.release-dialog { width: min(390px,calc(100% - 24px)); }
+.release-edition, .release-section, .release-buttons { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.release-edition { color: var(--ink-2); font: 600 12px/1.5 var(--sans); }
+.release-edition small { font: 11px/1.5 var(--mono); }
+.release-dialog h2 { margin: 8px 0 21px; font: 500 clamp(36px,9vw,48px)/1.08 var(--serif); letter-spacing: -.045em; overflow-wrap: anywhere; }
+.release-section { padding-top: 13px; border-top: 1px solid var(--border); font: 600 13px/1.6 var(--sans); }
+.release-section a { color: var(--ink-2); font: 12px/1.6 var(--sans); text-underline-offset: 3px; }
+.release-notes { margin: 8px 0 0; padding-inline-start: 17px; font: 14px/1.65 var(--sans); overflow-wrap: anywhere; }
+.release-notes li { padding-inline-start: 2px; margin-block: 5px; }
+.release-notes li::marker { color: var(--clay); font-size: .8em; }
+.release-buttons { justify-content: flex-end; margin-top: 22px; }
+.release-buttons button { flex: 1 1 auto; min-height: 40px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 12px; font: 600 13px/1.4 var(--sans); cursor: pointer; }
+.release-later { background: var(--surface); color: var(--ink-2); }
+.release-later:hover { color: var(--ink); background: var(--surface-warm); }
+.release-buttons .release-install { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+.release-install:hover { opacity: .88; }
 .mixed-route { color: var(--accent-text,var(--clay)); background: var(--clay-soft); }
 .retry-detect { text-decoration: underline; color: var(--ink); }
 :focus-visible { outline: 2px solid var(--accent-text,var(--clay)) !important; outline-offset: 2px; }
@@ -771,6 +787,7 @@ ${syntaxLicense}
 <title>Codex Monitor</title>
 <style>${css}
 ${fs.readFileSync(path.join(here, 'dispatch.css'), 'utf8')}
+${fs.readFileSync(path.join(here, 'conversation-menu.css'), 'utf8')}
 </style>
 </head>
 <body>
@@ -898,9 +915,30 @@ ${dshLicense}
     <div id="release-update" class="update-bar" role="status" hidden>
       <span id="release-message"></span><button type="button" id="release-action" hidden></button>
     </div>
+    <dialog id="release-dialog" class="choice release-dialog" aria-labelledby="release-label release-title">
+      <div class="release-edition"><span id="release-label">Monitor 有新版本</span><small id="release-current"></small></div>
+      <h2 id="release-title" tabindex="-1" autofocus></h2>
+      <div class="release-section"><span>本次更新</span><a id="release-link" target="_blank" rel="noopener noreferrer">完整发布说明 ↗</a></div>
+      <ul id="release-notes" class="release-notes"></ul>
+      <p id="release-empty" class="choice-note" hidden>此版本的摘要暂缺，可查看完整发布说明。</p>
+      <p id="release-major" class="choice-note" hidden></p>
+      <div class="release-buttons">
+        <button type="button" class="release-later" id="release-later">稍后再更新</button>
+        <button type="button" class="release-install" id="release-install"></button>
+      </div>
+    </dialog>
     <div id="service-update" class="route-notice" role="status" hidden>监控服务仍在使用旧版。重新加载 Monitor MCP 或重启 Antigravity 即可启用对话隔离和历史搜索。</div>
     <div id="mixed-route" class="mixed-route" hidden></div>
     <button type="button" id="reopen-choice" class="reopen-choice" hidden>待派任务 · 选择执行器</button>
+    <div id="conversation-menu" role="menu" aria-label="对话操作" hidden>
+      <button type="button" role="menuitem"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5h13M7.5 5.5V4A1 1 0 0 1 8.5 3h3a1 1 0 0 1 1 1v1.5M5.5 5.5l.7 10.4A1.3 1.3 0 0 0 7.5 17h5a1.3 1.3 0 0 0 1.3-1.1l.7-10.4M8.5 8.5v5M11.5 8.5v5"/></svg>永久删除此对话</button>
+    </div>
+    <dialog id="delete-dialog" aria-labelledby="delete-heading" aria-describedby="delete-title delete-detail">
+      <h2 id="delete-heading">永久删除此对话？</h2>
+      <p id="delete-title" data-delete-title></p><p id="delete-detail" data-delete-detail></p>
+      <p data-delete-error role="alert" hidden></p>
+      <div class="delete-actions"><button type="button" data-delete-cancel autofocus>取消</button><button type="button" data-delete-confirm disabled>永久删除</button></div>
+    </dialog>
     <dialog id="first-choice" class="choice" aria-labelledby="choice-title" aria-describedby="choice-summary">
       <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span>
         <button type="button" class="choice-later" id="defer-choice">稍后</button></div>

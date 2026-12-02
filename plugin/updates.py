@@ -94,6 +94,51 @@ def open_github(url, accept):
         return opener.open(req, timeout=10)
 
 
+def release_highlights(body):
+    """Prefer the feature headings, or the lead phrases of a bulleted release."""
+    if not isinstance(body, str):
+        return []
+    text = re.sub(r"<details\b[^>]*>.*?(?:</details>|$)|```.*?(?:```|$)", "", body, flags=re.I | re.S)
+    section = re.search(r"(?im)^#{1,6}[^\w\n]+(?:这次(?:更新|修)了什么|更新(?:内容|亮点|摘要)|"
+                        r"主要(?:变化|更新)|what['’]s (?:new|changed)|highlights)\s*$", text)
+    if section:
+        text = text[section.end():]
+    highlights = []
+    intro = ""
+    use_bullets = True
+    for raw in text.splitlines():
+        line = raw.strip().lstrip("\ufeff")
+        if not line or line.startswith((">", "<", "!", "---")):
+            continue
+        heading = re.match(r"^#{1,6}\s+(.+)", line)
+        bullet = re.match(r"^(?:[-*+]\s+|\d+[.)、]\s*)(.+)", line)
+        if heading:
+            line = re.sub(r"^[^\w]*(?:\d+[.)、]\s*)?", "", heading[1])
+            if re.match(r"如何(?:升级|安装)|(?:升级|安装)(?:方法|说明)|下载(?:地址|方式)|"
+                        r"English\b|installation\b|how to (?:install|upgrade)|full changelog", line, re.I):
+                break
+            use_bullets = bool(re.fullmatch(r"features|fixes|bug fixes|changes|新增功能|问题修复|"
+                                            r"面板细节打磨|v?\d+\.\d+\.\d+", line, re.I))
+            if use_bullets:
+                continue
+        elif bullet:
+            if not use_bullets:
+                continue
+            line = bullet[1]
+        line = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", line)
+        line = re.sub(r"<[^>]+>|\*\*|__|`", "", line)
+        line = re.split(r"[：。；]|:\s", line, maxsplit=1)[0].strip()
+        if len(line) > 72:
+            line = line[:71].rstrip() + "…"
+        if not (heading or bullet):
+            intro = intro or line
+        elif line and line not in highlights:
+            highlights.append(line)
+            if len(highlights) == 4:
+                break
+    return highlights or ([intro] if intro else [])
+
+
 def latest_release():
     try:
         response = open_github(LATEST_API, "application/vnd.github+json")
@@ -121,7 +166,8 @@ def latest_release():
         digest = asset.get("digest") or ""
         if (asset.get("browser_download_url") == url and type(size) is int and 0 < size <= MAX_ZIP
                 and isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)):
-            return {"version": tag[1:], "url": url, "size": size, "digest": digest[7:]}
+            return {"version": tag[1:], "url": url, "size": size, "digest": digest[7:],
+                    "highlights": release_highlights(release.get("body"))}
     raise ValueError("GitHub 正式版安装包尚未就绪，请稍后再试")
 
 
@@ -240,7 +286,8 @@ class MonitorUpdates:
             if self.check_error:
                 state["check_error"] = "暂时无法检查 GitHub 版本"
             if version_number(state["installed_version"]) and version_number(version) > version_number(state["installed_version"]):
-                state.update(available_version=version, major_update=major_notice(state["installed_version"], version))
+                state.update(available_version=version, release_highlights=self.latest.get("highlights", []),
+                             major_update=major_notice(state["installed_version"], version))
         return state
 
     def acknowledge(self, from_version, to_version):

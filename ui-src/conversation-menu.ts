@@ -1,0 +1,122 @@
+type Target = { title: string; session_id: string; dispatch_id: string; conversation_id: string; all_history: boolean };
+export type DeleteReply = { confirmation?: string; count?: number; native?: boolean; executor?: string; deleted?: boolean; dispatch_ids?: string[]; error?: string };
+
+export function wireConversationMenu(find: (sid: string) => Target | undefined,
+    request: (target: Target, confirmation: string) => Promise<DeleteReply>,
+    deleted: (target: Target, ids: string[]) => void) {
+  const menu = document.getElementById('conversation-menu');
+  const dialog = document.getElementById('delete-dialog') as HTMLDialogElement | null;
+  if (!menu || !dialog) return;
+  const action = menu.querySelector('button')!;
+  const cancel = dialog.querySelector<HTMLButtonElement>('[data-delete-cancel]')!;
+  const confirm = dialog.querySelector<HTMLButtonElement>('[data-delete-confirm]')!;
+  const title = dialog.querySelector<HTMLElement>('[data-delete-title]')!;
+  const description = dialog.querySelector<HTMLElement>('[data-delete-detail]')!;
+  const error = dialog.querySelector<HTMLElement>('[data-delete-error]')!;
+  let opener: HTMLButtonElement | null = null;
+  let target: Target | undefined;
+  let revision = '';
+  let deleting = false;
+
+  function currentButton() {
+    if (!opener || opener.isConnected) return opener;
+    const list = document.getElementById(opener.dataset.list!);
+    return [...list?.querySelectorAll<HTMLButtonElement>('[data-more-session]') || []]
+      .find(button => button.dataset.moreSession === opener!.dataset.moreSession);
+  }
+  function hideMenu(restore = false) {
+    menu!.hidden = true;
+    const button = currentButton();
+    button?.setAttribute('aria-expanded', 'false');
+    if (restore) button?.focus({preventScroll:true});
+  }
+  function placeMenu() {
+    const anchor = currentButton();
+    if (!anchor?.getClientRects().length) { hideMenu(); return; }
+    anchor.setAttribute('aria-expanded', 'true');
+    const rect = anchor.getBoundingClientRect();
+    const width = menu!.offsetWidth, height = menu!.offsetHeight;
+    const left = rect.right + width + 12 <= innerWidth ? rect.right + 5 : rect.left - width - 5;
+    menu!.style.left = Math.max(8, left) + 'px';
+    menu!.style.top = Math.max(8, Math.min(rect.top + (rect.height - height) / 2, innerHeight - height - 8)) + 'px';
+  }
+  document.addEventListener('click', event => {
+    const button = (event.target as Element).closest<HTMLButtonElement>('[data-more-session]');
+    if (!button) return;
+    const same = currentButton() === button && !menu!.hidden;
+    hideMenu();
+    if (same) return;
+    target = find(button.dataset.moreSession!);
+    if (!target) return;
+    opener = button;
+    menu!.hidden = false;
+    placeMenu();
+    action.focus({preventScroll:true});
+  });
+  document.addEventListener('pointerdown', event => {
+    if (!menu!.hidden && !menu!.contains(event.target as Node) && !(event.target as Element).closest('[data-more-session]')) hideMenu();
+  });
+  menu.addEventListener('keydown', event => {
+    if (event.key === 'Escape' || event.key === 'Tab') {
+      if (event.key === 'Escape') event.preventDefault();
+      hideMenu(true);
+    }
+  });
+  window.addEventListener('resize', () => { if (!menu!.hidden) hideMenu(true); });
+  document.addEventListener('scroll', () => { if (!menu!.hidden) hideMenu(); }, true);
+  action.onclick = async () => {
+    if (!target) return;
+    const chosen = target;
+    hideMenu();
+    title.textContent = chosen.title;
+    description.textContent = '正在核对这段对话的派发记录…';
+    error.hidden = true;
+    revision = '';
+    confirm.disabled = true;
+    dialog!.showModal();
+    cancel.focus();
+    try {
+      const plan = await request(chosen, '');
+      if (!dialog!.open || target !== chosen) return;
+      if (!plan.confirmation) throw Error(plan.error || '无法读取这段对话的派发记录');
+      revision = plan.confirmation;
+      const records = (plan.count ?? 1) > 1 ? plan.count + ' 条派发记录' : '对应的派发记录';
+      description.textContent = '将删除' + (plan.native ? '本机聊天文件及' : '') + records + '。'
+        + (plan.native && plan.executor === 'codex' ? '如有派生的子对话，也会一并删除。' : '');
+      confirm.disabled = false;
+    } catch (e) {
+      if (!dialog!.open || target !== chosen) return;
+      description.textContent = '';
+      error.textContent = e instanceof Error ? e.message : String(e);
+      error.hidden = false;
+    }
+  };
+  cancel.onclick = () => dialog!.close();
+  dialog.addEventListener('cancel', event => { if (deleting) event.preventDefault(); });
+  dialog.addEventListener('close', () => {
+    target = undefined;
+    const button = currentButton();
+    if (button?.getClientRects().length) button.focus({preventScroll:true});
+    else document.getElementById(matchMedia('(max-width:780px)').matches ? 'task-trigger' : 'side-search')?.focus({preventScroll:true});
+  });
+  confirm.onclick = async () => {
+    if (!target || !revision || deleting) return;
+    deleting = true;
+    confirm.disabled = cancel.disabled = true;
+    confirm.textContent = '正在删除…';
+    error.hidden = true;
+    try {
+      const reply = await request(target, revision);
+      if (!reply.deleted) throw Error(reply.error || '删除未完成');
+      deleted(target, reply.dispatch_ids || []);
+      dialog!.close();
+    } catch (e) {
+      error.textContent = e instanceof Error ? e.message : String(e);
+      error.hidden = false;
+    } finally {
+      deleting = false;
+      cancel.disabled = confirm.disabled = false;
+      confirm.textContent = '永久删除';
+    }
+  };
+}

@@ -71,10 +71,23 @@ class UpdateTests(unittest.TestCase):
     def test_rate_limited_api_uses_project_release_metadata(self):
         for code in (403, 429):
             error = HTTPError(updates.LATEST_API, code, "rate limited", {}, None)
-            body = io.BytesIO(json.dumps(release_json("2.11.0")).encode())
+            body = io.BytesIO(json.dumps({**release_json("2.11.0"), "body": "- **显示更新摘要**：说明"}).encode())
             with patch.object(updates, "open_github", side_effect=[error, body]) as opened:
-                self.assertEqual(updates.latest_release()["version"], "2.11.0")
+                release = updates.latest_release()
+                self.assertEqual(release["version"], "2.11.0")
+                self.assertEqual(release["highlights"], ["显示更新摘要"])
                 self.assertEqual(opened.call_args.args[0], updates.LATEST_METADATA)
+
+    def test_release_dialog_uses_latest_features_across_skipped_versions(self):
+        body = ("概述\n## ✨ 这次更新了什么\n### 1. 使用 `Git` 子模块\n- 更长的说明\n"
+                "### 2. 续跑改进\n<details>其他版本变化</details>\n## 如何升级\n- 安装命令")
+        data = {**release_json("2.1.4"), "body": body}
+        (self.target / "plugin.json").write_text(json.dumps({"name": updates.NAME, "version": "2.1.1"}))
+        with patch.object(updates, "open_github", return_value=io.BytesIO(json.dumps(data).encode())):
+            status = updates.MonitorUpdates(self.target).check()
+        self.assertEqual(status["available_version"], "2.1.4")
+        self.assertEqual(status["release_highlights"], ["使用 Git 子模块", "续跑改进"])
+        self.assertEqual(updates.release_highlights(None), [])
 
     def test_checks_share_metadata_and_keep_migration_visible_offline(self):
         latest = {"version": "2.10.0"}
