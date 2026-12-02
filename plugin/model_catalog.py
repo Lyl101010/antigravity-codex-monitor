@@ -56,8 +56,12 @@ async def _cleanup(process):
             pass
         finally:
             # asyncio exposes no public close method for a subprocess StreamReader.
-            process.stdin.transport.abort()
-            process._transport.get_pipe_transport(1).close()
+            stdin = process.stdin.transport if process.stdin else None
+            if stdin is not None and getattr(stdin, "_loop", True) is not None:
+                stdin.abort()
+            stdout = process._transport.get_pipe_transport(1) if getattr(process, "_transport", None) else None
+            if stdout is not None and not stdout.is_closing():
+                stdout.close()
         try:
             await asyncio.wait_for(process.wait(), 1)
         except asyncio.TimeoutError:
