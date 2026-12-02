@@ -86,7 +86,7 @@ for cursor in (None, "page-2"):
         active = peak = 0
         loop_thread = threading.get_ident()
 
-        def config(chat):
+        def config(chat, cwd):
             self.assertNotEqual(threading.get_ident(), loop_thread)
             return ("singleflight", chat), [chat], Path.cwd(), {}
 
@@ -119,7 +119,7 @@ for cursor in (None, "page-2"):
 
     async def test_timeout_includes_off_loop_configuration(self):
         release = threading.Event()
-        def blocked(chat):
+        def blocked(chat, cwd):
             release.wait(2)
             return chat, [], Path.cwd(), {}
         with patch.object(model_catalog, "_configuration", blocked), patch.object(model_catalog, "TIMEOUT", .03), \

@@ -12,6 +12,7 @@ import tempfile
 import threading
 
 from plugin import dsh_groups, updates
+from plugin.codex_paths import codex_home
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_TARGET = Path.home() / '.gemini/config/plugins/antigravity-codex-monitor'
@@ -96,11 +97,10 @@ def doctor(args):
 def check_target(target):
     target = target.expanduser().resolve()
     default_home = (Path.home()/'.codex').resolve()
-    codex_home = Path(os.path.abspath(os.path.expanduser(os.environ.get('CODEX_HOME') or default_home))).resolve()
     if (
         target == target.parent or target == Path.home().resolve()
         or target == ROOT or target in ROOT.parents or ROOT in target.parents
-        or any(target == home or home in target.parents for home in (default_home, codex_home))
+        or any(target == home or home in target.parents for home in (default_home, codex_home()))
     ):
         raise ValueError('Unsafe target directory')
     return target
@@ -162,9 +162,7 @@ def install(args):
             config = json.loads(config_file.read_text(encoding='utf-8-sig')) if config_file.is_file() else {}
             entry = config.get('mcpServers', {}).get('monitor', {})
             env = monitor_env(entry, target)
-            profile = env.get('USERPROFILE' if os.name == 'nt' else 'HOME') or str(Path.home())
-            home = Path(env.get('CODEX_HOME') or Path(profile) / '.codex')
-            with updates.idle_dispatches((target / home).resolve()):
+            with updates.idle_dispatches(codex_home(env, cwd=target)):
                 return install_locked(args, target, config)
         return install_locked(args, target)
 

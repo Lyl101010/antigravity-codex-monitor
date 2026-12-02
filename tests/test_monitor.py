@@ -676,6 +676,23 @@ class MonitorTests(unittest.TestCase):
                     'Codex Monitor UI', 'text/html;profile=mcp-app', {'ui': {'prefersBorder': False}},
                 ))
 
+    def test_open_panel_supplies_selected_project_to_first_model_lookup(self):
+        import asyncio
+        server = self.load_server()
+        project = self.path / "project"
+        project.mkdir()
+        opened = server.open_codex_monitor(conversation_id="A", cwd=str(project)).structuredContent
+        self.assertEqual(opened["catalog_cwd"], str(project))
+        async def query(command, cwd, env):
+            return [{"model": cwd.name}]
+        with patch.object(server.model_catalog, "query", query), \
+                patch.object(server.model_catalog.executables, "executable", return_value=sys.executable):
+            reply = asyncio.run(server.list_codex_models("A", cwd=opened["catalog_cwd"]))
+            self.assertEqual(reply.structuredContent["models"], [{"model": project.name}])
+            self.assertTrue(asyncio.run(server.list_codex_models("A", cwd="relative")).isError)
+        self.assertNotIn("catalog_cwd", server.open_codex_monitor(conversation_id="B").structuredContent)
+        self.assertFalse(server.routing.database().exists())
+
     def test_scoped_history_filters_native_turns_before_return_and_labels_independent_runs(self):
         server = self.load_server()
         stamps = ["2026-11-26T10:00:00Z", "2026-11-26T10:01:00Z"]
@@ -1134,7 +1151,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.2.1')
+        self.assertEqual(manifest['version'],'2.2.2')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1662,6 +1679,29 @@ function session(session_id, project, turns) {
     panel.requests.at(-1).resolve({structuredContent: data});
     await new Promise(resolve => setImmediate(resolve));
   };
+  const pickerPanel = fixture({controls: true});
+  pickerPanel.read('wireControls()');
+  const openPickerProject = (conversation_id, catalog_cwd) => pickerPanel.bridge.ontoolresult({
+    structuredContent: {...bound, conversation_id, catalog_cwd, codex_model_policy:'allow_override'}
+  });
+  openPickerProject('chat-A', '/projects/one');
+  pickerPanel.read('pollNow()');
+  pickerPanel.requests.at(-1).resolve({structuredContent: {...bound, codex_model_policy:'allow_override'}});
+  await new Promise(resolve => setImmediate(resolve));
+  pickerPanel.nodes['model-settings-btn'].onclick();
+  const firstCatalog = pickerPanel.requests.at(-1);
+  assert.equal(firstCatalog.args.arguments.cwd, '/projects/one');
+  openPickerProject('chat-A', '/projects/two');
+  const secondCatalog = pickerPanel.requests.at(-1);
+  assert.equal(secondCatalog.args.arguments.cwd, '/projects/two');
+  secondCatalog.resolve({structuredContent:{models:[{model:'project-two'}]}});
+  firstCatalog.resolve({structuredContent:{models:[{model:'project-one'}]}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(pickerPanel.nodes['model-options'].children.map(e => e.dataset.model), ['', 'project-two']);
+  openPickerProject('chat-B', undefined);
+  pickerPanel.nodes['model-settings-btn'].onclick();
+  assert.equal(pickerPanel.requests.at(-1).args.arguments.conversation_id, 'chat-B');
+  assert.equal(pickerPanel.requests.at(-1).args.arguments.cwd, undefined);
   panel.read('pollNow()');
   assert.equal(panel.requests.at(-1).args.arguments.conversation_id, undefined);
   await reply(bound);
