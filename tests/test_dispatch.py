@@ -24,6 +24,39 @@ import run_models
 
 
 class DispatchTests(unittest.TestCase):
+    def test_host_timer_delivers_only_its_conversations_receipt(self):
+        import followup_hook as hook
+        self.prepare("A", "watched")
+        for cid in ("A", "B"):
+            folder = Path(self.cwd) / cid
+            folder.mkdir()
+            event = {"conversationId": cid, "artifactDirectoryPath": str(folder)}
+            wake = dict(event, hookEventName="PreInvocation")
+            timer = dict(event, hookEventName="PostToolUse", toolCall={"name": "schedule", "args": {
+                "DurationSeconds": 30, "Prompt": json.dumps("Monitor-Dispatch: watched\nRead the receipt.")}})
+            self.assertEqual(hook.deliver(wake), {})
+            self.assertEqual(hook.deliver(dict(timer, error="cancelled")), {})
+            self.assertEqual(hook.deliver(wake), {})
+            hook.deliver(timer)
+            notice = hook.deliver(wake)["injectSteps"][0]["systemMessage"]["systemMessage"]
+            if cid == "B":
+                self.assertIn("unavailable", notice)
+                self.assertFalse(list(folder.glob("monitor-result-*.json")))
+                continue
+            self.assertIn("pending", notice)
+            self.assertEqual(hook.deliver(wake), {})
+            routing.choose(cid, "codex", "watched")
+            self.assertIn("running", str(hook.deliver(wake)))
+            with routing.connection(True) as db:
+                db.execute("UPDATE jobs SET status='completed', trace=? WHERE id='watched'",
+                           (json.dumps({"final_message": "executor output"}),))
+            final = str(hook.deliver(wake))
+            self.assertIn("completed", final)
+            self.assertNotIn("executor output", final)
+            result, = folder.glob("monitor-result-*.json")
+            self.assertEqual(json.loads(result.read_text(encoding="utf-8"))["final_message"], "executor output")
+            self.assertEqual(hook.deliver(wake), {})
+
     def test_single_dispatch_status_is_scoped_bounded_and_read_only(self):
         import dispatch_status
         self.prepare("A", "watch")

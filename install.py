@@ -243,9 +243,12 @@ def install_locked(args, target, config=None, *, protected=()):
         (staged/'mcp_config.json').write_text(json.dumps(config, indent=2)+'\n',encoding='utf-8')
         hooks_path = staged/'hooks.json'
         hooks = json.loads(hooks_path.read_text(encoding='utf-8'))
-        command = [py['path'], './scripts/conversation.py']
-        hooks['monitor-conversation']['PreToolUse'][0]['hooks'][0]['command'] = (
-            subprocess.list2cmdline(command) if os.name == 'nt' else shlex.join(command))
+        commands = [(hooks['monitor-conversation']['PreToolUse'][0]['hooks'][0], 'scripts/conversation.py'),
+                    (hooks['monitor-followup']['PostToolUse'][0]['hooks'][0], 'followup_hook.py'),
+                    (hooks['monitor-followup']['PreInvocation'][0], 'followup_hook.py')]
+        for handler, script in commands:
+            command = [py['path'], str(target / script)]
+            handler['command'] = subprocess.list2cmdline(command) if os.name == 'nt' else shlex.join(command)
         hooks_path.write_text(json.dumps(hooks, indent=2)+'\n', encoding='utf-8')
         if os.name != 'nt':
             (staged/'scripts/run-codex.sh').chmod(0o755)
