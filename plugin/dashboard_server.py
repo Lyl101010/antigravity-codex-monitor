@@ -3,6 +3,7 @@ import routing
 import updates
 import dispatch_workspace
 import dispatch_log
+import dsh_control
 import workspace_names
 import legacy_dispatch
 import run_models
@@ -933,6 +934,22 @@ def compute_fingerprint(include_session_id="", include_dispatch_id=""):
 
 
 
+def stop_dispatch(dispatch_id, run_token, scope):
+    if not isinstance(dispatch_id, str) or not dispatch_id or not isinstance(run_token, str) or not run_token:
+        raise ValueError("请刷新面板后再中止当前任务")
+    snapshot = build_state(1, include_dispatch_id=dispatch_id, conversation=scope)
+    turn = next((t for session in snapshot["sessions"] for t in session["turns"]
+                 if t.get("dispatch_id") == dispatch_id and t.get("status") == "running"
+                 and t.get("cancel_token") == run_token), None)
+    if turn is None:
+        raise ValueError("当前范围内找不到这笔正在运行的任务")
+    if turn.get("executor") == "dsh":
+        dsh_control.request_stop(run_token)
+    else:
+        dispatch_log.request_stop(dispatch_id, run_token, DISPATCH_LOG)
+    return {"requested": True}
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     def parse_request(self):
         if not super().parse_request():
@@ -957,12 +974,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        deleting = self.path == "/api/conversation/delete"
-        if not deleting and self.path not in ("/api/update/install", "/api/update/dismiss"):
+        action = {"/api/conversation/delete": "delete", "/api/dispatch/stop": "stop",
+                  "/api/update/install": "update", "/api/update/dismiss": "update"}.get(self.path)
+        if not action:
             self.send_error(404)
             return
         if (self.headers.get("Origin") != "http://" + self.headers["Host"]
-                or self.headers.get("X-Monitor-Action") != ("delete" if deleting else "update")
+                or self.headers.get("X-Monitor-Action") != action
                 or self.headers.get_content_type() != "application/json"):
             self.send_error(403)
             return
@@ -972,15 +990,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 raise ValueError("请求大小无效")
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
-                raise ValueError("无效的更新请求")
-            if deleting:
+                raise ValueError("无效的请求")
+            if action == "stop":
+                result = stop_dispatch(data.get("dispatch_id"), data.get("run_token"), "")
+            elif action == "delete":
                 result = conversation_delete.result(session_id=data.get("session_id"), dispatch_id=data.get("dispatch_id"),
                                                     all_history=True, confirmation=data.get("confirmation", ""))
             elif self.path.endswith("/install"):
                 result = updates.update_result(updates.monitor.install, data.get("version"))
             else:
                 result = updates.update_result(updates.monitor.acknowledge, data.get("from_version"), data.get("to_version"))
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             result = {"error": str(exc)}
         self.update_json(result)
 

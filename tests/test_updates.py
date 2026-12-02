@@ -261,6 +261,20 @@ class UpdateTests(unittest.TestCase):
                     response = conn.getresponse()
                     self.assertEqual(json.load(response)["installed_version"], "2.1.1")
                     install.assert_called_once_with("2.1.1")
+                with patch.object(dashboard_server, "stop_dispatch", return_value={"requested": True}) as stop:
+                    body = json.dumps({"dispatch_id": "selected-job", "run_token": "selected-run"})
+                    for origin, action in ((None, "stop"), (headers["Origin"], "delete")):
+                        h = {"Content-Type": "application/json", "X-Monitor-Action": action}
+                        if origin:
+                            h["Origin"] = origin
+                        conn.request("POST", "/api/dispatch/stop", body, h)
+                        response = conn.getresponse()
+                        response.read()
+                        self.assertEqual(response.status, 403)
+                    stop.assert_not_called()
+                    conn.request("POST", "/api/dispatch/stop", body, {**headers, "X-Monitor-Action": "stop"})
+                    self.assertTrue(json.load(conn.getresponse())["requested"])
+                    stop.assert_called_once_with("selected-job", "selected-run", "")
                 conn.close()
             finally:
                 server.shutdown()

@@ -2,7 +2,7 @@ import {
   App,
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
-import { wireConversationMenu, type DeleteReply } from './conversation-menu';
+import { wireConversationMenu, type DeleteReply, type StopTarget } from './conversation-menu';
 import { wireUpdates, type UpdateAction, type UpdateState } from './updates';
 import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from './highlighting';
 
@@ -135,6 +135,7 @@ const earlierEvents = new Map<string, EventPage>();
 let state: DashboardState =
   (window as unknown as { __INITIAL_STATE__?: DashboardState }).__INITIAL_STATE__ || { sessions: [] };
 let selectedSid: string | null = null;
+let refreshConversationMenu: (() => void) | undefined;
 let autoFollow = true;
 let searchQuery = '';
 let lastFingerprint = '';
@@ -155,7 +156,6 @@ let hostCatalogCwd = '';
 let viewedConversation: string | null = null;
 let deferredDispatch = '';
 const commandExpansion = new Map<string, boolean>();
-let lastSessionTurnKey = '';
 let lastRunningJumpKey = '';
 let followedStart = -1;
 let observedRounds = new Set<string>();
@@ -195,6 +195,105 @@ function esc(s: unknown): string {
 
 function executorLabel(executor?: Executor): string {
   return executor === 'dsh' ? 'DSH' : 'Codex';
+}
+
+let lastSessionTurnKey = '';
+let lastRenderedSid: string | null = null;
+let lastRenderedFeedHtml = '';
+const taskScrollPositions = new Map<string, number>();
+const taskLogDetails = new Map<string, {open: string[]; inner: Map<string, number>}>();
+let deckExpanded = false;
+
+function cardId(s: Session): string {
+  return s.dispatch_ids?.[0] || s.session_id;
+}
+
+function taskExecutor(s: Session): Executor {
+  return s.turns.at(-1)?.executor || s.executor || 'codex';
+}
+
+function computeMultiTaskCohort(sessions: Session[], conversation = state.conversation_id || ''): Session[] {
+  const scoped = sessions.filter(s => (s.conversation_id || '') === conversation);
+  if (scoped.length <= 1) return scoped;
+  const firstStart = (s: Session) => s.turns.find(t => t.started_ms != null)?.started_ms ?? Infinity;
+  const activity = (s: Session) => s.turns.at(-1)?.started_ms ?? s.updated_ms ?? 0;
+  return scoped.sort((a, b) => {
+    const running = a.status === 'running';
+    if (running !== (b.status === 'running')) return running ? -1 : 1;
+    const order = running ? firstStart(a) - firstStart(b) : activity(b) - activity(a);
+    return order || cardId(a).localeCompare(cardId(b));
+  });
+}
+
+function cleanActivityLine(text = ''): string {
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s*(?:\x60{3}|~~~|[-*_]{3,}\s*$)/.test(line)) continue;
+    const clean = line.replace(/^\s*(?:>\s*|#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)+/, '')
+      .replace(/!?\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/(\*\*|__|~~|\x60+)(.*?)\1/g, '$2')
+      .replace(/(^|\s)([*_])(.+?)\2(?=\s|$|[.,，。])/g, '$1$3').trim();
+    if (clean) return clean;
+  }
+  return '';
+}
+
+type CommandEvent = Extract<TurnEvent, {kind:'command'}>;
+function commandFailed(ev: CommandEvent): boolean {
+  return ev.phase === 'error' || (ev.exit_code != null && ev.exit_code !== 0);
+}
+
+function compactCommandText(raw: string): string {
+  const command = raw.trim();
+  const unwrap = (text: string) => text.replace(/^(["'])([\s\S]*)\1$/, '$2').trim();
+  const executable = /^(?:"([^"]+)"|'([^']+)'|([^\s]+))\s+([\s\S]+)$/.exec(command);
+  if (!executable) return unwrap(command);
+  const name = (executable[1] || executable[2] || executable[3]).split(/[\\/]/).pop()!.replace(/\.exe$/i, '').toLowerCase();
+  const args = executable[4];
+  let prefix: RegExp | undefined;
+  if (name === 'powershell' || name === 'pwsh') prefix = /^(?:-[A-Za-z][\w-]*(?:\s+(?!-)[^\s]+)?\s+)*?-(?:command|c)\s+/i;
+  else if (name === 'cmd') prefix = /^(?:\/[dsq]\s+)*\/c\s+/i;
+  else if (['bash', 'sh', 'zsh'].includes(name)) prefix = /^-l?c\s+/;
+  const match = prefix?.exec(args);
+  if (!match) return unwrap(command);
+  return unwrap(args.slice(match[0].length));
+}
+
+function commandActivity(ev: CommandEvent): string {
+  const cmd = '$ ' + compactCommandText(ev.cmd || '').replace(/\s+/g, ' ').trim();
+  if (commandFailed(ev)) return (ev.exit_code == null ? '命令失败' : '命令退出 ' + ev.exit_code) + '：' + cmd;
+  if (ev.phase === 'interrupted') return '未收到结果：' + cmd;
+  return ev.phase === 'waiting' || (!ev.phase && ev.exit_code == null) ? cmd + '（等待结果）' : '已执行：' + cmd;
+}
+
+function latestTaskActivity(s: Session): {text: string; waiting?: boolean} {
+  const t = s.turns.at(-1);
+  const events = t?.events || [];
+  const commands = t?.cmd_count ?? events.filter(e => e.kind === 'command').length;
+  if (s.status === 'aborted') return {text: '任务已中止' + (commands ? ' · 共执行 ' + commands + ' 条命令' : '')};
+  if (s.status === 'completed' || s.status === 'failed') {
+    const final = cleanActivityLine(t?.final_message);
+    if (final) return {text: final};
+    if (s.status === 'failed') {
+      const failed = [...events].reverse().find((e): e is CommandEvent => e.kind === 'command' && commandFailed(e));
+      return {text: failed ? commandActivity(failed) : '执行失败，点击查看日志'};
+    }
+    const counts = [commands && '共执行 ' + commands + ' 条命令', t?.files?.length && '涉及 ' + t.files.length + ' 个文件'];
+    return {text: counts.filter(Boolean).join(' · ') || '已完成'};
+  }
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev.kind === 'command') return {text: commandActivity(ev)};
+    if (ev.kind === 'file_change' && ev.changes.length) {
+      const file = ev.changes[0];
+      const action = file.kind === 'add' ? '新建' : file.kind === 'delete' ? '删除' : '修改';
+      return {text: action + '文件：' + relPath(file.path, s.cwd) + (ev.changes.length > 1 ? ' 等 ' + ev.changes.length + ' 个文件' : '')};
+    }
+    if (ev.kind === 'commentary') {
+      const text = cleanActivityLine(ev.text);
+      if (text && !/^任务已派发，等待 Codex 启动并写入事件流[.…]*$/.test(text)) return {text};
+    }
+  }
+  if (s.status !== 'running') return {text: '状态待核实'};
+  return {text: taskExecutor(s) === 'dsh' ? '等待 DSH 返回首条活动…' : '等待 Codex 启动并写入活动…', waiting:true};
 }
 
 function taskTitle(session: Session): string {
@@ -505,7 +604,7 @@ function replaceCommandFeed(feed: HTMLElement, html: string): void {
   });
 }
 
-type TurnMeter = { turn: Turn; seconds: number; units: number; sampledAt: number; finishAt?: number };
+type TurnMeter = { turn?: Turn; seconds: number; units: number; sampledAt: number; finishAt?: number };
 const turnMeters = new Map<string, TurnMeter>();
 const finishDuration = 1400;
 
@@ -555,12 +654,12 @@ function meterPercent(meter: TurnMeter, now: number): number {
   return 4 + 70 * Math.min(1, units) + 25 * tail / (1 + tail);
 }
 
-function observeRunningTurn(key: string, turn: Turn, executor: Executor, sessions: Session[], now: number): TurnMeter {
+function observeRunningTurn(key: string, turn: Turn | undefined, executor: Executor, sessions: Session[], now: number): TurnMeter {
   const previous = turnMeters.get(key);
-  const seconds = estimatedSeconds(turn, executor, sessions);
+  const seconds = turn ? estimatedSeconds(turn, executor, sessions) : 65;
   // Changing the estimated duration changes only future speed, preserving distance already travelled.
   const units = previous && previous.finishAt == null ? elapsedUnits(previous, now)
-    : Math.max(0, now - (turn.started_ms || now)) / (seconds * 1000);
+    : Math.max(0, now - (turn?.started_ms ?? now)) / (seconds * 1000);
   const meter = { turn, seconds, units, sampledAt:now };
   turnMeters.set(key, meter);
   return meter;
@@ -581,20 +680,19 @@ function paintRunningMeters(): void {
 }
 
 function turnProgressRail(executor: Executor, key: string, meter?: TurnMeter): string {
-  const now = Date.now();
   const running = !!meter && meter.finishAt == null;
   const finishAt = meter?.finishAt;
-  const age = Math.max(0, now - (meter?.turn.started_ms || 0));
-  const style = meter ? `--turn-phase:-${age % 36000}ms;--turn-width:${meterPercent(meter, meter.finishAt ?? now)}%` : '';
-  const finishStyle = finishAt == null ? '' : `;--finish-delay:-${Math.max(0, now - finishAt)}ms;--finish-duration:${finishDuration}ms`;
+  // Running widths and clocks are painted separately so other tasks never invalidate the log.
+  const style = finishAt == null ? '--turn-phase:0ms;--turn-width:4%'
+    : `--turn-width:${meterPercent(meter!, finishAt)}%;--finish-duration:${finishDuration}ms;--finish-delay:0ms`;
   const sparks = running ? '<span class="turn-sheen"></span><i></i><i></i><i></i><i></i><i></i><i></i>' : '';
   return `<span class="turn-progress${running ? ' is-waiting' : finishAt != null ? ' is-finishing' : ''}" role="progressbar" aria-label="${executorLabel(executor)} 任务进度"
-    ${running ? 'aria-valuetext="执行中"' : 'aria-valuenow="100"'} style="${style}${finishStyle}">
+    ${running ? 'aria-valuetext="执行中"' : 'aria-valuenow="100"'} style="${style}">
     <span class="turn-track" aria-hidden="true"><span class="turn-fill" data-meter-key="${esc(key)}">${sparks}</span></span></span>`;
 }
 
 function commandProgressRail(waiting: boolean, started?: number | null): string {
-  const phase = Math.max(0, Date.now() - (started ?? 0)) % 3000;
+  const phase = (started ?? 0) % 3000;
   return `<span class="command-progress${waiting ? ' is-waiting' : ''}" role="progressbar" aria-label="命令执行进度"
     ${waiting ? `aria-valuetext="等待结果" style="--progress-offset:-${phase}ms"` : 'aria-valuenow="100"'}>
     <span class="command-track"><i></i></span>${waiting ? '' : '<span class="command-percent" aria-hidden="true">100%</span>'}</span>`;
@@ -688,11 +786,21 @@ function findPinnedTurn(session: Session, dispatchId?: string): Turn | undefined
 }
 
 function selectSession(sessionId: string | null): void {
+  const scroller = document.getElementById('chat-scroll');
+  if (lastRenderedSid && scroller) taskScrollPositions.set(lastRenderedSid, scroller.scrollTop);
   pinnedTarget = null;
   runningAtPinRelease = null;
   const running = state.sessions?.find((s) => s.status === 'running' && matchesSearch(s));
   lastRunningJumpKey = running ? runningKey(running) : '';
   selectedSid = sessionId;
+  const selected = state.sessions?.find(s => s.session_id === sessionId);
+  if (selected && !matchesSearch(selected)) {
+    searchQuery = '';
+    document.querySelectorAll<HTMLInputElement>('#side-search, #picker-search').forEach(input => { input.value = ''; });
+    stateEpoch++;
+    lastFingerprint = '';
+    void pollNow();
+  }
   if (app && !hostConversation) {
     viewedConversation = state.sessions?.find((s) => s.session_id === sessionId)?.conversation_id || '';
     stateEpoch++;
@@ -704,7 +812,7 @@ function selectSession(sessionId: string | null): void {
   render();
 }
 
-function syncRouteUi(executor?: Executor, status?: string): void {
+function syncRouteUi(executor?: Executor, status?: string, multitask = false): void {
   const control = document.getElementById('route-control');
   if (!control) return;
   const pending = state.pending_choice;
@@ -804,7 +912,7 @@ function syncRouteUi(executor?: Executor, status?: string): void {
   }
   const mixed = document.getElementById('mixed-route')!;
   mixed.hidden = !route || !executor || route === executor;
-  mixed.textContent = mixed.hidden ? '' : `下一个派发任务给 ${executorLabel(route)} · ${status === 'running'
+  mixed.textContent = mixed.hidden ? '' : multitask ? `正在查看 ${executorLabel(executor)} · 下次派发给 ${executorLabel(route)}` : `下一个派发任务给 ${executorLabel(route)} · ${status === 'running'
     ? '当前由 ' + executorLabel(executor) + ' 执行' : '正在查看 ' + executorLabel(executor) + ' 历史任务'}`;
 }
 
@@ -834,7 +942,110 @@ async function submitSetting(name: string, args: Record<string, string>): Promis
   }
 }
 
-function render(focusedTurn?: Turn): void {
+function liveTimer(start: number): string {
+  return `<span class="live-timer" data-start="${esc(start)}"></span>`;
+}
+
+function updateLiveTimers(): void {
+  document.querySelectorAll<HTMLElement>('.live-timer').forEach(el => {
+    const value = fmtDur((Date.now() - Number(el.dataset.start)) / 1000);
+    if (el.textContent !== value) el.textContent = value;
+  });
+}
+
+const taskStatuses = new Map([
+  ['running', ['st-running', '运行中']], ['completed', ['st-done', '已完成']],
+  ['failed', ['st-err', '已失败']], ['aborted', ['st-abort', '已中止']], ['unverified', ['st-muted', '状态待核实']],
+]);
+const cardContents = new WeakMap<HTMLElement, string>();
+
+function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now: number): void {
+  const active = cohort.length >= 2;
+  document.getElementById('chat-pane')?.classList.toggle('is-multitask', active);
+  const deck = document.getElementById('multi-task-deck');
+  const list = document.getElementById('multi-deck-list');
+  if (cohort.length < 4) deckExpanded = false;
+  if (deck) {
+    deck.hidden = !active;
+    deck.classList.toggle('is-deck-expanded', deckExpanded);
+  }
+  const expand = document.getElementById('mt-expand-btn');
+  if (expand) {
+    expand.hidden = cohort.length < 4;
+    expand.setAttribute('aria-expanded', String(deckExpanded));
+    expand.textContent = deckExpanded ? '收起' : '展开全部';
+  }
+  if (!list) return;
+  if (!active) {
+    if (list.childElementCount) list.replaceChildren();
+    return;
+  }
+  const summary = document.getElementById('multi-deck-summary');
+  const counts = [...taskStatuses].flatMap(([status, [,label]]) => {
+    const count = cohort.filter(s => s.status === status).length;
+    return count ? [count + ' ' + label] : [];
+  });
+  if (cohort.length >= 3) counts.unshift('共 ' + cohort.length + ' 笔');
+  if (summary) summary.textContent = counts.join(' · ');
+
+  const existing = new Map([...list.children].map(el => [(el as HTMLElement).dataset.sid, el as HTMLButtonElement]));
+  cohort.forEach((s, index) => {
+    const executor = taskExecutor(s);
+    const peers = cohort.filter(other => other !== s && taskExecutor(other) === executor);
+    const id = cardId(s);
+    let width = id.length <= 8 ? id.length : 4;
+    while (width < id.length && peers.some(other => cardId(other).slice(-width) === id.slice(-width))) width++;
+    const chip = peers.length ? `<span class="mt-disambig" title="${esc(id)}">#${esc(id.slice(-width))}</span>` : '';
+    const t = s.turns.at(-1);
+    const [statusClass, label] = taskStatuses.get(s.status) || taskStatuses.get('unverified')!;
+    const selected = s.session_id === selectedSid;
+    const activity = latestTaskActivity(s);
+    let status = label;
+    let progress = '';
+    if (s.status === 'running') {
+      status = '<span class="mt-dot"></span>运行中' + (t?.started_ms != null ? ' ' + liveTimer(t.started_ms) : '');
+      const key = runningKey(s);
+      const meter = observeRunningTurn(key, t, executor, state.sessions || [], now);
+      retainedMeters.add(key);
+      progress = '<span class="mt-progress">' + turnProgressRail(executor, key, meter) + '</span>';
+    } else if (s.status === 'completed') status = ('✓ 已完成 ' + fmtDur(t?.duration_s)).trim();
+    else if (s.status === 'failed') status = '✕ 执行失败';
+    else if (s.status === 'aborted') status = '■ 已中止';
+    const title = esc(taskTitle(s));
+    const html = `<span class="mt-card-top"><span class="mt-exec">${executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}${executorLabel(executor)}</span>${chip}<span class="mt-title" title="${title}">${title}</span><span class="mt-status ${statusClass}">${status}</span></span>
+      <span class="mt-card-bottom"><span class="mt-activity${activity.waiting ? ' is-waiting' : ''}" title="${esc(activity.text)}">${esc(activity.text)}</span><span class="mt-view-tag">${selected ? '正在查看' : '查看日志'}</span></span>${progress}`;
+    const previousKey = existing.has(s.session_id) ? s.session_id : s.dispatch_ids?.find(id => existing.has(id));
+    const card = existing.get(previousKey) || document.createElement('button');
+    existing.delete(previousKey);
+    card.type = 'button';
+    card.className = 'mt-card' + (selected ? ' is-selected' : '');
+    card.dataset.sid = s.session_id;
+    card.dataset.executor = executor;
+    card.dataset.status = s.status;
+    card.setAttribute('aria-pressed', String(selected));
+    if (cardContents.get(card) !== html) {
+      card.innerHTML = html;
+      cardContents.set(card, html);
+    }
+    if (list.children[index] !== card) list.insertBefore(card, list.children[index] || null);
+  });
+  existing.forEach(card => card.remove());
+}
+
+function innerScrollers(feed: HTMLElement): Map<string, HTMLElement> {
+  const nodes = new Map<string, HTMLElement>();
+  for (const el of feed.querySelectorAll<HTMLElement>('.step-out, .diff-view, .prompt-full')) {
+    const key = el.closest<HTMLElement>('details[data-key]')?.dataset.key;
+    const kind = ['step-out', 'diff-view', 'prompt-full'].find(cls => el.classList.contains(cls));
+    if (key && kind) nodes.set(JSON.stringify([key, kind]), el);
+  }
+  return nodes;
+}
+
+function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessions || []), migrated = false): void {
+  const scroller = document.getElementById('chat-scroll');
+  const prevScrollTop = scroller?.scrollTop ?? 0;
+  const wasNearBottom = !scroller || (scroller.scrollHeight ?? 0) - (scroller.clientHeight ?? 0) - prevScrollTop <= 48;
   captureExpanded();
   const sessions = state.sessions || [];
   const list = sessions.filter(matchesSearch);
@@ -845,7 +1056,10 @@ function render(focusedTurn?: Turn): void {
   if (pinned && matchesSearch(pinned)) {
     selectedSid = pinned.session_id;
   } else if (autoFollow && !pinnedTarget && !focusedTurn) {
-    if (!state.conversation_id && running && nextRunningKey !== lastRunningJumpKey) {
+    const current = list.find(s => s.session_id === selectedSid);
+    const inspectingLive = current && !current.conversation_id &&
+      (current.status === 'running' || (cohort.length >= 2 && cohort.includes(current)));
+    if (!state.conversation_id && running && nextRunningKey !== lastRunningJumpKey && (!inspectingLive || runningAtPinRelease)) {
       runningAtPinRelease = null;
       lastRunningJumpKey = nextRunningKey;
       selectedSid = running.session_id;
@@ -918,7 +1132,7 @@ function render(focusedTurn?: Turn): void {
                   <button class="side-item ${s.session_id === selectedSid ? 'active' : ''}" data-executor="${s.executor || 'codex'}" data-sid="${esc(s.session_id)}">
                     <div class="side-item-head">
                       <span class="side-title">${esc(firstPrompt)}</span>
-                      ${s.status === 'running' ? '<span class="status-dot running"></span>' : '<span class="status-dot done"></span>'}
+                      <span class="status-dot ${s.status === 'completed' ? 'done' : esc(s.status)}"></span>
                     </div>
                     <div class="side-meta">${dirIcons}<span class="side-meta-txt">${sessionMeta(s)}</span></div>
                   </button>`);
@@ -955,13 +1169,35 @@ function render(focusedTurn?: Turn): void {
     }
   }
 
+  refreshConversationMenu?.();
   const sess = list.find((s) => s.session_id === selectedSid);
   const feedEl = document.getElementById('chat-feed');
   const metaEl = document.getElementById('thread-meta');
   if (!feedEl) return;
+  const previousSid = lastRenderedSid;
+  const sameTask = !!sess && sess.session_id === previousSid;
+  const captureInner = () => new Map([...innerScrollers(feedEl)].map(([key, el]) => [key, el.scrollTop]));
+  if (!sameTask && previousSid) {
+    if (scroller) taskScrollPositions.set(previousSid, prevScrollTop);
+    const open = [...feedEl.querySelectorAll<HTMLElement>('details[open][data-key]')].map(el => el.dataset.key!);
+    taskLogDetails.set(previousSid, {open, inner:captureInner()});
+  }
+  const returning = !sameTask && sess ? taskLogDetails.get(sess.session_id) : undefined;
+  returning?.open.forEach(key => expandedKeys.add(key));
+  const deck = document.getElementById('multi-task-deck');
+  const deckToggling = deck && deck.hidden === (cohort.length >= 2);
+  const innerBeforeDeck = sameTask && deckToggling ? captureInner() : null;
+  const retainedMeters = new Set<string>();
+  const now = Date.now();
+  renderMultiTaskDeck(cohort, retainedMeters, now);
 
   if (!sess) {
-    turnMeters.clear();
+    for (const key of turnMeters.keys()) if (!retainedMeters.has(key)) turnMeters.delete(key);
+    lastRenderedSid = null;
+    lastRenderedFeedHtml = '';
+    lastSessionTurnKey = '';
+    paintRunningMeters();
+    updateLiveTimers();
     syncRouteUi();
     if (metaEl) metaEl.innerHTML = '';
     feedEl.innerHTML = `
@@ -977,7 +1213,7 @@ function render(focusedTurn?: Turn): void {
   const dispatchId = pinnedTarget?.dispatchId;
   const activeTurn = focusedTurn || (pinned === sess ? findPinnedTurn(sess, dispatchId) : undefined) || latest;
   const activeExecutor = activeTurn?.executor || sess.executor || 'codex';
-  syncRouteUi(activeExecutor, activeTurn?.status || sess.status);
+  syncRouteUi(activeExecutor, activeTurn?.status || sess.status, cohort.length >= 2);
   const tok = activeTurn?.tokens;
 
   if (metaEl) {
@@ -1000,8 +1236,6 @@ function render(focusedTurn?: Turn): void {
       </div>`;
   }
 
-  const now = Date.now();
-  const retainedMeters = new Set<string>();
   let holdingActive = false;
   let revealIndex = -1;
   const blocks = sess.turns
@@ -1010,7 +1244,7 @@ function render(focusedTurn?: Turn): void {
       const executor = received.executor || sess.executor || 'codex';
       let meter = turnMeters.get(tKey);
       if (received.status === 'running') {
-        meter = observeRunningTurn(tKey, received, executor, sessions, now);
+        if (!retainedMeters.has(tKey)) meter = observeRunningTurn(tKey, received, executor, sessions, now);
       } else if (meter && received.status === 'completed') {
         const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         if (meter.finishAt == null && !reduced) {
@@ -1097,8 +1331,8 @@ function render(focusedTurn?: Turn): void {
       const traceOpen = userToggledTraces.has(traceKey) ? Boolean(userToggledTraces.get(traceKey)) : isRun || t.status === 'failed';
 
       const durHtml =
-        finishing ? fmtDur(received.duration_s) : isRun && t.started_ms
-          ? `<span class="live-timer" data-start="${t.started_ms}">${fmtDur((Date.now() - t.started_ms) / 1000)}</span>`
+        finishing ? fmtDur(received.duration_s) : isRun && t.started_ms != null
+          ? liveTimer(t.started_ms)
           : fmtDur(t.duration_s);
 
       // Deduplicate touched files client-side as well (preserve 'add' over subsequent 'update')
@@ -1154,12 +1388,12 @@ function render(focusedTurn?: Turn): void {
           if (ev.kind === 'command') {
             const missingResult = ev.phase === 'waiting' || (!ev.phase && ev.exit_code == null);
             const pending = received.status === 'running' && missingResult;
-            const failed = ev.phase === 'error' || (ev.exit_code != null && ev.exit_code !== 0);
+            const failed = commandFailed(ev);
             const stCls = pending ? 'st-run' : failed ? 'st-err' : ev.exit_code === 0 ? 'st-ok' : '';
             const stText = pending ? (ev.call_id ? '等待结果' : '运行中') : ev.phase === 'interrupted' || missingResult ? '未收到结果'
               : failed ? (ev.exit_code != null ? `退出 ${ev.exit_code}` : '调用失败') : ev.exit_code === 0 ? '通过' : '已返回';
             const open = ev.call_id ? (commandExpansion.get(eKey) ?? pending) : expandedKeys.has(eKey);
-            const time = pending && ev.started_ms ? ` <span class="live-timer" data-start="${ev.started_ms}">${fmtDur((Date.now()-ev.started_ms)/1000)}</span>`
+            const time = pending && ev.started_ms != null ? ' ' + liveTimer(ev.started_ms)
               : ev.duration_s != null ? ' · ' + fmtDur(ev.duration_s) : '';
             let commandProgress = '';
             if (ev.is_shell !== false && !failed && ev.phase !== 'interrupted') {
@@ -1244,7 +1478,7 @@ function render(focusedTurn?: Turn): void {
 
             <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
               ${isRun && app && t.cancel_token && t.dispatch_id ? `<details class="workspace-path" data-key="${esc(tKey)}:cancel" ${expandedKeys.has(tKey + ':cancel') ? 'open' : ''}>
-                <summary>中止本单</summary><button type="button" class="older-events" data-stop-job="${esc(t.dispatch_id)}" data-run="${esc(t.cancel_token)}">确认中止这笔 Codex 任务</button></details>` : ''}
+                <summary>中止本单</summary><button type="button" class="older-events" data-stop-job="${esc(t.dispatch_id)}" data-run="${esc(t.cancel_token)}">确认中止这笔 ${executorName} 任务</button></details>` : ''}
               ${t.workspace_kind === 'worktree' ? `<details class="workspace-path" data-key="${esc(tKey)}:worktree" ${expandedKeys.has(tKey + ':worktree') ? 'open' : ''}><summary>本对话的 Git 工作副本</summary><code>${esc(t.cwd)}</code></details>` : ''}
               ${usageDetails(t.tokens, t === latest ? sess.tokens_used : undefined, tKey + ':usage')}
               ${
@@ -1285,15 +1519,34 @@ function render(focusedTurn?: Turn): void {
     .join('');
 
   for (const key of turnMeters.keys()) if (!retainedMeters.has(key)) turnMeters.delete(key);
-  replaceCommandFeed(feedEl, blocks);
+  const replaceFeed = !sameTask || blocks !== lastRenderedFeedHtml;
+  const innerPositions = returning?.inner ?? innerBeforeDeck ?? (sameTask && replaceFeed ? captureInner() : null);
+  // Opening a native disclosure changes the DOM immediately. A later poll can simply
+  // record its new open attribute if the rest of the inspector markup is identical.
+  const withoutDisclosureState = (html: string) => html.replace(/(<details\b[^>]*?) open>/g, '$1 >');
+  if (replaceFeed && (!sameTask || withoutDisclosureState(blocks) !== withoutDisclosureState(lastRenderedFeedHtml))) {
+    replaceCommandFeed(feedEl, blocks);
+  }
+  if (innerPositions?.size) innerScrollers(feedEl).forEach((el, key) => {
+    const position = innerPositions.get(key);
+    if (position != null) el.scrollTop = position;
+  });
+  lastRenderedFeedHtml = blocks;
+  lastRenderedSid = sess.session_id;
   paintRunningMeters();
   updateQuietTimes();
+  updateLiveTimers();
 
   // Scroll gently to bottom when a new turn arrives or while running in autoFollow
-  const turnKey = `${sess.session_id}:${activeTurn?.turn_id || ''}:${activeTurn?.events?.length || 0}:${activeTurn?.status || ''}`;
-  if (autoFollow && !holdingActive && (turnKey !== lastSessionTurnKey || revealIndex >= 0)) {
-    lastSessionTurnKey = turnKey;
-    const scroller = document.getElementById('chat-scroll');
+  const turnKey = `${sess.session_id}:${activeTurn?.turn_id || ''}:${activeTurn?.events?.length || 0}:${activeTurn?.status || ''}:${activeTurn?.last_event_ms ?? ''}:${activeTurn?.omitted_events || 0}`;
+  const turnChanged = turnKey !== lastSessionTurnKey;
+  if (!holdingActive) lastSessionTurnKey = turnKey;
+  const savedTop = !sameTask ? taskScrollPositions.get(sess.session_id) : undefined;
+  if (scroller && savedTop != null) {
+    scroller.scrollTop = savedTop;
+  } else if (scroller && sameTask && (migrated || !wasNearBottom || !turnChanged || !autoFollow || holdingActive)) {
+    scroller.scrollTop = prevScrollTop;
+  } else if (autoFollow && (!sameTask || wasNearBottom) && !holdingActive && (turnChanged || revealIndex >= 0)) {
     if (scroller) {
       if (revealIndex >= 0) {
         const column = feedEl.children.item(revealIndex)?.querySelector('.codex-col');
@@ -1342,8 +1595,36 @@ function applyIncoming(next: DashboardState): void {
     try { autoFollow = localStorage.getItem('ag_monitor_follow:' + next.conversation_id) !== 'off'; } catch { /* embedded storage may be disabled */ }
     syncFollowUi();
   }
-  if (next.conversation_id) {
-    const reset = next.conversation_id !== state.conversation_id;
+  const sessions = next.sessions || [];
+  const conversation = next.conversation_id || '';
+  const reset = conversation !== (state.conversation_id || '');
+  if (reset) deckExpanded = false;
+  const cohort = computeMultiTaskCohort(sessions, conversation);
+  let migrated = false;
+  if (!reset) {
+    // A pending dispatch may already have a saved reading position while another card is selected.
+    for (const s of sessions) {
+      for (const alias of s.dispatch_ids || []) {
+        if (alias === s.session_id) continue;
+        const top = taskScrollPositions.get(alias);
+        if (top != null) {
+          taskScrollPositions.set(s.session_id, top);
+          taskScrollPositions.delete(alias);
+        }
+        const details = taskLogDetails.get(alias);
+        if (details) {
+          taskLogDetails.set(s.session_id, details);
+          taskLogDetails.delete(alias);
+        }
+        if (selectedSid === alias) selectedSid = s.session_id;
+        if (lastRenderedSid === alias) {
+          lastRenderedSid = s.session_id;
+          migrated = true;
+        }
+      }
+    }
+  }
+  if (conversation) {
     if (reset) {
       followedStart = -1;
       observedRounds.clear();
@@ -1352,7 +1633,10 @@ function applyIncoming(next: DashboardState): void {
     const ordered = scoped.map((s) => ({ s, key: runningKey(s), started: s.turns.at(-1)?.started_ms || 0 }))
       .sort((a, b) => b.started - a.started);
     const newest = ordered.find((r) => !observedRounds.has(r.key) && r.started >= followedStart);
-    if (autoFollow && newest && !pinnedTarget && (!reset || newest.s.status === 'running' && !viewedConversation)) selectedSid = newest.s.session_id;
+    const currentSelected = scoped.find(s => s.session_id === selectedSid);
+    const keepSelection = !reset && currentSelected &&
+      (currentSelected.status === 'running' || scoped.length >= 2);
+    if (!keepSelection && autoFollow && newest && !pinnedTarget && (!reset || newest.s.status === 'running' && !viewedConversation)) selectedSid = newest.s.session_id;
     if (ordered.length) followedStart = Math.max(followedStart, ordered[0].started);
     observedRounds = new Set(ordered.map((r) => r.key));
   }
@@ -1363,7 +1647,6 @@ function applyIncoming(next: DashboardState): void {
     pinResolved = false;
     runningAtPinRelease = null;
   }
-  const sessions = next.sessions || [];
   const pinned = findPinnedSession(sessions);
   let focusedTurn: Turn | undefined;
   if (pinned && pinnedTarget) {
@@ -1385,7 +1668,7 @@ function applyIncoming(next: DashboardState): void {
       runningAtPinRelease = new Set(sessions.filter((s) => s.status === 'running').map(runningKey));
     }
   }
-  render(focusedTurn);
+  render(focusedTurn, cohort, migrated && !explicitFocus);
 }
 
 async function loadEarlier(button: HTMLButtonElement): Promise<void> {
@@ -1464,7 +1747,7 @@ async function pollNow(): Promise<void> {
           ...(hostConversation || viewedConversation ? { conversation_id: hostConversation || viewedConversation } : {}),
           ...(hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}),
           last_fingerprint: lastFingerprint, all_history: allHistory, query: searchQuery, refresh_executors: sentRefresh,
-          limit: 15,
+          limit: allHistory ? 15 : 50,
           session_id: pinnedTarget?.sessionId || (runningAtPinRelease ? selectedSid || '' : ''),
           dispatch_id: pinnedTarget?.dispatchId || '',
         },
@@ -1772,17 +2055,44 @@ function wireModelSettings(): void {
   };
 }
 
+async function requestStop(run: StopTarget): Promise<void> {
+  const epoch = stateEpoch;
+  let result: {requested?: boolean; error?: unknown} | undefined;
+  if (isWebMode) {
+    const response = await fetch('/api/dispatch/stop', {method:'POST',
+      headers:{'Content-Type':'application/json', 'X-Monitor-Action':'stop'}, body:JSON.stringify(run)});
+    result = await response.json();
+  } else if (app && connected) {
+    const reply = await app.callServerTool({name:'cancel_monitor_dispatch', arguments:run});
+    result = reply.structuredContent;
+  }
+  if (!result?.requested) throw Error(String(result?.error || '终止失败，请刷新面板后重试'));
+  if (epoch === stateEpoch) { lastFingerprint = ''; void pollNow(); }
+}
+
 function wireControls(): void {
+  document.getElementById('mt-expand-btn')?.addEventListener('click', () => {
+    deckExpanded = !deckExpanded;
+    render();
+  });
+  const deckList = document.getElementById('multi-deck-list');
+  if (deckList) deckList.onclick = event => {
+    const card = (event.target as Element).closest<HTMLButtonElement>('.mt-card');
+    if (card?.dataset.sid) selectSession(card.dataset.sid);
+  };
   wireModelSettings();
   wireOverflowMenu();
-  wireConversationMenu(sid => {
+  refreshConversationMenu = wireConversationMenu(sid => {
     const session = state.sessions?.find(s => s.session_id === sid);
     const did = session?.dispatch_ids?.[0];
     if (!session || !did) return;
-    return {session_id:sid, dispatch_id:did, title:taskTitle(session),
-      conversation_id:hostConversation || viewedConversation || state.conversation_id || '', all_history:isWebMode || allHistory};
-  }, async ({title, ...ids}, confirmation) => {
-    const args = {...ids, confirmation};
+    const scope = {conversation_id:hostConversation || viewedConversation || state.conversation_id || '', all_history:isWebMode || allHistory};
+    const turn = session.turns.at(-1);
+    const stop = turn?.status === 'running' && turn.dispatch_id && turn.cancel_token
+      ? {...scope, dispatch_id:turn.dispatch_id, run_token:turn.cancel_token} : undefined;
+    return {...scope, session_id:sid, dispatch_id:did, title:taskTitle(session), stop};
+  }, async ({session_id, dispatch_id, conversation_id, all_history}, confirmation) => {
+    const args = {session_id, dispatch_id, conversation_id, all_history, confirmation};
     let result: DeleteReply | undefined;
     if (isWebMode) {
       const response = await fetch('/api/conversation/delete', {method:'POST',
@@ -1801,22 +2111,16 @@ function wireControls(): void {
     lastFingerprint = '';
     render();
     void pollNow();
-  });
+  }, requestStop);
   const codexIcon = document.getElementById('route-codex-icon');
   if (codexIcon) codexIcon.innerHTML = MINI_OPENAI_SVG;
   document.addEventListener?.('click', event => {
     const stop = (event.target as Element).closest<HTMLButtonElement>('[data-stop-job]');
     if (stop && app) {
       stop.disabled = true;
-      const epoch = stateEpoch;
-      void app.callServerTool({name:'cancel_monitor_dispatch', arguments:{
-        dispatch_id: stop.dataset.stopJob!, run_token: stop.dataset.run!,
-        conversation_id: hostConversation || viewedConversation || state.conversation_id || '', all_history: allHistory,
-      }}).then(reply => {
-        if (reply.isError) throw new Error(String(reply.structuredContent?.error || '中止失败，请重试'));
-        stop.textContent = '正在中止…';
-        if (epoch === stateEpoch) { lastFingerprint = ''; void pollNow(); }
-      }).catch(error => { stop.textContent = String(error.message || '中止失败，请重试'); stop.disabled = false; });
+      void requestStop({dispatch_id:stop.dataset.stopJob!, run_token:stop.dataset.run!,
+        conversation_id:hostConversation || viewedConversation || state.conversation_id || '', all_history:allHistory,
+      }).then(() => { stop.textContent = '正在中止…'; }).catch(error => { stop.textContent = String(error.message || '中止失败，请重试'); stop.disabled = false; });
       return;
     }
     const older = (event.target as Element).closest<HTMLButtonElement>('.older-events[data-before]');
@@ -1892,7 +2196,19 @@ function wireControls(): void {
   if (picker) {
     const trigger = document.getElementById('task-trigger')!;
     const menu = document.getElementById('task-options')!;
-    const close = () => { picker.open = false; trigger.focus({preventScroll:true}); };
+    const history = document.getElementById('mt-history-btn');
+    if (history) {
+      history.onclick = () => {
+        picker.open = !picker.open;
+        if (picker.open) document.getElementById('picker-search')?.focus({preventScroll:true});
+      };
+      picker.addEventListener('toggle', () => history.setAttribute('aria-expanded', String(picker.open)));
+    }
+    const close = () => {
+      picker.open = false;
+      const opener = history && !document.getElementById('multi-task-deck')?.hidden ? history : trigger;
+      opener.focus({preventScroll:true});
+    };
     menu.onclick = event => {
       const item = (event.target as Element).closest<HTMLButtonElement>('button[data-sid]');
       if (item?.dataset.sid) { close(); selectSession(item.dataset.sid); }
@@ -1913,10 +2229,10 @@ function wireControls(): void {
       else items[(idx + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
     };
     picker.addEventListener('focusout', event => {
-      if (event.relatedTarget && !(event.relatedTarget as Element).closest('#conversation-menu,#delete-dialog') && !picker.contains(event.relatedTarget as Node)) picker.open = false;
+      if (event.relatedTarget && !(event.relatedTarget as Element).closest('#mt-history-btn,#conversation-menu,#delete-dialog') && !picker.contains(event.relatedTarget as Node)) picker.open = false;
     });
     document.addEventListener('pointerdown', event => {
-      if (picker.open && !(event.target as Element).closest('#conversation-menu,#delete-dialog') && !picker.contains(event.target as Node)) picker.open = false;
+      if (picker.open && !(event.target as Element).closest('#mt-history-btn,#conversation-menu,#delete-dialog') && !picker.contains(event.target as Node)) picker.open = false;
     });
   }
   const searches = [...document.querySelectorAll<HTMLInputElement>('#side-search, #picker-search')];
@@ -2149,10 +2465,7 @@ async function boot(): Promise<void> {
   setInterval(() => {
     updateQuietTimes();
     paintRunningMeters();
-    document.querySelectorAll<HTMLElement>('.live-timer').forEach((el) => {
-      const start = Number(el.dataset.start);
-      if (start) el.textContent = fmtDur((Date.now() - start) / 1000);
-    });
+    updateLiveTimers();
   }, 1000);
 }
 

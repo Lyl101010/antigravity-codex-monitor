@@ -673,8 +673,9 @@ class DispatchTests(unittest.TestCase):
                 dispatch_worker.run_dsh(job, {}, None)
                 args = self.spawn.call_args.args[0]
                 if opt_in:
-                    self.assertEqual(args[2:4], ["--patch", str(PLUGIN / "dsh-stored-auth.yml")])
-                    self.assertTrue(Path(args[3]).is_file())
+                    start = args.index("headless") + 1
+                    self.assertEqual(args[start:start+2], ["--patch", str(PLUGIN / "dsh-stored-auth.yml")])
+                    self.assertTrue(Path(args[start+1]).is_file())
                 else:
                     self.assertNotIn(str(PLUGIN / "dsh-stored-auth.yml"), args)
                 self.assertIn(str(PLUGIN / "dsh-effort.yml"), args)

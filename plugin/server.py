@@ -73,8 +73,13 @@ def _fingerprint(limit, session_id, dispatch_id, context=None):
     return hashlib.sha256(json.dumps([limit, session_id, dispatch_id, files, context]).encode("ascii")).hexdigest()
 
 
-def _compact_state(limit: int = 15, max_bytes: int | None = None, *, session_id="", dispatch_id="",
+def _state_limit(limit, conversation):
+    return (50 if conversation else 15) if limit is None else limit
+
+
+def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, session_id="", dispatch_id="",
                    fingerprint="", opened_at_ms=None, context=None, conversation="", query="", empty=False) -> dict:
+    limit = _state_limit(limit, conversation)
     args = {"include_session_id": session_id, "include_dispatch_id": dispatch_id} if session_id or dispatch_id else {}
     if conversation:
         args["conversation"] = conversation
@@ -149,7 +154,7 @@ def get_dispatch_status(dispatch_id: str, conversation_id: str = "") -> CallTool
     description="App-only live polling tool returning updated Codex exec sessions when fingerprint changes.",
     meta=APP_ONLY_META,
 )
-def get_codex_state(last_fingerprint: str = "", limit: int = 15, session_id: str = "", dispatch_id: str = "",
+def get_codex_state(last_fingerprint: str = "", limit: int | None = None, session_id: str = "", dispatch_id: str = "",
                     conversation_id: str = "", all_history: bool = False, query: str = "",
                     refresh_executors: bool = False, cwd: str = "") -> CallToolResult:
     try:
@@ -159,6 +164,7 @@ def get_codex_state(last_fingerprint: str = "", limit: int = 15, session_id: str
         cid = conversation_id or (routing.overview_conversation() if all_history else "")
         context = _panel_context(cid, cwd) or {}
         scope = "" if all_history else cid
+        limit = _state_limit(limit, scope)
         query = query.strip()[:240]
         context["history_scope"] = "all" if all_history else "current"
         if query:
@@ -203,20 +209,14 @@ async def dismiss_monitor_upgrade(from_version: str, to_version: str) -> CallToo
     return await _update_call(updates.monitor.acknowledge, from_version, to_version)
 
 
-@mcp.tool(name="cancel_monitor_dispatch", title="中止本单 Codex 任务", meta=APP_ONLY_META,
-          description="Request cancellation of the selected live Codex dispatch after confirmation.")
+@mcp.tool(name="cancel_monitor_dispatch", title="中止本单任务", meta=APP_ONLY_META,
+          description="Request cancellation of the selected live Codex or DSH dispatch on an explicit panel action.")
 def cancel_monitor_dispatch(dispatch_id: str, run_token: str, conversation_id: str = "",
                             all_history: bool = False) -> CallToolResult:
     try:
-        if not run_token:
-            raise ValueError("请刷新面板后再中止当前任务")
         scope = "" if all_history else routing.identity(conversation_id)
-        snapshot = dashboard_server_loader.build_state(1, include_dispatch_id=dispatch_id, conversation=scope)
-        if not any(t.get("dispatch_id") == dispatch_id and t.get("status") == "running" and t.get("cancel_token") == run_token
-                   for session in snapshot["sessions"] for t in session["turns"]):
-            raise ValueError("当前范围内找不到这笔正在运行的 Codex 任务")
-        dashboard_server_loader.dispatch_log.request_stop(dispatch_id, run_token, dashboard_server_loader.DISPATCH_LOG)
-        return CallToolResult(content=[TextContent(type="text", text="已请求中止该任务")], structuredContent={"requested": True})
+        result = dashboard_server_loader.stop_dispatch(dispatch_id, run_token, scope)
+        return CallToolResult(content=[TextContent(type="text", text="已请求中止该任务")], structuredContent=result)
     except (OSError, ValueError) as exc:
         return CallToolResult(content=[TextContent(type="text", text=str(exc))], structuredContent={"error": str(exc)}, isError=True)
 

@@ -858,7 +858,7 @@ ${dshLicense}
     <div id="side-list" class="side-list"></div>
   </aside>
 
-  <section class="chat-pane">
+  <section id="chat-pane" class="chat-pane">
     <header class="chat-header">
       <div class="route-control" id="route-control" hidden>
         <span class="route-label">下一个派发任务给</span><div class="route-options" role="group" aria-label="选择下一个派发任务的执行器">
@@ -912,6 +912,14 @@ ${dshLicense}
       </details>
     </div>
 
+    <section id="multi-task-deck" aria-labelledby="mt-heading" hidden>
+      <div class="mt-deck-head"><strong id="mt-heading">本对话任务</strong><span id="multi-deck-summary"></span>
+        <button id="mt-expand-btn" type="button" aria-controls="multi-deck-list" aria-expanded="false" hidden>展开全部</button>
+        <button id="mt-history-btn" type="button" aria-controls="task-picker" aria-expanded="false">历史 ▾</button>
+      </div>
+      <div id="multi-deck-list" class="mt-deck-list"></div>
+    </section>
+
     <section id="major-upgrade" class="update-bar major-upgrade" aria-labelledby="major-title" hidden>
       <div><strong id="major-title"></strong><span id="major-message"></span></div>
       <button type="button" id="major-dismiss">知道了</button>
@@ -935,7 +943,9 @@ ${dshLicense}
     <div id="mixed-route" class="mixed-route" hidden></div>
     <button type="button" id="reopen-choice" class="reopen-choice" hidden>待派任务 · 选择执行器</button>
     <div id="conversation-menu" role="menu" aria-label="对话操作" hidden>
-      <button type="button" role="menuitem"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5h13M7.5 5.5V4A1 1 0 0 1 8.5 3h3a1 1 0 0 1 1 1v1.5M5.5 5.5l.7 10.4A1.3 1.3 0 0 0 7.5 17h5a1.3 1.3 0 0 0 1.3-1.1l.7-10.4M8.5 8.5v5M11.5 8.5v5"/></svg>永久删除此对话</button>
+      <button type="button" role="menuitem" data-menu-stop disabled><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="4.5" y="4.5" width="11" height="11" rx="2"/></svg>立即终止本单</button>
+      <button type="button" role="menuitem" data-menu-delete><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5h13M7.5 5.5V4A1 1 0 0 1 8.5 3h3a1 1 0 0 1 1 1v1.5M5.5 5.5l.7 10.4A1.3 1.3 0 0 0 7.5 17h5a1.3 1.3 0 0 0 1.3-1.1l.7-10.4M8.5 8.5v5M11.5 8.5v5"/></svg>永久删除此对话</button>
+      <p data-stop-error role="alert" hidden></p>
     </div>
     <dialog id="delete-dialog" aria-labelledby="delete-heading" aria-describedby="delete-title delete-detail">
       <h2 id="delete-heading">永久删除此对话？</h2>

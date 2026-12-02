@@ -1,13 +1,17 @@
-type Target = { title: string; session_id: string; dispatch_id: string; conversation_id: string; all_history: boolean };
+export type StopTarget = { dispatch_id: string; run_token: string; conversation_id: string; all_history: boolean };
+type Target = { title: string; session_id: string; dispatch_id: string; conversation_id: string; all_history: boolean; stop?: StopTarget };
 export type DeleteReply = { confirmation?: string; count?: number; native?: boolean; executor?: string; deleted?: boolean; dispatch_ids?: string[]; error?: string };
 
 export function wireConversationMenu(find: (sid: string) => Target | undefined,
     request: (target: Target, confirmation: string) => Promise<DeleteReply>,
-    deleted: (target: Target, ids: string[]) => void) {
+    deleted: (target: Target, ids: string[]) => void, requestStop: (run: StopTarget) => Promise<void>) {
   const menu = document.getElementById('conversation-menu');
   const dialog = document.getElementById('delete-dialog') as HTMLDialogElement | null;
   if (!menu || !dialog) return;
-  const action = menu.querySelector('button')!;
+  const action = menu.querySelector<HTMLButtonElement>('[data-menu-delete]')!;
+  const stop = menu.querySelector<HTMLButtonElement>('[data-menu-stop]')!;
+  const stopError = menu.querySelector<HTMLElement>('[data-stop-error]')!;
+  const stopping = new Set<string>();
   const cancel = dialog.querySelector<HTMLButtonElement>('[data-delete-cancel]')!;
   const confirm = dialog.querySelector<HTMLButtonElement>('[data-delete-confirm]')!;
   const title = dialog.querySelector<HTMLElement>('[data-delete-title]')!;
@@ -40,6 +44,17 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     menu!.style.left = Math.max(8, left) + 'px';
     menu!.style.top = Math.max(8, Math.min(rect.top + (rect.height - height) / 2, innerHeight - height - 8)) + 'px';
   }
+  function refresh() {
+    if (menu!.hidden || !target) return;
+    const run = target.stop;
+    const current = find(target.session_id)?.stop;
+    // Keep the run the user opened, even if a new turn starts in the same row.
+    const live = !!run && !!current && run.run_token === current.run_token && run.dispatch_id === current.dispatch_id
+      && run.conversation_id === current.conversation_id && run.all_history === current.all_history;
+    stop.disabled = !run || !live || stopping.has(run.run_token);
+    stop.title = live ? '' : '当前没有可终止的运行任务';
+    placeMenu();
+  }
   document.addEventListener('click', event => {
     const button = (event.target as Element).closest<HTMLButtonElement>('[data-more-session]');
     if (!button) return;
@@ -49,14 +64,23 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     target = find(button.dataset.moreSession!);
     if (!target) return;
     opener = button;
+    stopError.hidden = true;
     menu!.hidden = false;
-    placeMenu();
-    action.focus({preventScroll:true});
+    refresh();
+    (stop.disabled ? action : stop).focus({preventScroll:true});
   });
   document.addEventListener('pointerdown', event => {
     if (!menu!.hidden && !menu!.contains(event.target as Node) && !(event.target as Element).closest('[data-more-session]')) hideMenu();
   });
   menu.addEventListener('keydown', event => {
+    if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      event.preventDefault();
+      const buttons = [...menu.querySelectorAll<HTMLButtonElement>('button:enabled')];
+      const next = event.key === 'Home' ? buttons[0] : event.key === 'End' ? buttons.at(-1)
+        : buttons.find(button => button !== document.activeElement) ?? buttons[0];
+      next?.focus();
+      return;
+    }
     if (event.key === 'Escape' || event.key === 'Tab') {
       if (event.key === 'Escape') event.preventDefault();
       hideMenu(true);
@@ -64,6 +88,27 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
   });
   window.addEventListener('resize', () => { if (!menu!.hidden) hideMenu(true); });
   document.addEventListener('scroll', () => { if (!menu!.hidden) hideMenu(); }, true);
+  stop.onclick = async () => {
+    refresh();
+    const chosen = target;
+    if (menu!.hidden || stop.disabled || !chosen?.stop) return;
+    const run = chosen.stop;
+    stopping.add(run.run_token);
+    stop.disabled = true;
+    stopError.hidden = true;
+    try {
+      await requestStop(run);
+      if (target === chosen && !menu!.hidden) hideMenu(true);
+    } catch (e) {
+      if (target === chosen && !menu!.hidden) {
+        stopError.textContent = e instanceof Error ? e.message : String(e);
+        stopError.hidden = false;
+      }
+    } finally {
+      stopping.delete(run.run_token);
+      refresh();
+    }
+  };
   action.onclick = async () => {
     if (!target) return;
     const chosen = target;
@@ -119,4 +164,5 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
       confirm.textContent = '永久删除';
     }
   };
+  return refresh;
 }
