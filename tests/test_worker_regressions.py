@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -7,13 +8,15 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
 sys.path.insert(0, str(PLUGIN))
 import dashboard_server
 import dispatch_log
 import dispatch_status
+import dsh_control
 import routing
 
 
@@ -49,14 +52,33 @@ class WorkerRegressions(unittest.TestCase):
             os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
             self.assertFalse(routing.worker_alive(proc.pid))
 
+    def test_kqueue_observes_exit_and_closes_its_descriptor(self):
+        # macOS kqueue provides close() but no context manager protocol.
+        queue = Mock(spec=["control", "close"])
+        event = object()
+        api = SimpleNamespace(kqueue=lambda: queue, kevent=Mock(return_value=event), KQ_FILTER_PROC=-5,
+                              KQ_EV_ADD=1, KQ_EV_ONESHOT=16, KQ_NOTE_EXIT=0x80000000)
+        with patch.object(dsh_control, "os", SimpleNamespace()), patch.object(dsh_control, "select", api):
+            queue.control.side_effect = [[], [], [event]]
+            with dsh_control.exit_probe(123) as exited:
+                self.assertFalse(exited())
+                self.assertTrue(exited())
+            queue.close.assert_called_once_with()
+            queue.reset_mock()
+            queue.control.side_effect = ProcessLookupError()
+            with dsh_control.exit_probe(123) as exited:
+                self.assertTrue(exited())
+            queue.close.assert_called_once_with()
+
     def test_overlapping_codex_resumes_match_only_the_owning_turn(self):
         native = self.root / "state.sqlite"
         rollout = self.root / "rollout.jsonl"
         start = 1767225600000
-        with sqlite3.connect(native) as db:
+        with closing(sqlite3.connect(native)) as db:
             db.execute("CREATE TABLE threads(id,rollout_path,cwd,created_at,updated_at,model,reasoning_effort,tokens_used,source)")
             db.execute("INSERT INTO threads VALUES(?,?,?,?,?,?,?,?,?)",
                        ("shared", str(rollout), str(self.root), start // 1000, start // 1000 + 5, "", "", 0, "exec"))
+            db.commit()
         with routing.connection(True) as db:
             for name, status in (("A", "failed"), ("B", "completed")):
                 trace = dict(session_id="shared")
@@ -106,7 +128,10 @@ class WorkerRegressions(unittest.TestCase):
             if predicate():
                 return
             time.sleep(.05)
-        self.fail("Timed out waiting for the local DSH fixture")
+        with routing.connection() as db:
+            jobs = db.execute("SELECT conversation,id FROM jobs").fetchall() if db else []
+        receipts = [dispatch_status.summary(row["conversation"], row["id"]) for row in jobs]
+        self.fail("Timed out waiting for the local DSH fixture: " + json.dumps(receipts, ensure_ascii=False))
 
     def released(self, name):
         try:
