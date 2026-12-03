@@ -160,7 +160,7 @@ class MonitorTests(unittest.TestCase):
         del row['started_at']
         self.dashboard.DISPATCH_LOG.write_text(json.dumps([row]))
         self.write_rollout('shared', *first, *second)
-        self.assertEqual([t['status'] for t in self.dashboard.build_state()['sessions'][0]['turns']], ['running', 'running'])
+        self.assertEqual([t['status'] for t in self.dashboard.build_state()['sessions'][0]['turns']], ['unverified', 'unverified'])
 
     def test_completed_launcher_preserves_native_terminal_status_and_timestamps(self):
         start, native_end, exit_time = '2026-11-26T10:00:00Z', '2026-11-26T10:00:05Z', '2026-11-26T10:00:20Z'
@@ -173,6 +173,92 @@ class MonitorTests(unittest.TestCase):
                                    (native_end, 'event_msg', dict(event, turn_id='t')))
                 turn = self.dashboard.build_state()['sessions'][0]['turns'][0]
                 self.assertEqual((turn['status'], turn['ended_at'], turn['duration_s']), (expected, native_end, 5))
+
+    def test_explicit_new_turn_interrupts_unfinished_command(self):
+        start = '2026-11-26T10:00:00Z'
+        cmd = dict(type='CommandExecution', id='cmd', command=['test'])
+        path = self.write_rollout('native', (start, 'turn_context', {'turn_id':'first'}),
+                                  (start, 'event_msg', dict(type='item_started', turn_id='first', item=cmd)),
+                                  (start, 'turn_context', {'turn_id':'second'}))
+        first, second = self.dashboard.parse_rollout(str(path))
+        self.assertEqual((first['status'], first['events'][0]['phase'], second['status']),
+                         ('unverified', 'interrupted', 'running'))
+
+    def test_ambiguous_native_turn_stops_only_when_session_has_no_live_owner(self):
+        start = '2026-11-26T10:00:00Z'
+        ms = self.dashboard.to_epoch_ms(start)
+        events = [(start, 'turn_context', {'turn_id':'native'}),
+                  (start, 'event_msg', dict(type='item_started', turn_id='native',
+                                            item=dict(type='CommandExecution', id='cmd', command=['test'])))]
+        self.write_rollout('shared', *events)
+        independent = self.write_rollout('local', *events)
+        with self.dashboard.routing.connection(True) as db:
+            for did, status in [('a','completed'), ('b','aborted')]:
+                db.execute("""INSERT INTO jobs(id,conversation,executor,prompt,cwd,mode,effort,resume,status,
+                    created,started,updated,trace) VALUES (?,'room','codex','same','','read-only','low','shared',
+                    ?,?,?,?,'{"session_id":"shared"}')""", (did,status,ms,ms,ms+1000))
+        def native(sid):
+            return next(s for s in self.dashboard.build_state()['sessions'] if s['session_id'] == sid)
+        shared = native('shared')
+        self.assertEqual((shared['status'], shared['turns'][0]['status'], shared['turns'][0]['events'][0]['phase']),
+                         ('unverified', 'unverified', 'interrupted'))
+        self.assertFalse(shared['turns'][0].get('dispatch_id'))
+        self.assertEqual(native('local')['status'], 'running')
+        os.utime(independent, (ms/1000, ms/1000))
+        with patch.object(self.dashboard.routing, 'now_ms', return_value=ms + 16*60_000):
+            self.assertEqual(native('local')['status'], 'unverified')
+        with self.dashboard.routing.connection(True) as db:
+            db.execute("UPDATE jobs SET status='running' WHERE id='a'")
+        self.assertEqual(native('shared')['status'], 'running')
+
+    def test_failed_launcher_and_terminal_trace_close_commands(self):
+        start, end = '2026-11-26T10:00:00Z', '2026-11-26T10:00:05Z'
+        ms = self.dashboard.to_epoch_ms(start)
+        self.write_rollout('native', (start, 'turn_context', {'turn_id':'t'}),
+                           (start, 'event_msg', dict(type='item_started', turn_id='t',
+                                item=dict(type='CommandExecution', id='cmd', command=['sample']))))
+        self.dashboard.DISPATCH_LOG.write_text(json.dumps([dict(dispatch_id='job', session_id='native',
+            status='failed', started_at=start, ended_at=end)]))
+        def check(call_id):
+            session, = self.dashboard.build_state()['sessions']
+            turn, = session['turns']
+            self.assertEqual((session['status'], turn['ended_at'], turn['ended_fmt'], turn['duration_s']),
+                             ('failed', end, self.dashboard.fmt_ts(end), 5))
+            command, = turn['events']
+            self.assertEqual((command['call_id'], command['phase']), (call_id, 'interrupted'))
+        check('cmd')
+        with self.dashboard.routing.connection(True) as db:
+            trace = json.dumps(dict(session_id='native', events=[dict(kind='command', call_id='trace', phase='waiting')]))
+            db.execute("""INSERT INTO jobs(id,conversation,executor,prompt,cwd,mode,effort,resume,status,created,started,updated,trace)
+                VALUES ('job','room','codex','test','','read-only','low','','failed',?,?,?,?)""", (ms,ms,ms+5000,trace))
+        check('trace')
+
+    def test_native_completion_keeps_live_supervisor_stoppable(self):
+        import socket
+        import dispatch_log
+        start = dispatch_log.stamp()
+        ms = self.dashboard.to_epoch_ms(start)
+        path = self.dashboard.DISPATCH_LOG
+        row = dict(dispatch_id='job', session_id='native', status='running', started_at=start,
+                   attempt_id=uuid.uuid4().hex, run_token=uuid.uuid4().hex, run_host=socket.gethostname())
+        self.write_rollout('native', (start, 'turn_context', {'turn_id':'t'}),
+                           (start, 'event_msg', {'type':'task_complete','turn_id':'t'}))
+        with self.dashboard.routing.connection(True) as db:
+            db.execute("""INSERT INTO jobs(id,conversation,executor,prompt,cwd,mode,effort,resume,status,created,started,updated,attempt_id,trace)
+                VALUES ('job','room','codex','test','','read-only','low','','running',?,?,?,?,'{"session_id":"native"}')""",
+                       (ms,ms,ms,row['attempt_id']))
+        lease = dispatch_log.lease_path(path, row)
+        lease.parent.mkdir()
+        with dispatch_log.locked(lease):
+            dispatch_log.write(path, [row])
+            turn = self.dashboard.build_state()['sessions'][0]['turns'][0]
+            self.assertEqual((turn['status'], turn['worker_running'], turn['cancel_token']),
+                             ('completed', True, row['attempt_id']))
+            with self.assertRaises(ValueError):
+                self.dashboard.stop_dispatch('job', turn['cancel_token'], 'foreign')
+            self.assertFalse(lease.with_suffix('.cancel').exists())
+            self.assertTrue(self.dashboard.stop_dispatch('job', turn['cancel_token'], 'room')['requested'])
+            self.assertTrue(lease.with_suffix('.cancel').exists())
 
     def test_completed_launcher_preserves_durable_job_result(self):
         start = '2026-11-26T10:00:00Z'
@@ -652,9 +738,11 @@ class MonitorTests(unittest.TestCase):
             return load('monitor_server', ROOT/'plugin/server.py')
 
     def test_dispatch_receipt_after_panel_switch_and_replay(self):
+        import dispatch_workspace
         server = self.load_server()
         spec = dict(conversation_id='chat-a', prompt='Read the same file', cwd=str(self.path), mode='read-only')
         with patch.object(server.routing, 'executable', return_value='available'), \
+             patch.object(dispatch_workspace, 'git_root', return_value=None), \
              patch.object(subprocess, 'Popen') as worker:
             worker.return_value.pid = os.getpid()
             def submit(job):
@@ -670,15 +758,26 @@ class MonitorTests(unittest.TestCase):
             server.set_monitor_executor('dsh', 'chat-a')
             replay = submit('original')
             self.assertEqual(replay.structuredContent['dispatch_receipt'], dict(
-                dispatch_id='original', executor='codex', status='completed', replayed=True))
+                dispatch_id='original', executor='codex', status='completed', replayed=True, parent_dispatch_id=None, origin='agent',
+                attempt_id=confirmed['dispatch_receipt']['attempt_id'], native_session_id=None, resume_session_id=None, can_resume=False))
             self.assertEqual(replay.structuredContent['route_executor'], 'dsh')
             self.assertIn('Codex · 已完成', replay.content[0].text)
             self.assertIn('没有启动新任务', replay.content[0].text)
             self.assertEqual(worker.call_count, 1)
             fresh = submit('new-round')
+            attempt = fresh.structuredContent['dispatch_receipt']['attempt_id']
+            self.assertTrue(attempt and attempt != confirmed['dispatch_receipt']['attempt_id'])
             self.assertEqual(fresh.structuredContent['dispatch_receipt'], dict(
-                dispatch_id='new-round', executor='dsh', status='running', replayed=False))
+                dispatch_id='new-round', executor='dsh', status='running', replayed=False, parent_dispatch_id=None, origin='agent',
+                attempt_id=attempt, native_session_id=None, resume_session_id=None, can_resume=False))
             self.assertIn('DSH · 执行中', fresh.content[0].text)
+            self.assertEqual(worker.call_count, 2)
+            blocked = server.open_codex_monitor(dispatch_id='overlap', **dict(spec, mode='write'))
+            self.assertTrue(blocked.isError)
+            self.assertEqual(blocked.structuredContent['code'], 'resource_conflict')
+            conflict, = blocked.structuredContent['conflicts']
+            self.assertEqual((conflict['dispatch_id'], conflict['kind'], conflict['access_mode']),
+                             ('new-round', 'workspace', 'shared'))
             self.assertEqual(worker.call_count, 2)
 
     def test_sdk_server_loading_and_metadata(self):
@@ -706,9 +805,26 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(meta, {'ui': {'visibility': ['app']}})
                 for name in ("set_codex_model_policy", "set_default_codex_model", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"):
                     self.assertEqual(server.mcp.tools[name][2], {"ui": {"visibility": ["app"]}})
+                self.assertEqual(server.mcp.tools["continue_monitor_dispatch"][2], {"ui": {"visibility": ["model", "app"]}})
                 self.assertEqual(server.mcp.resources[app_uri], (
                     'Codex Monitor UI', 'text/html;profile=mcp-app', {'ui': {'prefersBorder': False}},
                 ))
+
+    def test_continue_tool_focuses_child_and_names_its_artifact(self):
+        server = self.load_server()
+        with server.routing.connection(True) as db:
+            db.execute("""INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,executor,status,created,
+                started,updated,trace) VALUES('parent','chat','inspect',?,'read-only','low','','dsh','completed',
+                10,10,20,?)""", (str(self.path), json.dumps({"session_id": "native", "workdir": str(self.path)})))
+        with patch.object(subprocess, "Popen") as worker, patch.object(server.routing, "executable", return_value=sys.executable):
+            worker.return_value.pid = os.getpid()
+            result = server.continue_monitor_dispatch("parent", "reply", conversation_id="chat").structuredContent
+            did = result["focus_dispatch_id"]
+            self.assertTrue(did.isascii())
+            self.assertEqual(result["dispatch_receipt"]["dispatch_id"], did)
+            self.assertEqual(result["followup_artifact"], server.receipt_filename(did))
+            child, = [t for s in result["sessions"] for t in s["turns"] if t.get("dispatch_id") == did]
+            self.assertEqual((child["parent_dispatch_id"], child["origin"], child["can_continue"]), ("parent", "agent", False))
 
     def test_open_panel_supplies_selected_project_to_first_model_lookup(self):
         import asyncio
@@ -1035,6 +1151,28 @@ if sys.argv[1] != 'child':
                 compact = server._fit_state(state(), max_bytes, 'session-focus', 'd')
                 self.assertEqual([s['session_id'] for s in compact['sessions']], ids)
 
+    def test_compaction_keeps_latest_answer_and_counts_older_replies(self):
+        server = self.load_server()
+        replies = [{"reply_id": str(i), "delivery_state": "delivered",
+                    "answer_items": [{"question": "选什么？", "values": ["红色"]}]}
+                   for i in range(30)]
+        replies[-1]["answer_items"][0]["values"] = ["长回复🙂" * 1000]
+        def state():
+            return {"sessions": [{"session_id": "focused", "turns": [{
+                "turn_id": "turn", "cancel_token": "keep", "question_replies": replies,
+                "latest_question_reply": replies[-1], "pending_questions": []}]}]}
+
+        full = server._fit_state(state(), server.MAX_PAYLOAD_BYTES)
+        self.assertEqual(full["sessions"][0]["turns"][0]["latest_question_reply"], replies[-1])
+        limited = server._fit_state(state(), 1600)
+        self.assertLessEqual(server._payload_size(limited), 1600)
+        turn, = limited["sessions"][0]["turns"]
+        latest = turn["latest_question_reply"]
+        self.assertEqual((turn["cancel_token"], latest["reply_id"]), ("keep", "29"))
+        self.assertTrue(latest["answer_items_truncated"])
+        self.assertTrue(latest["answer_items"][0]["values"][0].endswith("…"))
+        self.assertEqual(turn["question_replies"], replies[turn["omitted_question_replies"]:-1])
+
     def test_compaction_preserves_target_turn_and_final_utf8_budget(self):
         start, resume = '2026-11-26T10:00:00Z', '2026-11-26T10:01:00Z'
         huge = '测🙂\ud800' * 140_000
@@ -1049,9 +1187,10 @@ if sys.argv[1] != 'child':
         full = server._compact_state(session_id='target', dispatch_id='first', opened_at_ms=1)
         self.assertLessEqual(len(json.dumps(full, ensure_ascii=False).encode('utf-8')), 750_000)
         self.assertEqual((full['focus_session_id'], full['focus_dispatch_id'], full['changed']), ('target', 'first', True))
-        with patch.object(server, 'MAX_PAYLOAD_BYTES', 1000):
+        # The focused turn and the snapshot now also carry the v9 interaction fields.
+        with patch.object(server, 'MAX_PAYLOAD_BYTES', 1100):
             small = server._compact_state(session_id='target', dispatch_id='first', opened_at_ms=1)
-        self.assertLessEqual(len(json.dumps(small, ensure_ascii=False).encode('utf-8')), 1000)
+        self.assertLessEqual(len(json.dumps(small, ensure_ascii=False).encode('utf-8')), 1100)
         session, = small['sessions']
         turn, = session['turns']
         self.assertEqual((session['session_id'], turn['turn_id'], turn['dispatch_id']), ('target', 't1', 'first'))
@@ -1304,7 +1443,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.2.5')
+        self.assertEqual(manifest['version'],'2.3.0')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1633,7 +1772,7 @@ const job = {turn_id:'t', dispatch_id:'job', cancel_token:'token', workspace_kin
 context.state = {sessions:[{session_id:'s',status:'running',turns:[job]}]};
 context.app = {};
 context.document.querySelectorAll = selector => selector === 'details[data-key]' ?
-  ['cancel','worktree'].map(k=>({dataset:{key:'dispatch:job:'+k},open:true})) : [];
+  ['cancel:token','worktree'].map(k=>({dataset:{key:'dispatch:job:'+k},open:true})) : [];
 job.launch_codex_model = 'Requested-B';
 job.model = 'Observed-C';
 context.render();
@@ -1642,7 +1781,7 @@ delete job.model;
 context.render();
 assert.ok(feed.innerHTML.includes('请求 Requested-B'));
 assert.ok(!feed.innerHTML.includes('Observed-C'));
-assert.match(feed.innerHTML, /data-key="dispatch:job:cancel" open/);
+assert.match(feed.innerHTML, /data-key="dispatch:job:cancel:token" open/);
 assert.match(feed.innerHTML, /data-key="dispatch:job:worktree" open/);
 assert.match(feed.innerHTML, /2 个文件/);
 assert.ok(feed.innerHTML.includes('<p>' + 'a'.repeat(419) + '…</p>'));
@@ -1704,7 +1843,7 @@ const sidebar = {
     return this.buttons;
   },
 };
-const trigger = {focus(){}}, picker = {contains(){return true}, addEventListener(){}}, menu = {}, feed = {querySelectorAll: () => []}, meta = {};
+const trigger = {focus(){}}, picker = {contains(){return true}, addEventListener(){}}, menu = {}, feed = {querySelectorAll: () => [], addEventListener(){}}, meta = {};
 const nodes = { 'side-list': sidebar, 'task-picker': picker, 'task-options': menu, 'task-trigger': trigger, 'chat-feed': feed, 'thread-meta': meta };
 const window = {};
 window.parent = window;
@@ -1760,6 +1899,7 @@ assert.ok(menu.innerHTML.includes('aria-label="repo"'));
     def test_ui_focus_and_poll_races(self):
         script = r'''
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const { transformSync } = require('esbuild');
@@ -1771,7 +1911,7 @@ const code = require('esbuild').buildSync({stdin:{contents, loader:'ts', resolve
 
 function fixture({ web = false, search = '', controls = false } = {}) {
   const badge = {}, labels = {}, input = {}, scrolls = [], intervals = [], requests = [];
-  const feed = { querySelectorAll: () => [], children: { item: (index) => ({ scrollIntoView: () => scrolls.push(index) }) } };
+  const feed = { querySelectorAll: () => [], addEventListener(){}, children: { item: (index) => ({ scrollIntoView: () => scrolls.push(index) }) } };
   const follow = { classList: { toggle() {} }, setAttribute() {} };
   const nodes = {
     'live-pill': { classList: { toggle: (key, value) => { badge[key] = value; } } },
@@ -1815,10 +1955,10 @@ function fixture({ web = false, search = '', controls = false } = {}) {
   const window = {addEventListener(){}, clearTimeout(){}, setTimeout(){return 0}, setInterval: (_fn, delay) => intervals.push(delay)};
   window.parent = web ? window : {};
   const context = vm.createContext({
-    window, location: { search }, URLSearchParams, App: function () { return bridge; },
+    window, location: { search }, URLSearchParams, AbortSignal, App: function () { return bridge; },
     fetch: async (url) => ({ ok: url.startsWith('/api/state?'), json: async () => ({ sessions: [] }) }),
     setInterval: (_fn, delay) => intervals.push(delay),
-    document: { addEventListener() {}, createElement: element, get activeElement() {return focused}, querySelector: () => null, getElementById: (id) => nodes[id], querySelectorAll: (s) => s.includes('#side-search') ? [input] : s.includes('[data-route-pick]') ? picks : controls && s === '[data-fast]' ? [nodes.fast] : [], documentElement: { setAttribute() {} } },
+    document: { addEventListener() {}, createElement: element, get activeElement() {return focused}, querySelector: () => null, getElementById: (id) => nodes[id], querySelectorAll: (s) => s.includes('#side-search') ? [input] : s.includes('[data-route-pick]') ? picks : controls && s === '[data-fast]' ? [nodes.fast] : [], documentElement: { setAttribute() {}, classList:{toggle(){}} } },
   });
   vm.runInContext(code + '\nif(app){bindHost(app);connected=true;}', context);
   const read = (expression) => vm.runInContext(expression, context);
@@ -1834,6 +1974,49 @@ function session(session_id, project, turns) {
 }
 
 (async () => {
+  for (const web of [false, true]) {
+    const clock = fixture({web});
+    clock.read(`let tick = 1000; Date.now = () => tick;
+      const timer = {dataset:{start:'0'},textContent:''};
+      let animations = 0;
+      const fill = {dataset:{meterKey:'clock'},style:{},getAnimations:()=>[], animate(){animations++}};
+      window.matchMedia = () => ({matches:false});
+      document.querySelectorAll = s => s === '.live-timer' ? [timer] : s.includes('.turn-fill') ? [fill] : [];
+      observeRunningTurn('clock', undefined, 'codex', [], tick);
+      let heartbeat = {changed:false,fingerprint:'same'};
+      let failing = false;
+      fetch = async () => ({ok:!failing, json:async()=>heartbeat});`);
+    const pollClock = async (stamp, fail) => {
+      clock.read('tick='+stamp+'; failing='+fail);
+      const promise = clock.read('pollNow()');
+      if (!web) clock.requests.at(-1).resolve({isError:fail, structuredContent:{changed:false,fingerprint:'same'}});
+      await promise;
+      clock.read('updateLiveTimers(); paintRunningMeters()');
+    };
+    await pollClock(5000, false);
+    const width = clock.read('fill.style.width');
+    const count = clock.read('animations');
+    for (const stamp of [9000,45000]) {
+      await pollClock(stamp, true);
+      assert.equal(clock.read('timer.textContent'), '5秒');
+      assert.equal(clock.read('fill.style.width'), width);
+      assert.equal(clock.read('animations'), count);
+    }
+    await pollClock(48000, false);
+    assert.equal(clock.read('timer.textContent'), '48秒');
+    assert.ok(clock.read('animations') > count);
+    assert.ok(parseFloat(clock.read('fill.style.width')) > parseFloat(width));
+
+    const multi = fixture({web});
+    const closing = {...turn('first','completed','closing'),worker_running:true,cancel_token:randomUUID()};
+    const preparing = {...turn('second','running','prep'),cancel_token:randomUUID()};
+    const done = turn('last','completed','done');
+    const history = {sessions:[session('shared','test',[closing,preparing,done])]};
+    multi.read(`window.matchMedia = () => ({matches:true}); applyIncoming(${JSON.stringify(history)})`);
+    assert.match(multi.feed.innerHTML, new RegExp(String.raw`<details[^>]*:cancel:${closing.cancel_token}"[^>]*>\s*<summary>中止本单</summary><button[^>]+data-stop-job="closing" data-run="${closing.cancel_token}"`));
+    assert.ok(multi.feed.innerHTML.includes(`data-stop-job="prep" data-run="${preparing.cancel_token}"`));
+    assert.doesNotMatch(multi.feed.innerHTML, /data-stop-job="done"/);
+  }
   const panel = fixture({controls: true});
   panel.read('wireControls()');
   const {nodes, picks} = panel;

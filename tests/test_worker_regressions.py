@@ -1,4 +1,4 @@
-from contextlib import closing
+from contextlib import closing, nullcontext
 import json
 import os
 from pathlib import Path
@@ -13,9 +13,11 @@ from unittest.mock import Mock, patch
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
 sys.path.insert(0, str(PLUGIN))
+import codex_app_server
 import dashboard_server
 import dispatch_log
 import dispatch_status
+import dispatch_workspace
 import dsh_control
 import routing
 
@@ -70,6 +72,27 @@ class WorkerRegressions(unittest.TestCase):
                 self.assertTrue(exited())
             queue.close.assert_called_once_with()
 
+    def test_app_server_shutdown_after_oneshot_macos_exit(self):
+        for stopped in (True, False):
+            with self.subTest(stopped=stopped):
+                child = Mock(pid=123)
+                if not stopped:
+                    child.wait.side_effect = subprocess.TimeoutExpired("fixture", 1.5)
+                group_os = SimpleNamespace(killpg=Mock(side_effect=PermissionError(1, "EPERM")))
+                # A Darwin kqueue exit notification can only be consumed once.
+                probe = Mock(side_effect=[stopped])
+                with patch.object(codex_app_server, "os", SimpleNamespace(name="posix")), \
+                        patch.object(dsh_control, "os", group_os), patch.object(sys, "platform", "darwin"), \
+                        patch.object(dsh_control, "signal", SimpleNamespace(SIGKILL=9)), \
+                        patch.object(dsh_control, "exit_probe", return_value=nullcontext(probe)):
+                    if stopped:
+                        codex_app_server.shutdown(child, 0)
+                    else:
+                        with self.assertRaises(PermissionError):
+                            codex_app_server.shutdown(child, 0)
+                child.wait.assert_called_once_with(timeout=1.5)
+                probe.assert_called_once_with()
+
     def test_overlapping_codex_resumes_match_only_the_owning_turn(self):
         native = self.root / "state.sqlite"
         rollout = self.root / "rollout.jsonl"
@@ -89,6 +112,7 @@ class WorkerRegressions(unittest.TestCase):
                     (name, "question " + name, status, start, start, start + 5000, json.dumps(trace)))
         def native_turn(question):
             records = [
+                ("session_meta", {"source": "exec", "id": "shared", "cwd": str(self.root)}),
                 ("turn_context", {"turn_id": "turn-B", "model": "native-B"}),
                 ("event_msg", {"type": "item_completed", "turn_id": "turn-B",
                                "item": {"type": "UserMessage", "content": [{"text": question}]}}),
@@ -174,8 +198,10 @@ else:
         self.install_fixture("""print('{"type":"final","reason":{"kind":"completed"},"text":"success"}')\n""")
         project = self.root / "project"
         project.mkdir()
-        git_marker = project / ".git"
-        git_marker.mkdir()
+        subprocess.run(["git", "-C", str(project), "init", "-q"], check=True)
+        # Planning succeeds, but preparation detects the invalid checkout.
+        obstruction = dispatch_workspace.checkout_path(self.root / "scratch", "chat", project)
+        obstruction.mkdir(parents=True)
         def run_until(status):
             routing.prepare("chat", "retry", "test", str(project))
             self.wait_for(lambda: dispatch_status.summary("chat", "retry")["status"] == status)
@@ -183,10 +209,35 @@ else:
                 row = db.execute("SELECT * FROM jobs WHERE id='retry'").fetchone()
                 return routing.job_trace(db, row)
         self.assertTrue(run_until("failed")["events"])
-        git_marker.rmdir()
+        obstruction.rmdir()
         trace = run_until("completed")
         self.assertEqual(trace["final_message"], "success")
         self.assertEqual(trace["events"], [])
+
+    def test_dsh_session_collision_stops_only_the_new_attempt(self):
+        self.install_fixture("""
+import json, os, pathlib, time
+print(json.dumps(dict(type='session',sessionId='same-native',cwd=os.getcwd())), flush=True)
+deadline = time.monotonic() + 15
+while not pathlib.Path('finish').exists() and time.monotonic() < deadline:
+    time.sleep(.05)
+print('{"type":"final","reason":{"kind":"completed"},"text":"finished"}', flush=True)
+""")
+        try:
+            routing.prepare("chat", "owner", "first", str(self.root), "read-only")
+            self.wait_for(lambda: dispatch_status.summary("chat", "owner")["native_session_id"] == "same-native")
+            routing.prepare("chat", "new", "second", str(self.root), "read-only")
+            self.wait_for(lambda: dispatch_status.summary("chat", "new")["status"] == "failed")
+            with routing.connection() as db:
+                failed = db.execute("SELECT * FROM jobs WHERE id='new'").fetchone()
+                trace = routing.job_trace(db, failed)
+                self.assertIn("owner", trace["events"][-1]["text"])
+                self.assertFalse(trace.get("session_id"))
+                leases = db.execute("SELECT dispatch_id,kind FROM resource_leases").fetchall()
+                self.assertEqual({tuple(row) for row in leases}, {("owner", "workspace"), ("owner", "session")})
+        finally:
+            (self.root / "finish").touch()
+        self.wait_for(lambda: dispatch_status.summary("chat", "owner")["status"] == "completed")
 
     def start_dsh_tree(self):
         self.install_fixture("""

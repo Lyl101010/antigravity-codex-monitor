@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
 sys.path.insert(0, str(PLUGIN))
@@ -47,6 +47,17 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(hook.deliver(wake), {})
             routing.choose(cid, "codex", "watched")
             self.assertIn("running", str(hook.deliver(wake)))
+            hook.deliver(timer)  # Host re-arms the same one-shot timer while the job runs.
+            result, = folder.glob("monitor-result-*.json")
+            before = json.loads(result.read_text(encoding="utf-8"))
+            self.assertIsNone(before["resume_session_id"])
+            with routing.connection(True) as db:
+                db.execute("""UPDATE jobs SET trace=json_set(trace,'$.session_id','native') WHERE id='watched'""")
+            self.assertEqual(hook.deliver(wake), {})
+            after = json.loads(result.read_text(encoding="utf-8"))
+            self.assertEqual((after["native_session_id"], after["resume_session_id"]), ("native", "native"))
+            self.assertNotEqual(before["revision"], after["revision"])
+            self.assertEqual(hook.deliver(wake), {})
             with routing.connection(True) as db:
                 db.execute("UPDATE jobs SET status='completed', trace=? WHERE id='watched'",
                            (json.dumps({"final_message": "executor output"}),))
@@ -82,7 +93,7 @@ class DispatchTests(unittest.TestCase):
             arm("alpha")
             arm("beta")
             self.assertEqual(wake("ordinary message"), {})
-            self.assertEqual(json.loads((artifacts / hook.receipt_filename("alpha")).read_text())["status"], "running")
+            self.assertEqual(json.loads((artifacts / hook.receipt_filename("alpha")).read_text(encoding="utf-8"))["status"], "running")
             self.assertIn("alpha: running", str(wake("Monitor-Dispatch: alpha")))
             with routing.connection(True) as db:
                 db.execute("UPDATE jobs SET status='completed',trace=? WHERE id='beta'",
@@ -90,7 +101,7 @@ class DispatchTests(unittest.TestCase):
             arm("alpha")
             self.assertNotIn("beta", str(wake("Monitor-Dispatch: alpha")))
             self.assertEqual(wake("ordinary message"), {})
-            self.assertEqual(json.loads((artifacts / hook.receipt_filename("beta")).read_text())["final_message"], "result for beta")
+            self.assertEqual(json.loads((artifacts / hook.receipt_filename("beta")).read_text(encoding="utf-8"))["final_message"], "result for beta")
             self.assertIn("beta: completed", str(wake("Monitor-Dispatch: beta")))
             self.assertEqual(wake("Monitor-Dispatch: beta"), {})
 
@@ -114,11 +125,96 @@ class DispatchTests(unittest.TestCase):
         with routing.connection() as db:
             self.assertEqual(db.execute("SELECT status FROM jobs WHERE id='watch'").fetchone()[0], "running")
 
+    def test_resume_receipts_track_confirmed_native_session_and_handoff(self):
+        import dispatch_status
+        for executor in ("codex", "dsh"):
+            chat = executor
+            self.prepare(chat, executor + "-first")
+            first = routing.choose(chat, executor, executor + "-first")
+            prior = dict(id=first["dispatch_id"], attempt_id=first["attempt_id"])
+            dispatch_worker.save(prior, {"session_id": "old"}, "completed")
+            did = executor + "-next"
+            receipt = routing.prepare(chat, did, "continue", self.cwd, resume="old")
+            get = lambda: dispatch_status.summary(chat, did)
+            before = get()
+            self.assertEqual(before["conversation_id"], chat)
+            self.assertEqual(before["attempt_id"], receipt["attempt_id"])
+            self.assertIsNone(before["native_session_id"])
+            self.assertIsNone(before["resume_session_id"])
+            self.assertFalse(before["can_resume"])
+            self.assertTrue(before["resume_unavailable_reason"])
+            trace = {"events": []}
+            job = dict(id=did, attempt_id=receipt["attempt_id"], conversation=chat, resume="old", prompt="continue")
+            native = "old"
+            if executor == "dsh":
+                dispatch_worker.dsh_handoff(job, trace)
+                native = "new"
+            trace["session_id"] = native
+            for status in ("running", "completed"):
+                dispatch_worker.save(job, trace, status)
+                result = get()
+                self.assertEqual((result["native_session_id"], result["resume_session_id"]), (native, native))
+                self.assertTrue(result["can_resume"])
+                self.assertIsNone(result["resume_unavailable_reason"])
+                self.assertEqual(result["handoff_from"], "old" if executor == "dsh" else None)
+                self.assertNotEqual(result["revision"], before["revision"])
+                self.assertEqual(result["revision"], get()["revision"])
+                before = result
+            replay = routing.prepare(chat, did, "continue", self.cwd, resume="old")
+            self.assertTrue(replay["replayed"])
+            for field in ("attempt_id", "native_session_id", "resume_session_id", "can_resume"):
+                self.assertEqual(replay[field], result[field])
+
+    def test_stale_attempt_cannot_write_status_or_journal(self):
+        self.prepare("A", "retry")
+        receipt = routing.choose("A", "codex", "retry")
+        old = dict(id="retry", attempt_id=receipt["attempt_id"])
+        dispatch_worker.save(old, {"failure_stage": "workspace"}, "failed")
+        retry = self.prepare("A", "retry")
+        current = dict(id="retry", attempt_id=retry["attempt_id"])
+        self.assertNotEqual(current, old)
+        late = dispatch_worker.EventJournal()
+        late.append({"kind": "commentary", "text": "stale"})
+        dispatch_worker.save(old, {"events": late}, "failed")
+        with routing.connection() as db:
+            self.assertEqual(db.execute("SELECT status FROM jobs").fetchone()[0], "running")
+        dispatch_worker.save(current, {"final_message": "done"}, "completed")
+        for worker in (old, current):
+            for status in ("running", "aborted"):
+                dispatch_worker.save(worker, {"events": late}, status)
+        with routing.connection() as db:
+            row = db.execute("SELECT * FROM jobs").fetchone()
+            self.assertEqual((row["status"], row["ended_ms"], json.loads(row["trace"])),
+                             ("completed", row["updated"], {"final_message": "done"}))
+            self.assertEqual(db.execute("SELECT count(*) FROM job_events").fetchone()[0], 0)
+
+    def test_stop_before_and_during_workspace_preparation(self):
+        import dispatch_log
+        with patch.object(dashboard_server, "DISPATCH_LOG", dispatch_log.log_path()):
+            for phase in ("before", "during"):
+                self.prepare(phase, phase)
+                receipt = routing.choose(phase, "codex", phase)
+                attempt = receipt["attempt_id"]
+                def stop():
+                    self.assertTrue(dashboard_server.stop_dispatch(phase, attempt, phase)["requested"])
+                    return self.cwd
+                if phase == "before":
+                    stop()
+                with patch.object(dispatch_workspace, "working_directory", side_effect=lambda *a, **kw: stop()) as prep, \
+                     patch.object(dispatch_worker, "run_codex") as cli:
+                    dispatch_worker.main(phase, attempt)
+                    self.assertEqual(prep.call_count, int(phase == "during"))
+                    cli.assert_not_called()
+                with routing.connection() as db:
+                    row = db.execute("SELECT * FROM jobs WHERE id=?", (phase,)).fetchone()
+                    self.assertEqual((row["status"], row["cancel_requested"], row["ended_ms"]),
+                                     ("aborted", 1, row["updated"]))
+
     def test_monitor_hook_binds_direct_and_wrapped_calls(self):
         import runpy
         bind = runpy.run_path(str(PLUGIN / 'scripts/conversation.py'))['bind']
         hook = json.loads((PLUGIN / 'hooks.json').read_text())['monitor-conversation']['PreToolUse'][0]
-        for tool in ('open_codex_monitor', 'set_monitor_executor', 'get_dispatch_status'):
+        for tool in ('open_codex_monitor', 'set_monitor_executor', 'get_dispatch_status', 'continue_monitor_dispatch'):
             direct = 'mcp_antigravity-codex-monitor_monitor_' + tool
             self.assertIsNotNone(re.search(hook['matcher'], direct))
             event = dict(conversationId='chat-a', toolCall=dict(name=direct, args={}))
@@ -168,9 +264,14 @@ class DispatchTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.cwd = str(Path(folder.name).resolve())
         self.enter_context(patch.object(Path, "home", return_value=Path(self.cwd)))
-        self.enter_context(patch.dict(os.environ, CODEX_HOME=self.cwd))
+        self.enter_context(patch.dict(os.environ, CODEX_HOME=self.cwd, ANTIGRAVITY_MONITOR_CODEX_TRANSPORT="exec"))
         self.enter_context(patch.object(routing, "executable", side_effect=lambda ex: ex))
-        self.spawn = self.enter_context(patch.object(subprocess, "Popen"))
+        # Planning probes Git before spawning a worker. Only mock the launchers.
+        real_popen = subprocess.Popen
+        self.spawn = MagicMock()
+        def launch(args, **kwargs):
+            return (real_popen if args[0] == "git" else self.spawn)(args, **kwargs)
+        self.enter_context(patch.object(subprocess, "Popen", launch))
         self.spawn.return_value.pid = os.getpid()
 
     def enter_context(self, manager):
@@ -366,7 +467,7 @@ class DispatchTests(unittest.TestCase):
                     self.assertTrue(all((r["status"], r["executor"]) == ("running", executor) for r in receipts))
                     self.assertIsNone(routing.context_state(chat)["pending_choice"])
                 # Both executors are now installed. Only a new chat should prompt.
-                followup = routing.prepare(chat, job + "-next", "next task", self.cwd)
+                followup = routing.prepare(chat, job + "-next", "next task", self.cwd, "read-only")
                 self.assertEqual(followup["executor"], executor)
                 self.assertEqual(routing.context_state(chat)["route_executor"], executor)
                 self.assertEqual(self.spawn.call_count, before + 2)
@@ -423,15 +524,15 @@ class DispatchTests(unittest.TestCase):
             routing.prepare("B", "foreign", "continue", self.cwd, resume="native-one")
         self.assertEqual(self.spawn.call_count, 2)
         routing.choose("A", "codex")
-        self.assertEqual(routing.prepare("A", "right", "continue", self.cwd, resume="native-one")["status"], "running")
+        self.assertEqual(routing.prepare("A", "right", "continue", self.cwd, "read-only", resume="native-one")["status"], "running")
 
     def test_event_journal_appends_updates_and_recovers_without_rewriting_history(self):
         self.prepare("A", "log")
-        routing.choose("A", "dsh", "log")
+        receipt = routing.choose("A", "dsh", "log")
         trace = {"worker": 12345, "events": dispatch_worker.EventJournal()}
         def emit(record):
             self.assertTrue(dispatch_worker.project_event(trace, record, 2000))
-            dispatch_worker.save({"id": "log"}, trace)
+            dispatch_worker.save({"id": "log", "attempt_id": receipt["attempt_id"]}, trace)
         emit(dict(type="tool_call", callId="first", tool="bash", input={"command":"sample"}))
         emit(dict(type="tool_call", callId="later", tool="edit", input={"file_path":"a", "old_string":"a", "new_string":"b"}))
         emit(dict(type="tool_result", callId="later", result="ok"))
@@ -613,12 +714,12 @@ class DispatchTests(unittest.TestCase):
 
     def test_live_codex_commands_survive_rollout_attachment(self):
         self.prepare("A", "job")
-        routing.choose("A", "codex", "job")
+        receipt = routing.choose("A", "codex", "job")
         trace = {"events": []}
         def record(kind, key, stamp, **fields):
             item = dict(type="command_execution", id=key, command="python check.py", **fields)
             self.assertTrue(dispatch_worker.project_codex_command(trace, dict(type=kind, item=item), stamp))
-            dispatch_worker.save({"id": "job"}, trace)
+            dispatch_worker.save({"id": "job", "attempt_id": receipt["attempt_id"]}, trace)
         def merged(native):
             turn = dict(dispatch_id="job", events=native)
             session = dict(turns=[turn], dispatch_ids=["job"])
@@ -642,8 +743,15 @@ class DispatchTests(unittest.TestCase):
         with routing.connection() as db:
             job = db.execute("SELECT * FROM jobs WHERE id='job'").fetchone()
         child = self.spawn.return_value.__enter__.return_value
-        child.stdout = [json.dumps(dict(type="item.completed", item=dict(type="agent_message", text=text, phase=phase))).encode()
-                        for text, phase in [("thinking", "commentary"), ("stream answer", "final_answer")]]
+        def stream():
+            yield b'{"type":"thread.started","thread_id":"native-live"}'
+            with routing.connection() as db:
+                lease = db.execute("SELECT dispatch_id,attempt_id FROM resource_leases WHERE resource_key=?",
+                                   ("session:codex:native-live",)).fetchone()
+                self.assertEqual(tuple(lease), ("job", job["attempt_id"]))
+            for text, phase in [("thinking", "commentary"), ("stream answer", "final_answer")]:
+                yield json.dumps(dict(type="item.completed", item=dict(type="agent_message", text=text, phase=phase))).encode()
+        child.stdout = stream()
         child.wait.return_value = 0
         trace = {"events": dispatch_worker.EventJournal()}
         with tempfile.TemporaryFile() as diagnostics:
@@ -789,12 +897,12 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(routing.context_state("A")["default_codex_model"], "Next")
         with routing.connection() as db:
             self.assertEqual(db.execute("SELECT launch_codex_model FROM jobs WHERE id=?", (did,)).fetchone()[0], "Panel")
-        routing.prepare("A", "explicit", "inspect", self.cwd, codex_model="User")
+        routing.prepare("A", "explicit", "inspect", self.cwd, "read-only", codex_model="User")
         self.assertEqual(routing.context_state("A")["default_codex_model"], "Next")
         with routing.connection(True) as db:
-            db.execute("UPDATE jobs SET trace=? WHERE id='explicit'", ('{"session_id":"native"}',))
+            db.execute("UPDATE jobs SET status='completed',trace=? WHERE id='explicit'", ('{"session_id":"native"}',))
         with patch.dict(os.environ, ANTIGRAVITY_MONITOR_CODEX_MODEL=""):
-            routing.prepare("A", "resume", "again", self.cwd, resume="native")
+            routing.prepare("A", "resume", "again", self.cwd, "read-only", resume="native")
         with routing.connection() as db:
             original, resumed = [db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
                                   for key in ("explicit", "resume")]
@@ -872,8 +980,8 @@ class DispatchTests(unittest.TestCase):
         routing.set_speed("A", "fast")
         self.prepare("A", "normal")  # replay of a launched job leaves the next choice untouched
         with routing.connection(True) as db:
-            db.execute("UPDATE jobs SET trace=? WHERE id='normal'", (json.dumps({"session_id": "prior"}),))
-        routing.prepare("A", "resumed", "task", self.cwd, resume="prior", codex_speed="standard")
+            db.execute("UPDATE jobs SET status='completed',trace=? WHERE id='normal'", (json.dumps({"session_id": "prior"}),))
+        routing.prepare("A", "resumed", "task", self.cwd, "read-only", resume="prior", codex_speed="standard")
         self.prepare("A", "default")
         routing.set_speed("A", "fast")
         self.prepare("A", "quick")
@@ -897,9 +1005,11 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(routing.context_state("A")["codex_model_policy"], "inherit_only")
         with routing.connection() as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 0)
+        import dispatch_status
+        self.assertIsNone(dispatch_status.summary("A", "job")["attempt_id"])
         routing.set_speed("A", "fast", "job")
         with routing.connection() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
         self.assertEqual(routing.context_state("A")["pending_choice"]["codex_speed"], "fast")
         routing.choose("A", "codex", "job")
         self.assertEqual(dashboard_server.build_state()["sessions"][0]["turns"][0]["codex_speed"], "fast")
@@ -1375,7 +1485,7 @@ class GitWorkspaceTests(unittest.TestCase):
             self.assertEqual((dispatch_workspace.working_directory(job) / "mixed").read_bytes(), b"worker")
             self.assertEqual(git("status", "--porcelain=v1", "-z"), original_status)
 
-    def test_concurrent_writes_and_followup_read_share_checkout(self):
+    def test_concurrent_checkout_preparation_and_followup_read_share_checkout(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
                 ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
             repo = Path(tmp) / "repo"

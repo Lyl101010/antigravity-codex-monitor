@@ -1,0 +1,238 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin"))
+import dispatch_worker
+import dispatch_workspace as workspace
+import routing
+
+
+class ResourceLeaseTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.project = self.root / "Project"
+        self.project.mkdir()
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(patch.dict(os.environ, CODEX_HOME=str(self.root / "home"),
+            ANTIGRAVITY_SCRATCH_DIR=str(self.root / "scratch"), GIT_CONFIG_COUNT="0"))
+        contexts.enter_context(patch.object(routing, "executable", side_effect=lambda name: name == "codex"))
+        self.spawn = Mock()
+        self.spawn.return_value.pid = os.getpid()
+        popen = subprocess.Popen
+        def launch(args, **kwargs):
+            if len(args) > 1 and str(args[1]).endswith("dispatch_worker.py"):
+                return self.spawn(args, **kwargs)
+            return popen(args, **kwargs)
+        contexts.enter_context(patch.object(subprocess, "Popen", launch))
+
+    def submit(self, did, path=None, mode="write", conversation="room", resume=""):
+        cwd = str(self.project if path is None else path)
+        return routing.prepare(conversation, did, "task", cwd, mode, resume=resume)
+
+    def job(self, did):
+        with routing.connection() as db:
+            return db.execute("SELECT * FROM jobs WHERE id=?", (did,)).fetchone()
+
+    def leases(self, did):
+        with routing.connection() as db:
+            return [dict(row) for row in db.execute("SELECT * FROM resource_leases WHERE dispatch_id=?", (did,))]
+
+    def denied(self, did, owner, **params):
+        before = self.spawn.call_count
+        with self.assertRaises(routing.ResourceConflictError) as error:
+            self.submit(did, **params)
+        self.assertEqual(error.exception.code, "resource_conflict")
+        self.assertIn(owner, str(error.exception))
+        self.assertIsNone(self.job(did))
+        self.assertEqual(self.leases(did), [])
+        self.assertEqual(self.spawn.call_count, before)
+        return next(row for row in error.exception.conflicts if row["dispatch_id"] == owner)
+
+    def finish(self, did, trace=None, status="completed"):
+        dispatch_worker.save(self.job(did), trace or {}, status)
+        self.assertEqual(self.leases(did), [])
+
+    def test_readers_and_same_session_resumes(self):
+        for mode in ("read-only", "write"):
+            with self.subTest(mode=mode):
+                self.submit("seed-" + mode, mode="read-only")
+                self.finish("seed-" + mode, {"session_id": "native"})
+                self.submit("owner-" + mode, mode=mode, resume="native")
+                for other in ("read-only", "write"):
+                    conflict = self.denied("blocked", "owner-" + mode, mode=other, resume="native")
+                    self.assertEqual((conflict["kind"], conflict["access_mode"], conflict["path"],
+                                      conflict["executor"], conflict["conversation_id"]),
+                                     ("session", "exclusive", "native", "codex", "room"))
+                self.finish("owner-" + mode, status="aborted")
+        self.assertEqual(self.submit("blocked", mode="read-only", resume="native")["status"], "running")
+        self.submit("another-seed", mode="read-only")
+        self.finish("another-seed", {"session_id": "other"})
+        self.assertEqual(self.submit("reader", mode="read-only", resume="other")["status"], "running")
+        self.assertEqual({r["access_mode"] for r in self.leases("reader")}, {"exclusive", "shared"})
+        with patch.object(routing, "executable", side_effect=lambda name: name == "dsh"):
+            self.submit("dsh-seed", mode="read-only")
+            self.finish("dsh-seed", {"session_id": "native"})
+            self.assertEqual(self.submit("dsh-reader", mode="read-only", resume="native")["executor"], "dsh")
+
+    def test_plain_workspace_overlap_and_disjoint_siblings(self):
+        sub = self.project / "src"
+        sub.mkdir()
+        sibling = self.root / "Project2"
+        sibling.mkdir()
+        self.submit("parent")
+        for path in (self.project, sub):
+            for mode in ("write", "read-only"):
+                conflict = self.denied("other", "parent", path=path, mode=mode, conversation="foreign")
+                self.assertEqual((conflict["kind"], conflict["access_mode"], Path(conflict["path"])),
+                                 ("workspace", "exclusive", self.project))
+        self.assertEqual(self.submit("sibling", sibling)["status"], "running")
+        self.finish("parent")
+        self.submit("nested", sub, "read-only")
+        self.denied("other", "nested", conversation="foreign")
+        self.assertEqual(self.submit("extra-reader", mode="read-only")["status"], "running")
+
+    @unittest.skipUnless(os.name == "nt", "Win32 namespace and case aliases")
+    def test_windows_aliases_share_the_physical_key(self):
+        self.submit("owner")
+        alias = "\\\\?\\" + str(self.project).swapcase()
+        self.assertEqual(workspace.canonical_key(alias), workspace.canonical_key(self.project))
+        self.denied("other", "owner", path=alias)
+
+    def test_directory_link_aliases_share_a_lease(self):
+        link = self.root / "alias"
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(self.project)],
+                           check=True, capture_output=True)
+        else:
+            link.symlink_to(self.project, target_is_directory=True)
+        self.submit("owner", link)
+        self.denied("other", "owner")
+
+    def test_git_checkout_lease_and_serial_read_of_uncommitted_result(self):
+        subprocess.run(["git", "-C", str(self.project), "init", "-q"], check=True)
+        repo2 = self.root / "repo2"
+        repo2.mkdir()
+        subprocess.run(["git", "-C", str(repo2), "init", "-q"], check=True)
+        self.submit("writer")
+        job = self.job("writer")
+        plan = workspace.plan_working_directory(job)
+        self.assertFalse(plan.target.parent.exists())
+        self.denied("second", "writer")
+        sub = self.project / "src"
+        sub.mkdir()
+        self.denied("scoped-writer", "writer", path=sub)
+        self.assertFalse(plan.target.parent.exists())
+        self.assertEqual(self.submit("other-repo", repo2)["status"], "running")
+        checkout = workspace.working_directory(job, plan=plan)
+        (checkout / "result").write_bytes(b"uncommitted")
+        self.submit("source-reader", mode="read-only")
+        self.assertEqual(Path(self.leases("source-reader")[0]["resource_path"]), self.project)
+        self.denied("checkout-reader", "writer", path=checkout, mode="read-only")
+        self.finish("writer", {"workdir": str(checkout)})
+        def read(job, trace, diagnostics):
+            self.assertEqual((Path(job["cwd"]) / "result").read_bytes(), b"uncommitted")
+            return "completed"
+        self.submit("followup", mode="read-only")
+        with patch.object(dispatch_worker, "run_codex", side_effect=read) as cli:
+            dispatch_worker.main("followup", self.job("followup")["attempt_id"])
+            cli.assert_called_once()
+        self.assertEqual(self.job("followup")["status"], "completed")
+        self.assertFalse((self.project / "result").exists())
+        self.assertEqual(self.submit("second")["status"], "running")
+
+    def test_concurrent_claim_has_one_winner_and_pending_confirmation_is_clean(self):
+        def compete(did):
+            try:
+                return self.submit(did)["dispatch_id"]
+            except routing.ResourceConflictError as error:
+                return error.conflicts[0]["dispatch_id"]
+        with ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(compete, ("a", "b"))
+        self.assertEqual(first, second)
+        self.assertEqual(self.spawn.call_count, 1)
+        with patch.object(routing, "executable", return_value=True):
+            self.assertEqual(self.submit("pending", conversation="foreign")["status"], "pending")
+            with self.assertRaises(routing.ResourceConflictError):
+                routing.choose("foreign", "dsh", "pending")
+            self.assertIsNone(self.job("pending"))
+        self.finish(first)
+        self.assertEqual(self.submit("pending", conversation="foreign")["status"], "running")
+
+    def test_worker_reclaims_before_preparation_and_reaper_releases_native_session(self):
+        self.submit("prior", mode="read-only")
+        job = self.job("prior")
+        with routing.connection(True) as db:
+            routing.release_resources(db, job["id"], job["attempt_id"])
+        prepare = workspace.working_directory
+        def check_lease(*args, **kwargs):
+            self.assertEqual([(r["kind"], r["attempt_id"]) for r in self.leases("prior")],
+                             [("workspace", job["attempt_id"])])
+            return prepare(*args, **kwargs)
+        with patch.object(workspace, "working_directory", side_effect=check_lease) as prep, \
+             patch.object(dispatch_worker, "run_codex", return_value="completed"):
+            dispatch_worker.main("prior", job["attempt_id"])
+            prep.assert_called_once()
+        self.assertEqual(self.job("prior")["status"], "completed")
+        self.submit("lost")
+        job = self.job("lost")
+        dispatch_worker.save(job, {"worker": 123, "session_id": "native"}, native_session="native")
+        self.assertEqual({r["kind"] for r in self.leases("lost")}, {"workspace", "session"})
+        self.denied("next", "lost", resume="native")
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET updated=0 WHERE id='lost'")
+        with patch.object(routing, "worker_alive", return_value=False):
+            routing.reap_interrupted()
+        self.assertEqual(self.job("lost")["status"], "aborted")
+        self.assertEqual(self.leases("lost"), [])
+        self.assertEqual(self.submit("next", resume="native")["status"], "running")
+
+    def test_worker_recheck_refuses_before_preparing_a_conflicting_worktree(self):
+        subprocess.run(["git", "-C", str(self.project), "init", "-q"], check=True)
+        self.submit("owner")
+        owner = self.job("owner")
+        target = workspace.plan_working_directory(owner).target
+        with routing.connection(True) as db:
+            # Simulate a launcher from before workspace leases existed.
+            db.execute("""INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,
+                executor,status,created,updated,started,attempt_id,trace)
+                VALUES('late','room','task',?,'write','low','','codex','running',1,1,1,'late',?)""",
+                (str(self.project), json.dumps({"launch_pid": os.getpid()})))
+        with patch.object(workspace, "working_directory") as prepare:
+            dispatch_worker.main("late", "late")
+            prepare.assert_not_called()
+        self.assertEqual(self.job("late")["status"], "failed")
+        self.assertEqual(self.job("owner")["status"], "running")
+        self.assertEqual(self.leases("late"), [])
+        self.assertFalse(target.exists())
+
+    def test_stale_attempt_and_v6_running_worker(self):
+        self.submit("old")
+        with routing.connection(True) as db:
+            db.execute("DROP TABLE resource_leases")
+            db.execute("PRAGMA user_version=6")
+            db.execute("UPDATE jobs SET attempt_id=NULL,trace=? WHERE id='old'",
+                       (json.dumps({"workdir": str(self.project), "session_id": "legacy"}),))
+        with routing.connection() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
+        self.denied("new", "old", mode="read-only", resume="legacy")
+        self.denied("new", "old", conversation="elsewhere")
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET status='failed' WHERE id='old'")
+        self.submit("new")
+        self.assertEqual(self.leases("old"), [])
+        with routing.connection(True) as db:
+            db.execute("""INSERT INTO resource_leases VALUES
+                ('session:codex:stale','new','former','room','session','exclusive','stale',1)""")
+        self.submit("sibling", path=self.root / "home")
+        self.assertEqual({r["attempt_id"] for r in self.leases("new")}, {self.job("new")["attempt_id"]})

@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![Version](https://img.shields.io/badge/version-2.2.5-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.3.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -50,8 +50,10 @@
   随时展开正在跑的命令、PowerShell、代码/Markdown 读取与文件 Diff（自带语法高亮与红绿增删标记），还能核对派单方与执行方的真实模型、思考强度，以及输入/输出 Token 和缓存命中。日志较长时，面板会标出尚未显示的派单内容或答复。点击「查看完整」即可读到末尾。
 - **Codex 双模式选模：默认稳走配置，按需解锁自选（v2.2）**  
   默认「**跟随配置**」：走 `ANTIGRAVITY_MONITOR_CODEX_MODEL` 或本机 CLI 默认模型，并由服务端拦住 AI 擅自换模型。在宽栏顶栏「**Codex 模型**」（窄侧栏在 Fast 开关右侧）切到「**允许按单指定**」后，可直接从本机 Codex 实时模型列表选一个跨对话持续生效的默认模型，也支持用户在对话或自定义规则里传 `codex_model` 临时覆盖当单（优先级：`单次参数 > 面板默认模型 > 环境变量 > CLI 默认`）。切换 DSH 保留选择，切回「跟随配置」暂停生效；**两种模式下，Antigravity 始终按任务智能分配 `effort`**。
-- **随插件启用的协作规则**
-  新对话会加载插件自带的派单与验收规则。派单前明确范围，按实际工作目录验收代码或预览交付文件；用户说「先讲方案」或「暂停」时尊重当前指示。可以直接使用，也可以用自己的工作流补充。已有的全局规则由用户管理。
+- **在任务卡里回答 Codex 或 DSH 的问题**
+  执行中可以先写草稿。出现「等你回复」时，点击顶部提醒跳到对应问题，点选选项或填写自己的答案。提交后，「我的回复」按题保留实际发出的内容，执行器确认后会显示「已送达」。重新打开面板也能回看。任务结束后，点「回复并继续」可以在原执行器会话和工作目录开始下一轮。
+- **随插件启用的默认主动派单规则**
+  安装启用插件后，新对话会自动加载内置协作规则：Antigravity 默认专注架构规划、独立验收与总结汇报，遇到功能实现、重构、写脚本、补单测、批处理与可视化等工作会**默认主动派单**给当前执行器（Codex 或 DSH），无需每次手动提醒；1–3 行微小改动与快速只读查询由 Antigravity 直接完成，用户说「你直接改」「先讲方案」或「暂停」时严格遵从。如需深度自定义分工，可复制 `examples/codex-delegation-rule.md` 到全局规则目录覆盖或补充。
 - **派单后自动跟进**
   在支持 `schedule` 且启用插件跟进钩子的 Antigravity 对话中，点选执行器后，定时器会自动把这一单的状态送回原对话。任务结束后，Antigravity 读取本对话的结果文件，核对交付并汇报。自动跟进无需单独授权查进度，每单最多跟进 20 次。定时唤醒按宿主的常规用量计。关闭跟进钩子时仍可在面板查看进度。
 
@@ -89,6 +91,7 @@
 >   免 Node.js 官方脚本：`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` ｜ 或 `npm install -g @openai/codex`
 > - **macOS 用户**：官方 `Codex.app` 通常自带内置 CLI，插件会自动扫到。
 > - **在哪里登录？** 插件本身**不用登录**，直接复用本机 Codex 登录态（与桌面端共用）。终端跑 `codex login status` 可查状态，未登录跑 `codex login` 即可。
+> - **为什么桌面端也有派单对话？** Monitor 通过本机 CLI 的 `codex app-server` 创建会话，桌面端可以打开同一段对话。支持归类的 CLI 会把新对话放到派单目录所属的桌面项目；临时目录或尚未加入桌面的项目统一放在「Monitor 派单」。续跑时保留你已有的归类。
 
 <details>
 <summary><strong>🔑 使用 DeepSeek Harness（DSH）？点这里看凭据与桌面端登录态配置</strong></summary>
@@ -186,8 +189,8 @@ python install.py verify
 
 ## 进阶玩法与常用配置
 
-### 可选：让 Antigravity 遇到杂活自动派单
-想让 Antigravity 碰到写脚本、重构、补单测等任务时自动调起 Codex / DSH 并弹出监控面板？把 [`examples/codex-delegation-rule.md`](./examples/codex-delegation-rule.md) 复制到 `~/.gemini/config/rules/` 即可。
+### 可选：深度自定义全局派单规则
+插件内置规则已默认引导 Antigravity 将编码实现、重构、脚本、补单测、批处理与方案评审主动派给 Codex / DSH。如果你想按个人或团队习惯进一步细化分工模板，可以把 [`examples/codex-delegation-rule.md`](./examples/codex-delegation-rule.md) 复制到 `~/.gemini/config/rules/` 后自行调整。
 
 <details>
 <summary><strong>🛠️ 环境变量、便携版 CLI 路径与手动中止/归档命令（点击展开）</strong></summary>

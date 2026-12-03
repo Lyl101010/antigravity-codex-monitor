@@ -1,5 +1,6 @@
 """Resolve the physical working directory shared by a conversation's executors."""
 from contextlib import closing
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -28,8 +29,22 @@ def workspace_path(value):
     return Path(path)
 
 
+def physical_path(value):
+    return workspace_path(workspace_path(value).resolve())
+
+
+def canonical_key(path):
+    return os.path.normcase(str(physical_path(path)))
+
+
+def paths_overlap(first, second):
+    # Path compares complete components, including drive/UNC roots and Windows case.
+    a, b = physical_path(first), physical_path(second)
+    return a.is_relative_to(b) or b.is_relative_to(a)
+
+
 def scratch_root():
-    return Path(os.environ.get("ANTIGRAVITY_SCRATCH_DIR") or Path.home() / ".gemini/antigravity/scratch").resolve()
+    return physical_path(os.environ.get("ANTIGRAVITY_SCRATCH_DIR") or Path.home() / ".gemini/antigravity/scratch")
 
 
 def scratch_session(path, root):
@@ -179,7 +194,14 @@ def git_root(cwd, *, writing=False):
 
 
 def git(repo, *args, check=True, input_data=None):
-    result = subprocess.run(["git", "-C", str(repo), *map(str, args)], input=input_data, capture_output=True)
+    # Detach stdin so MCP stdio servers on Windows never share their JSON-RPC pipe with git.
+    io = {"input": input_data} if input_data is not None else {"stdin": subprocess.DEVNULL}
+    result = subprocess.run(
+        ["git", "-C", str(repo), *map(str, args)],
+        capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        **io,
+    )
     if check and result.returncode:
         raise ValueError(result.stderr.decode("utf-8", "replace").strip() or f"Git 退出码 {result.returncode}")
     return result
@@ -465,27 +487,61 @@ def extend_checkout(repo, target, scope, covered, base):
             git(repo, "worktree", "remove", "--force", snapshot)
 
 
-def working_directory(job, *, resume_directory=None):
+@dataclass(frozen=True)
+class WorkspacePlan:
+    directory: Path
+    repo: Path | None = None
+    target: Path | None = None
+    relative: Path | None = None
+    managed: bool = False
+    create: bool = False
+    resume_source: Path | None = None
+
+    @property
+    def resource_path(self):
+        # Even a scoped checkout can update the worktree's index and submodules.
+        return self.target or self.repo or self.directory
+
+    def record(self):
+        return {key: str(value) if isinstance(value, Path) else value for key, value in vars(self).items()}
+
+    @classmethod
+    def from_record(cls, record):
+        return cls(**{key: Path(value) if isinstance(value, str) else value for key, value in record.items()})
+
+
+def plan_working_directory(job, resume_directory=None, *, busy_worktrees=()):
     root = scratch_root()
     conversation = job["conversation"]
-    cwd = workspace_path(workspace_path(job["cwd"]).resolve()) if job["cwd"] else None
+    cwd = physical_path(job["cwd"]) if job["cwd"] else None
+    native = None
+    if "parent_dispatch_id" in job.keys() and job["parent_dispatch_id"]:
+        # Parent continuations inherit the mode and the already selected physical workspace.
+        # Running the checkout selector again could move DSH to a different native session.
+        checkouts = root / "worktrees"
+        if cwd != checkouts and cwd.is_relative_to(checkouts):
+            resource = checkouts / cwd.relative_to(checkouts).parts[0]
+        else:
+            resource = git_root(cwd, writing=True) if job["mode"] == "write" else None
+        return WorkspacePlan(cwd, repo=resource, resume_source=cwd)
     if job["resume"]:
         cwd = resume_directory or previous_directory(job, root, cwd) or cwd
         if cwd is None:
             raise ValueError("找不到续跑会话的工作目录，请传入该轮记录的 cwd")
+        cwd = native = physical_path(cwd)
     elif cwd is None or cwd == root:
         cwd = previous_directory(job, root)
         if cwd is None:
             cwd = root / "conversations" / ("chat-" + digest(conversation))
-            cwd.mkdir(parents=True, exist_ok=True)
+            return WorkspacePlan(physical_path(cwd), create=True)
     reuse = scratch_session(cwd, root)
     writing = job["mode"] == "write"
     parent = root / "worktrees"
     if not writing and (reuse or (job["resume"] and not cwd.is_relative_to(parent))):
-        return cwd
+        return WorkspacePlan(cwd, resume_source=native)
     repo = git_root(cwd, writing=writing)
     if repo is None or reuse:
-        return cwd
+        return WorkspacePlan(cwd, resume_source=native)
     managed = repo.parent == parent
     if managed:
         # A resumed worker may point directly at a checkout created before submodules were seeded.
@@ -496,27 +552,46 @@ def working_directory(job, *, resume_directory=None):
                     cwd, repo = source / cwd.relative_to(repo), source
                     break
         else:
-            return cwd
+            return WorkspacePlan(cwd, repo=repo, resume_source=native)
     elif job["resume"] and not writing:
-        return cwd
+        return WorkspacePlan(cwd, resume_source=native)
     # A user may explicitly select a Codex Desktop worktree as their project. Only reuse a
     # legacy CLI checkout when the launch record shows that it was isolated from its target.
     if job["resume"] and job["executor"] == "codex" and repo.is_relative_to(routing.database().parent / "worktrees"):
         launches = load_codex_dispatches(routing.database().with_name("codex-worker-dispatches.json"))
         if any(row.get("session_id") == job["resume"] and row.get("target_root")
                and not workspace_path(row["target_root"]).resolve().is_relative_to(repo) for row in launches):
-            return cwd
+            return WorkspacePlan(cwd, repo=repo, resume_source=native)
     target = checkout_path(root, conversation, repo)
-    if job["mode"] == "read-only" and not target.exists():
-        return cwd
+    if not writing and not managed and (not target.exists() or
+            any(paths_overlap(target, path) for path in busy_worktrees)):
+        return WorkspacePlan(cwd, resume_source=native)
+    relative = cwd.relative_to(repo)
+    directory = physical_path(target / relative)
+    if physical_path(target) != target or not directory.is_relative_to(target):
+        raise ValueError(f"任务路径超出会话工作树：{target / relative}")
+    return WorkspacePlan(directory, repo, target, relative, managed, resume_source=native)
+
+
+def working_directory(job, resume_directory=None, *, plan=None):
+    plan = plan or plan_working_directory(job, resume_directory)
+    if physical_path(plan.directory) != plan.directory:
+        raise ValueError(f"任务目录的物理路径已更改：{plan.directory}")
+    if plan.create:
+        plan.directory.mkdir(parents=True, exist_ok=True)
+    if plan.target is None:
+        return plan.directory
+    repo, target, relative = plan.repo, plan.target, plan.relative
+    parent = target.parent
     parent.mkdir(parents=True, exist_ok=True)
     # Serialize checkout creation across worker processes, without locking the dispatch database.
     with closing(sqlite3.connect(parent / "worktrees.sqlite", timeout=120)) as lock:
         lock.execute("BEGIN IMMEDIATE")
+        if physical_path(target) != target or physical_path(target / relative) != plan.directory:
+            raise ValueError(f"任务路径超出会话工作树：{target / relative}")
         lock.execute("CREATE TABLE IF NOT EXISTS coverage (target TEXT, scope TEXT, base TEXT, PRIMARY KEY(target,scope))")
         lock.execute("CREATE TABLE IF NOT EXISTS submodule_scopes (target TEXT, scope TEXT, PRIMARY KEY(target,scope))")
         lock.execute("CREATE TABLE IF NOT EXISTS submodule_layouts (target TEXT PRIMARY KEY, layout TEXT NOT NULL)")
-        relative = cwd.relative_to(repo)
         fresh = not target.exists()
         if fresh:
             create_checkout(repo, target, relative)
@@ -526,7 +601,7 @@ def working_directory(job, *, resume_directory=None):
         elif git_root(target) != target or not (target / ".git").is_file():
             raise ValueError(f"会话的 Git 工作树不可用：{target}")
         workdir = target / relative
-        if not workdir.resolve().is_relative_to(target):
+        if physical_path(workdir) != plan.directory:
             raise ValueError(f"任务路径超出会话工作树：{relative}")
         rows = lock.execute("SELECT scope,base FROM coverage WHERE target=?", (str(target),)).fetchall()
         covered = {Path(row[0]) for row in rows}
@@ -535,10 +610,10 @@ def working_directory(job, *, resume_directory=None):
         else:
             base = checkout_base(target)
             if not fresh:
-                covered = prior_scopes(target, conversation)
+                covered = prior_scopes(target, job["conversation"])
         if not base:
             covered.add(Path("."))  # An unborn checkout is seeded from the full working tree.
-        if not fresh and not managed and not any(relative.is_relative_to(old) for old in covered):
+        if not fresh and not plan.managed and not any(relative.is_relative_to(old) for old in covered):
             extend_checkout(repo, target, relative, covered, base)
         if not workdir.exists():
             workdir.parent.mkdir(parents=True, exist_ok=True)

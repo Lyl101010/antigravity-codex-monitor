@@ -38,6 +38,20 @@ def _clip_turn_text(turn, limit):
             turn[key] = value[:limit]
 
 
+def _reply_preview(receipt, budget):
+    items = receipt.get("answer_items", [])
+    if not items or _payload_size(items) <= budget // 8:
+        return receipt
+    # One very large answer must still leave space for the rest of the task.
+    limit = min(1024, budget // 48)
+    def preview(text):
+        return text if len(text) <= limit else text[:limit] + "…"
+    first = items[0]
+    return {**receipt, "answer_items_truncated": True,
+            "answer_items": [{"question": preview(first["question"]),
+                              "values": [preview(v) for v in first["values"][:1]]}]}
+
+
 def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
     try:
         size = _payload_size(state)
@@ -80,6 +94,28 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
                     details.append((session, turn, field, marker, records))
                     turn[field], turn[marker] = [], len(records)
 
+    if _payload_size(state) > max_bytes:
+        for session in sessions:
+            for turn in session.get("turns", []):
+                history = turn.get("question_replies")
+                if not history:
+                    continue
+                latest = turn.get("latest_question_reply")
+                if latest:
+                    turn["latest_question_reply"] = _reply_preview(latest, max_bytes)
+                # The latest receipt is already present on the turn. Keep it there
+                # and fit the other answers newest-first alongside paged log data.
+                history_ids = {r["reply_id"] for r in history}
+                for question in turn.get("pending_questions", []):
+                    prior = question.get("latest_reply")
+                    if prior and prior["reply_id"] in history_ids:
+                        question["latest_reply"] = {k: v for k, v in prior.items() if k != "answer_items"}
+                older = [_reply_preview(r, max_bytes) for r in history if not latest or r["reply_id"] != latest["reply_id"]]
+                turn["question_replies"] = []
+                if older:
+                    turn["omitted_question_replies"] = len(older)
+                    details.append((session, turn, "question_replies", "omitted_question_replies", older))
+
     if len(sessions) > 1 and _payload_size(state) > max_bytes:
         # Long prompts and answers are also common in parallel reviews.
         for session in sessions:
@@ -110,7 +146,8 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
         parts = [part for part in details if id(part[1]) in retained]
         parts.sort(key=lambda part: (_session_priority(part[0], session_id, dispatch_id),
                                      bool(dispatch_id and part[1].get("dispatch_id") == dispatch_id),
-                                     part[1].get("started_ms") or 0, part[2] == "events"), reverse=True)
+                                     part[1].get("started_ms") or 0,
+                                     {"question_replies": 2, "events": 1}.get(part[2], 0)), reverse=True)
         # Preserve each turn's latest activity, then fill backwards from the selected log.
         for tail_only in (True, False):
             for _, turn, field, marker, records in parts:
@@ -160,6 +197,12 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
         state.pop("generated_at", None)
         if _payload_size(state) <= max_bytes:
             return state
+    # At the smallest budgets preserve the focused turn, its action tokens and the poll fingerprint.
+    for key in ("opened_at_ms", "server_time_ms", "write_sandbox"):
+        if key in state:
+            state.pop(key)
+            if _payload_size(state) <= max_bytes:
+                return state
     raise ValueError("Dashboard session exceeds its byte budget")
 
 

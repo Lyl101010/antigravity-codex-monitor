@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English**
 
-[![Version](https://img.shields.io/badge/version-2.2.5-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.3.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -50,8 +50,10 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
   Expand live shell/PowerShell output, syntax-highlighted source & Markdown reads, and red/green diffs. Check the real dispatcher and executor model, reasoning effort, and input/output/cache token totals at a glance. When long logs shorten a prompt or reply in the panel, use the inline button to read the full text.
 - **Two-Mode Codex Model Control (v2.2)**  
   Defaults to **Follow configuration** (`ANTIGRAVITY_MONITOR_CODEX_MODEL` or local CLI default, blocking accidental model overrides). Switch to **Allow per-dispatch override** in the toolbar's Codex model settings (next to Codex Fast in narrow panes) to pick a persistent default across all local conversations from your live Codex CLI catalog, or pass an explicit `codex_model` for a single dispatch (`param > panel default > env > CLI default`). DSH preserves the selection, returning to **Follow configuration** suspends it, and **Antigravity keeps auto-selecting `effort` in both modes**.
-- **Built-in collaboration rules**
-  Enabling the plugin loads scoped dispatch and acceptance guidance in new conversations. The host respects plan-only and pause requests, checks the worker’s actual directory and previews exported deliverables when appropriate. Existing global rules remain user-managed.
+- **Answer Codex and DSH questions in the task card**
+  Draft a reply while a task runs. When the executor asks a question, select its notification to jump to the right card, then pick an option or enter your own text. The card keeps the submitted answers under each question and shows delivery status. You can reopen the panel to read them. After a task finishes, use the reply button to continue in the same executor session and working directory.
+- **Built-in proactive delegation rules**
+  Enabling the plugin automatically loads collaboration rules in new conversations: Antigravity focuses on architecture planning, independent verification, and user-facing summaries, and **proactively dispatches** feature coding, refactoring, scripting, test authoring, batch work, visualizations, and read-only reviews to the active executor (Codex or DSH) without needing repeated reminders. Antigravity still handles 1–3 line micro-edits and quick lookups directly, and strictly honors explicit requests to edit directly, plan only, or pause. Copy `examples/codex-delegation-rule.md` into `~/.gemini/config/rules/` to customize the split further.
 - **Automatic dispatch follow-up**
   With Antigravity's built-in scheduler and the plugin's follow-up hook enabled, choosing an executor is enough. Each wake delivers a scoped receipt to the original conversation. It reads the terminal result from its own artifacts, verifies the deliverable and reports back. Automatic follow-up needs no separate status-tool approval. Each dispatch has at most 20 checks. Wake-ups use normal host model usage. The panel remains available if the hook is disabled.
 
@@ -77,6 +79,7 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
 > - **Windows users**: Run `python install.py doctor` first. If no usable Codex CLI is found (for example, if you only installed the desktop app), install the standalone Codex CLI (`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` or `npm install -g @openai/codex`).
 > - **macOS users**: Official `Codex.app` bundles an internal `codex` binary that the monitor auto-detects.
 > - **Where do I sign in?** The plugin never handles login itself—it reuses your local Codex session (shared with the desktop app). Check with `codex login status`, or sign in via `codex login`.
+> - **Why do dispatched chats appear in Codex Desktop?** Monitor starts the session through the local CLI's `codex app-server`. The desktop app can open that same chat. On CLI versions that support sidebar organization, new chats appear under the desktop project containing the dispatch directory. Chats from other directories share the **Monitor 派单** section. Resuming a chat preserves its placement.
 
 <details>
 <summary><strong>🔑 Using DeepSeek Harness (DSH)? Click for credentials & stored-auth setup</strong></summary>

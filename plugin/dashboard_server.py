@@ -17,6 +17,7 @@ import json
 import os
 import pathlib
 import re
+import socket
 import sqlite3
 import threading
 import time
@@ -172,7 +173,7 @@ def read_session_header(path):
 
 
 @lru_cache(maxsize=128)
-def find_unindexed_rollout(directory, session_id, time_window):
+def find_unindexed_rollout(directory, session_id, time_window, owned=False):
     # Native rollout filenames end in the session ID. Cache lookups briefly so
     # polling a selected job without a native session only walks history once.
     if not re.fullmatch(r"[\w-]{1,128}", session_id):
@@ -181,17 +182,31 @@ def find_unindexed_rollout(directory, session_id, time_window):
         if path.suffix == ".jsonl" or path.name.endswith(".jsonl.zst"):
             actual = existing_rollout(path)
             header = read_session_header(actual)
-            if header and header["source"] == "exec" and header["session_id"] == session_id:
+            if header and header["session_id"] == session_id and (header["source"] == "exec" or owned and header["source"] == "vscode"):
                 return actual
     return None
 
 
-def collect_exec_threads(limit=30, include_session_ids=(), scan_sessions=True, *, focus_session_id=""):
-    threads, _ = _collect_exec_threads(limit, include_session_ids, scan_sessions, focus_session_id=focus_session_id)
+def owned_rollouts(launches):
+    paths = {}
+    for launch in launches:
+        sid = launch.get("registered_sid")
+        if routing.is_identity(sid) and (sid not in paths or launch.get("native_rollout_path")):
+            paths[sid] = launch.get("native_rollout_path")
+    return paths
+
+
+def collect_exec_threads(limit=30, include_session_ids=(), scan_sessions=True, *, focus_session_id="", owned=None):
+    threads, _ = _collect_exec_threads(limit, include_session_ids, scan_sessions, focus_session_id=focus_session_id, owned=owned)
     return threads
 
 
-def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_lookahead=0, focus_session_id=""):
+def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_lookahead=0, focus_session_id="", owned=None):
+    if owned is None:
+        launches = routing.native_launches("", "", limit)
+        for sid in include_session_ids:
+            launches.extend(routing.native_launches("", "", 1, session_id=sid))
+        owned = owned_rollouts(launches)
     include_session_ids = set(include_session_ids)
     by_sid = {}
     latest_omitted_ms = float("-inf")
@@ -204,12 +219,11 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
                 uri = "file:////" + uri.removeprefix("file://")
             with closing(sqlite3.connect(f"{uri}?mode=ro", uri=True)) as con:
                 query = """
-                    SELECT id, rollout_path, cwd, created_at, updated_at, model, reasoning_effort, tokens_used
+                    SELECT id, rollout_path, cwd, created_at, updated_at, model, reasoning_effort, tokens_used, source
                     FROM threads
-                    WHERE source = 'exec'
                 """
                 db_limit = limit + db_lookahead if limit >= 0 else -1
-                rows = con.execute(query + " ORDER BY updated_at DESC LIMIT ?", (db_limit + 1 if db_limit >= 0 else -1,)).fetchall()
+                rows = con.execute(query + " WHERE source = 'exec' ORDER BY updated_at DESC LIMIT ?", (db_limit + 1 if db_limit >= 0 else -1,)).fetchall()
                 if db_limit >= 0 and len(rows) > db_limit:
                     omitted_ms = to_epoch_ms(rows.pop()[4])
                     # SQLite's updated_at is stored in whole seconds.
@@ -219,14 +233,29 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
                     for start in range(0, len(ids), 500):
                         batch = ids[start:start + 500]
                         placeholders = ",".join("?" for _ in batch)
-                        rows += con.execute(query + f" AND id IN ({placeholders})", batch).fetchall()
+                        rows += con.execute(query + f" WHERE source = 'exec' AND id IN ({placeholders})", batch).fetchall()
+                # The global query stays exec-only. Query a desktop thread only by its owned ID.
+                ids = tuple(owned)
+                for start in range(0, len(ids), 500):
+                    batch = ids[start:start+500]
+                    placeholders = ",".join("?" for _ in batch)
+                    rows += con.execute(query + f" WHERE source = 'vscode' AND id IN ({placeholders})", batch).fetchall()
             for r in rows:
                 rp = str(existing_rollout(pathlib.Path(clean_path(r[1])))) if r[1] else ""
+                hdr = None
+                if rp:
+                    hdr = read_session_header(pathlib.Path(rp))
+                    if hdr and (hdr["session_id"] != r[0] or
+                                not (hdr["source"] == "exec" or r[0] in owned and hdr["source"] == "vscode")):
+                        continue
+                    if (r[0] in owned or r[8] == "vscode") and not hdr:
+                        continue
                 stamp = run_models.signature(pathlib.Path(rp)) if rp else None
                 mtime = stamp[1] / 1e9 if stamp else (r[4] or 0)
                 by_sid[r[0]] = {
                     "session_id": r[0],
                     "rollout_path": rp,
+                    "source": hdr["source"] if hdr else r[8],
                     "cwd": clean_path(r[2]),
                     "created_at": r[3],
                     "updated_at": mtime,
@@ -247,6 +276,14 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
     else:
         day_dirs = [p for p in SESSIONS_DIR.glob("*/*/*") if p.is_dir()]
     def discovered_files():
+        for sid, registered_path in owned.items():
+            path = existing_rollout(pathlib.Path(registered_path)) if registered_path else None
+            if path is None and sid not in by_sid:
+                path = find_unindexed_rollout(SESSIONS_DIR, sid, int(time.monotonic() // 30), owned=True)
+            if path:
+                hdr = read_session_header(path)
+                if hdr and hdr["session_id"] == sid:
+                    yield path
         for directory in day_dirs:
             yield from rollout_files(directory)
         if focus_session_id and focus_session_id not in by_sid and state_db.is_file() and limit >= 0:
@@ -260,7 +297,7 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
         except OSError:
             continue
         hdr = read_session_header(fp)
-        if not hdr or hdr.get("source") != "exec":
+        if not hdr or not (hdr["source"] == "exec" or hdr["source"] == "vscode" and hdr["session_id"] in owned):
             continue
         sid = hdr["session_id"]
         if not sid:
@@ -273,6 +310,7 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
             by_sid[sid] = {
                 "session_id": sid,
                 "rollout_path": str(fp),
+                "source": hdr["source"],
                 "cwd": hdr["cwd"],
                 "created_at": hdr["created_at"],
                 "updated_at": st.st_mtime,
@@ -377,7 +415,7 @@ def parse_rollout(path_str, *, summary_only=False):
             current["turn_id"] = turn_id
             anonymous_turn = False
         if current is None or new or (turn_id and current.get("turn_id") != turn_id):
-            if new and current and current["status"] == "running":
+            if current and current["status"] == "running":
                 # Old rollouts can omit task_complete. A later user turn proves
                 # the previous turn ended, but does not record its outcome.
                 current["status"] = "unverified"
@@ -641,16 +679,23 @@ def dispatch_windows(dispatches, sessions):
         ended = to_epoch_ms(dispatch.get("ended_at"))
         if did and started and (ended is not None or dispatch.get("status") == "running"):
             session_windows[did] = (started, ended, strip_discipline_footer(dispatch.get("prompt_preview") or ""))
-    if windows:
+    active_job_sessions = set()
+    last_job_end = {}
+    if sessions:
         with routing.connection() as db:
             if db is not None:
-                rows = db.execute("""SELECT id,started,CASE WHEN status!='running' THEN updated END,substr(prompt,1,4000),
-                    coalesce(nullif(json_extract(trace,'$.session_id'),''),nullif(json_extract(trace,'$.resume_session_id'),''),resume) AS sid
+                registered = "nullif(native_session_id,'')," if db.execute("PRAGMA user_version").fetchone()[0] >= 9 else ""
+                rows = db.execute(f"""SELECT id,started,CASE WHEN status!='running' THEN updated END,substr(prompt,1,4000),
+                    coalesce({registered}nullif(json_extract(trace,'$.session_id'),''),nullif(json_extract(trace,'$.resume_session_id'),''),resume) AS sid
                     FROM jobs WHERE executor='codex' AND started IS NOT NULL AND sid IN (SELECT value FROM json_each(?))""",
-                    (json.dumps(list(windows)),))
+                    (json.dumps(list(sessions)),))
                 for did, started, ended, prompt, sid in rows:
                     windows.setdefault(sid, {})[did] = (started, ended, strip_discipline_footer(prompt))
-    return windows
+                    if ended is None:
+                        active_job_sessions.add(sid)
+                    else:
+                        last_job_end[sid] = max(last_job_end.get(sid, 0), ended)
+    return windows, active_job_sessions, last_job_end
 
 
 def matches_preview(prompt, preview):
@@ -661,6 +706,8 @@ def match_launcher_turn(turns, dispatch, started_ms, claimed, windows, *, comple
     """A successful exit belongs to one turn, even when the native session was resumed."""
     sid = dispatch.get("session_id")
     did = dispatch.get("dispatch_id")
+    if dispatch.get("native_turn_id"):
+        return next((t for t in turns if t["turn_id"] == dispatch["native_turn_id"]), None)
     own_window = windows.get(did)
     if not started_ms and not completed and not windows:
         return turns[-1] if turns else None
@@ -721,13 +768,21 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
     recent = [] if selection is not None else routing.native_launches(conversation, "", job_limit)
     if include_dispatch_id and selection is None:
         recent += routing.native_launches(conversation, include_dispatch_id, 1)
+    if include_session_id and selection is None:
+        recent += routing.native_launches(conversation, "", 1, session_id=include_session_id)
     known = {d["dispatch_id"]: d for d in dispatches if d.get("dispatch_id")}
     for record in recent:
         if record["dispatch_id"] not in known:
             known[record["dispatch_id"]] = record
             dispatches.append(record)
-        elif not known[record["dispatch_id"]].get("session_id"):
-            known[record["dispatch_id"]]["session_id"] = record["session_id"]
+        else:
+            entry = known[record["dispatch_id"]]
+            if record.get("registered_sid") or not entry.get("session_id"):
+                entry["session_id"] = record["session_id"]
+            if record.get("registered_sid"):
+                entry["registered_sid"] = record["registered_sid"]
+            if record.get("native_turn_id"):
+                entry["native_turn_id"] = record["native_turn_id"]
     target_sids = dispatch_session_ids(dispatches, include_session_id, include_dispatch_id)
     legacy = legacy_dispatch.conversation_launches(conversation) if conversation else None
     if conversation:
@@ -745,14 +800,19 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         if conversation and not any(not item.session for item in legacy):
             native_limit = 0
         threads, latest_omitted_ms = _collect_exec_threads(native_limit, target_sids, db_lookahead=1,
-                                                          focus_session_id=include_session_id)
+                                                          focus_session_id=include_session_id, owned=owned_rollouts(recent))
 
     sessions = []
     by_sid = {}
     repo_identity = cache(_resolve_repo_identity)
 
+    desktop_sessions = set()
+    desktop_jobs = {(d["session_id"], d["dispatch_id"]) for d in dispatches if d.get("registered_sid")}
+
     def add_rollout_sessions(rollout_threads):
         for th in rollout_threads:
+            if th.get("source") == "vscode":
+                desktop_sessions.add(th["session_id"])
             turns = parse_rollout(th["rollout_path"], summary_only=True) if query else parse_rollout(th["rollout_path"])
             if not turns:
                 continue
@@ -812,24 +872,21 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
             dispatch.get("dispatcher_model"), dispatch.get("dispatcher_effort"))
         if dispatch_id and dispatch_id not in session["dispatch_ids"]:
             session["dispatch_ids"].append(dispatch_id)
-        if status == "running" and dispatch.get("run_token") and dispatch_log.lease_path(DISPATCH_LOG, dispatch):
+        if status == "running" and dispatch.get("run_token") and dispatch_log.active(DISPATCH_LOG, dispatch) is True:
             turn["cancel_token"] = dispatch["run_token"]
+            turn["worker_running"] = True
         elif (status == "running" and not dispatch.get("run_token") and dispatch.get("session_id")
               and dispatch["session_id"] == session.get("session_id") and turn["status"] in ("completed", "failed", "aborted")):
             historical_results[dispatch_log.record_key(dispatch)] = turn["status"]
-        if status == "aborted":
-            turn["status"] = "aborted"
-            if dispatch.get("ended_at"):
-                turn["ended_fmt"] = fmt_ts(dispatch["ended_at"])
-                turn["ended_at"] = dispatch["ended_at"]
-            for event in turn.get("events", []):
-                if event.get("phase") == "waiting":
-                    event["phase"] = "interrupted"
-        if status == "failed" and turn["status"] != "aborted":
-            turn["status"] = "failed"
+        if status in ("aborted", "failed"):
+            if turn["status"] != "aborted":
+                turn["status"] = status
+            ended = dispatch.get("ended_at") or turn.get("ended_at")
+            end_ms = to_epoch_ms(ended) or turn.get("last_event_ms") or turn.get("started_ms")
+            routing.finish_turn(turn, end_ms, fmt_ts, ended_at=ended)
 
     dispatches.sort(key=lambda d: to_epoch_ms(d.get("started_at")) or 0, reverse=True)
-    windows = dispatch_windows(dispatches, by_sid)
+    windows, active_sessions, last_job_end = dispatch_windows(dispatches, by_sid)
     for d in dispatches:
         status = d.get("status")
         try:
@@ -857,7 +914,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
             if turn is not None and (sid, turn["turn_id"]) not in matched_turns:
                 matched_turns.add((sid, turn["turn_id"]))
                 attach(session, turn, d, status)
-                if completed and turn["status"] == "running":
+                if completed and turn["status"] in ("running", "unverified"):
                     completed_launchers.append((session, turn, d.get("ended_at")))
                 session["status"] = rollout_turns[-1]["status"]
                 continue
@@ -955,42 +1012,68 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         legacy_dispatch.attach(sessions, legacy)
     requested = ([*selection[1], include_dispatch_id] if selection is not None else (include_session_id, include_dispatch_id))
     routing.merge_sessions(sessions, 0 if selection is not None else job_limit, requested, repo_identity, fmt_ts,
-                           conversation, summary_only=bool(query))
+                           conversation, summary_only=bool(query), resolve_continuations=not query)
     # Native terminal events and durable job results take precedence over launcher exits.
     for session, turn, ended_at in completed_launchers:
-        if turn["status"] != "running":
+        if turn["status"] not in ("running", "unverified"):
             continue
         turn["status"] = "completed"
         end_ms = to_epoch_ms(ended_at)
-        if end_ms is not None:
-            turn.update(ended_at=ended_at, ended_fmt=fmt_ts(ended_at),
-                        duration_s=round((end_ms - turn["started_ms"]) / 1000, 1))
-        for event in turn["events"]:
-            if event.get("phase") == "waiting":
-                event["phase"] = "interrupted"
+        routing.finish_turn(turn, end_ms, fmt_ts, ended_at=ended_at)
         if turn is session["turns"][-1]:
             session["status"] = "completed"
     if not conversation:
         legacy_dispatch.attach(sessions)
-    old_running = {r.get("dispatch_id") for r in dispatches if r.get("status") == "running" and not r.get("run_token")}
+    old_running = {r.get("dispatch_id") for r in dispatches if r.get("status") == "running"
+                   and not r.get("from_job") and not r.get("run_token")}
     if old_running:
         with routing.connection() as db:
             if db is not None:
                 old_running.difference_update(row[0] for row in db.execute("SELECT id FROM jobs WHERE status='running'"))
     quiet_cutoff = routing.now_ms() - 15 * 60_000
+    ended_launchers = {}
+    for d in dispatches:
+        sid = d.get("session_id")
+        if d.get("status") == "running":
+            if d.get("run_token") and dispatch_log.active(DISPATCH_LOG, d) is True:
+                active_sessions.add(sid)
+        else:
+            ended_launchers.setdefault(sid, []).append(d)
     visible_sessions = []
     for session in sessions:
         turns = session["turns"]
+        sid = session["session_id"]
         for turn in turns:
+            turn.setdefault("awaiting_user", False)
+            turn.setdefault("pending_questions", [])
+            turn.setdefault("latest_question_reply", None)
+            turn.setdefault("can_continue", False)
+            turn.setdefault("parent_dispatch_id", None)
+            turn.setdefault("origin", "agent")
             latest = max(turn.get("last_event_ms") or 0, turn.get("started_ms") or 0, session.get("updated_ms") or 0)
-            if turn.get("status") == "running" and turn.get("dispatch_id") in old_running and latest < quiet_cutoff:
+            did = turn.get("dispatch_id")
+            stale = did in old_running and latest < quiet_cutoff
+            if (turn.get("status") == "running" and "started_at" in turn and did not in old_running
+                    and not turn.get("worker_running")
+                    and sid not in active_sessions):
+                # A fresh independent local turn can start after a prior dispatch exits.
+                # An ambiguous ended dispatch is evidence to stop the clock, never to claim the turn.
+                start = turn.get("started_ms") or 0
+                stale = (last_job_end.get(sid, -1) >= start or latest < quiet_cutoff or any(
+                    (to_epoch_ms(d.get("ended_at")) or float("inf")) >= start
+                    and (not d.get("prompt_preview") or not turn.get("prompt")
+                         or matches_preview(turn["prompt"], strip_discipline_footer(d["prompt_preview"])))
+                    for d in ended_launchers.get(sid, ())))
+            if turn.get("status") == "running" and stale:
                 turn["status"] = "unverified"
+                routing.finish_turn(turn, None, fmt_ts)
                 if turn is turns[-1]:
                     session["status"] = "unverified"
             turn["direction"] = ("ag_to_" + (turn.get("executor") or "codex")
                                  if turn.get("dispatch_id") or turn.get("conversation_id") else turn.get("direction", "local_codex"))
-        if conversation:
-            owned = [t for t in turns if t.get("conversation_id") == conversation]
+        if conversation or sid in desktop_sessions:
+            owned = [t for t in turns if t.get("conversation_id") and (not conversation or t["conversation_id"] == conversation)
+                     and (sid not in desktop_sessions or t.get("native_session_id") == sid or (sid, t.get("dispatch_id")) in desktop_jobs)]
             if not owned:
                 continue
             last = owned[-1]
@@ -1005,7 +1088,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
                 for t in owned:
                     if (t.get("tokens") or {}).get("scope") == "session":
                         t["tokens"] = None
-            session.update(turns=owned, conversation_id=conversation, status=last["status"],
+            session.update(turns=owned, conversation_id=last["conversation_id"], status=last["status"],
                            dispatch_ids=[t["dispatch_id"] for t in owned if t.get("dispatch_id")])
         session["direction"] = session["turns"][-1]["direction"]
         session["model"] = session["turns"][-1].get("model", "")
@@ -1041,7 +1124,21 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "server_time_ms": int(time.time() * 1000),
         "sessions": visible,
+        "pending_questions": pending_question_notices(visible),
     }
+
+
+def pending_question_notices(sessions):
+    notices = []
+    for session in sessions:
+        for turn in session["turns"]:
+            for q in turn.get("pending_questions", []):
+                first = q["questions"][0]
+                notices.append(dict(conversation_id=turn["conversation_id"], dispatch_id=turn["dispatch_id"],
+                    session_id=session["session_id"], executor=turn["executor"], task_title=turn.get("prompt", "")[:120],
+                    question_id=q["question_id"], header=first.get("header", ""), question=first.get("question", ""),
+                    notification_state=q["notification_state"]))
+    return notices
 
 
 def add_conversation_tasks(state, conversation, limit, session_id="", dispatch_id=""):
@@ -1051,18 +1148,23 @@ def add_conversation_tasks(state, conversation, limit, session_id="", dispatch_i
     state["history_session_ids"] = [row["session_id"] for row in rows[:limit]]
     scoped = build_state(50, session_id, dispatch_id, conversation=conversation)
     rows.extend(row for row in scoped["sessions"] if row["session_id"] not in history)
+    state["pending_questions"] = pending_question_notices(rows)
 
 
 def compute_fingerprint(include_session_id="", include_dispatch_id=""):
-    parts = [str(routing.fingerprint())]
+    # Quiet native sessions can cross the inactivity threshold without another file write.
+    parts = [str(routing.fingerprint()), str(int(time.time() // 60))]
     recover_launchers()
+    with routing.connection() as db:
+        if db is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 9:
+            for (registered,) in db.execute("""SELECT DISTINCT native_rollout_path FROM jobs
+                    WHERE executor='codex' AND native_rollout_path IS NOT NULL ORDER BY native_rollout_path"""):
+                parts.append(str(run_models.signature(existing_rollout(pathlib.Path(registered)))))
     summaries = workspace_names.summary_db()
     for path in (summaries, summaries.with_name(summaries.name + "-wal"), workspace_names.dsh_groups.home() / "storages/workspace.json"):
         parts.append(str(run_models.signature(path)))
     dispatch_stat = _dispatch_log_stat()
     if dispatch_stat is not None:
-        if any(not row.get("run_token") for row in dispatch_log.running(DISPATCH_LOG)):
-            parts.append(str(int(time.time() // 60)))
         mtime_ns, size = dispatch_stat
         parts.append(f"d:{mtime_ns}:{size}")
     state_db = state_database()
@@ -1107,16 +1209,44 @@ def compute_fingerprint(include_session_id="", include_dispatch_id=""):
 def stop_dispatch(dispatch_id, run_token, scope):
     if not isinstance(dispatch_id, str) or not dispatch_id or not isinstance(run_token, str) or not run_token:
         raise ValueError("请刷新面板后再中止当前任务")
-    snapshot = build_state(1, include_dispatch_id=dispatch_id, conversation=scope)
-    turn = next((t for session in snapshot["sessions"] for t in session["turns"]
-                 if t.get("dispatch_id") == dispatch_id and t.get("status") == "running"
-                 and t.get("cancel_token") == run_token), None)
-    if turn is None:
+    with routing.connection() as db:
+        job = None
+        if db is not None:
+            column = "attempt_id" if db.execute("PRAGMA user_version").fetchone()[0] >= 6 else "NULL"
+            job = db.execute(f"""SELECT conversation,executor,status,{column} AS attempt_id,
+                json_extract(trace,'$.dsh_control.run_token') AS control FROM jobs WHERE id=?""", (dispatch_id,)).fetchone()
+    if job and scope and job["conversation"] != scope:
         raise ValueError("当前范围内找不到这笔正在运行的任务")
-    if turn.get("executor") == "dsh":
+    attempt = job["attempt_id"] if job else None
+    if attempt == run_token:
+        with routing.connection(True) as db:
+            changed = db.execute("""UPDATE jobs SET cancel_requested=1
+                WHERE id=? AND conversation=? AND attempt_id=? AND status='running'""",
+                (dispatch_id, job["conversation"], run_token)).rowcount
+            if not changed:
+                raise ValueError("这笔任务已结束或已重新启动")
+            control = db.execute("SELECT json_extract(trace,'$.dsh_control.run_token') FROM jobs WHERE id=?",
+                                 (dispatch_id,)).fetchone()[0]
+        if job["executor"] == "codex":
+            dispatch_log.request_stop(dispatch_id, path=DISPATCH_LOG, attempt_id=run_token)
+        elif control:
+            try:
+                dsh_control.request_stop(control)
+            except (FileNotFoundError, ValueError):
+                pass  # Worker released its lease after our durable stop request.
+        return {"requested": True}
+    # Older workers and standalone launchers have only the supervisor's token.
+    if not job and scope:
+        snapshot = build_state(1, include_dispatch_id=dispatch_id, conversation=scope)
+        if not any(t.get("dispatch_id") == dispatch_id and t.get("cancel_token") == run_token
+                   for session in snapshot["sessions"] for t in session["turns"]):
+            raise ValueError("当前范围内找不到这笔正在运行的任务")
+    if job and job["executor"] == "dsh":
+        if job["status"] != "running" or job["control"] != run_token:
+            raise ValueError("这笔任务已结束或已重新启动")
         dsh_control.request_stop(run_token)
     else:
-        dispatch_log.request_stop(dispatch_id, run_token, DISPATCH_LOG)
+        dispatch_log.request_stop(dispatch_id, run_token, DISPATCH_LOG, attempt_id=attempt)
     return {"requested": True}
 
 
@@ -1135,33 +1265,75 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
-    def update_json(self, result):
+    def update_json(self, result, status=None):
         body = json.dumps(result, ensure_ascii=False).encode("utf-8")
-        self.send_response(400 if "error" in result else 200)
+        self.send_response(status or (400 if "error" in result else 200))
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
+    def finish_rejected_upload(self, size):
+        # Windows may reset the socket if its receive buffer still contains the rejected body.
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + 0.5
+            while size > 0 and (remaining := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read1(min(size, 65536))
+                if not chunk:
+                    break
+                size -= len(chunk)
+        except OSError:
+            pass
+
     def do_POST(self):
         action = {"/api/conversation/delete": "delete", "/api/dispatch/stop": "stop",
+                  "/api/dispatch/continue": "continue", "/api/dispatch/question/reply": "question_reply",
                   "/api/update/install": "update", "/api/update/dismiss": "update"}.get(self.path)
+        reply_action = action in ("continue", "question_reply")
         if not action:
             self.send_error(404)
             return
         if (self.headers.get("Origin") != "http://" + self.headers["Host"]
                 or self.headers.get("X-Monitor-Action") != action
                 or self.headers.get_content_type() != "application/json"):
-            self.send_error(403)
+            if reply_action:
+                self.update_json({"error": "请求来源、动作或内容类型无效", "code": "forbidden", "conflicts": []}, 403)
+            else:
+                self.send_error(403)
+            try:
+                self.finish_rejected_upload(int(self.headers.get("Content-Length", "0")))
+            except ValueError:
+                pass
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 1024:
+            if reply_action and size > 262144:
+                self.update_json({"error": "回复请求超过 256 KiB", "code": "request_too_large", "conflicts": []}, 413)
+                self.finish_rejected_upload(size)
+                return
+            if size <= 0 or (not reply_action and size > 1024):
                 raise ValueError("请求大小无效")
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
                 raise ValueError("无效的请求")
-            if action == "stop":
+            if action == "question_reply":
+                receipt = routing.submit_question_reply(data.get("conversation_id"), data.get("dispatch_id"),
+                    data.get("question_id"), data.get("reply_id"), data.get("answers"), attempt_id=data.get("attempt_id", ""),
+                    expected_question_revision=data.get("expected_question_revision"), origin="panel")
+                result = {"reply_receipt": receipt, "requested": True}
+            elif action == "continue":
+                parent = routing.identity(data.get("parent_dispatch_id"))
+                with routing.connection() as db:
+                    owner = db.execute("SELECT conversation FROM jobs WHERE id=?", (parent,)).fetchone() if db else None
+                if not owner or data.get("conversation_id", owner[0]) != owner[0]:
+                    raise ValueError("当前对话找不到该父派单")
+                receipt = routing.continue_dispatch(owner[0], parent, data.get("dispatch_id"), data.get("reply"),
+                    expected_parent_revision=data.get("expected_parent_revision", ""), origin="panel",
+                    effort=data.get("effort"), codex_speed=data.get("codex_speed"), codex_model=data.get("codex_model"))
+                result = {"dispatch_receipt": receipt, "requested": True}
+            elif action == "stop":
                 result = stop_dispatch(data.get("dispatch_id"), data.get("run_token"), "")
             elif action == "delete":
                 result = conversation_delete.result(session_id=data.get("session_id"), dispatch_id=data.get("dispatch_id"),
@@ -1170,8 +1342,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 result = updates.update_result(updates.monitor.install, data.get("version"))
             else:
                 result = updates.update_result(updates.monitor.acknowledge, data.get("from_version"), data.get("to_version"))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             result = {"error": str(exc)}
+            if reply_action:
+                result.update(code=getattr(exc, "code", action + "_failed"), conflicts=getattr(exc, "conflicts", []))
         self.update_json(result)
 
     def do_GET(self):

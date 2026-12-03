@@ -193,7 +193,7 @@ const snapshot={sessions:[codex,foreign],conversation_id:'ag',route_executor:'co
   executors:{codex:{available:true},dsh:{available:true}}};
 const post = obj => panel.contentWindow.postMessage({jsonrpc:'2.0',...obj},location.origin);
 let polls=0, lastLimit;
-const stops=[];
+const stops=[], replies=[], answers=[];
 window.addEventListener('message', e=>{
   if(e.source!==panel.contentWindow || e.data?.id == null) return;
   const {method,params,id}=e.data;
@@ -203,10 +203,34 @@ window.addEventListener('message', e=>{
   if(method==='tools/call') {
     calls.push(params.name);
     if(params.name==='get_codex_state') {polls++; lastLimit=params.arguments.limit;}
-    result={content:[],structuredContent:params.name==='get_codex_state'?snapshot:{installed_version:'2.2.5'}};
+    result={content:[],structuredContent:params.name==='get_codex_state'?snapshot:{installed_version:'2.3.0'}};
     if(params.name==='cancel_monitor_dispatch') {
       stops.push(params.arguments);
       result={content:[],structuredContent:{requested:true}};
+    }
+    if(params.name==='continue_monitor_dispatch') {
+      const args=params.arguments;
+      replies.push(args);
+      if(replies.length<=2) result={isError:true,content:[],structuredContent:{error:'资源冲突，请重试',code:'resource_conflict'}};
+      else {
+        const child=job(args.dispatch_id,'dsh',Date.now());
+        Object.assign(child.turns[0],{origin:'panel',conversation_id:'ag',prompt:args.reply});
+        snapshot.sessions.unshift(child);
+        snapshot.sessions.find(s=>s.turns[0].dispatch_id===args.parent_dispatch_id).turns[0].can_continue=false;
+        result={content:[],structuredContent:{...snapshot,focus_dispatch_id:args.dispatch_id,dispatch_receipt:{dispatch_id:args.dispatch_id}}};
+      }
+    }
+    if(params.name==='reply_to_monitor_question') {
+      const args=params.arguments;
+      answers.push(args);
+      if(answers.length<3) result={isError:true,content:[],structuredContent:{error:'问题版本已更新，请刷新后重试'}};
+      else {
+        const turn=snapshot.sessions.flatMap(s=>s.turns).find(t=>t.dispatch_id===args.dispatch_id);
+        turn.pending_questions=[];
+        snapshot.pending_questions=snapshot.pending_questions.filter(n=>n.dispatch_id!==args.dispatch_id);
+        turn.latest_question_reply={...args,delivery_state:'accepted'};
+        result={content:[],structuredContent:{reply_receipt:turn.latest_question_reply}};
+      }
     }
   }
   post({id,result});
@@ -365,12 +389,14 @@ async function run(){
   snapshot.sessions=[left,right]; panel.style.width='960px'; await refresh();
   card('left').click();
   menuFor('right','side-list');
-  check(!menu.hidden && !stop.disabled && !del.disabled && stop.textContent.includes('立即终止本单'),'wide DSH menu');
+  check(!menu.hidden && !stop.disabled && !del.disabled && stop.textContent.includes('中止本单'),'wide DSH menu');
+  stop.click(); check(!stops.length && stop.textContent.includes('确认中止本单'),'confirm scoped DSH stop');
   stop.click(); await until(()=>stops.length===1 && menu.hidden,'send DSH stop');
   check(stops[0].dispatch_id==='live-right' && stops[0].run_token===right.turns[0].cancel_token &&
     stops[0].conversation_id==='ag' && !stops[0].all_history && selected()==='left','stop the row, keep reading');
 
   menuFor('left','side-list');
+  stop.click();
   const nextRunToken=crypto.randomUUID().replaceAll('-','');
   left.turns[0].cancel_token=nextRunToken;
   await refresh();
@@ -383,9 +409,104 @@ async function run(){
   panel.style.width='340px'; await pause(40); q('#mt-history-btn').click();
   menuFor('left','task-options');
   check(!stop.disabled && !menu.hidden,'compact Codex menu');
+  stop.click(); check(stops.length===1 && stop.textContent.includes('确认中止本单'),'confirm scoped Codex stop');
   stop.click(); await until(()=>stops.length===2 && menu.hidden,'send Codex stop');
   check(stops[1].dispatch_id==='live-left' && stops[1].run_token===nextRunToken,'stop correct Codex turn');
   check(!calls.includes('delete_monitor_chat') && !calls.includes('set_monitor_executor'),'no delete or reroute');
+
+  Object.assign(left.turns[0],{conversation_id:'ag',can_continue:false});
+  Object.assign(right.turns[0],{conversation_id:'ag',can_continue:true,continue_revision:'right-rev'});
+  await refresh();
+  const form=()=>q('form[data-parent]'), input=()=>form()?.querySelector('textarea');
+  const type=text=>{input().value=text;input().dispatchEvent(new Event('input',{bubbles:true}));};
+  card('left').click(); type('left draft'); input().focus(); input().setSelectionRange(2,4);
+  const originalInput=input();
+  const button=()=>form().querySelector('button');
+  check(!input().disabled && !input().readOnly && button().disabled && button().textContent==='回复并继续' &&
+    form().querySelector('small').textContent==='本轮正在执行，可先写草稿。需要你确认时会提醒你，本轮结束后也可以继续。','draft during run');
+  const shortcut=(meta=false)=>input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:!meta,metaKey:meta,bubbles:true}));
+  shortcut(); shortcut(true); form().requestSubmit();
+  left.turns[0].events.push({kind:'commentary',text:'updated while typing'});
+  // Poll without clicking a button that would take focus from the editor.
+  post({method:'ui/notifications/tool-result',params:{content:[],structuredContent:snapshot}});
+  await until(()=>feed.textContent.includes('updated while typing'),'live transcript update');
+  check(input()===originalInput && doc().activeElement===input() && input().selectionStart===2 &&
+    input().selectionEnd===4 && input().value==='left draft','preserve editor, cursor and draft');
+  card('right').click(); check(!input().value && !button().disabled,'terminal turn ready with an empty draft');
+  button().click(); check(!input().validity.valid && replies.length===0,'empty reply requires text');
+  type('right draft'); card('left').click();
+  check(input().value==='left draft' && doc().activeElement===input() && input().selectionStart===2 && input().selectionEnd===4,'restore parent draft and selection');
+  for(const status of ['completed','aborted','failed']){
+    left.status=left.turns[0].status=status; left.turns[0].can_continue=true; await refresh();
+    check(!button().disabled && button().textContent==='回复并继续' && form().querySelector('small').textContent==='发送后，将在原会话开始下一轮。' &&
+      input().value==='left draft' && replies.length===0,'manual continuation '+status);
+  }
+  left.status=left.turns[0].status='running'; left.turns[0].can_continue=false;
+  right.status=right.turns[0].status='running'; right.turns[0].can_continue=false;
+  const questions=[{id:'one',header:'范围',question:'第一题：检查哪些文件？',multiSelect:true,
+    options:[{label:'源文件',description:'包含所有代码'},{label:'测试',description:'包含测试用例'}]},
+    {id:'two',question:'第二题：何时执行？',options:[{label:'现在',description:'立即运行'},{label:'稍后',description:'等待确认'}]}];
+  snapshot.pending_questions=[left,right].map(row=>{
+    const t=row.turns[0];
+    t.pending_questions=[{question_id:'same',attempt_id:'attempt',revision:1,kind:'user_input',
+      source:row===left?'codex_rpc':'dsh_question',reply_route:row===left?'live_rpc':'dsh_bridge',notification_state:'pending',questions}];
+    return {question_id:'same',conversation_id:'ag',session_id:row.session_id,dispatch_id:t.dispatch_id,executor:row.executor,task_title:row.session_id,header:'范围'};
+  });
+  await refresh();
+  const notices=()=>qa('#question-notices button'), question=()=>q('form.question-card');
+  const choices=()=>qa('.question-option'), texts=()=>qa('.question-card textarea');
+  const submit=()=>question().querySelector('[type=submit]'), sent=()=>q('.question-reply'), status=()=>sent()?.querySelector('[role=status]').textContent;
+  check(!form() && answers.length===0 && replies.length===0 && notices().length===2,'question priority, no automatic send');
+  for(const [row,label] of [[left,'Codex 等你回复'],[right,'DSH 等你回复']]){
+    for(const list of ['#multi-deck-list','#side-list','#task-options']){
+      check(q(list+' [data-sid="'+row.session_id+'"]').textContent.includes(label),'badge '+list+' '+label);
+    }
+  }
+  notices()[1].click(); check(selected()==='right' && doc().activeElement===question(),'jump to other question');
+  check(q('#thread-meta').textContent.includes('DSH 等你回复') && question().textContent.includes('面板已提醒，等待原对话同步') && submit().disabled,'pending sync');
+  const fill=(input,value)=>{input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}));};
+  choices()[0].click(); fill(texts()[0],'右侧草稿');
+  notices()[0].click(); check(selected()==='left' && !texts()[0].value && choices().every(b=>b.getAttribute('aria-pressed')==='false'),'same question id isolated');
+  check(['第一题：检查哪些文件？','第二题：何时执行？','包含所有代码','包含测试用例','立即运行','等待确认'].every(s=>question().textContent.includes(s)),'original questions and descriptions');
+  for(const b of choices()) b.click();
+  check(choices().map(b=>b.getAttribute('aria-pressed')).join()==='true,true,false,true','multi and single choices');
+  fill(texts()[0],'手动补充'); texts()[0].focus(); texts()[0].setSelectionRange(1,3);
+  const oldQuestionInput=texts()[0];
+  left.turns[0].pending_questions[0].notification_state='notified';
+  post({method:'ui/notifications/tool-result',params:{content:[],structuredContent:snapshot}});
+  await until(()=>question().textContent.includes('已提醒原对话'),'official hook synced');
+  check(oldQuestionInput===texts()[0] && doc().activeElement===oldQuestionInput && oldQuestionInput.selectionStart===1 && oldQuestionInput.selectionEnd===3,'question editor survives repaint');
+  notices()[1].click(); check(texts()[0].value==='右侧草稿' && choices()[0].getAttribute('aria-pressed')==='true','right answer survives switch');
+  notices()[0].click(); check(texts()[0].value==='手动补充' && doc().activeElement===texts()[0] && !submit().disabled,'left answer survives switch');
+  submit().click(); question().requestSubmit();
+  check(submit().disabled && submit().textContent==='发送中…','sending guard');
+  await until(()=>question().querySelector('[role=alert]').textContent.includes('问题版本已更新'),'inline question conflict');
+  submit().click(); await until(()=>answers.length===2 && !submit().disabled,'retry unchanged answer');
+  check(answers[1].reply_id===answers[0].reply_id && texts()[0].value==='手动补充','question retry id and draft');
+  fill(texts()[0],'修改补充'); submit().click();
+  await until(()=>answers.length===3 && status()==='已提交，等待执行器确认送达…','accepted');
+  check(answers[2].reply_id!==answers[1].reply_id && answers[2].dispatch_id==='live-left' && answers[2].conversation_id==='ag' &&
+    answers[2].question_id==='same' && answers[2].expected_question_revision===1 && answers[2].origin==='panel' &&
+    answers[2].answers.one.answers.join()==='源文件,测试,修改补充' && answers[2].answers.two.answers.join()==='稍后','exact answer payload');
+  left.turns[0].latest_question_reply.delivery_state='claimed'; await refresh();
+  check(!question() && status()==='已提交，等待执行器确认送达…','claimed awaits confirmation');
+  left.turns[0].latest_question_reply.delivery_state='delivered'; await refresh();
+  check(status()==='已送达' && notices().length===1 && notices()[0].dataset.sid==='right','delivered by worker, peer still waiting');
+  check(qa('.question-reply-value').map(el=>el.textContent).join('|')==='源文件|测试|修改补充|稍后','sent choices and free text stay visible');
+  right.turns[0].pending_questions=[]; snapshot.pending_questions=[];
+  right.turns[0].can_continue=true; right.status=right.turns[0].status='completed'; await refresh();
+  card('right').click(); check(input().value==='right draft','independent right draft');
+  shortcut(); form().requestSubmit();
+  await until(()=>form().querySelector('[role=alert]').textContent.includes('资源冲突'),'inline conflict');
+  check(replies.length===1 && input().value==='right draft','double submit and failure preserve draft');
+  shortcut(true);
+  await until(()=>replies.length===2 && !form().querySelector('button').disabled,'retry');
+  check(replies[1].dispatch_id===replies[0].dispatch_id,'retry uses same ID');
+  type('edited reply'); shortcut();
+  await until(()=>replies.length===3 && feed.textContent.includes('面板回复'),'child focus and origin');
+  check(replies[2].dispatch_id!==replies[0].dispatch_id && replies[2].parent_dispatch_id==='live-right' &&
+    replies[2].expected_parent_revision==='right-rev' && replies[2].origin==='panel' && replies[2].reply==='edited reply','edited draft identity');
+  check(form().dataset.parent===replies[2].dispatch_id && !input().value,'focus child, clear draft');
 
 }
 run().then(()=>document.body.dataset.result='passed',error=>document.body.dataset.result=String(error.stack));

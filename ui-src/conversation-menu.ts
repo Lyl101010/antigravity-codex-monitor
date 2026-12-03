@@ -10,6 +10,7 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
   if (!menu || !dialog) return;
   const action = menu.querySelector<HTMLButtonElement>('[data-menu-delete]')!;
   const stop = menu.querySelector<HTMLButtonElement>('[data-menu-stop]')!;
+  const stopLabel = stop.querySelector<HTMLElement>('[data-stop-label]')!;
   const stopError = menu.querySelector<HTMLElement>('[data-stop-error]')!;
   const stopping = new Set<string>();
   const cancel = dialog.querySelector<HTMLButtonElement>('[data-delete-cancel]')!;
@@ -21,6 +22,7 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
   let target: Target | undefined;
   let revision = '';
   let deleting = false;
+  let confirmingStop = false;
 
   function currentButton() {
     if (!opener || opener.isConnected) return opener;
@@ -29,6 +31,8 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
       .find(button => button.dataset.moreSession === opener!.dataset.moreSession);
   }
   function hideMenu(restore = false) {
+    confirmingStop = false;
+    stopLabel.textContent = '中止本单';
     menu!.hidden = true;
     const button = currentButton();
     button?.setAttribute('aria-expanded', 'false');
@@ -93,6 +97,12 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     const chosen = target;
     if (menu!.hidden || stop.disabled || !chosen?.stop) return;
     const run = chosen.stop;
+    if (!confirmingStop) {
+      confirmingStop = true;
+      stopLabel.textContent = '确认中止本单';
+      placeMenu();
+      return;
+    }
     stopping.add(run.run_token);
     stop.disabled = true;
     stopError.hidden = true;

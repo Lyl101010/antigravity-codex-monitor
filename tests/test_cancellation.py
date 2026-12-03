@@ -108,6 +108,22 @@ class CancellationTests(unittest.TestCase):
         dispatch_log.request_stop("other", second["run_token"], self.log)
         self.assertEqual(other.wait(timeout=12), 130, self.diagnostics("other"))
 
+    def test_routed_attempt_reaches_supervisor_and_stops_its_cli(self):
+        import dashboard_server
+        attempt = uuid.uuid4().hex
+        self.env["AGCM_ATTEMPT_ID"] = attempt
+        with patch.dict(os.environ, CODEX_HOME=str(self.root)), patch.object(dashboard_server, "DISPATCH_LOG", self.log):
+            with routing.connection(True) as db:
+                db.execute("""INSERT INTO jobs(id,conversation,executor,prompt,cwd,mode,effort,resume,status,
+                    created,started,updated,attempt_id) VALUES ('job','room','codex','fixture','','read-only',
+                    'low','','running',1,1,1,?)""", (attempt,))
+            proc, pid, record = self.launch("job")
+            self.assertEqual(record["attempt_id"], attempt)
+            self.assertTrue(dashboard_server.stop_dispatch("job", attempt, "room")["requested"])
+            self.assertEqual(proc.wait(timeout=12), 130, self.diagnostics("job"))
+            self.assertFalse(routing.worker_alive(pid))
+            self.assertEqual(self.row("job")["status"], "aborted")
+
     def test_external_launcher_death_stops_the_actual_cli_and_finishes_history(self):
         signals = (None,) if os.name == "nt" else (signal.SIGTERM, signal.SIGINT, signal.SIGKILL)
         for sig in signals:
