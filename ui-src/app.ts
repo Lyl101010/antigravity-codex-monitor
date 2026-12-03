@@ -122,7 +122,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.3.1' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.3.2' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -189,7 +189,7 @@ let viewedConversation: string | null = null;
 let deferredDispatch = '';
 const confirmingDispatches = new Map<string, Executor>();
 const dispatchedChoices = new Set<string>();
-let verifyingHostChoice = '';
+const choiceChecks = new Map<string, {conversation: string; focusOnStart: boolean; error?: string}>();
 const commandExpansion = new Map<string, boolean>();
 let lastRunningJumpKey = '';
 let followedStart = -1;
@@ -887,6 +887,9 @@ function rememberEditor(input: HTMLTextAreaElement): void {
 }
 
 function selectSession(sessionId: string | null): void {
+  const check = choiceChecks.get(state.pending_choice?.dispatch_id || '');
+  if (check) check.focusOnStart = false;
+  let refresh = !!check;
   targetQuestion = undefined;
   if (document.activeElement?.matches('textarea[data-editor]')) rememberEditor(document.activeElement as HTMLTextAreaElement);
   const scroller = document.getElementById('chat-scroll');
@@ -900,15 +903,16 @@ function selectSession(sessionId: string | null): void {
   if (selected && !matchesSearch(selected)) {
     searchQuery = '';
     document.querySelectorAll<HTMLInputElement>('#side-search, #picker-search').forEach(input => { input.value = ''; });
-    stateEpoch++;
-    lastFingerprint = '';
-    void pollNow();
+    refresh = true;
   }
   if ((app || isWebMode) && !hostConversation) {
     viewedConversation = state.sessions?.find((s) => s.session_id === sessionId)?.conversation_id || '';
-    stateEpoch++;
     choiceBusy = false;
     choiceError = '';
+    refresh = true;
+  }
+  if (refresh) {
+    stateEpoch++;
     lastFingerprint = '';
     void pollNow();
   }
@@ -997,8 +1001,8 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const reopen = document.getElementById('reopen-choice') as HTMLButtonElement;
   const waiting = !!pending && bound;
   const sendingTo = pending && confirmingDispatches.get(pending.dispatch_id);
-  const verifying = !!pending && pending.dispatch_id === verifyingHostChoice;
-  (document.getElementById('cancel-pending') as HTMLButtonElement).disabled = !waiting || choiceBusy;
+  const verifying = !!pending && choiceChecks.has(pending.dispatch_id);
+  (document.getElementById('cancel-pending') as HTMLButtonElement).disabled = !waiting || choiceBusy || !!sendingTo || verifying;
   if (!pending) deferredDispatch = '';
   const show = waiting && !sendingTo && !verifying && deferredDispatch !== pending!.dispatch_id;
   reopen.hidden = !waiting || show || !!sendingTo || verifying;
@@ -1008,7 +1012,8 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   document.querySelectorAll<HTMLButtonElement>('[data-route-pick], [data-pick]').forEach((btn) => {
     const key = (btn.dataset.pick || btn.dataset.routePick) as Executor;
     const info = state.executors?.[key];
-    btn.disabled = !bound || choiceBusy || info?.available === false || !!(btn.dataset.pick === 'dsh' && requested);
+    btn.disabled = !bound || choiceBusy || !!(btn.dataset.pick && (sendingTo || verifying))
+      || info?.available === false || !!(btn.dataset.pick === 'dsh' && requested);
     if (btn.dataset.routePick) btn.setAttribute('aria-pressed', String(route === key));
     const destination = btn.dataset.routePick ? '下一个派发任务给 ' + executorLabel(key) : executorLabel(key);
     btn.title = info?.available === false ? info.reason || '不可用' : destination;
@@ -1044,7 +1049,7 @@ async function confirmDispatch(executor: Executor): Promise<void> {
   const conversation = state.conversation_id;
   if (!app || choiceBusy || !pending || !conversation) return;
   const id = pending.dispatch_id;
-  if (confirmingDispatches.has(id) || dispatchedChoices.has(id) || id === verifyingHostChoice) return;
+  if (confirmingDispatches.has(id) || dispatchedChoices.has(id) || choiceChecks.has(id)) return;
   const speed = executor === 'codex' ? {codex_speed: choiceFastEnabled(pending) ? 'fast' : 'standard'} : {};
   confirmingDispatches.set(id, executor);
   if (!hostConversation) viewedConversation = conversation;
@@ -1071,17 +1076,12 @@ async function confirmDispatch(executor: Executor): Promise<void> {
     if (data.pending_choice) deferredDispatch = data.pending_choice.dispatch_id;
     applyIncoming(pinnedTarget?.dispatchId === id ? data : {...data, focus_dispatch_id:undefined, focus_session_id:undefined});
   } catch (error) {
-    if (state.conversation_id !== conversation || dispatchedChoices.has(id)) return;
-    // The worker may have started before a transport failure. Query the ledger
-    // with the same ID before offering the choice again.
+    if (dispatchedChoices.has(id)) return;
+    // Keep the choice locked across reconnects until a fresh ledger snapshot arrives.
+    choiceChecks.set(id, {conversation, focusOnStart:false, error:error instanceof Error ? error.message : String(error)});
+    if (state.conversation_id !== conversation) return;
     stateEpoch++;
-    lastFingerprint = '';
-    await pollNow();
-    if (state.conversation_id === conversation && !dispatchedChoices.has(id)
-        && (!state.pending_choice || state.pending_choice.dispatch_id === id)) {
-      choiceError = error instanceof Error ? error.message : String(error);
-      if (pinnedTarget?.dispatchId === id) pinnedTarget = null;
-    }
+    void pollNow();
   } finally {
     confirmingDispatches.delete(id);
     if (state.conversation_id === conversation) render();
@@ -1967,7 +1967,7 @@ function isDashboardState(value: unknown): value is DashboardState {
           change && typeof change.path === 'string' && typeof change.diff === 'string'))))));
 }
 
-function applyIncoming(next: DashboardState): void {
+function applyIncoming(next: DashboardState, preserveSelection = false): void {
   const pendingId = next.pending_choice?.dispatch_id;
   if (pendingId && next.sessions?.some(s => matchesDispatch(s, pendingId))) {
     dispatchedChoices.add(pendingId);
@@ -2045,7 +2045,7 @@ function applyIncoming(next: DashboardState): void {
     const currentSelected = scoped.find(s => s.session_id === selectedSid);
     const keepSelection = !reset && currentSelected &&
       (currentSelected.status === 'running' || scoped.length >= 2);
-    if (!keepSelection && autoFollow && newest && !pinnedTarget && !document.activeElement?.closest('.reply-compose')
+    if (!preserveSelection && !keepSelection && autoFollow && newest && !pinnedTarget && !document.activeElement?.closest('.reply-compose')
         && (!reset || newest.s.status === 'running' && !viewedConversation)) selectedSid = newest.s.session_id;
     if (ordered.length) followedStart = Math.max(followedStart, ordered[0].started);
     observedRounds = new Set(ordered.map((r) => r.key));
@@ -2180,6 +2180,10 @@ async function pollNow(): Promise<void> {
   const epoch = stateEpoch;
   if (choiceBusy || pollInFlight === epoch) return;
   pollInFlight = epoch;
+  const pendingId = state.pending_choice?.dispatch_id || '';
+  const pendingCheck = choiceChecks.get(pendingId);
+  const conversation = hostConversation || viewedConversation || pendingCheck?.conversation;
+  const check = pendingCheck?.conversation === conversation ? pendingCheck : undefined;
   let sentRefresh = false;
   try {
     let data: unknown;
@@ -2199,12 +2203,12 @@ async function pollNow(): Promise<void> {
       const res = await app.callServerTool({
         name: 'get_codex_state',
         arguments: {
-          ...(hostConversation || viewedConversation ? { conversation_id: hostConversation || viewedConversation } : {}),
+          ...(conversation ? { conversation_id: conversation } : {}),
           ...(hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}),
-          last_fingerprint: lastFingerprint, all_history: allHistory, query: searchQuery, refresh_executors: sentRefresh,
+          last_fingerprint: check ? '' : lastFingerprint, all_history: allHistory, query: searchQuery, refresh_executors: sentRefresh,
           limit: allHistory ? 15 : 50, include_conversation_tasks: true,
           session_id: pinnedTarget?.sessionId || selectedSid || '',
-          dispatch_id: verifyingHostChoice || pinnedTarget?.dispatchId || '',
+          dispatch_id: check ? pendingId : pinnedTarget?.dispatchId || '',
         },
       });
       if (res.isError) throw new Error('Tool error');
@@ -2212,11 +2216,21 @@ async function pollNow(): Promise<void> {
     }
     if (epoch !== stateEpoch) return;
     if (!isDashboardState(data)) throw new Error('Invalid dashboard state');
-    const checked = verifyingHostChoice;
-    verifyingHostChoice = '';
-    const alreadyStarted = checked && !pinnedTarget && data.pending_choice?.dispatch_id !== checked
-      && data.sessions?.some(s => matchesDispatch(s, checked));
-    applyIncoming(alreadyStarted ? {...data, focus_dispatch_id:checked} : data);
+    let next = data;
+    if (check) {
+      if (data.changed === false || data.conversation_id !== check.conversation) throw new Error('缺少本对话的派单状态');
+      choiceChecks.delete(pendingId);
+      const started = data.sessions?.some(s => matchesDispatch(s, pendingId));
+      if (started) {
+        dispatchedChoices.add(pendingId);
+        if (check.error && data.pending_choice) deferredDispatch = data.pending_choice.dispatch_id;
+        if (check.focusOnStart && !pinnedTarget) next = {...data, focus_dispatch_id:pendingId};
+      } else if (check.error !== undefined) {
+        if (data.pending_choice?.dispatch_id === pendingId) choiceError = check.error;
+        if (pinnedTarget?.dispatchId === pendingId) pinnedTarget = null;
+      }
+    }
+    applyIncoming(next, check?.focusOnStart === false);
     setLiveBadge(true, '实时同步');
   } catch {
     if (sentRefresh) refreshExecutors = true;
@@ -2968,7 +2982,8 @@ function bindHost(host: App): void {
     }
     const oldPending = result.structuredContent.pending_choice?.dispatch_id;
     if (oldPending && state.conversation_id === result.structuredContent.conversation_id &&
-        (dispatchedChoices.has(oldPending) || confirmingDispatches.has(oldPending) || verifyingHostChoice === oldPending)) return;
+        (dispatchedChoices.has(oldPending) || confirmingDispatches.has(oldPending)
+          || state.pending_choice?.dispatch_id === oldPending && choiceChecks.has(oldPending))) return;
     stateEpoch++;
     if (result.structuredContent.changed === false) {
       applyIncoming(result.structuredContent);
@@ -2977,8 +2992,10 @@ function bindHost(host: App): void {
     }
     // An initial tool result may be restored from host history. Resolve a new
     // pending ID against the live ledger before offering either executor.
-    verifyingHostChoice = oldPending && state.pending_choice?.dispatch_id !== oldPending ? oldPending : '';
     hostConversation = result.structuredContent.conversation_id || '';
+    if (oldPending && hostConversation && state.pending_choice?.dispatch_id !== oldPending && !choiceChecks.has(oldPending)) {
+      choiceChecks.set(oldPending, {conversation:hostConversation, focusOnStart:true});
+    }
     const cwd = hostConversation ? result.structuredContent.catalog_cwd || '' : '';
     if (hostCatalogCwd !== cwd) {
       hostCatalogCwd = cwd;
@@ -3009,10 +3026,7 @@ function bindHost(host: App): void {
     }
     applyIncoming(result.structuredContent);
     setLiveBadge(true, '实时同步');
-    if (verifyingHostChoice) {
-      lastFingerprint = '';
-      void pollNow();
-    }
+    if (oldPending && choiceChecks.has(oldPending)) void pollNow();
   };
   host.onhostcontextchanged = (ctx) => {
     if (ctx.theme && !userPinnedTheme) applyTheme(ctx.theme);
