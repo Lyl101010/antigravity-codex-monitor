@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin"))
 import codex_sidebar
+import codex_app_server
 
 
 class CodexSidebarTests(unittest.TestCase):
@@ -16,34 +17,34 @@ class CodexSidebarTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.lock = self.root / "section.lock"
+        self.job = {"cwd": str(self.root / "worktree"), "mode": "read-only", "codex_speed": "inherit", "resume": ""}
 
     def test_project_uses_nearest_source_root_across_pages(self):
         source = self.root / "source"
         project = source / "nested"
         calls = []
 
-        def rpc(method, params, *, timeout):
-            self.assertGreater(timeout, 0)
-            self.assertLessEqual(timeout, 3)
+        def rpc(method, params, *, timeout=None):
             calls.append((method, params))
             if method == "project/list":
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, 3)
                 if not params.get("cursor"):
                     return {"data": [{"id": "outer", "roots": [{"path": str(source)}]}], "nextCursor": "page-2"}
                 return {"data": [{"id": "nested", "roots": [{"path": str(project)}]}], "nextCursor": None}
-            self.assertEqual(method, "thread/metadata/update")
+            self.assertEqual(method, "thread/start")
             return {"thread": {"projectId": params["projectId"]}}
 
-        codex_sidebar.organize({"id": "native", "cwd": str(self.root / "worktree")}, project / "src", rpc, self.lock)
-        self.assertEqual(calls[-1], ("thread/metadata/update", {"threadId": "native", "projectId": "nested"}))
+        thread = codex_app_server.open_thread(dict(self.job, project_cwd=project / "src"), None, rpc, True)
+        codex_sidebar.group_unassigned(thread, rpc, self.lock)
+        self.assertEqual([m for m, _ in calls], ["project/list", "project/list", "thread/start"])
+        self.assertEqual(calls[-1][1], {"cwd": self.job["cwd"], "ephemeral": False, "sandbox": "read-only", "projectId": "nested"})
 
     def test_concurrent_new_threads_share_one_section_on_an_older_server(self):
         sections, moves = [], []
         ready = threading.Barrier(2)
 
         def rpc(method, params, *, timeout):
-            if method == "project/list":
-                ready.wait(timeout=2)
-                raise ValueError("Unknown method")
             if method == "threadSection/list":
                 return {"data": list(sections)}
             if method == "threadSection/create":
@@ -55,9 +56,12 @@ class CodexSidebarTests(unittest.TestCase):
             moves.append((params["threadId"], params["sectionId"]))
             return {}
 
+        def group(sid):
+            ready.wait(timeout=2)
+            codex_sidebar.group_unassigned({"id": sid}, rpc, self.lock)
+
         with ThreadPoolExecutor(2) as pool:
-            futures = [pool.submit(codex_sidebar.organize, {"id": sid}, self.root, rpc, self.lock)
-                       for sid in ("one", "two")]
+            futures = [pool.submit(group, sid) for sid in ("one", "two")]
             for future in futures:
                 future.result()
         self.assertEqual(sections, [{"id": "section-0", "name": codex_sidebar.SECTION_NAME}])
@@ -72,19 +76,21 @@ class CodexSidebarTests(unittest.TestCase):
         ]
         def match(directory):
             chosen = []
-            def rpc(method, params, *, timeout):
+            def rpc(method, params, *, timeout=None):
                 if method == "project/list":
                     return {"data": projects}
+                if method == "thread/start":
+                    if "projectId" in params:
+                        chosen.append(params["projectId"])
+                    return {"thread": {"id": "native", "projectId": params.get("projectId")}}
                 if method == "threadSection/list":
                     return {"data": [{"id": "monitor", "name": codex_sidebar.SECTION_NAME}]}
-                if method == "thread/section/move":
-                    self.assertEqual(params["sectionId"], "monitor")
-                    chosen.append(None)
-                    return {}
-                self.assertEqual(method, "thread/metadata/update")
-                chosen.append(params["projectId"])
-                return {"thread": {"projectId": params["projectId"]}}
-            codex_sidebar.organize({"id": "native"}, directory, rpc, self.lock)
+                self.assertEqual(method, "thread/section/move")
+                self.assertEqual(params["sectionId"], "monitor")
+                chosen.append(None)
+                return {}
+            thread = codex_app_server.open_thread(dict(self.job, project_cwd=directory), None, rpc, True)
+            codex_sidebar.group_unassigned(thread, rpc, self.lock)
             choice, = chosen
             return choice
 
@@ -103,7 +109,36 @@ class CodexSidebarTests(unittest.TestCase):
             raise ValueError("Unknown method")
 
         for field in ({"section": {"id": "mine"}}, {"projectId": "mine"}):
-            codex_sidebar.organize({"id": "native", **field}, self.root, unsupported, self.lock)
+            codex_sidebar.group_unassigned({"id": "native", **field}, unsupported, self.lock)
         self.assertFalse(calls)
-        codex_sidebar.organize({"id": "native"}, self.root, unsupported, self.lock)
+        self.assertIsNone(codex_sidebar.project_for_start(self.root, unsupported))
+        codex_sidebar.group_unassigned({"id": "native"}, unsupported, self.lock)
         self.assertEqual(calls, ["project/list", "threadSection/list"])
+
+    def test_only_unambiguous_project_rejections_retry_start(self):
+        cases = [
+            (codex_app_server.RpcError("thread/start", {"code": -32600, "message": text}), True)
+            for text in ("thread/start.projectId requires experimentalApi capability", "project not found: myproject")
+        ]
+        cases.extend([(TimeoutError("lost acknowledgement"), False),
+                      (codex_app_server.RpcError("thread/start", {"code": -32603, "message": "storage error"}), False)])
+        for failure, retry in cases:
+            with self.subTest(failure=str(failure)):
+                starts = []
+
+                def rpc(method, params, **kwargs):
+                    if method == "project/list":
+                        return {"data": [{"id": "myproject", "roots": [{"path": str(self.root)}]}]}
+                    self.assertEqual(method, "thread/start")
+                    starts.append(params.copy())
+                    if len(starts) == 1:
+                        raise failure
+                    return {"thread": {"id": "native"}}
+
+                if retry:
+                    self.assertEqual(codex_app_server.open_thread(self.job, None, rpc, True), {"id": "native"})
+                    self.assertEqual([p.get("projectId") for p in starts], ["myproject", None])
+                else:
+                    with self.assertRaises(type(failure)):
+                        codex_app_server.open_thread(self.job, None, rpc, True)
+                    self.assertEqual(len(starts), 1)

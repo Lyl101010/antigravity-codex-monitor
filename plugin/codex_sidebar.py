@@ -41,30 +41,34 @@ def _project_for_directory(projects, directory):
     return nearest.pop() if len(nearest) == 1 else None
 
 
-def organize(thread, project_cwd, rpc, lock_path):
-    """Only a new thread enters here. Optional RPCs all share one short deadline."""
-    if thread.get("section") or thread.get("projectId"):
-        return
-    deadline = time.monotonic() + 3
-
+def _bounded(rpc, deadline):
     def call(method, params):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Codex sidebar request timed out")
         return rpc(method, params, timeout=remaining)
+    return call
 
+
+def project_for_start(project_cwd, rpc):
+    """Resolve the project before thread/start writes the new thread's first metadata."""
     try:
         directory = physical_path(project_cwd) if project_cwd else None
         if directory and not scratch_session(directory, scratch_root()):
-            try:
-                project_id = _project_for_directory(_pages(call, "project/list"), directory)
-                if project_id:
-                    result = call("thread/metadata/update", {"threadId": thread["id"], "projectId": project_id})
-                    if result["thread"].get("projectId") == project_id:
-                        return
-            except ValueError:
-                # Older servers can support sections but lack project membership.
-                pass
+            call = _bounded(rpc, time.monotonic() + 1.5)
+            return _project_for_directory(_pages(call, "project/list"), directory)
+    except (OSError, KeyError, ValueError, TypeError):
+        # Project support is optional on older clients.
+        pass
+    return None
+
+
+def group_unassigned(thread, rpc, lock_path):
+    if thread.get("section") or thread.get("projectId"):
+        return
+    deadline = time.monotonic() + 1.5
+    call = _bounded(rpc, deadline)
+    try:
         # Codex permits same-name sections. Serialize first creation across Monitor workers.
         with dispatch_log.locked(lock_path, timeout=max(0, deadline - time.monotonic())):
             section = next((s for s in _pages(call, "threadSection/list") if s["name"] == SECTION_NAME), None)

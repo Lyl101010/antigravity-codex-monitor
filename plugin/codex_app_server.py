@@ -36,6 +36,42 @@ def thread_params(job, model):
     return params
 
 
+class RpcError(ValueError):
+    def __init__(self, method, error):
+        super().__init__(f"{method}: {error}")
+        self.code = error.get("code")
+        self.message = error.get("message", "")
+
+    def rejects_project_id(self, project_id):
+        if self.code not in (-32600, -32602):
+            return False
+        message = self.message.casefold()
+        if message == f"project not found: {project_id}".casefold():
+            return True
+        return ("projectid" in message and any(reason in message for reason in
+                ("requires experimentalapi capability", "unknown field", "unrecognized field", "unsupported parameter")))
+
+
+def open_thread(job, model, rpc, project_api):
+    params = thread_params(job, model)
+    if job["resume"]:
+        return rpc("thread/resume", params)["thread"]
+    if project_api:
+        source = job["project_cwd"] if "project_cwd" in job.keys() else job["cwd"]
+        project_id = codex_sidebar.project_for_start(source, rpc)
+        if project_id:
+            params["projectId"] = project_id
+    try:
+        return rpc("thread/start", params)["thread"]
+    except RpcError as exc:
+        if "projectId" not in params or not exc.rejects_project_id(params["projectId"]):
+            raise
+    # The server rejected the optional field or explicitly reported a deleted project
+    # before creating any thread. Never replay a start after an ambiguous response.
+    del params["projectId"]
+    return rpc("thread/start", params)["thread"]
+
+
 class Turn:
     def __init__(self, child, job, trace, entry, path, cancel, worker):
         self.child = child
@@ -96,7 +132,7 @@ class Turn:
                 continue
             if msg.get("id") == rid and "method" not in msg:
                 if "error" in msg:
-                    raise ValueError(f"{method}: {msg['error']}")
+                    raise RpcError(method, msg["error"])
                 return msg["result"]
             if self.turn or method == "turn/start" or "id" in msg:
                 self.early.append(msg)
@@ -308,9 +344,7 @@ class Turn:
             init["capabilities"]["experimentalApi"] = False
             self.startup("initialize", init)
         self.send(dict(method="initialized"))
-        result = self.startup("thread/resume" if job["resume"] else "thread/start",
-                              thread_params(job, self.worker.launch_model(job)))
-        thread = result["thread"]
+        thread = open_thread(job, self.worker.launch_model(job), self.startup, init["capabilities"]["experimentalApi"])
         if job["resume"] and thread["id"] != job["resume"]:
             raise ValueError("Codex 返回的会话与续跑请求不符")
         self.thread = thread["id"]
@@ -319,8 +353,7 @@ class Turn:
         self.turn = result["turn"]["id"]
         self.persist(native_turn_id=self.turn)
         if not job["resume"]:
-            source = job["project_cwd"] if "project_cwd" in job.keys() else job["cwd"]
-            codex_sidebar.organize(thread, source, self.startup, self.path.with_name("antigravity-monitor-section.lock"))
+            codex_sidebar.group_unassigned(thread, self.startup, self.path.with_name("antigravity-monitor-section.lock"))
         while not self.end or self.steers:
             now = time.monotonic()
             if now >= self.next_poll:
