@@ -69,7 +69,7 @@ window.addEventListener('message',({source,data})=>{
   if(name==='set_codex_dispatch_speed'){held=data.id;return;}
   if(name==='cancel_monitor_dispatch'){cancelId=data.id;return;}
   if(name==='list_codex_models')return reply(data.id,{models:[{model:'one',displayName:'One',efforts:[]}]});
-  reply(data.id,{installed_version:'2.3.3'});
+  reply(data.id,{installed_version:'2.3.4'});
 });
 function check(value,label){if(!value)throw Error(label);}
 async function until(fn,label){for(let i=0;i<180;i++){if(fn())return;await wait(20);}throw Error(label);}
