@@ -148,11 +148,8 @@ def deliver(event):
         return {}
     watches = artifacts / ".monitor-followup"
     phase = event.get("hookEventName")
-    if phase == "PreInvocation" and not watches.is_dir():
-        return {}
-    if watches.resolve() != artifacts.resolve() / watches.name:
-        return {}
-    if phase == "PostToolUse":
+    safe_watches = watches.resolve() == artifacts / watches.name
+    if phase == "PostToolUse" and safe_watches:
         dispatch = timer_dispatch(event)
         if dispatch:
             use_server_home()
@@ -163,14 +160,87 @@ def deliver(event):
                         register_directory(db, conversation, artifacts)
                     watches.mkdir(mode=0o700, exist_ok=True)
                     with locked(watches / ".lock"):
-                        save(watches / (key(dispatch) + ".json"), {"id": dispatch})
+                        marker = watches / (key(dispatch) + ".json")
+                        if marker.is_file() and not marker.is_symlink():
+                            marker.touch()  # Re-arming a timer preserves the last delivered status.
+                        else:
+                            save(marker, {"id": dispatch})
         return {}
     if phase != "PreInvocation":
         return {}
     use_server_home()
-    remember_existing_directory(conversation, artifacts)
-    with locked(watches / ".lock"):
-        return read_watches(artifacts, watches, conversation, prompt_dispatch(event.get("lastUserInput")))
+    response = {}
+    steps = question_notifications(conversation, artifacts)
+    if safe_watches and watches.is_dir():
+        remember_existing_directory(conversation, artifacts)
+        with locked(watches / ".lock"):
+            response = read_watches(artifacts, watches, conversation, prompt_dispatch(event.get("lastUserInput")))
+    steps.extend(panel_notifications(conversation, artifacts))
+    if steps:
+        response.setdefault("injectSteps", []).extend(steps)
+    return response
+
+
+def question_notifications(conversation, artifacts):
+    pending = """FROM question_notifications n JOIN questions q USING(conversation_id,dispatch_id,question_id)
+        JOIN jobs j ON j.id=q.dispatch_id AND j.conversation=q.conversation_id
+        WHERE n.conversation_id=? AND n.state='pending' AND q.state='open'
+        AND coalesce(j.attempt_id,'')=q.attempt_id"""
+    with routing.connection() as db:
+        if (db is None or db.execute("PRAGMA user_version").fetchone()[0] < 9 or
+                not db.execute("SELECT 1 " + pending + " LIMIT 1", (conversation,)).fetchone()):
+            return []
+    import dispatch_status
+    steps = []
+    with routing.connection(True) as db:
+        rows = db.execute("SELECT q.dispatch_id,q.question_id,q.executor " + pending +
+                          " ORDER BY n.created_ms,n.rowid", (conversation,)).fetchall()
+        dispatches = set()
+        for dispatch, qid, executor in rows:
+            if executor not in routing.EXECUTORS or not all(routing.is_identity(v) for v in (dispatch, qid)):
+                continue
+            db.execute("""UPDATE question_notifications SET state='notified',channel='pre_invocation',notified_ms=?
+                          WHERE conversation_id=? AND dispatch_id=? AND question_id=?""",
+                       (routing.now_ms(), conversation, dispatch, qid))
+            routing._touch_interaction(db, dispatch)
+            dispatches.add(dispatch)
+            name = "Codex" if executor == "codex" else "DSH"
+            notice = (f"{name} 等你回复。派单 ID {dispatch}，问题 ID {qid}。回执文件 {receipt_filename(dispatch)}。"
+                      "选项和审批由用户本人决定，请立即提醒用户在面板回复。")
+            steps.append({"systemMessage": {"systemMessage": notice}})
+        for dispatch in dispatches:
+            save(artifacts / receipt_filename(dispatch), dispatch_status.summary(conversation, dispatch, db=db))
+        if dispatches:
+            register_directory(db, conversation, artifacts)
+    return steps
+
+
+def panel_notifications(conversation, artifacts):
+    pending = "FROM jobs WHERE conversation=? AND origin='panel' AND panel_notified=0"
+    with routing.connection() as db:
+        if (db is None or db.execute("PRAGMA user_version").fetchone()[0] < 8
+                or not db.execute("SELECT 1 " + pending + " LIMIT 1", (conversation,)).fetchone()):
+            return []
+    import dispatch_status
+    steps = []
+    # Recheck under the writer lock. Another invocation or chat deletion can win the race.
+    with routing.connection(True) as db:
+        for dispatch, parent in db.execute("SELECT id,parent_dispatch_id " + pending + " ORDER BY rowid",
+                                           (conversation,)).fetchall():
+            if not (parent and IDENTITY.fullmatch(parent) and IDENTITY.fullmatch(dispatch)):
+                continue
+            receipt = dispatch_status.summary(conversation, dispatch, db=db)
+            if receipt["status"] not in TERMINAL | {"running", "pending"} or receipt["executor"] not in routing.EXECUTORS:
+                continue
+            filename = receipt_filename(dispatch)
+            save(artifacts / filename, receipt)
+            register_directory(db, conversation, artifacts)
+            db.execute("UPDATE jobs SET panel_notified=1 WHERE id=?", (dispatch,))
+            notice = (f"Panel reply started dispatch {dispatch} from parent {parent}. "
+                      f"Status: {receipt['status']}. Executor: {receipt['executor']}. "
+                      f"Read {filename} to follow this dispatch. Avoid submitting the reply again.")
+            steps.append({"systemMessage": {"systemMessage": notice}})
+    return steps
 
 
 def read_watches(artifacts, watches, conversation, target):
@@ -195,8 +265,6 @@ def read_watches(artifacts, watches, conversation, target):
                 continue
             result = artifacts / receipt_filename(dispatch)
             addressed = dispatch == target
-            if not addressed and watch.get("last") in TERMINAL and result.is_file():
-                continue
             try:
                 receipt = dispatch_status.summary(conversation, dispatch)
             except ValueError:
@@ -204,17 +272,18 @@ def read_watches(artifacts, watches, conversation, target):
             status = receipt["status"]
             if status not in TERMINAL | {"pending", "running", "unavailable"}:
                 continue
-            changed = status != watch.get("last") or not result.is_file()
+            revision = receipt.get("revision")
+            changed = (status != watch.get("last") or revision != watch.get("revision")
+                       or (status != "unavailable") != result.is_file())
             if changed:
                 if status != "unavailable":
                     save(result, receipt)
                 else:
                     result.unlink(missing_ok=True)
-            if not addressed:
+                watch.update(last=status, revision=revision)
+            if not addressed or watch.get("delivered") == status:
                 if changed:
-                    save(marker, {**watch, "last": status})
-                continue
-            if watch.get("delivered") == status:
+                    save(marker, watch)
                 continue
             # Only database status and validated identifiers enter the system step.
             notice = f"Monitor receipt for dispatch {dispatch}: {status}."
@@ -225,7 +294,7 @@ def read_watches(artifacts, watches, conversation, target):
             if status in TERMINAL or status == "unavailable":
                 marker.unlink(missing_ok=True)
             else:
-                save(marker, {"id": dispatch, "last": status, "delivered": status})
+                save(marker, {**watch, "delivered": status})
             response = {"injectSteps": [{"systemMessage": {"systemMessage": notice}}]}
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
             continue

@@ -1,0 +1,19 @@
+.question-badge {
+  display: inline-flex;
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 5px;
+  color: var(--crimson);
+  background: var(--crimson-soft);
+  font: 650 11px/1.45 var(--sans);
+  white-space: nowrap;
+}
+@media (max-width: 780px) {
+  .chat-header:has(.thread-meta .question-badge) { flex-wrap: wrap; }
+  .chat-header:has(.route-control:not([hidden])) .thread-meta:has(.question-badge) {
+    display: block;
+    order: 3;
+    flex-basis: 100%;
+  }
+  .chat-header:has(.route-control:not([hidden])) .thread-meta:has(.question-badge) .thread-sub { display: none; }
+}

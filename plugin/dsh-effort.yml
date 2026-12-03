@@ -5,3 +5,10 @@
     - id: monitor-dispatch-files
       name: ./scripts/dsh-file-changes.mjs
       inject: [tools]
+    - id: monitor-ask-user
+      name: '@deepseek-ai/dsh-tool-ask-user'
+      config:
+        mode: legacy
+    - id: monitor-dispatch-questions
+      name: ./scripts/dsh-questions.mjs
+      inject: [agents]

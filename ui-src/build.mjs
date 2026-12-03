@@ -788,6 +788,7 @@ ${syntaxLicense}
 <title>Codex Monitor</title>
 <style>${css}
 ${fs.readFileSync(path.join(here, 'dispatch.css'), 'utf8')}
+${fs.readFileSync(path.join(here, 'sidebar.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'conversation-menu.css'), 'utf8')}
 </style>
 </head>
@@ -906,6 +907,7 @@ ${dshLicense}
       </div>
     </header>
 
+    <nav id="question-notices" aria-label="待回复提问" aria-live="polite" hidden></nav>
     <div class="compact-switcher">
       <details id="task-picker" class="task-picker">
         <summary id="task-trigger" aria-label="切换查看的任务"></summary>
@@ -944,7 +946,7 @@ ${dshLicense}
     <div id="mixed-route" class="mixed-route" hidden></div>
     <button type="button" id="reopen-choice" class="reopen-choice" hidden>待派任务 · 选择执行器</button>
     <div id="conversation-menu" role="menu" aria-label="对话操作" hidden>
-      <button type="button" role="menuitem" data-menu-stop disabled><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="4.5" y="4.5" width="11" height="11" rx="2"/></svg>立即终止本单</button>
+      <button type="button" role="menuitem" data-menu-stop disabled><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="4.5" y="4.5" width="11" height="11" rx="2"/></svg><span data-stop-label>中止本单</span></button>
       <button type="button" role="menuitem" data-menu-delete><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5h13M7.5 5.5V4A1 1 0 0 1 8.5 3h3a1 1 0 0 1 1 1v1.5M5.5 5.5l.7 10.4A1.3 1.3 0 0 0 7.5 17h5a1.3 1.3 0 0 0 1.3-1.1l.7-10.4M8.5 8.5v5M11.5 8.5v5"/></svg>永久删除此对话</button>
       <p data-stop-error role="alert" hidden></p>
     </div>

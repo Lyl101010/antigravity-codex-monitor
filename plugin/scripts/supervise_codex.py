@@ -167,9 +167,11 @@ def supervise(args):
         stop.set()
     threading.Thread(target=watch_launcher, daemon=True).start()
     entry, command, prompt = launch_spec(args, prompt)
+    attempt = os.environ.pop("AGCM_ATTEMPT_ID", "")
     entry.update(direction="ag_to_codex", status="running", prompt_preview=prompt.decode("utf-8", "replace")[:4000],
                  started_at=ledger.stamp(), run_token=uuid.uuid4().hex, run_host=socket.gethostname(),
                  launcher_pid=os.getpid())
+    entry["attempt_id"] = attempt or entry["run_token"]
     path = ledger.log_path()
     lease = ledger.lease_path(path, entry)
     lease.parent.mkdir(parents=True, exist_ok=True)
@@ -197,11 +199,18 @@ def supervise(args):
                 options = process_group()
                 if os.name != "nt":
                     options["pass_fds"] = (guard.fileno(),)
-                if not stop.is_set():
+                # A stop may have been committed while the shell prepared this launcher.
+                if attempt:
+                    import routing
+                    if routing.attempt_cancelled(entry["dispatch_id"], attempt):
+                        stop.set()
+                if not stop.is_set() and not cancel.exists():
                     child = subprocess.Popen(command, stdin=task, stdout=subprocess.PIPE, env=child_env, **options)
                     entry["cli_pid"] = child.pid
                     ledger.publish(path, entry)
                     code = stream_child(child, stop, cancel, entry, path)
+                else:
+                    code = 130
             finally:
                 if child is not None and child.poll() is None:
                     stop.set()

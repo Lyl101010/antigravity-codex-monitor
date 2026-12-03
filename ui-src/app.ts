@@ -17,10 +17,25 @@ type TurnEvent =
   | { kind: 'file_change'; ts: string; changes: DiffChange[] };
 type TokenStats = { input?: number; cached?: number; output?: number; reasoning?: number; total: number; scope?: 'request' | 'session' | 'turn' };
 type TextField = 'prompt' | 'final_message';
+type QuestionAddress = {conversation_id: string; dispatch_id: string; question_id: string};
+type QuestionNotice = QuestionAddress & {session_id: string; executor: Executor; task_title: string; header?: string; question?: string};
+type SubmittedAnswer = {question: string; values: string[]};
+type QuestionReceipt = QuestionAddress & {reply_id: string; delivery_state: string; attempt_id: string;
+  origin?: 'agent' | 'panel'; answer_items?: SubmittedAnswer[]; answer_items_truncated?: boolean;
+  child_dispatch_id?: string; error_message?: string; updated_ms?: number};
+type QuestionItem = {id?: string; header?: string; title?: string; question?: string; multi_select?: boolean;
+  multiSelect?: boolean; options?: {label: string; description?: string}[]};
+type PendingQuestion = {question_id: string; attempt_id: string; revision: number; kind: string; source: string;
+  reply_route: string; notification_state: string; questions: QuestionItem[]; latest_reply?: QuestionReceipt};
 type Turn = {
+  pending_questions?: PendingQuestion[];
+  question_replies?: QuestionReceipt[];
+  omitted_question_replies?: number;
+  latest_question_reply?: QuestionReceipt;
   direction?: string;
   workspace_kind?: string;
   cancel_token?: string;
+  worker_running?: boolean;
   omitted_events?: number;
   omitted_files?: number;
   round_number?: number | null;
@@ -31,6 +46,10 @@ type Turn = {
   codex_speed?: CodexSpeed;
   service_tier?: string;
   dispatch_id?: string;
+  parent_dispatch_id?: string | null;
+  origin?: 'agent' | 'panel';
+  can_continue?: boolean;
+  continue_revision?: string;
   started_ms: number | null;
   started_fmt: string;
   ended_fmt: string;
@@ -75,6 +94,7 @@ type Session = {
   turns: Turn[];
 };
 type DashboardState = {
+  pending_questions?: QuestionNotice[];
   history_version?: number;
   history_query?: string;
   history_session_ids?: string[];
@@ -102,7 +122,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.2.5' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.3.0' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -135,6 +155,13 @@ let refreshExecutors = false;
 let searchTimer = 0;
 type EventPage = { start: number; end: number; events: TurnEvent[] };
 const earlierEvents = new Map<string, EventPage>();
+type ReplyDraft = { text: string; dispatchId: string; error: string; sending: boolean };
+const replyDrafts = new Map<string, ReplyDraft>();
+type Answer = {selected: string[]; text: string};
+type QuestionDraft = {address: QuestionAddress; question?: PendingQuestion; answers: Answer[]; replyId: string;
+  sending: boolean; error: string; receipt?: QuestionReceipt};
+const questionDrafts = new Map<string, QuestionDraft>();
+const editorPositions = new Map<string, {editor: string; start: number; end: number; direction: HTMLTextAreaElement['selectionDirection']}>();
 
 let state: DashboardState =
   (window as unknown as { __INITIAL_STATE__?: DashboardState }).__INITIAL_STATE__ || { sessions: [] };
@@ -386,9 +413,25 @@ function speedHint(speed: CodexSpeed, enabled: boolean): string {
 }
 
 
+let lastConfirmedAt = Date.now();
+let clockFrozen = false;
+
+function displayTime(): number {
+  return clockFrozen ? lastConfirmedAt : Date.now();
+}
+
+function freezeClocks(frozen: boolean): void {
+  if (clockFrozen === frozen) return;
+  clockFrozen = frozen;
+  document.documentElement?.classList.toggle('clocks-frozen', frozen);
+  updateLiveTimers();
+  updateQuietTimes();
+  paintRunningMeters();
+}
+
 function updateQuietTimes(): void {
   document.querySelectorAll<HTMLElement>('.quiet-time').forEach((el) => {
-    const seconds = (Date.now() - Number(el.dataset.since)) / 1000;
+    const seconds = (displayTime() - Number(el.dataset.since)) / 1000;
     el.textContent = seconds >= 15 ? ' · ' + (el.dataset.first === 'true' ? '已等待 ' : '距上次更新 ') + fmtDur(seconds) : '';
   });
 }
@@ -615,7 +658,26 @@ function replaceCommandFeed(feed: HTMLElement, html: string): void {
       if (now - start < 640) motion.set(key, { from: box.style.getPropertyValue('--activity-from'), start });
     }
   });
-  feed.innerHTML = html;
+  // Keep the live input (including IME composition) attached while replacing the transcript.
+  const input = document.activeElement?.matches('textarea') ? document.activeElement as HTMLTextAreaElement : null;
+  if (input?.dataset.editor && feed.contains(input)) {
+    const start = input.selectionStart, end = input.selectionEnd, direction = input.selectionDirection;
+    const move = (parent: HTMLElement, before: Element | null) => {
+      if (parent.moveBefore) parent.moveBefore(input, before);
+      else parent.insertBefore(input, before);
+    };
+    move(feed.parentElement!, feed.nextElementSibling);
+    feed.innerHTML = html;
+    const slot = feed.querySelector<HTMLTextAreaElement>(`textarea[data-editor="${CSS.escape(input.dataset.editor)}"]`);
+    if (slot) {
+      move(slot.parentElement!, slot);
+      slot.remove();
+      if (document.activeElement !== input) {
+        input.focus({preventScroll:true});
+        input.setSelectionRange(start, end, direction);
+      }
+    } else input.remove();
+  } else feed.innerHTML = html;
   if (!motion.size) return;
   feed.querySelectorAll<HTMLElement>(selector).forEach(box => {
     const previous = motion.get(box.dataset.key || '');
@@ -678,6 +740,8 @@ function meterPercent(meter: TurnMeter, now: number): number {
 }
 
 function observeRunningTurn(key: string, turn: Turn | undefined, executor: Executor, sessions: Session[], now: number): TurnMeter {
+  // A local rerender between polls must still allow rewinding to the confirmed sample.
+  now = Math.min(now, lastConfirmedAt);
   const previous = turnMeters.get(key);
   const seconds = turn ? estimatedSeconds(turn, executor, sessions) : 65;
   // Changing the estimated duration changes only future speed, preserving distance already travelled.
@@ -689,14 +753,14 @@ function observeRunningTurn(key: string, turn: Turn | undefined, executor: Execu
 }
 
 function paintRunningMeters(): void {
-  const now = Date.now();
+  const now = displayTime();
   document.querySelectorAll<HTMLElement>('.turn-progress.is-waiting .turn-fill').forEach(fill => {
     const meter = turnMeters.get(fill.dataset.meterKey || '');
     if (!meter) return;
     const width = meterPercent(meter, now) + '%';
     fill.getAnimations().forEach(animation => animation.cancel());
     fill.style.width = width;
-    if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    if (!clockFrozen && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       fill.animate([{width}, {width:meterPercent(meter, now + 1000) + '%'}], {duration:1000, fill:'forwards'});
     }
   });
@@ -722,6 +786,7 @@ function commandProgressRail(waiting: boolean, started?: number | null): string 
 }
 
 function setLiveBadge(live: boolean, label: string): void {
+  if (!live) freezeClocks(true);
   const pill = document.getElementById('live-pill');
   const txt = document.getElementById('live-text');
   if (!pill || !txt) return;
@@ -808,7 +873,14 @@ function findPinnedTurn(session: Session, dispatchId?: string): Turn | undefined
     || (session.session_id === dispatchId && !latest?.dispatch_id ? latest : undefined);
 }
 
+function rememberEditor(input: HTMLTextAreaElement): void {
+  if (lastRenderedSid && input?.dataset.editor) editorPositions.set(lastRenderedSid, {editor:input.dataset.editor,
+    start:input.selectionStart, end:input.selectionEnd, direction:input.selectionDirection});
+}
+
 function selectSession(sessionId: string | null): void {
+  targetQuestion = undefined;
+  if (document.activeElement?.matches('textarea[data-editor]')) rememberEditor(document.activeElement as HTMLTextAreaElement);
   const scroller = document.getElementById('chat-scroll');
   if (lastRenderedSid && scroller) taskScrollPositions.set(lastRenderedSid, scroller.scrollTop);
   pinnedTarget = null;
@@ -833,6 +905,12 @@ function selectSession(sessionId: string | null): void {
     void pollNow();
   }
   render();
+  const position = sessionId && editorPositions.get(sessionId);
+  if (position) {
+    const input = document.querySelector<HTMLTextAreaElement>(`textarea[data-editor="${CSS.escape(position.editor)}"]`);
+    input?.focus({preventScroll:true});
+    input?.setSelectionRange(position.start, position.end, position.direction);
+  }
 }
 
 function syncRouteUi(executor?: Executor, status?: string, multitask = false): void {
@@ -971,7 +1049,7 @@ function liveTimer(start: number): string {
 
 function updateLiveTimers(): void {
   document.querySelectorAll<HTMLElement>('.live-timer').forEach(el => {
-    const value = fmtDur((Date.now() - Number(el.dataset.start)) / 1000);
+    const value = fmtDur((displayTime() - Number(el.dataset.start)) / 1000);
     if (el.textContent !== value) el.textContent = value;
   });
 }
@@ -981,6 +1059,174 @@ const taskStatuses = new Map([
   ['failed', ['st-err', '已失败']], ['aborted', ['st-abort', '已中止']], ['unverified', ['st-muted', '状态待核实']],
 ]);
 const cardContents = new WeakMap<HTMLElement, string>();
+
+function questionKey(address: QuestionAddress): string {
+  return JSON.stringify([address.conversation_id, address.dispatch_id, address.question_id]);
+}
+
+function waitingBadge(session: Session): string {
+  const turn = session.turns.find(t => t.pending_questions?.length);
+  return turn ? `<span class="question-badge">${executorLabel(turn.executor || session.executor)} 等你回复</span>` : '';
+}
+
+function renderQuestionNotices(): void {
+  const bar = document.getElementById('question-notices');
+  if (!bar) return;
+  const notices = state.pending_questions || [];
+  const html = notices.map(n => `<button type="button" data-sid="${esc(n.session_id)}" data-target-question="${esc(questionKey(n))}">
+    <strong>${executorLabel(n.executor)} 等你回复</strong> · ${esc(n.task_title)}<small>${esc(n.header || n.question)}</small></button>`).join('');
+  if (html !== noticeHtml) bar.innerHTML = noticeHtml = html;
+  bar.hidden = !notices.length;
+}
+let noticeHtml = '';
+let targetQuestion: string | undefined;
+
+function revealQuestion(): void {
+  if (!targetQuestion) return;
+  const form = document.querySelector<HTMLFormElement>(`form[data-question="${CSS.escape(targetQuestion)}"]`);
+  if (!form) return;
+  if (!form.contains(document.activeElement)) form.focus({preventScroll:true});
+  form.scrollIntoView({behavior:'instant', block:'center'});
+  targetQuestion = undefined;
+}
+
+function canContinue(turn?: Turn): boolean {
+  return turn?.can_continue === true && ['completed', 'aborted', 'failed'].includes(turn.status) && !turn.pending_questions?.length;
+}
+
+function questionDraft(address: QuestionAddress): QuestionDraft {
+  const key = questionKey(address);
+  let draft = questionDrafts.get(key);
+  if (!draft) {
+    const {conversation_id, dispatch_id, question_id} = address;
+    draft = {address:{conversation_id, dispatch_id, question_id}, answers: [], replyId: '', sending: false, error: ''};
+    questionDrafts.set(key, draft);
+  }
+  return draft;
+}
+
+function isDelivered(receipt?: QuestionReceipt): boolean {
+  return receipt?.delivery_state === 'delivered' || receipt?.delivery_state === 'continued';
+}
+
+function answerValues(answer?: Answer): string[] {
+  const typed = answer?.text.trim();
+  return [...(answer?.selected || []), ...(typed ? [typed] : [])];
+}
+
+function questionTitle(item: QuestionItem): string {
+  return item.question || item.title || item.header || '问题';
+}
+
+function recordReceipt(receipt: QuestionReceipt): void {
+  const draft = questionDraft(receipt);
+  const previous = draft.receipt;
+  // Older services send status-only receipts. Only reuse values for the same submission.
+  if (!receipt.answer_items && draft.replyId === receipt.reply_id && draft.question) {
+    receipt = {...receipt, answer_items:draft.question.questions.map((item, i) => ({
+      question:questionTitle(item), values:answerValues(draft.answers[i]),
+    })).filter(item => item.values.length)};
+  }
+  if (previous?.reply_id === receipt.reply_id) {
+    if (previous.answer_items && (!receipt.answer_items || receipt.answer_items_truncated && !previous.answer_items_truncated)) {
+      receipt = {...receipt, answer_items:previous.answer_items, answer_items_truncated:previous.answer_items_truncated};
+    } else if (receipt.answer_items && (!previous.answer_items || previous.answer_items_truncated && !receipt.answer_items_truncated)) {
+      // A focused snapshot can fill in a compacted receipt without changing its delivery state.
+      previous.answer_items = receipt.answer_items;
+      previous.answer_items_truncated = receipt.answer_items_truncated;
+    }
+  }
+  if (previous && ((previous.updated_ms || 0) > (receipt.updated_ms || 0) ||
+      previous.reply_id === receipt.reply_id && (isDelivered(previous) ||
+      previous.delivery_state === 'failed' && receipt.delivery_state !== 'failed'))) return;
+  draft.receipt = receipt;
+  if (draft.replyId === receipt.reply_id) draft.error = '';
+  if (isDelivered(receipt)) {
+    if (draft.replyId === receipt.reply_id && receipt.child_dispatch_id &&
+        (!hostConversation || hostConversation === receipt.conversation_id)) {
+      pinnedTarget = {dispatchId:receipt.child_dispatch_id};
+      pinResolved = false;
+      runningAtPinRelease = null;
+    }
+    draft.answers = [];
+    draft.replyId = '';
+    draft.error = '';
+  }
+}
+
+function submittedQuestionCard(receipt: QuestionReceipt): string {
+  const rows = (receipt.answer_items || []).map(item => `<div class="question-reply-item">
+    <dt>${esc(item.question)}</dt>
+    ${item.values.map(value => `<dd class="question-reply-value">${esc(value)}</dd>`).join('')}
+  </div>`).join('');
+  const failed = receipt.delivery_state === 'failed';
+  const status = isDelivered(receipt) ? '已送达' : failed ? '送达失败' : '已提交，等待执行器确认送达…';
+  const author = receipt.origin === 'agent' ? '原对话的回复' : '我的回复';
+  return `<section class="question-card question-reply" data-question="${esc(questionKey(receipt))}" aria-label="${author}">
+    <div class="question-reply-heading"><strong>${author}</strong><small role="status">${status}</small></div>
+    ${rows ? `<dl>${rows}</dl>` : ''}
+    ${receipt.answer_items_truncated ? '<p class="question-reply-note">仅显示部分回复内容</p>' : ''}
+    ${failed && receipt.error_message ? `<p role="alert">${esc(receipt.error_message)}</p>` : ''}
+  </section>`;
+}
+
+function questionCards(turn: Turn, owned: boolean): string {
+  for (const question of turn.pending_questions || []) {
+    const address = {conversation_id:turn.conversation_id!, dispatch_id:turn.dispatch_id!, question_id:question.question_id};
+    questionDraft(address).question = question;
+  }
+  const cards: string[] = [];
+  for (const [key, draft] of questionDrafts) {
+    if (draft.address.conversation_id !== turn.conversation_id || draft.address.dispatch_id !== turn.dispatch_id) continue;
+    const q = draft.question;
+    const open = turn.pending_questions?.some(p => p.question_id === draft.address.question_id);
+    if (!open && !draft.receipt && !draft.error && !draft.sending && !draft.answers.length) continue;
+    if (draft.receipt && (draft.receipt.delivery_state !== 'failed' || !open)) {
+      cards.push(submittedQuestionCard(draft.receipt));
+      continue;
+    }
+    const questions = (q?.questions || []).map((item, i) => {
+      const title = questionTitle(item);
+      const options = (item.options || []).map((option, j) => `<button type="button" class="question-option"
+        data-choice="${j}" aria-pressed="false"><strong>${esc(option.label)}</strong>${option.description ? `<small>${esc(option.description)}</small>` : ''}</button>`).join('');
+      return `<fieldset data-item="${i}"><legend>${item.header && item.header !== title ? `<small>${esc(item.header)}</small>` : ''}${esc(title)}</legend>
+        <div class="question-options">${options}</div>
+        <textarea rows="2" data-editor="${esc(key)}:${i}" aria-label="${esc(title)} · 自由输入" placeholder="${q?.kind === 'approval' ? '可输入上方审批选项…' : '自由输入…'}"></textarea></fieldset>`;
+    }).join('');
+    cards.push(`<form class="reply-compose question-card" tabindex="-1" data-question="${esc(key)}"
+      data-open="${!!open && owned}">${questions}
+      ${open && q?.reply_route === 'continue_session' ? '<small class="question-route">本轮已结束，回复将在原会话继续。</small>' : ''}
+      <div class="reply-actions"><small class="notification">${open ? (q?.notification_state === 'notified' ? '已提醒原对话' : '面板已提醒，等待原对话同步') : ''}</small>
+        <button type="submit">回复本次提问</button></div>
+      <p role="alert" hidden></p></form>`);
+  }
+  const omitted = turn.omitted_question_replies || 0;
+  return (omitted ? `<p class="question-reply-note">另有 ${esc(omitted)} 条较早的回复</p>` : '') + cards.join('');
+}
+
+function syncQuestion(form: HTMLFormElement): void {
+  const draft = questionDrafts.get(form.dataset.question!)!;
+  const receipt = draft.receipt;
+  const closed = form.dataset.open !== 'true';
+  const locked = closed || draft.sending;
+  form.querySelectorAll<HTMLFieldSetElement>('fieldset').forEach((field, i) => {
+    const answer = draft.answers[i];
+    field.disabled = locked;
+    field.querySelectorAll<HTMLButtonElement>('[data-choice]').forEach((option, j) => {
+      const label = draft.question!.questions[i].options![j].label;
+      option.setAttribute('aria-pressed', String(!!answer?.selected.includes(label)));
+    });
+    const input = field.querySelector('textarea');
+    if (input && input.value !== (answer?.text || '')) input.value = answer?.text || '';
+  });
+  const submit = form.querySelector<HTMLButtonElement>('[type=submit]')!;
+  submit.textContent = draft.sending ? '发送中…' : '回复本次提问';
+  submit.disabled = locked || !draft.answers.some(a => a.selected.length || a.text.trim());
+  const error = form.querySelector<HTMLElement>('[role=alert]')!;
+  error.textContent = draft.error || receipt?.error_message || (receipt?.delivery_state === 'failed' ? '回答送达失败' :
+    closed && !draft.sending ? '此问题已关闭或不属于当前对话' : '');
+  error.hidden = !error.textContent;
+}
 
 function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now: number): void {
   const active = cohort.length >= 2;
@@ -1035,7 +1281,7 @@ function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now
     else if (s.status === 'failed') status = '✕ 执行失败';
     else if (s.status === 'aborted') status = '■ 已中止';
     const title = esc(taskTitle(s));
-    const html = `<span class="mt-card-top"><span class="mt-exec">${executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}${executorLabel(executor)}</span>${chip}<span class="mt-title" title="${title}">${title}</span><span class="mt-status ${statusClass}">${status}</span></span>
+    const html = `<span class="mt-card-top"><span class="mt-exec">${executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}${executorLabel(executor)}</span>${chip}<span class="mt-title" title="${title}">${title}</span>${waitingBadge(s) || `<span class="mt-status ${statusClass}">${status}</span>`}</span>
       <span class="mt-card-bottom"><span class="mt-activity${activity.waiting ? ' is-waiting' : ''}" title="${esc(activity.text)}">${esc(activity.text)}</span><span class="mt-view-tag">${selected ? '正在查看' : '查看日志'}</span></span>${progress}`;
     const previousKey = existing.has(s.session_id) ? s.session_id : s.dispatch_ids?.find(id => existing.has(id));
     const card = existing.get(previousKey) || document.createElement('button');
@@ -1089,6 +1335,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const wasNearBottom = !scroller || (scroller.scrollHeight ?? 0) - (scroller.clientHeight ?? 0) - prevScrollTop <= 48;
   captureExpanded();
   const sessions = state.sessions || [];
+  renderQuestionNotices();
   const list = sessions.filter(matchesSearch);
   const pinned = findPinnedSession(sessions);
   const running = list.find((s) => s.status === 'running' && (!state.conversation_id || !s.conversation_id || s.conversation_id === state.conversation_id) && !runningAtPinRelease?.has(runningKey(s)));
@@ -1100,7 +1347,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     const current = list.find(s => s.session_id === selectedSid);
     const inspectingLive = current && !current.conversation_id &&
       (current.status === 'running' || (cohort.length >= 2 && cohort.includes(current)));
-    if (!state.conversation_id && running && nextRunningKey !== lastRunningJumpKey && (!inspectingLive || runningAtPinRelease)) {
+    if (!state.conversation_id && running && nextRunningKey !== lastRunningJumpKey && (!inspectingLive || runningAtPinRelease)
+        && !document.activeElement?.closest('.reply-compose')) {
       runningAtPinRelease = null;
       lastRunningJumpKey = nextRunningKey;
       selectedSid = running.session_id;
@@ -1136,14 +1384,14 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     const active = list.find(s => s.session_id === selectedSid);
     const avatar = (s: Session) => s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG;
     const trigger = document.getElementById('task-trigger')!;
-    trigger.innerHTML = active ? `${avatar(active)}<span class="task-trigger-title">${esc(taskTitle(active))}</span><span class="task-count">${active.turns.length}轮</span>`
+    trigger.innerHTML = active ? `${avatar(active)}<span class="task-trigger-title">${esc(taskTitle(active))}</span>${waitingBadge(active) || `<span class="task-count">${active.turns.length}轮</span>`}`
       : '<span class="task-trigger-title">暂无历史任务</span>';
     const menu = document.getElementById('task-options')!;
     const html = groups.map((g, i) => `<details class="task-section" data-key="proj:${esc(g.key)}" ${groupOpen(g, i) ? 'open' : ''}>
       <summary class="task-group" aria-label="${esc(g.name)}" title="${esc(g.root)}">${PROJECT_ICONS}<span class="proj-name">${esc(g.name)}</span><span class="proj-count">${g.sessions.length}</span></summary>
       ${g.sessions.map(s => conversationRow(s, 'task-options', `<button type="button" class="task-option" data-sid="${esc(s.session_id)}" aria-current="${s.session_id === selectedSid}" title="${esc(taskTitle(s))}">
         <span class="task-avatar">${avatar(s)}</span><span class="task-copy"><span class="task-title">${esc(taskTitle(s))}</span>
-        <small>${sessionMeta(s)}</small></span>
+        <small>${waitingBadge(s) || sessionMeta(s)}</small></span>
         <span class="task-tick" aria-hidden="true">${s.session_id === selectedSid ? '✓' : ''}</span></button>`)).join('')}</details>`).join('');
     if (html !== compactListHtml) {
       const previous = document.activeElement as HTMLElement | null;
@@ -1177,7 +1425,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
                       <span class="side-title">${esc(firstPrompt)}</span>
                       <span class="status-dot ${s.status === 'completed' ? 'done' : esc(s.status)}"></span>
                     </div>
-                    <div class="side-meta">${dirIcons}<span class="side-meta-txt">${sessionMeta(s)}</span></div>
+                    <div class="side-meta">${dirIcons}<span class="side-meta-txt">${waitingBadge(s) || sessionMeta(s)}</span></div>
                   </button>`);
               })
               .join('');
@@ -1232,7 +1480,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const deckToggling = deck && deck.hidden === (cohort.length >= 2);
   const innerBeforeDeck = sameTask && deckToggling ? captureInner() : null;
   const retainedMeters = new Set<string>();
-  const now = Date.now();
+  const now = displayTime();
   renderMultiTaskDeck(cohort, retainedMeters, now);
 
   if (!sess) {
@@ -1274,7 +1522,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       <div class="thread-title-group" title="${esc(sess.cwd)}">
         <div class="thread-title-row">
           <span class="thread-name">${esc(sess.project)}</span>
-          ${sess.status === 'running' ? '<span class="header-run-dot" title="执行中"></span>' : ''}
+          ${waitingBadge(sess) || (sess.status === 'running' ? '<span class="header-run-dot" title="执行中"></span>' : '')}
         </div>
         <div class="thread-sub"><span class="who">${activeExecutor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}${esc(dirLabel)}</span><span class="info"> · ${esc(subBits.slice(1).join(' · '))}</span></div>
       </div>`;
@@ -1315,13 +1563,14 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
 
       // Fixed speaker positions: Codex is ALWAYS on the LEFT, Antigravity is ALWAYS on the RIGHT
       const standalone = (t.direction || sess.direction) === 'local_codex';
-      const dispatcherName = standalone ? '本机用户' : 'Antigravity';
+      const panelReply = received.origin === 'panel';
+      const dispatcherName = panelReply ? '面板回复' : standalone ? '本机用户' : 'Antigravity';
       const dispatcherAvatar = standalone ? '⌘' : GEMINI_SVG;
       const dispatcherAvatarCls = 'avatar-ag';
       const dispatcherOnLeft = false;
 
       const executorName = executorLabel(executor);
-      const dispatcherLabel = standalone ? '' : runLabel(t.dispatcher_model, t.dispatcher_effort, t.status);
+      const dispatcherLabel = standalone || panelReply ? '' : runLabel(t.dispatcher_model, t.dispatcher_effort, t.status);
       const execLabel = runLabel(turnModel(t), t.effort, t.status, executor === 'codex' && ['priority', 'fast'].includes(t.service_tier || ''));
       const executorAvatar = executor === 'dsh' ? DSH_SVG : OPENAI_SVG;
       const executorAvatarCls = 'avatar-cx';
@@ -1516,14 +1765,15 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
              ${isRun ? `<span class="live-chip">${finishing ? '✓ 已完成' : '<span class="pulse-dot"></span>执行中'}</span>` : ''}
            </div>`;
 
+      const cancelKey = tKey + ':cancel:' + received.cancel_token;
       const codexBubble = `
         <div class="msg-row ${executorOnRight ? 'from-right' : 'from-left'}">
           <div class="msg-col ${executorOnRight ? 'exec-right-col' : 'codex-col'}">
             ${execSpeaker}
 
             <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
-              ${isRun && app && t.cancel_token && t.dispatch_id ? `<details class="workspace-path" data-key="${esc(tKey)}:cancel" ${expandedKeys.has(tKey + ':cancel') ? 'open' : ''}>
-                <summary>中止本单</summary><button type="button" class="older-events" data-stop-job="${esc(t.dispatch_id)}" data-run="${esc(t.cancel_token)}">确认中止这笔 ${executorName} 任务</button></details>` : ''}
+              ${(received.status === 'running' || received.worker_running) && received.cancel_token && received.dispatch_id ? `<details class="workspace-path" data-key="${esc(cancelKey)}" ${expandedKeys.has(cancelKey) ? 'open' : ''}>
+                <summary>中止本单</summary><button type="button" class="older-events" data-stop-job="${esc(received.dispatch_id)}" data-run="${esc(received.cancel_token)}">确认中止这笔 ${executorName} 任务</button></details>` : ''}
               ${t.workspace_kind === 'worktree' ? `<details class="workspace-path" data-key="${esc(tKey)}:worktree" ${expandedKeys.has(tKey + ':worktree') ? 'open' : ''}><summary>本对话的 Git 工作副本</summary><code>${esc(t.cwd)}</code></details>` : ''}
               ${usageDetails(t.tokens, t === latest ? sess.tokens_used : undefined, tKey + ':usage')}
               ${
@@ -1559,7 +1809,16 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           </div>
         </div>`;
 
-      return `<div class="round-pair${finishing ? ' finishing-turn' : ''}" data-executor="${executor}">${agBubble}${codexBubble}</div>`;
+      const parent = received.dispatch_id;
+      const owned = received.conversation_id && (!hostConversation || received.conversation_id === hostConversation);
+      const composing = parent && owned && !received.pending_questions?.length && (canContinue(received) ||
+        (received === latest && (received.worker_running || received.status === 'running')) || replyDrafts.has(parent));
+      return `<div class="round-pair${finishing ? ' finishing-turn' : ''}" data-executor="${executor}">${agBubble}${codexBubble}
+        ${parent && received.conversation_id ? questionCards(received, !!owned) : ''}
+        ${composing ? `<form class="reply-compose" data-parent="${esc(parent)}">
+          <textarea rows="2" required data-editor="reply:${esc(parent)}" maxlength="1000000" aria-label="回复本轮" placeholder="写下给执行器的回复…"></textarea>
+          <div class="reply-actions"><small></small><button type="submit">回复并继续</button></div>
+          <p role="alert" hidden></p></form>` : ''}</div>`;
     })
     .join('');
 
@@ -1577,6 +1836,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     if (position != null) el.scrollTop = position;
   });
   lastRenderedFeedHtml = blocks;
+  feedEl.querySelectorAll<HTMLFormElement>('form[data-parent]').forEach(form => syncReply(form));
+  feedEl.querySelectorAll<HTMLFormElement>('form[data-question]').forEach(syncQuestion);
   lastRenderedSid = sess.session_id;
   paintRunningMeters();
   updateQuietTimes();
@@ -1606,6 +1867,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       }
     }
   }
+  revealQuestion();
 }
 
 function isDashboardState(value: unknown): value is DashboardState {
@@ -1633,6 +1895,8 @@ function isDashboardState(value: unknown): value is DashboardState {
 }
 
 function applyIncoming(next: DashboardState): void {
+  lastConfirmedAt = Date.now();
+  freezeClocks(false);
   if (next.fingerprint) lastFingerprint = next.fingerprint;
   if (next.changed === false) return;
   const updateNotice = document.getElementById('service-update');
@@ -1643,6 +1907,12 @@ function applyIncoming(next: DashboardState): void {
     syncFollowUi();
   }
   const sessions = next.sessions || [];
+  for (const session of sessions) for (const turn of session.turns) {
+    const receipts = [...(turn.question_replies || []), ...(turn.pending_questions || []).map(q => q.latest_reply), turn.latest_question_reply];
+    for (const receipt of receipts) {
+      if (receipt && receipt.dispatch_id === turn.dispatch_id && receipt.conversation_id === turn.conversation_id) recordReceipt(receipt);
+    }
+  }
   const conversation = next.conversation_id || '';
   const reset = conversation !== (state.conversation_id || '');
   if (reset) deckExpanded = false;
@@ -1653,6 +1923,11 @@ function applyIncoming(next: DashboardState): void {
     for (const s of sessions) {
       for (const alias of s.dispatch_ids || []) {
         if (alias === s.session_id) continue;
+        const editor = editorPositions.get(alias);
+        if (editor) {
+          editorPositions.set(s.session_id, editor);
+          editorPositions.delete(alias);
+        }
         const top = taskScrollPositions.get(alias);
         if (top != null) {
           taskScrollPositions.set(s.session_id, top);
@@ -1683,7 +1958,8 @@ function applyIncoming(next: DashboardState): void {
     const currentSelected = scoped.find(s => s.session_id === selectedSid);
     const keepSelection = !reset && currentSelected &&
       (currentSelected.status === 'running' || scoped.length >= 2);
-    if (!keepSelection && autoFollow && newest && !pinnedTarget && (!reset || newest.s.status === 'running' && !viewedConversation)) selectedSid = newest.s.session_id;
+    if (!keepSelection && autoFollow && newest && !pinnedTarget && !document.activeElement?.closest('.reply-compose')
+        && (!reset || newest.s.status === 'running' && !viewedConversation)) selectedSid = newest.s.session_id;
     if (ordered.length) followedStart = Math.max(followedStart, ordered[0].started);
     observedRounds = new Set(ordered.map((r) => r.key));
   }
@@ -1825,7 +2101,7 @@ async function pollNow(): Promise<void> {
         session_id: pinnedTarget?.sessionId || selectedSid || '', dispatch_id: pinnedTarget?.dispatchId || ''});
       const deckConversation = viewedConversation ?? (searchQuery ? state.conversation_id : undefined);
       if (deckConversation != null) params.set('conversation_id', deckConversation);
-      const resp = await fetch('/api/state?' + params, { cache: 'no-store' });
+      const resp = await fetch('/api/state?' + params, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       data = await resp.json();
     } else if (app) {
@@ -2162,7 +2438,201 @@ async function requestStop(run: StopTarget): Promise<void> {
   if (epoch === stateEpoch) { lastFingerprint = ''; void pollNow(); }
 }
 
+function replyTurn(parent: string) {
+  return state.sessions?.find(s => s.session_id === selectedSid)?.turns.find(t => t.dispatch_id === parent);
+}
+
+function editQuestion(form: HTMLFormElement, control: HTMLButtonElement | HTMLTextAreaElement): void {
+  const draft = questionDrafts.get(form.dataset.question!)!;
+  if (!draft.question || control.matches(':disabled')) return;
+  const i = Number(control.closest<HTMLElement>('[data-item]')!.dataset.item);
+  const item = draft.question.questions[i];
+  const answer = draft.answers[i] ||= {selected:[], text:''};
+  const multi = item.multiSelect || item.multi_select;
+  // These native requests accept exactly one label or one typed answer.
+  const exclusive = draft.question.kind === 'approval' || (!multi && draft.question.source === 'dsh_question');
+  if (control instanceof HTMLTextAreaElement) {
+    if (answer.text === control.value) return;
+    answer.text = control.value;
+    if (exclusive && answer.text.trim()) answer.selected = [];
+  } else {
+    const label = item.options![Number(control.dataset.choice)].label;
+    if (answer.selected.includes(label)) answer.selected = answer.selected.filter(v => v !== label);
+    else {
+      answer.selected = multi ? [...answer.selected, label] : [label];
+      if (exclusive) answer.text = '';
+    }
+  }
+  draft.replyId = '';
+  draft.error = '';
+  syncQuestion(form);
+}
+
+async function sendQuestion(form: HTMLFormElement): Promise<void> {
+  const draft = questionDrafts.get(form.dataset.question!)!;
+  const {address} = draft;
+  const turn = replyTurn(address.dispatch_id);
+  const question = turn?.pending_questions?.find(p => p.question_id === address.question_id);
+  if (!question || turn?.conversation_id !== address.conversation_id || draft.sending ||
+      form.querySelector<HTMLButtonElement>('[type=submit]')!.disabled) return;
+  const answers = Object.fromEntries(question.questions.map((item, i) =>
+    [item.id ?? String(i + 1), {answers:answerValues(draft.answers[i])}]));
+  draft.replyId ||= crypto.randomUUID();
+  const args = {...address, answers, reply_id:draft.replyId, attempt_id:question.attempt_id,
+    expected_question_revision:question.revision, origin:'panel'};
+  draft.sending = true;
+  draft.error = '';
+  syncQuestion(form);
+  try {
+    let result: {reply_receipt?: QuestionReceipt; error?: string} | undefined;
+    if (isWebMode) {
+      const response = await fetch('/api/dispatch/question/reply', {method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'question_reply'}, body:JSON.stringify(args)});
+      result = await response.json();
+      if (!response.ok) throw Error(result?.error || '提交失败，请重试');
+    } else {
+      if (!app || !connected) throw Error('面板尚未连接，请稍后重试');
+      const response = await app.callServerTool({name:'reply_to_monitor_question', arguments:args});
+      result = response.structuredContent;
+      if (response.isError) throw Error(result?.error || '提交失败，请重试');
+    }
+    const receipt = result?.reply_receipt;
+    if (!receipt || receipt.reply_id !== args.reply_id || questionKey(receipt) !== questionKey(address) ||
+        receipt.attempt_id !== question.attempt_id) throw Error('未收到匹配的答题回执，请重试');
+    recordReceipt(receipt);
+  } catch (error) {
+    if (!draft.receipt || draft.receipt.reply_id !== args.reply_id) draft.error = error instanceof Error ? error.message : String(error);
+  } finally {
+    draft.sending = false;
+    render();
+    stateEpoch++;
+    lastFingerprint = '';
+    void pollNow();
+  }
+}
+
+function syncReply(form: HTMLFormElement): void {
+  const parent = form.dataset.parent!;
+  const turn = replyTurn(parent);
+  const draft = replyDrafts.get(parent);
+  const input = form.querySelector('textarea')!;
+  const text = draft?.text || '';
+  if (input.value !== text) input.value = text;
+  input.readOnly = !!draft?.sending;
+  input.setCustomValidity(text.trim() ? '' : '请先填写回复。');
+  const button = form.querySelector('button')!;
+  button.disabled = !canContinue(turn) || input.readOnly;
+  button.textContent = input.readOnly ? '发送中…' : '回复并继续';
+  form.querySelector('small')!.textContent = canContinue(turn) ? '发送后，将在原会话开始下一轮。'
+    : turn?.worker_running || turn?.status === 'running' ? '本轮正在执行，可先写草稿。需要你确认时会提醒你，本轮结束后也可以继续。' : '请从最新可续跑轮次发送';
+  const error = form.querySelector('p')!;
+  error.textContent = draft?.error || '';
+  error.hidden = !error.textContent;
+}
+
+async function sendReply(form: HTMLFormElement): Promise<void> {
+  const parent = form.dataset.parent!;
+  const draft = replyDrafts.get(parent);
+  const turn = replyTurn(parent);
+  if (!canContinue(turn) || !turn?.conversation_id || !draft?.text.trim() || draft.sending) return;
+  draft.dispatchId ||= crypto.randomUUID();
+  const args = {parent_dispatch_id:parent, dispatch_id:draft.dispatchId, conversation_id:turn.conversation_id,
+    expected_parent_revision:turn.continue_revision || '', reply:draft.text, origin:'panel'};
+  draft.sending = true;
+  draft.error = '';
+  syncReply(form);
+  try {
+    type ReplyResult = DashboardState & {dispatch_receipt?: {dispatch_id:string}; error?:string};
+    let result: ReplyResult | undefined;
+    if (isWebMode) {
+      const response = await fetch('/api/dispatch/continue', {method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'continue'}, body:JSON.stringify(args)});
+      result = await response.json();
+      if (!response.ok) throw Error(result?.error || '发送失败，请重试');
+    } else {
+      if (!app || !connected) throw Error('面板尚未连接，请稍后重试');
+      const response = await app.callServerTool({name:'continue_monitor_dispatch', arguments:args});
+      result = response.structuredContent as ReplyResult;
+      if (response.isError) throw Error(result?.error || '发送失败，请重试');
+    }
+    if (result?.dispatch_receipt?.dispatch_id !== args.dispatch_id) throw Error(result?.error || '未收到匹配的派单回执，请重试');
+    replyDrafts.delete(parent);
+    if (hostConversation && hostConversation !== args.conversation_id) return;
+    turn.can_continue = false;
+    pinnedTarget = {dispatchId:args.dispatch_id};
+    pinResolved = false;
+    runningAtPinRelease = null;
+    stateEpoch++;
+    lastFingerprint = '';
+    if (isDashboardState(result)) applyIncoming({...result, focus_dispatch_id:args.dispatch_id});
+    else render();
+    void pollNow();
+  } catch (error) {
+    draft.error = error instanceof Error ? error.message : String(error);
+    lastFingerprint = '';
+    void pollNow();
+  } finally {
+    draft.sending = false;
+    const current = document.querySelector<HTMLFormElement>(`form[data-parent="${CSS.escape(parent)}"]`);
+    if (current) syncReply(current);
+  }
+}
+
 function wireControls(): void {
+  const feed = document.getElementById('chat-feed');
+  feed?.addEventListener('focusout', event => {
+    rememberEditor(event.target as HTMLTextAreaElement);
+  });
+  document.getElementById('question-notices')?.addEventListener('click', event => {
+    const button = (event.target as Element).closest<HTMLButtonElement>('[data-target-question]');
+    const notice = state.pending_questions?.find(n => questionKey(n) === button?.dataset.targetQuestion);
+    if (!notice) return;
+    selectSession(notice.session_id);
+    targetQuestion = questionKey(notice);
+    revealQuestion();
+    if (targetQuestion) {
+      // The bounded history snapshot can contain the notice but omit its turn.
+      pinnedTarget = {sessionId:notice.session_id, dispatchId:notice.dispatch_id};
+      pinResolved = false;
+      if (!hostConversation) viewedConversation = notice.conversation_id;
+      stateEpoch++;
+      lastFingerprint = '';
+      void pollNow();
+    }
+  });
+  feed?.addEventListener('click', event => {
+    const option = (event.target as Element).closest<HTMLButtonElement>('[data-choice]');
+    if (option?.form) editQuestion(option.form, option);
+  });
+  feed?.addEventListener('input', event => {
+    const input = event.target as HTMLTextAreaElement;
+    if (input.form?.dataset.question) {
+      editQuestion(input.form, input);
+      return;
+    }
+    const form = input.closest<HTMLFormElement>('form[data-parent]');
+    if (!form || !input.matches('textarea')) return;
+    const parent = form.dataset.parent!;
+    if (input.value !== replyDrafts.get(parent)?.text) {
+      if (input.value) replyDrafts.set(parent, {text:input.value, dispatchId:'', error:'', sending:false});
+      else replyDrafts.delete(parent);
+    }
+    syncReply(form);
+  });
+  feed?.addEventListener('keydown', event => {
+    const input = event.target as HTMLTextAreaElement;
+    if (input.matches('textarea') && event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+      event.preventDefault();
+      const submit = input.form?.querySelector<HTMLButtonElement>('[type=submit]');
+      if (submit && !submit.disabled) input.form?.requestSubmit(submit);
+    }
+  });
+  feed?.addEventListener('submit', event => {
+    event.preventDefault();
+    const form = event.target as HTMLFormElement;
+    if (form.dataset.question) void sendQuestion(form);
+    else void sendReply(form);
+  });
   document.getElementById('mt-expand-btn')?.addEventListener('click', () => {
     deckExpanded = !deckExpanded;
     render();
@@ -2180,7 +2650,7 @@ function wireControls(): void {
     if (!session || !did) return;
     const scope = {conversation_id:hostConversation || viewedConversation || state.conversation_id || '', all_history:isWebMode || allHistory};
     const turn = session.turns.at(-1);
-    const stop = turn?.status === 'running' && turn.dispatch_id && turn.cancel_token
+    const stop = turn && (turn.status === 'running' || turn.worker_running) && turn.dispatch_id && turn.cancel_token
       ? {...scope, dispatch_id:turn.dispatch_id, run_token:turn.cancel_token} : undefined;
     return {...scope, session_id:sid, dispatch_id:did, title:taskTitle(session), stop};
   }, async ({session_id, dispatch_id, conversation_id, all_history}, confirmation) => {
@@ -2208,7 +2678,7 @@ function wireControls(): void {
   if (codexIcon) codexIcon.innerHTML = MINI_OPENAI_SVG;
   document.addEventListener?.('click', event => {
     const stop = (event.target as Element).closest<HTMLButtonElement>('[data-stop-job]');
-    if (stop && app) {
+    if (stop) {
       stop.disabled = true;
       void requestStop({dispatch_id:stop.dataset.stopJob!, run_token:stop.dataset.run!,
         conversation_id:hostConversation || viewedConversation || state.conversation_id || '', all_history:allHistory,
@@ -2379,16 +2849,29 @@ function wireControls(): void {
   }
 }
 
-function bindHost(app: App): void {
-  app.onteardown = () => { releasePanel?.cancelWaiting(); return {}; };
-  app.ontoolinput = () => {
+function bindHost(host: App): void {
+  host.onclose = () => {
+    if (app !== host || !connected) return;
+    connected = false;
+    stateEpoch++;
+    setLiveBadge(false, '重连中');
+    app = newApp();
+    bindHost(app);
+  };
+  host.onteardown = () => { releasePanel?.cancelWaiting(); return {}; };
+  host.ontoolinput = () => {
     setLiveBadge(true, '同步中');
   };
-  app.ontoolresult = (result) => {
+  host.ontoolresult = (result) => {
     if (connected) releasePanel?.opened();
     stateEpoch += 1;
-    if (result.isError || !isDashboardState(result.structuredContent) || result.structuredContent.changed === false) {
+    if (result.isError || !isDashboardState(result.structuredContent)) {
       setLiveBadge(false, '重连中');
+      return;
+    }
+    if (result.structuredContent.changed === false) {
+      applyIncoming(result.structuredContent);
+      setLiveBadge(true, '实时同步');
       return;
     }
     hostConversation = result.structuredContent.conversation_id || '';
@@ -2426,7 +2909,7 @@ function bindHost(app: App): void {
     applyIncoming(result.structuredContent);
     setLiveBadge(true, '实时同步');
   };
-  app.onhostcontextchanged = (ctx) => {
+  host.onhostcontextchanged = (ctx) => {
     if (ctx.theme && !userPinnedTheme) applyTheme(ctx.theme);
   };
 }

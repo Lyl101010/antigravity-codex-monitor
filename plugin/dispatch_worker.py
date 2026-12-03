@@ -4,11 +4,17 @@ import json
 import os
 from pathlib import Path
 import re
+import queue
 import subprocess
 import sys
 import tempfile
+import time
 
+from question_detect import detect_text_question
 import dsh_control
+from dsh_bridge import QuestionBridge
+from interaction_io import stdout_queue
+import dispatch_log
 import dsh_file_changes
 import dispatch_workspace
 import workspace_names
@@ -49,22 +55,69 @@ def edit_event(events, index):
     return events[index]
 
 
-def save(job, trace, status="running"):
+def save(job, trace, status="running", *, native_session=None):
     events = trace.get("events")
-    data = trace
+    data = {k: v for k, v in trace.items() if k != "_text_question"}
+    attempt = job["attempt_id"]
+    stamp = routing.now_ms()
+    if isinstance(events, EventJournal):
+        data = {k: v for k, v in data.items() if k not in ("events", "pending_files", "files")}
+        data["event_store"] = True
     with routing.connection(True) as db:
+        saved = db.execute("""UPDATE jobs SET
+            status=CASE WHEN cancel_requested AND ?!='running' THEN 'aborted' ELSE ? END,
+            updated=?,ended_ms=?,trace=?,transport_kind=coalesce(?,transport_kind),
+            native_turn_id=coalesce(?,native_turn_id),native_rollout_path=coalesce(?,native_rollout_path)
+            WHERE id=? AND attempt_id IS ? AND status='running'""",
+            (status, status, stamp, stamp if status != "running" else None,
+             json.dumps(data, ensure_ascii=False), trace.get("transport_kind"), trace.get("native_turn_id"),
+             trace.get("native_rollout_path"), job["id"], attempt))
+        if not saved.rowcount:
+            if native_session:
+                raise Cancelled()
+            return
+        if native_session:
+            routing.clean_leases(db)
+            routing.recover_legacy_leases(db, job["id"])
+            routing.claim_session(db, job, native_session)
+            db.execute("UPDATE jobs SET native_session_id=? WHERE id=?", (native_session, job["id"]))
+        if status != "running":
+            routing.release_resources(db, job["id"], attempt)
+            candidate = trace.get("_text_question")
+            if candidate:
+                routing._record_question(db, job["conversation"], job["id"], None, attempt_id=attempt or "",
+                    kind="text_question", source="text", source_event_key="final-text",
+                    reply_route="continue_session", payload=[candidate])
+            routing.finish_question_attempt(db, job["id"], attempt)
         if isinstance(events, EventJournal):
             events.persist(db, job["id"])
-            data = {k: v for k, v in trace.items() if k not in ("events", "pending_files", "files")}
-            data["event_store"] = True
-        db.execute("UPDATE jobs SET status=?,updated=?,trace=? WHERE id=?",
-                   (status, routing.now_ms(), json.dumps(data, ensure_ascii=False), job["id"]))
     if isinstance(events, EventJournal):
         events.saved_length = len(events)
         events.changed.clear()
 
 
-def project_event(trace, record, stamp):
+def current_assistant_message(trace, record, item=None):
+    for message in (record, item or {}):
+        session = message.get("thread_id") or message.get("sessionId")
+        if (session and trace.get("session_id") and session != trace["session_id"]
+                or message.get("role", "assistant") != "assistant" or message.get("phase") not in (None, "final_answer", "final")
+                or message.get("source") in ("history", "replay", "subagent", "tool", "stdout", "stderr")
+                or any(message.get(k) for k in ("is_replay", "replayed", "historical", "parent_tool_use_id",
+                                                "parent_agent_id", "subagent", "is_history"))):
+            return False
+    return True
+
+
+def capture_final_question(trace, record, item=None):
+    if not current_assistant_message(trace, record, item):
+        return
+    trace.pop("_text_question", None)
+    question = detect_text_question(trace["final_message"])
+    if question:
+        trace["_text_question"] = question
+
+
+def project_event(trace, record, stamp, *, detect_final=True):
     kind = record.get("type")
     if kind == "session":
         trace["session_id"] = record.get("sessionId", "")
@@ -113,6 +166,8 @@ def project_event(trace, record, stamp):
         trace["events"].append(dict(kind="commentary", ts="", text=str(record["text"])))
     elif kind == "final":
         trace["final_message"] = record.get("text") or ""
+        if detect_final:
+            capture_final_question(trace, record)
         trace["reason"] = (record.get("reason") or {}).get("kind")
         if trace["events"] and trace["events"][-1].get("text") == trace["final_message"]:
             trace["events"].pop()
@@ -124,6 +179,12 @@ def project_event(trace, record, stamp):
     if kind != "session":
         trace["last_event_ms"] = stamp
     return True
+
+
+def publish_session(job, trace, session):
+    # Publish the ID and its lease together. Keep the last accepted ID if this one conflicts.
+    save(job, dict(trace, session_id=session), native_session=session)
+    trace["session_id"] = session
 
 
 def dsh_command(cwd, env):
@@ -158,7 +219,13 @@ def run_dsh(job, trace, diagnostics, control=None):
              "danger-full-access" if sandbox == "full-access" else sandbox, "--approval-policy", "never"]
     if job["resume"]:
         args += ["--session-id", job["resume"]]
-    with tempfile.TemporaryFile() as task, (nullcontext(control) if control else dsh_control.live_run()) as (_, flag):
+    with (tempfile.TemporaryFile() as task, tempfile.TemporaryDirectory(prefix="dsh-questions-") as private,
+          (nullcontext(control) if control else dsh_control.live_run()) as (_, flag)):
+        bridge = QuestionBridge(private, job)
+        env.update(AGCM_DSH_QDIR=private, AGCM_DSH_ATTEMPT=job.get("attempt_id") or "",
+                   AGCM_DSH_SESSION=job["resume"] or "")
+        trace["transport_kind"] = "dsh_headless_bridge"
+        save(job, trace)
         task.write(job["prompt"].encode("utf-8"))
         task.seek(0)
         if flag.stat().st_size:
@@ -167,12 +234,37 @@ def run_dsh(job, trace, diagnostics, control=None):
                               env=env, start_new_session=os.name != "nt",
                               encoding="utf-8", errors="replace",
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child, dsh_control.watch(child, flag) as stopped:
-            for line in child.stdout:
+            lines = stdout_queue(child.stdout)
+            next_poll = 0
+            cancelled = False
+            while True:
+                if time.monotonic() >= next_poll:
+                    next_poll = time.monotonic() + .12
+                    if job.get("attempt_id") and routing.attempt_cancelled(job["id"], job["attempt_id"]):
+                        cancelled = True
+                        dsh_control.stop_tree(child)
+                        break
+                    bridge.poll(trace.get("session_id"))
+                try:
+                    line = lines.get(timeout=.12)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    break
                 try:
                     record = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(record, dict) and record.get("type") == "session":
+                if not isinstance(record, dict):
+                    continue
+                if record.get("type") == "session":
+                    if record.get("parent_agent_id") or record.get("source") == "subagent":
+                        continue
+                    session = record.get("sessionId", "")
+                    if not session or (job["resume"] and session != job["resume"]):
+                        raise ValueError("DSH 返回的原生会话与派单不符")
+                    if trace.get("session_id") and trace["session_id"] != session:
+                        continue
                     actual = record.get("cwd")
                     try:
                         correct = isinstance(actual, str) and cwd.samefile(actual)
@@ -180,9 +272,8 @@ def run_dsh(job, trace, diagnostics, control=None):
                         correct = False
                     if not correct:
                         raise ValueError(f"DSH 启动目录与派单不符：期望 {cwd}，实际 {actual}")
-                if isinstance(record, dict) and project_event(trace, record, routing.now_ms()):
-                    save(job, trace)
-                    if record.get("type") == "session" and job.get("conversation"):
+                    publish_session(job, trace, session)
+                    if job.get("conversation"):
                         try:
                             names = workspace_names.WorkspaceNames([job["conversation"]])
                             title = names.for_dispatch(job["conversation"], cwd, job["prompt"])
@@ -190,8 +281,24 @@ def run_dsh(job, trace, diagnostics, control=None):
                             names.sync_title(cwd, title)
                         except OSError as error:
                             trace["events"].append(dict(kind="commentary", ts="", text=f"DSH 工作区登记失败：{error}"))
+                elif record.get("type") == "final" and not current_assistant_message(trace, record):
+                    continue
+                elif project_event(trace, record, routing.now_ms(), detect_final=not bridge.seen):
+                    if bridge.seen:
+                        trace.pop("_text_question", None)
+                    save(job, trace)
             code = child.wait()
-    if stopped.is_set() or trace.get("reason") in ("aborted", "cancelled"):
+            bridge.poll(trace.get("session_id"), exiting=True)
+            if bridge.seen:
+                trace.pop("_text_question", None)
+            if job.get("attempt_id"):
+                question = trace.pop("_text_question", None)
+                if question:
+                    routing.record_question(job["conversation"], job["id"], attempt_id=job["attempt_id"],
+                        kind="text_question", source="text", source_event_key="final-text", reply_route="continue_session",
+                        questions=[question], native_session_id=trace.get("session_id"))
+                routing.close_open_questions_for_attempt(job["id"], job["attempt_id"], keep_text_for_continue=True)
+    if cancelled or stopped.is_set() or trace.get("reason") in ("aborted", "cancelled"):
         return "aborted"
     return "completed" if code == 0 and trace.get("reason") == "completed" else "failed"
 
@@ -229,6 +336,9 @@ def run_codex(job, trace, diagnostics):
     cli = routing.executable("codex")
     if not cli:
         raise ValueError("找不到 Codex 启动程序")
+    if os.environ.get("ANTIGRAVITY_MONITOR_CODEX_TRANSPORT") != "exec":
+        import codex_app_server
+        return codex_app_server.run(cli, job, trace, diagnostics, sys.modules[__name__])
     windows = os.name == "nt"
     script = routing.ROOT / "scripts" / ("run-codex.ps1" if windows else "run-codex.sh")
     args = (["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
@@ -246,7 +356,9 @@ def run_codex(job, trace, diagnostics):
                 args += [win if windows else unix, value]
         args.append("-InPlace" if windows else "--in-place")
         with subprocess.Popen(args, cwd=job["cwd"], stdout=subprocess.PIPE, stderr=diagnostics,
-                              env={**routing.codex_environment(), "ANTIGRAVITY_MONITOR_PYTHON": sys.executable, "AGCM_WORKER_PID": str(os.getpid())},
+                              env={**routing.codex_environment(), "ANTIGRAVITY_MONITOR_PYTHON": sys.executable,
+                                   "AGCM_WORKER_PID": str(os.getpid()),
+                                   "AGCM_ATTEMPT_ID": (job["attempt_id"] or "") if "attempt_id" in job.keys() else ""},
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
             error_message = ""
             for line in child.stdout:
@@ -262,13 +374,17 @@ def run_codex(job, trace, diagnostics):
                     if isinstance(message, str) and message.strip():
                         error_message = message.strip()[-1600:]
                 if isinstance(record, dict) and record.get("type") == "thread.started" and record.get("thread_id"):
-                    trace["session_id"] = record["thread_id"]
-                    save(job, trace)
+                    try:
+                        publish_session(job, trace, record["thread_id"])
+                    except Exception:
+                        dispatch_log.request_stop(job["id"], attempt_id=job["attempt_id"])
+                        raise
                 if isinstance(record, dict) and record.get("type") == "item.completed":
                     item = record.get("item")
                     if (isinstance(item, dict) and item.get("type") == "agent_message"
                             and item.get("phase") != "commentary" and isinstance(item.get("text"), str) and item["text"]):
                         trace["final_message"] = item["text"]
+                        capture_final_question(trace, record, item)
                         save(job, trace)
                 stamp = routing.now_ms()
                 if isinstance(record, dict) and project_codex_command(trace, record, stamp):
@@ -308,29 +424,55 @@ def dsh_handoff(job, trace):
     return dict(job, resume="", prompt=prompt)
 
 
-def main(job_id):
+class Cancelled(Exception):
+    pass
+
+
+def main(job_id, attempt=None):
     with routing.connection(True) as db:
         job = db.execute("SELECT * FROM jobs WHERE id=? AND status='running'", (job_id,)).fetchone()
         launch_pids = {os.getpid()}
         if os.name == "nt" and sys.prefix != sys.base_prefix:
             # The Windows venv redirector can be the process returned by Popen.
             launch_pids.add(os.getppid())
-        if not job or json.loads(job["trace"]).get("launch_pid") not in launch_pids:
+        if (not job or (attempt is not None and job["attempt_id"] != attempt)
+                or json.loads(job["trace"]).get("launch_pid") not in launch_pids):
             return
+        attempt = job["attempt_id"]
+        launch = json.loads(job["trace"])
+        planned = launch.get("workspace_plan")
+        parent = launch.get("wait_for_parent")
         db.execute("UPDATE jobs SET trace=? WHERE id=?", (json.dumps({"worker": os.getpid()}), job_id))
+    def check_cancel():
+        if routing.attempt_cancelled(job_id, attempt):
+            raise Cancelled()
+
     trace = {"events": EventJournal(), "worker": os.getpid()}
     with tempfile.TemporaryFile() as diagnostics, ExitStack() as resources:
         try:
+            while parent:
+                check_cancel()
+                with routing.connection() as db:
+                    active = db.execute("SELECT 1 FROM jobs WHERE id=? AND status='running'", (parent,)).fetchone()
+                if not active:
+                    break
+                routing.reap_interrupted()
+                time.sleep(0.25)
+            check_cancel()
             if job["executor"] == "dsh":
                 control = resources.enter_context(dsh_control.live_run())
                 trace["dsh_control"] = control[0]
                 save(job, trace)
-            native_dir = None
-            if job["resume"] and job["mode"] == "write":
-                requested = dispatch_workspace.workspace_path(job["cwd"]).resolve() if job["cwd"] else None
-                native_dir = dispatch_workspace.previous_directory(job, dispatch_workspace.scratch_root(), requested) or requested
-            workdir = str(dispatch_workspace.working_directory(job, resume_directory=native_dir))
+            with routing.connection(True) as db:
+                if not db.execute("""SELECT 1 FROM jobs WHERE id=? AND attempt_id IS ?
+                        AND status='running' AND cancel_requested=0""", (job_id, attempt)).fetchone():
+                    raise Cancelled()
+                plan = dispatch_workspace.WorkspacePlan.from_record(planned) if planned else None
+                plan = routing.claim_job_resources(db, job, plan)
+            workdir = str(dispatch_workspace.working_directory(job, plan=plan))
+            native_dir = plan.resume_source if job["mode"] == "write" else None
             trace["workdir"] = workdir
+            check_cancel()
             if Path(workdir).is_relative_to(dispatch_workspace.scratch_root() / "worktrees"):
                 trace["workspace_kind"] = "worktree"
             if native_dir and native_dir != Path(workdir):
@@ -339,6 +481,7 @@ def main(job_id):
                     job = dsh_handoff(job, trace)
             save(job, trace)
             job = dict(job, cwd=workdir)
+            check_cancel()
             if job["executor"] == "dsh":
                 status = run_dsh(job, trace, diagnostics, control)
             else:
@@ -348,6 +491,8 @@ def main(job_id):
                 message = diagnostics.read().decode("utf-8", errors="replace").strip()
                 if message:
                     trace["events"].append(dict(kind="commentary", ts="", text=message))
+        except Cancelled:
+            status = "aborted"
         except Exception as exc:
             if "workdir" not in trace:
                 trace["failure_stage"] = "workspace"
@@ -364,4 +509,4 @@ def main(job_id):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:])

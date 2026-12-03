@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import threading
 import time
+import uuid
 
 import dispatch_status
 from followup_hook import receipt_filename
@@ -86,7 +87,7 @@ def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, se
         args["conversation"] = conversation
     if query:
         args["query"] = query
-    state = ({"history_version": 3, "sessions": [], "server_time_ms": routing.now_ms()} if empty
+    state = ({"history_version": 3, "sessions": [], "pending_questions": [], "server_time_ms": routing.now_ms()} if empty
              else dashboard_server_loader.build_state(limit=max(0, min(limit, 200)), **args))
     if deck_conversation:
         dashboard_server_loader.add_conversation_tasks(state, deck_conversation, max(0, min(limit, 200)), session_id, dispatch_id)
@@ -137,6 +138,38 @@ def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation
         content=[TextContent(type="text", text=summary)],
         structuredContent=state,
     )
+
+
+@mcp.tool(name="continue_monitor_dispatch", title="回复并继续", meta={"ui": {"visibility": ["model", "app"]}},
+          description="Continue the latest finished parent dispatch in its native session and original executor. Reuse the child dispatch_id when retrying the same reply.")
+def continue_monitor_dispatch(parent_dispatch_id: str, reply: str, dispatch_id: str = "", conversation_id: str = "",
+                              expected_parent_revision: str = "", origin: str = "agent", effort: str | None = None,
+                              codex_speed: str | None = None, codex_model: str | None = None) -> CallToolResult:
+    child = dispatch_id or uuid.uuid4().hex
+    return _route_result(lambda: routing.continue_dispatch(conversation_id, parent_dispatch_id, child, reply,
+        expected_parent_revision=expected_parent_revision, origin=origin, effort=effort, codex_speed=codex_speed,
+        codex_model=codex_model), conversation_id, focus_dispatch_id=child)
+
+
+QUESTION_REPLY_TOOL = "reply_to_monitor_question"
+if len("mcp_antigravity-codex-monitor_monitor_" + QUESTION_REPLY_TOOL) > 64:
+    raise ValueError("Monitor question reply tool exceeds the host name limit")
+
+
+@mcp.tool(name=QUESTION_REPLY_TOOL, title="提交本单回答", meta={"ui": {"visibility": ["model", "app"]}},
+          description="Submit the user's own answers to an open Monitor question. Reuse reply_id for retries. Never select options or approve on the user's behalf.")
+def reply_to_monitor_question(dispatch_id: str, question_id: str, reply_id: str, answers: dict | list,
+                              conversation_id: str = "", attempt_id: str = "",
+                              expected_question_revision: int | None = None, origin: str = "agent") -> CallToolResult:
+    try:
+        receipt = routing.submit_question_reply(conversation_id, dispatch_id, question_id, reply_id, answers,
+            attempt_id=attempt_id, expected_question_revision=expected_question_revision, origin=origin)
+        return CallToolResult(content=[TextContent(type="text", text=receipt["delivery_state"])],
+                              structuredContent={"reply_receipt": receipt})
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))],
+                              structuredContent={"error": str(exc), "code": getattr(exc, "code", "question_reply_failed")},
+                              isError=True)
 
 
 @mcp.tool(name="get_dispatch_status", title="读取本单进度", meta={"ui": {"visibility": ["model", "app"]}},
@@ -284,17 +317,19 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd=""):
         context = _panel_context(conversation_id, cwd)
         if receipt:
             context["dispatch_receipt"] = receipt
-            if receipt["status"] in ("pending", "running"):
+            if receipt["status"] in ("pending", "running") or receipt.get("parent_dispatch_id"):
                 context["followup_artifact"] = receipt_filename(receipt["dispatch_id"])
         target = receipt["dispatch_id"] if receipt else focus_dispatch_id
         state = _compact_state(context=context, dispatch_id=target, conversation=conversation_id,
                                opened_at_ms=routing.now_ms() if focus_dispatch_id else None)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, sqlite3.Error) as exc:
         message = str(exc)
         error = {"error": message}
-        if isinstance(exc, routing.ModelPolicyError):
+        if isinstance(exc, (routing.ModelPolicyError, routing.ResourceConflictError, routing.ParentRevisionError)):
             error["code"] = exc.code
             message = f"{exc.code}: {message}"
+        if isinstance(exc, routing.ResourceConflictError):
+            error["conflicts"] = exc.conflicts
         return CallToolResult(content=[TextContent(type="text", text=message)], structuredContent=error, isError=True)
     if receipt:
         message = _dispatch_message(receipt, state["route_executor"])

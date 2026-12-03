@@ -66,17 +66,25 @@ def exit_probe(pid):
 def supervise(owner, token, args):
     if os.name == "nt":
         from windows_job import protect_windows_children
-        protect_windows_children()
+        try:
+            protect_windows_children()
+            protected = True
+        except OSError:
+            protected = False
         run = {"run_token": token, "run_host": socket.gethostname()}
         path = dispatch_log.log_path()
         if dispatch_log.active(path, run) is not True:
             return 130
-        child = subprocess.Popen(args)
-        while dispatch_log.active(path, run) is True:
-            try:
-                return child.wait(timeout=.2)
-            except subprocess.TimeoutExpired:
-                pass
+        child = subprocess.Popen(args, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
+        try:
+            while dispatch_log.active(path, run) is True:
+                try:
+                    return child.wait(timeout=.2)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            if not protected and child.poll() is None:
+                kill_windows_tree(child)
         return 130  # Exiting closes the Job handle, terminating every descendant.
 
     stopping = threading.Event()
@@ -110,10 +118,19 @@ def supervise(owner, token, args):
     return child.returncode if completed else 130
 
 
+def kill_windows_tree(child):
+    if child.poll() is None:
+        taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
+        subprocess.run([str(taskkill), "/PID", str(child.pid), "/T", "/F"], capture_output=True,
+                       creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
+        if child.poll() is None:
+            child.kill()
+
+
 def stop_tree(child):
     try:
         if os.name == "nt":
-            child.kill()
+            kill_windows_tree(child)
         else:
             child.terminate()  # The supervisor owns and reaps the CLI group.
     except ProcessLookupError:

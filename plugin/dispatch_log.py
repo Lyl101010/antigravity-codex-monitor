@@ -190,10 +190,15 @@ def recover(path, *, historical=None):
             write(path, rows)
 
 
-def request_stop(dispatch_id, expected_token="", path=None):
+def request_stop(dispatch_id, expected_token="", path=None, *, attempt_id=None):
     path = path or log_path()
     with locked(path.with_suffix(".json.os-lock")):
         row = next((r for r in read(path) if isinstance(r, dict) and r.get("dispatch_id") == dispatch_id), None)
+        if attempt_id and (not row or row.get("attempt_id") != attempt_id or row.get("status") != "running"):
+            # The DB flag also covers the interval before this attempt publishes its lease.
+            if expected_token:
+                raise ValueError("这笔任务已结束或已重新启动")
+            return
         if not row or row.get("status") != "running":
             raise ValueError("这笔任务已结束或找不到记录")
         if expected_token and row.get("run_token") != expected_token:
