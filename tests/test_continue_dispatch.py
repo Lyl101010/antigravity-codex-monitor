@@ -25,7 +25,7 @@ class ContinueTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.cwd = self.root / "workspace"
         self.cwd.mkdir()
         for mock in (patch.dict(os.environ, CODEX_HOME=str(self.root), DSH_HOME=str(self.root)),

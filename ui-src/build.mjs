@@ -484,7 +484,7 @@ html, body {
 .icon-btn svg { width: 14px; height: 14px; transition: transform .5s ease; }
 .icon-btn.spinning svg { transform: rotate(360deg); }
 
-.chat-scroll { flex: 1; overflow-y: auto; padding: 0 16px 36px; }
+.chat-scroll { flex: 1; overflow-y: auto; overflow-anchor: none; padding: 0 16px 36px; }
 .chat-feed { max-width: 740px; margin: 0 auto; padding-top: var(--feed-top, 18px); display: flex; flex-direction: column; gap: 24px; }
 .round-pair { display: flex; flex-direction: column; gap: 16px; }
 

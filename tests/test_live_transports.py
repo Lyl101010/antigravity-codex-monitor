@@ -47,8 +47,9 @@ class LiveTransports(unittest.TestCase):
         def launch():
             with tempfile.TemporaryFile() as diagnostics:
                 if executor == "codex":
-                    with patch.object(codex_app_server, "codex_command", return_value=[
-                            sys.executable, "-X", "utf8", "-u", str(FIXTURES/"app_server_peer.py")]):
+                    with patch.object(routing, "executable", return_value=sys.executable), \
+                            patch.object(codex_app_server, "codex_command", side_effect=lambda cli: [
+                                cli, "-X", "utf8", "-u", str(FIXTURES/"app_server_peer.py")]):
                         status = worker.run_codex(job, trace, diagnostics)
                 else:
                     with patch.object(worker, "dsh_command", return_value=[shutil.which("node"), str(FIXTURES/"dsh_peer.mjs")]):
