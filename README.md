@@ -219,16 +219,7 @@ python install.py uninstall
 
 ## 背后是怎么跑的？
 
-```mermaid
-flowchart LR
-  User["你"] --> AG["Antigravity（统筹规划 / 审阅 / 验收）"]
-  AG -- "带对话 ID 派单" --> Server["Monitor MCP 服务"]
-  Server -- "选 Codex" --> Codex["codex exec"]
-  Server -- "选 DSH" --> DSH["DeepSeek Harness headless"]
-  Codex -- "本地会话日志" --> Server
-  DSH -- "工具调用与结果流" --> Server
-  Server -- "每 0.8 秒同步" --> UI["Antigravity 右侧监控面板"]
-```
+![Antigravity 主对话通过本机 Monitor MCP 派单给 Codex 或 DeepSeek，监控面板每 0.8 秒同步进度。](assets/architecture-light.svg)
 
 - **Monitor 仅在本机保存监控记录**：派单记录、执行器选择、命令输出与用量统计全部存在本地；启用可选本地网页预览时仅绑定 `127.0.0.1`。执行器按自身设置与模型服务通信。
 

@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="420" viewBox="0 0 960 420" role="img" aria-labelledby="title" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, sans-serif">
+<title id="title">Local dispatch and monitoring architecture</title>
+<defs>
+  <filter id="shadow" x="-20%" y="-15%" width="140%" height="140%"><feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#181715" flood-opacity=".10"/></filter>
+<marker id="dispatch" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1 L7 4 L1 7" fill="none" stroke="#81796E" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="sync" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1 L7 4 L1 7" fill="none" stroke="#1E7E5A" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="codex" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1 L7 4 L1 7" fill="none" stroke="#C96442" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="dsh" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1 L7 4 L1 7" fill="none" stroke="#2563EB" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+</defs>
+<rect x="0.5" y="0.5" width="959" height="419" rx="18" fill="#FAF8F5" stroke="#E6E0D6" />
+<rect x="20" y="39" width="234" height="342" rx="15" fill="#F5F2ED" stroke="#D9D3C9" stroke-dasharray="4 5"/>
+<path transform="translate(35 55)" d="M1 2h15v10H1z M6 15h5 M8.5 12v3" stroke="#5B6370" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="60" y="69" fill="#1F2328" font-size="13.4" font-weight="600" text-anchor="start">Google Antigravity Desktop</text>
+<rect x="32" y="86" width="210" height="119" rx="10" fill="#FFFFFF" stroke="#E6E0D6" />
+<rect x="32" y="223" width="210" height="142" rx="10" fill="#FFFFFF" stroke="#E6E0D6" />
+<rect x="706" y="39" width="234" height="342" rx="15" fill="#F5F2ED" stroke="#D9D3C9" stroke-dasharray="4 5"/>
+<path transform="translate(721 55)" d="M1 3h15v4H1z M1 10h15v4H1z M4 5h1 M4 12h1" stroke="#5B6370" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="746" y="69" fill="#1F2328" font-size="13.4" font-weight="600" text-anchor="start">Local Parallel Executors</text>
+<rect x="718" y="86" width="210" height="119" rx="10" fill="#FFFFFF" stroke="#E6E0D6" />
+<rect x="718" y="223" width="210" height="142" rx="10" fill="#FFFFFF" stroke="#E6E0D6" />
+<rect x="155" y="97" width="76" height="20" rx="10" fill="#F5F2ED" stroke="none" />
+<text x="193.0" y="111" fill="#5B6370" font-size="10.7" font-weight="550" text-anchor="middle">Your prompt</text>
+<path transform="translate(46 102)" d="M1 1h16v11H7l-5 4v-4H1z M5 5h8 M5 8h5" stroke="#5B6370" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="46" y="155" fill="#1F2328" font-size="17" font-weight="650" text-anchor="start">Antigravity chat</text>
+<text x="46" y="179" fill="#5B6370" font-size="12.5" font-weight="400" text-anchor="start">Plan · Review · Verify</text>
+<path transform="translate(46 237)" d="M1 1h17v12H1z M12 1v12 M4 8l2-3 3 2" stroke="#1E7E5A" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="46" y="275" fill="#1F2328" font-size="17" font-weight="650" text-anchor="start">Live monitor panel</text>
+<text x="46" y="296" fill="#5B6370" font-size="12" font-weight="400" text-anchor="start">0.8s sync · No extra LLM usage</text>
+<rect x="45" y="308" width="94" height="20" rx="10" fill="#EAF4EF" stroke="none" />
+<text x="92.0" y="322" fill="#1E7E5A" font-size="10.7" font-weight="550" text-anchor="middle">Two-tone tasks</text>
+<rect x="144" y="308" width="83" height="20" rx="10" fill="#F5F2ED" stroke="none" />
+<text x="185.5" y="322" fill="#5B6370" font-size="10.7" font-weight="550" text-anchor="middle">Stop per row</text>
+<rect x="45" y="334" width="119" height="20" rx="10" fill="#F5F2ED" stroke="none" />
+<text x="104.5" y="348" fill="#5B6370" font-size="10.7" font-weight="550" text-anchor="middle">Diff &amp; token marks</text>
+<rect x="376" y="102" width="208" height="216" rx="14" fill="#FFFFFF" stroke="#D9D3C9" filter="url(#shadow)"/>
+<rect x="460" y="119" width="40" height="36" rx="9" fill="#F5F2ED" stroke="#E6E0D6" />
+<path transform="translate(470 126)" d="M0 5l10-5 10 5-10 5z M0 10l10 5 10-5 M0 15l10 5 10-5" stroke="#81796E" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="480" y="185" fill="#1F2328" font-size="18" font-weight="650" text-anchor="middle">Monitor MCP Server</text>
+<text x="480" y="208" fill="#5B6370" font-size="13" font-weight="450" text-anchor="middle">Native MCP App</text>
+<text x="480" y="227" fill="#5B6370" font-size="12" font-weight="400" text-anchor="middle">No CDP / No ASAR edits</text>
+<rect x="393" y="241" width="174" height="1" rx="0" fill="#E6E0D6" stroke="none" />
+<rect x="388" y="254" width="96" height="20" rx="10" fill="#F5F2ED" stroke="none" />
+<text x="436.0" y="268" fill="#5B6370" font-size="10.7" font-weight="550" text-anchor="middle">Route &amp; dedupe</text>
+<rect x="489" y="254" width="82" height="20" rx="10" fill="#F5F2ED" stroke="none" />
+<text x="530.0" y="268" fill="#5B6370" font-size="10.7" font-weight="550" text-anchor="middle">Git worktree</text>
+<rect x="441" y="282" width="78" height="20" rx="10" fill="#EAF4EF" stroke="none" />
+<text x="480.0" y="296" fill="#1E7E5A" font-size="10.7" font-weight="550" text-anchor="middle">Local only</text>
+<path transform="translate(732 102)" d="M0 0l4 4-4 4 M7 8h5" stroke="#C96442" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="753" y="111" fill="#1F2328" font-size="16" font-weight="650" text-anchor="start">Codex CLI</text>
+<rect x="732" y="123" width="109" height="23" rx="5" fill="#FBEEE8" stroke="none" />
+<text x="740" y="139" fill="#C96442" font-size="12" font-weight="600" text-anchor="start" font-family="Consolas, Menlo, monospace">codex exec</text>
+<text x="732" y="169" fill="#5B6370" font-size="12.2" font-weight="400" text-anchor="start">Dual-mode models · Fast</text>
+<text x="732" y="188" fill="#5B6370" font-size="12.2" font-weight="400" text-anchor="start">Isolated worktrees</text>
+<path transform="translate(732 239)" d="M0 0l4 4-4 4 M7 8h5" stroke="#2B6CB0" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="753" y="248" fill="#1F2328" font-size="16" font-weight="650" text-anchor="start">DeepSeek Harness</text>
+<rect x="732" y="260" width="109" height="23" rx="5" fill="#EAF1FB" stroke="none" />
+<text x="740" y="276" fill="#2B6CB0" font-size="12" font-weight="600" text-anchor="start" font-family="Consolas, Menlo, monospace">dsh headless</text>
+<text x="732" y="306" fill="#5B6370" font-size="12.2" font-weight="400" text-anchor="start">Per-task reasoning levels</text>
+<text x="732" y="325" fill="#5B6370" font-size="12.2" font-weight="400" text-anchor="start">Process supervision</text>
+<path d="M243 143 C303 143 315 155 374 155" fill="none" stroke="#81796E" stroke-width="1.7" stroke-linecap="round" marker-end="url(#dispatch)" />
+<path d="M375 185 C311 185 305 176 244 176" fill="none" stroke="#81796E" stroke-width="1.7" stroke-linecap="round" marker-end="url(#dispatch)" stroke-dasharray="3 5"/>
+<path d="M375 269 C313 269 309 279 244 279" fill="none" stroke="#1E7E5A" stroke-width="1.7" stroke-linecap="round" marker-end="url(#sync)" />
+<path d="M586 166 C643 166 659 149 716 149" fill="none" stroke="#C96442" stroke-width="1.7" stroke-linecap="round" marker-end="url(#codex)" marker-start="url(#codex)"/>
+<path d="M586 261 C647 261 657 281 716 281" fill="none" stroke="#2563EB" stroke-width="1.7" stroke-linecap="round" marker-end="url(#dsh)" marker-start="url(#dsh)"/>
+<rect x="254.0" y="111" width="110" height="20" rx="10" fill="#F5F2ED" stroke="none" />
+<text x="309.0" y="125" fill="#5B6370" font-size="10.7" font-weight="550" text-anchor="middle">Dispatch + conv ID</text>
+<rect x="257.0" y="196" width="104" height="20" rx="10" fill="#F5F2ED" stroke="none" />
+<text x="309.0" y="210" fill="#5B6370" font-size="10.7" font-weight="550" text-anchor="middle">Follow-up receipt</text>
+<rect x="260.0" y="291" width="98" height="20" rx="10" fill="#EAF4EF" stroke="none" />
+<text x="309.0" y="305" fill="#1E7E5A" font-size="10.7" font-weight="550" text-anchor="middle">0.8s live sync</text>
+<rect x="597.0" y="116" width="106" height="20" rx="10" fill="#FBEEE8" stroke="none" />
+<text x="650.0" y="130" fill="#C96442" font-size="10.7" font-weight="550" text-anchor="middle">Run / session logs</text>
+<rect x="596.0" y="292" width="108" height="20" rx="10" fill="#EAF1FB" stroke="none" />
+<text x="650.0" y="306" fill="#2B6CB0" font-size="10.7" font-weight="550" text-anchor="middle">Run / event stream</text>
+</svg>

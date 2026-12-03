@@ -197,16 +197,7 @@ The default uninstall removes the plugin directory. When `CODEX_HOME` or `DSH_HO
 
 ## How It Works & Local Data
 
-```mermaid
-flowchart LR
-  User["You"] --> AG["Antigravity (Plan / Review / Verify)"]
-  AG -- "Dispatch with conversation ID" --> Server["Monitor MCP Server"]
-  Server -- "Codex" --> Codex["codex exec"]
-  Server -- "DSH" --> DSH["DeepSeek Harness headless"]
-  Codex -- "Local session logs" --> Server
-  DSH -- "Tool & event stream" --> Server
-  Server -- "0.8s sync" --> UI["Antigravity Side Pane"]
-```
+![Antigravity dispatches tasks through the local Monitor MCP server to Codex or DeepSeek. The monitor panel syncs progress every 0.8 seconds.](assets/architecture-en-light.svg)
 
 Monitor stores its own dispatch history, executor choices, command output, and usage counters locally (the optional HTTP preview binds strictly to `127.0.0.1`). Each executor communicates with its configured model service according to its own settings.
 
