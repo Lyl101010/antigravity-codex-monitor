@@ -266,6 +266,7 @@ class DispatchTests(unittest.TestCase):
         self.enter_context(patch.object(Path, "home", return_value=Path(self.cwd)))
         self.enter_context(patch.dict(os.environ, CODEX_HOME=self.cwd, ANTIGRAVITY_MONITOR_CODEX_TRANSPORT="exec"))
         self.enter_context(patch.object(routing, "executable", side_effect=lambda ex: ex))
+        self.enter_context(patch.object(routing, "discover_executable", return_value=None))
         # Planning probes Git before spawning a worker. Only mock the launchers.
         real_popen = subprocess.Popen
         self.spawn = MagicMock()
@@ -499,8 +500,7 @@ class DispatchTests(unittest.TestCase):
         routing.choose("A", "codex", "first")
         with routing.connection(True) as db:
             db.execute("UPDATE jobs SET trace=? WHERE id='first'", (json.dumps({"session_id":"codex-session"}),))
-        with patch.object(routing, "executable", side_effect=lambda name: name == "dsh"), \
-                patch.object(routing, "discover_executable", return_value=None):
+        with patch.object(routing, "executable", side_effect=lambda name: name == "dsh"):
             with self.assertRaisesRegex(ValueError, "续接原会话需要 codex"):
                 routing.prepare("A", "resume", "continue", self.cwd, resume="codex-session")
             self.assertEqual(routing.context_state("A")["route_executor"], "dsh")

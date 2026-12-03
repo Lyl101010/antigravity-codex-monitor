@@ -125,10 +125,15 @@ async function run(){
   check(selection.toString()===selected,'selection interrupted');selection.removeAllRanges();await wait(60);
 
   t.status=first.status='completed';t.final_message='可以看到最终回复';t.duration_s=1;push();
-  await until(()=>q('.finishing-turn'),'finish animation');
+  const finalVisible=()=>q('#chat-feed .reply-card')?.textContent.includes(t.final_message);
+  if(frame.contentWindow.matchMedia('(prefers-reduced-motion: reduce)').matches){
+    await until(finalVisible,'immediate final reply with reduced motion');
+  }else{
+    await until(()=>q('.finishing-turn'),'finish animation');
+  }
   failPoll=true;q('#refresh-btn').click();await until(()=>q('#live-text').textContent==='重连中','failed poll');
   await wait(1550);failPoll=false;unchanged=true;
-  await until(()=>q('#chat-feed .reply-card')?.textContent.includes(t.final_message),'final reply after disconnect');
+  await until(finalVisible,'final reply after disconnect');
   unchanged=false;const second=job('second',baseline+20000);state.sessions.unshift(second);
   await until(()=>q('#chat-feed')?.textContent.includes('检查 second'),'follow second dispatch');
   const receipt={conversation_id:'chat',dispatch_id:'second',question_id:'q2',reply_id:'r2',attempt_id:'a2',
