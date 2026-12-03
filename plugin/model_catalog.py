@@ -42,7 +42,7 @@ def project_directory(conversation, cwd=""):
                 for directory in (row[1], row[0]):
                     if directory and Path(directory).is_dir():
                         return Path(directory)
-    return Path.cwd()
+    return None
 
 
 async def _cleanup(process):
@@ -92,10 +92,14 @@ async def _finish(task):
 
 async def query(command, cwd, env=None, *, read_speed=False):
     command = [*command, "app-server"]
+    launch_dir = cwd
+    if read_speed and not Path(cwd).is_dir():
+        # config/read accepts the future worker path, but spawning a process there does not.
+        launch_dir = next((parent for parent in Path(cwd).parents if parent.is_dir()), cwd)
     if os.name == "nt":
         # Use the interpreter itself so the asyncio PID owns the Job, even in a venv.
         command = [sys._base_executable, "-I", str(Path(__file__).with_name("windows_job.py")), *command]
-    spawn = asyncio.create_task(asyncio.create_subprocess_exec(*command, cwd=cwd,
+    spawn = asyncio.create_task(asyncio.create_subprocess_exec(*command, cwd=launch_dir,
         env=env if env is not None else routing.codex_environment(), start_new_session=os.name != "nt",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=subprocess.DEVNULL,
         limit=2_000_000, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
@@ -175,7 +179,9 @@ _cache = {}
 
 def _configuration(conversation, cwd="", *, catalog=True, pending=None):
     cwd = project_directory(conversation, cwd)
-    if not catalog:
+    if catalog:
+        cwd = cwd or Path.cwd()
+    else:
         cwd = dispatch_workspace.existing_speed_directory(conversation, cwd, pending)
     cli = executables.executable("codex")  # Discovery only. Never run a custom batch version probe here.
     if not cli:

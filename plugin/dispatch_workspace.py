@@ -147,13 +147,15 @@ def checkout_path(root, conversation, repo):
 def existing_speed_directory(conversation, project, pending=None):
     """Locate the next worker's existing directory without creating a checkout during polling."""
     root = scratch_root()
+    scratch = root / "conversations" / ("chat-" + digest(conversation))
+    project = project or scratch
     if pending and (pending.get("resume") or not pending.get("cwd")):
         job = {"id": pending["dispatch_id"], "resume": pending.get("resume", ""), "conversation": conversation, "executor": "codex"}
         previous = previous_directory(job, root, project if pending.get("cwd") else None)
         if previous:
             project = previous
         elif not pending.get("cwd"):
-            project = root / "conversations" / ("chat-" + digest(conversation))
+            project = scratch
         if job["resume"] and pending["mode"] == "read-only":
             return project
     if project.is_relative_to(root / "worktrees") or scratch_session(project, root):

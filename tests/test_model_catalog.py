@@ -51,6 +51,49 @@ print(json.dumps({"id":req["id"], "result":{"config":{"service_tier":"fast"}}}),
                 self.assertNotEqual(key, model_catalog._configuration("room", str(project), catalog=False)[0])
                 self.assertEqual(model_catalog._configuration("room", str(project))[2], project)
 
+    async def test_scratch_speed_is_known_before_launch_and_reused_while_running(self):
+        import dispatch_workspace
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CODEX_HOME=folder,
+                ANTIGRAVITY_SCRATCH_DIR=str(Path(folder) / "scratch")):
+            root = Path(folder).resolve()
+            script = root / "speed_cli.py"
+            script.write_text("""import json, os, sys
+from pathlib import Path
+print(json.dumps({"id":json.loads(input())["id"],"result":{}}), flush=True)
+assert json.loads(input())["method"] == "initialized"
+req = json.loads(input())
+target = Path(req["params"]["cwd"])
+assert req["method"] == "config/read" and not target.exists()
+assert Path.cwd() == Path(__file__).parent and target.is_relative_to(Path.cwd())
+print(json.dumps({"id":req["id"],"result":{"config":{"service_tier":"fast"}}}), flush=True)
+""", encoding="utf-8")
+            pending = dict(dispatch_id="job", cwd="", resume="", mode="read-only")
+            with patch.object(model_catalog.executables, "executable", return_value=sys.executable), \
+                 patch.object(model_catalog.executables, "codex_command", return_value=[sys.executable, str(script)]):
+                key, _, target, _ = model_catalog._configuration("room", catalog=False, pending=pending)
+                plan = dispatch_workspace.plan_working_directory(dict(id="job", conversation="room",
+                    cwd="", mode="read-only", executor="codex", resume=""))
+                self.assertEqual(target, plan.directory)
+                try:
+                    self.assertIsNone(model_catalog.configured_fast("room", pending=pending))
+                    deadline = asyncio.get_running_loop().time() + 6
+                    while key in model_catalog._speed_pending and asyncio.get_running_loop().time() < deadline:
+                        await asyncio.sleep(.025)
+                    self.assertIs(model_catalog.configured_fast("room", pending=pending), True)
+                    self.assertFalse(target.exists())
+                    with routing.connection(True) as db:
+                        db.execute("""INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,executor,status,
+                            created,started,updated,codex_speed) VALUES
+                            ('job','room','test','','read-only','low','','codex','running',1,1,1,'standard')""")
+                    # Receipt before directory creation, then the first poll with the worker's recorded cwd.
+                    self.assertIs(model_catalog.configured_fast("room"), True)
+                    target.mkdir(parents=True)
+                    with routing.connection(True) as db:
+                        db.execute("UPDATE jobs SET trace=? WHERE id='job'", (json.dumps({"workdir":str(target)}),))
+                    self.assertIs(model_catalog.configured_fast("room"), True)
+                finally:
+                    model_catalog._speed_cache.pop(key, None)
+
     async def test_stdio_handshake_paging_and_filtering(self):
         with tempfile.TemporaryDirectory() as folder:
             script = Path(folder) / "fake_codex.py"
