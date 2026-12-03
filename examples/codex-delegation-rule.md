@@ -1,3 +1,7 @@
+---
+trigger: always_on
+---
+
 # Antigravity 默认主动派单规则模板（Codex / DSH）
 
 这是一份可直接使用的全局规则模板。复制到 `~/.gemini/config/rules/` 后，Antigravity 会在新对话中默认把实现类与机械性工作主动派给当前执行器（Codex 或 DSH），并由 Antigravity 负责规划、验收与最终汇报。你也可以按团队分工微调其中的边界。
