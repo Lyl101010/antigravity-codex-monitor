@@ -751,9 +751,12 @@ class MonitorTests(unittest.TestCase):
                 return reply
             pending = submit('original').structuredContent['dispatch_receipt']
             self.assertEqual((pending['status'], pending['executor'], pending['replayed']), ('pending', None, False))
-            confirmed = server.confirm_monitor_dispatch('original', 'codex', 'chat-a').structuredContent
+            confirmed = server.confirm_monitor_dispatch('original', 'codex', 'chat-a', codex_speed='fast').structuredContent
             self.assertEqual(confirmed['dispatch_receipt']['executor'], 'codex')
+            repeated = server.confirm_monitor_dispatch('original', 'codex', 'chat-a', codex_speed='standard').structuredContent
+            self.assertTrue(repeated['dispatch_receipt']['replayed'])
             with server.routing.connection(True) as db:
+                self.assertEqual(db.execute("SELECT codex_speed FROM jobs WHERE id='original'").fetchone()[0], 'fast')
                 db.execute("UPDATE jobs SET status='completed' WHERE id='original'")
             server.set_monitor_executor('dsh', 'chat-a')
             replay = submit('original')
@@ -1443,7 +1446,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.3.0')
+        self.assertEqual(manifest['version'],'2.3.1')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1922,13 +1925,13 @@ function fixture({ web = false, search = '', controls = false } = {}) {
   let focused;
   const element = () => ({
     dataset:{}, attrs:{}, events:{}, children:[], classList:{toggle(){}},
-    addEventListener(name,fn){this.events[name]=fn}, focus(){focused=this},
+    addEventListener(name,fn){this.events[name]=fn}, focus(){focused=this}, closest(){return null}, matches(){return false},
     setAttribute(name,value){this.attrs[name]=value},
     replaceChildren(){this.children=[]}, append(child){this.children.push(child)},
     querySelectorAll(){return this.children},
   });
   if (controls) {
-    for (const id of ['route-control','route-fast','menu-reset','full-access-note','first-choice','choice-summary','defer-choice',
+    for (const id of ['route-control','route-fast','menu-reset','full-access-note','first-choice','choice-summary','defer-choice','choice-speed','choice-speed-hint',
                       'cancel-pending','reopen-choice','choice-notice','route-notice','route-message','mixed-route']) nodes[id] = element();
     Object.assign(nodes['first-choice'], {open: false, showModal() { this.open = true; }, close() { this.open = false; }});
     nodes['reopen-choice'].focus = () => {};
@@ -1946,6 +1949,7 @@ function fixture({ web = false, search = '', controls = false } = {}) {
       querySelectorAll(){return policyButtons},
     });
     nodes.fast = {setAttribute(k,v) { this[k]=v; }, getAttribute(k) { return this[k]; }};
+    nodes.speeds = ['inherit','standard','fast'].map(value => ({value}));
   }
   const bridge = { connect: async () => {}, close: async () => {}, getHostContext: () => ({}), callServerTool: (args) => new Promise((resolve) => requests.push({ args, resolve })) };
   for (const id of ['release-update','release-message','release-toast','release-action','major-upgrade','major-title','major-message','major-dismiss','check-update-btn','menu-check-update']) nodes[id] = {};
@@ -1958,7 +1962,7 @@ function fixture({ web = false, search = '', controls = false } = {}) {
     window, location: { search }, URLSearchParams, AbortSignal, App: function () { return bridge; },
     fetch: async (url) => ({ ok: url.startsWith('/api/state?'), json: async () => ({ sessions: [] }) }),
     setInterval: (_fn, delay) => intervals.push(delay),
-    document: { addEventListener() {}, createElement: element, get activeElement() {return focused}, querySelector: () => null, getElementById: (id) => nodes[id], querySelectorAll: (s) => s.includes('#side-search') ? [input] : s.includes('[data-route-pick]') ? picks : controls && s === '[data-fast]' ? [nodes.fast] : [], documentElement: { setAttribute() {}, classList:{toggle(){}} } },
+    document: { addEventListener() {}, createElement: element, get activeElement() {return focused}, querySelector: () => null, getElementById: (id) => nodes[id], querySelectorAll: (s) => s.includes('#side-search') ? [input] : s.includes('[data-route-pick]') ? picks : controls && s === '[data-fast]' ? [nodes.fast] : controls && s === 'input[name="choice-speed"]' ? nodes.speeds : [], documentElement: { setAttribute() {}, classList:{toggle(){}} } },
   });
   vm.runInContext(code + '\nif(app){bindHost(app);connected=true;}', context);
   const read = (expression) => vm.runInContext(expression, context);
@@ -2023,6 +2027,70 @@ function session(session_id, project, turns) {
   const bound = {sessions: [], conversation_id:'chat-A', write_sandbox:'full-access', configured_fast:true, codex_model_policy:'inherit_only',
                  executors:{codex:{available:true},dsh:{available:true}}};
   const pending = {...bound, pending_choice:{dispatch_id:'first',prompt:'Read project'}};
+  {
+    const ui = fixture({controls:true});
+    ui.read('window.matchMedia = () => ({matches:true}); wireControls()');
+    const push = data => ui.bridge.ontoolresult({structuredContent:data});
+    const finish = async (request, data, isError=false) => {
+      request.resolve({structuredContent:data,isError});
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    const dialog = ui.nodes['first-choice'], notice = ui.nodes['route-notice'];
+    const choose = executor => ui.picks.find(b => b.dataset.pick === executor).onclick();
+    const job = {...session('native','repo',[turn('run','running','first')]), conversation_id:'chat-A'};
+    const running = {...bound,route_executor:'codex',sessions:[job]};
+    // A restored host result is verified before an executor can be selected.
+    push(pending);
+    assert.equal(dialog.open,false);
+    assert.equal(ui.requests.at(-1).args.arguments.dispatch_id,'first');
+    await finish(ui.requests.at(-1), pending);
+    assert.equal(dialog.open,true);
+    ui.read('void pollNow()');
+    const oldPoll = ui.requests.at(-1);
+    choose('codex');
+    const confirm = ui.requests.at(-1);
+    assert.equal(confirm.args.name,'confirm_monitor_dispatch');
+    assert.equal(dialog.open,false);
+    assert.equal(notice.hidden,false);
+    assert.match(ui.nodes['route-message'].textContent,/正在派给 Codex/);
+    choose('codex'); choose('dsh');
+    await finish(oldPoll, pending);
+    push(pending);
+    assert.equal(dialog.open,false);
+    assert.equal(ui.requests.filter(r=>r.args.name==='confirm_monitor_dispatch').length,1);
+    // Other pending tasks remain reachable while the chosen task is visible.
+    const second = {...running,pending_choice:{dispatch_id:'second',prompt:'Other task'}};
+    ui.read('void pollNow()');
+    await finish(ui.requests.at(-1), second);
+    assert.equal(ui.read('selectedSid'),'native');
+    assert.equal(dialog.open,false);
+    assert.equal(ui.nodes['reopen-choice'].hidden,false);
+    await finish(confirm,{...running,focus_dispatch_id:'first'});
+    push(pending);
+    assert.equal(ui.read('state.pending_choice.dispatch_id'),'second');
+    ui.nodes['reopen-choice'].onclick();
+    choose('dsh');
+    await finish(ui.requests.at(-1),{error:'DSH 暂时不可用'},true);
+    assert.equal(ui.requests.at(-1).args.name,'get_codex_state');
+    await finish(ui.requests.at(-1),second);
+    assert.equal(dialog.open,true);
+    assert.match(ui.nodes['choice-notice'].textContent,/DSH 暂时不可用/);
+    choose('codex');
+    const retried = ui.requests.at(-1);
+    assert.equal(retried.args.arguments.dispatch_id,'second');
+    ui.read("selectSession('native')");
+    const other = {...session('other','repo',[turn('try','running','second')]),conversation_id:'chat-A'};
+    await finish(retried,{...running,sessions:[job,other],focus_dispatch_id:'second'});
+    assert.equal(ui.read('selectedSid'),'native');
+    assert.equal(dialog.open,false);
+    const restored = fixture({controls:true});
+    restored.read('window.matchMedia = () => ({matches:true}); wireControls()');
+    restored.bridge.ontoolresult({structuredContent:pending});
+    assert.equal(restored.nodes['first-choice'].open,false);
+    await finish(restored.requests.at(-1),running);
+    assert.equal(restored.read('selectedSid'),'native');
+    assert.equal(restored.nodes['first-choice'].open,false);
+  }
   const reply = async (data) => {
     panel.requests.at(-1).resolve({structuredContent: data});
     await new Promise(resolve => setImmediate(resolve));
@@ -2074,15 +2142,21 @@ function session(session_id, project, turns) {
   assert.equal(nodes['first-choice'].open, false);
   assert.equal(nodes['reopen-choice'].hidden, false);
   nodes['reopen-choice'].onclick();
-  assert.equal(nodes.fast['aria-checked'], 'true');
-  nodes.fast.onclick();
-  assert.equal(panel.requests.at(-1).args.arguments.speed, 'standard');
-  assert.equal(panel.requests.at(-1).args.arguments.dispatch_id, 'first');
-  await reply({...pending, pending_choice:{...pending.pending_choice, codex_speed:'standard'}});
-  assert.equal(nodes.fast['aria-checked'], 'false');
+  const selectSpeed = (inputs, speed) => {
+    inputs.forEach(input => { input.checked = input.value === speed; });
+    inputs.find(input => input.checked).onchange();
+  };
+  assert.equal(nodes.speeds.find(input => input.checked).value, 'inherit');
+  assert.equal(nodes['choice-speed-hint'].textContent, '当前配置为 Fast');
+  const beforeSpeed = panel.requests.length;
+  selectSpeed(nodes.speeds, 'standard');
+  panel.read('applyIncoming(state)');
+  assert.equal(nodes.speeds.find(input => input.checked).value, 'standard');
+  assert.equal(panel.requests.length, beforeSpeed);
   picks.find(b => b.dataset.pick === 'dsh').onclick();
   assert.equal(panel.requests.at(-1).args.name, 'confirm_monitor_dispatch');
   assert.equal(panel.requests.at(-1).args.arguments.conversation_id, 'chat-A');
+  assert.equal(panel.requests.at(-1).args.arguments.codex_speed, undefined);
   const saved = {...bound, next_codex_speed:'standard'};
   await reply({...saved, route_executor:'dsh', focus_dispatch_id:'first'});
   assert.equal(nodes['first-choice'].open, false);
@@ -2095,6 +2169,20 @@ function session(session_id, project, turns) {
   assert.equal(nodes['route-fast'].hidden, false);
   assert.equal(nodes['menu-reset'].hidden, false);
   assert.equal(nodes.fast['aria-checked'], 'false');
+  nodes.fast.onclick();
+  assert.equal(panel.requests.at(-1).args.arguments.speed, 'fast');
+  assert.equal(panel.requests.at(-1).args.arguments.dispatch_id, undefined);
+  await reply({...saved, route_executor:'codex', next_codex_speed:'fast'});
+
+  const fastPanel = fixture({controls:true});
+  fastPanel.read('wireControls()');
+  fastPanel.read('applyIncoming('+JSON.stringify({...pending,configured_fast:null})+')');
+  assert.equal(fastPanel.nodes['choice-speed-hint'].textContent, '随配置时由 Codex 决定');
+  selectSpeed(fastPanel.nodes.speeds,'fast');
+  fastPanel.picks.find(b => b.dataset.pick === 'codex').onclick();
+  assert.equal(fastPanel.requests.length, 1);
+  assert.equal(fastPanel.requests[0].args.arguments.codex_speed, 'fast');
+  assert.equal(fastPanel.requests[0].args.arguments.dispatch_id, 'first');
   assert.equal(nodes['model-settings-btn'].hidden, false);
   nodes['model-settings-btn'].onclick();
   assert.equal(nodes['model-settings'].open, true);

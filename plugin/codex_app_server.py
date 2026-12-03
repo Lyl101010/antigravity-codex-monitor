@@ -30,7 +30,7 @@ def thread_params(job, model):
     if model:
         params["model"] = model
     if job["codex_speed"] in ("fast", "standard"):
-        params["serviceTier"] = job["codex_speed"]
+        params["serviceTier"] = "default" if job["codex_speed"] == "standard" else "fast"
     if job["resume"]:
         params["threadId"] = job["resume"]
     return params

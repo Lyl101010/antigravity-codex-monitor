@@ -972,10 +972,12 @@ def cancel_pending(conversation, job_id):
         return _dispatch_receipt(db, conversation, job_id, replayed=False)
 
 
-def choose(conversation, executor, job_id=""):
+def choose(conversation, executor, job_id="", *, codex_speed=None):
     identity(conversation)
     if executor not in EXECUTORS:
         raise ValueError("请选择 Codex 或 DSH")
+    if codex_speed is not None and (not job_id or executor != "codex" or codex_speed not in CODEX_SPEEDS):
+        raise ValueError("请仅为这笔 Codex 派单选择随配置、标准或 Fast")
     available = executable(executor)
     with launch_transaction(job_id) as db:
         if job_id:
@@ -994,6 +996,8 @@ def choose(conversation, executor, job_id=""):
         if not available:
             raise ValueError(f"未找到 {executor} 命令，请安装后重试检测")
         if job_id:
+            if codex_speed is not None:
+                db.execute("UPDATE jobs SET requested_speed=? WHERE id=?", (codex_speed, job_id))
             start_selected(db, conversation, executor, job_id)
             return _dispatch_receipt(db, conversation, job_id, replayed=False)
         db.execute("INSERT OR REPLACE INTO routes VALUES (?,?)", (conversation, executor))

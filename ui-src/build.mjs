@@ -31,12 +31,7 @@ const bolt = '<svg viewBox="0 0 20 20" aria-hidden="true"><path fill="currentCol
 const dshSilhouette = dshIcon.match(/<path d="(M968\.002[^"]+)"/)?.[1];
 if (!dshSilhouette) throw new Error('Missing DSH routing icon');
 const arrow = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4"/></svg>';
-const fastTrack = (icon = '') => `<span class="fast-track" aria-hidden="true"><span class="fast-particles"><i></i><i></i><i></i><i></i><i></i><i></i></span><span class="fast-thumb">${icon}</span></span>`;
-const fastControl = (label) => `<span class="fast-group">
-  <button type="button" class="fast-switch" role="switch" aria-label="${label}" aria-checked="false" data-fast>
-    ${fastTrack(bolt)}<span class="fast-word">Fast</span>
-  </button><button type="button" class="speed-reset" data-reset-speed hidden title="随配置" aria-label="随配置">随配置</button>
-</span>`;
+const fastTrack = '<span class="fast-track" aria-hidden="true"><span class="fast-particles"><i></i><i></i><i></i><i></i><i></i><i></i></span><span class="fast-thumb"></span></span>';
 
 const css = `
 :root, [data-theme="light"], [data-theme="light"] [data-executor="codex"] {
@@ -126,7 +121,6 @@ const css = `
 .fast-switch { gap: 5px; font: 600 12px var(--sans); padding: 3px; }
 .fast-track { --track-width: 46px; position: relative; display: flex; align-items: center; flex: none; width: var(--track-width); height: 21px; padding: 2px; border-radius: 99px; background: var(--surface-warm); box-shadow: inset 0 0 0 1px var(--border); transition: background .18s; }
 .fast-thumb { display: grid; place-items: center; width: 17px; height: 17px; border-radius: 50%; color: var(--ink-2); background: var(--surface); box-shadow: 0 1px 3px #0002; transition: transform .18s ease-out,color .18s; }
-.fast-thumb svg { width: 13px; height: 13px; }
 .fast-switch[aria-checked="true"] .fast-track { background: #bf603c; box-shadow: none; }
 .fast-switch[aria-checked="true"] .fast-thumb { transform: translateX(calc(var(--track-width) - 21px)); background: #fff8ec; color: #a34b28; }
 .fast-switch:hover:enabled .fast-track { outline: 2px solid var(--clay-soft); }
@@ -160,7 +154,17 @@ const css = `
 .choice-pick:hover:enabled { transform: translateY(-1px); border-color: var(--tone); box-shadow: 0 4px 12px #0001; }
 .choice-pick:hover:enabled .pick-arrow { transform: translateX(2px); }
 .choice button:disabled, .route-control button:disabled { opacity: .55; cursor: default; }
-.choice-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 12px 2px 0; color: var(--ink-2); font: 12px var(--sans); }
+.choice-speed { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin: 0 0 14px; font: 12px/1.4 var(--sans); }
+.choice-speed strong { display: block; color: var(--ink); font-weight: 600; }
+.choice-speed small { color: var(--ink-2); font-size: 11px; }
+.choice-speed-options { display: inline-flex; padding: 3px; gap: 2px; border-radius: 9px; background: var(--surface-warm); }
+.choice-speed-options label { position: relative; cursor: pointer; }
+.choice-speed-options input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: inherit; }
+.choice-speed-options span { display: inline-flex; align-items: center; justify-content: center; gap: 2px; min-height: 30px; padding: 3px 8px; border: 1px solid transparent; border-radius: 6px; color: var(--ink-2); font-weight: 600; white-space: nowrap; }
+.choice-speed-options svg { width: 12px; height: 12px; }
+.choice-speed-options input:checked + span { background: var(--ink); color: var(--surface); }
+.choice-speed-options input:focus-visible + span { outline: 2px solid var(--ag-accent); outline-offset: 2px; }
+@media (forced-colors: active) { .choice-speed-options input:checked + span { border-color: Highlight; } }
 .choice-note { margin: 14px 0 0; color: var(--ink-2); font-size: 12px; }
 .choice-notice:not(:empty) { margin-top: 10px; color: var(--ink-2); font-size: 12px; }
 .reopen-choice { margin: 6px 12px; align-self: flex-start; padding: 6px 12px; background: var(--clay-soft); color: var(--ink); }
@@ -868,7 +872,7 @@ ${dshLicense}
         </div>
         <span id="route-fast" hidden><span class="fast-group">
           <button type="button" class="fast-switch" role="switch" aria-label="派发给 Codex 的任务速度" aria-checked="false" data-fast>
-            <span class="fast-word">下一单 Fast</span>${fastTrack()}
+            <span class="fast-word">下一单 Fast</span>${fastTrack}
           </button><button type="button" class="speed-reset" data-reset-speed hidden title="随配置">随配置</button>
         </span></span>
         <button id="model-settings-btn" type="button" aria-haspopup="dialog" aria-controls="model-settings" hidden>
@@ -997,17 +1001,24 @@ ${dshLicense}
       <p id="choice-summary" class="choice-summary"></p>
       <p id="choice-model" class="choice-note" hidden></p>
       <p id="choice-worktree" class="choice-note" hidden>Git 项目首次派写会带上所选目录的本地改动，后续使用同一份工作副本。</p>
+      <div id="choice-speed" class="choice-speed" role="radiogroup" aria-labelledby="choice-speed-label" aria-describedby="choice-speed-hint">
+        <div><strong id="choice-speed-label">本单 Codex 速度</strong><small id="choice-speed-hint"></small></div>
+        <div class="choice-speed-options">
+          <label><input type="radio" name="choice-speed" value="inherit" checked><span>随配置</span></label>
+          <label><input type="radio" name="choice-speed" value="standard"><span>标准</span></label>
+          <label><input type="radio" name="choice-speed" value="fast"><span>${bolt}Fast</span></label>
+        </div>
+      </div>
       <div class="choice-actions">
         <button type="button" data-pick="codex" class="choice-pick" aria-label="派给 Codex"><span class="pick-medal" id="choice-codex" aria-hidden="true"></span><span class="pick-name">派给 Codex<small>Codex CLI</small></span><span class="pick-arrow">${arrow}</span></button>
         <button type="button" data-pick="dsh" class="choice-pick" aria-label="派给 DSH"><span class="pick-medal" id="choice-dsh" aria-hidden="true"></span><span class="pick-name">派给 DSH<small>DeepSeek Harness</small></span><span class="pick-arrow">${arrow}</span></button>
       </div>
-      <div class="choice-foot"><span>本单 Codex 加速</span>${fastControl("本单 Codex Fast")}</div>
       <p class="choice-note">本对话会记住选择，之后可在顶栏改派。</p>
       <div id="choice-notice" class="choice-notice" role="status"></div>
       <button id="cancel-pending" type="button" class="choice-later">撤销这笔待派单</button>
       <button type="button" data-retry class="retry-detect" hidden>重试检测</button>
     </dialog>
-    <div id="route-notice" class="route-notice" role="status" hidden><span id="route-message"></span>
+    <div id="route-notice" class="route-notice" role="status" tabindex="-1" hidden><span id="route-message"></span>
       <button type="button" data-retry class="retry-detect" hidden>重试检测</button>
     </div>
     <div id="chat-scroll" class="chat-scroll">

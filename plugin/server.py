@@ -382,8 +382,10 @@ def cancel_pending_dispatch(dispatch_id: str, conversation_id: str, cwd: str = "
 
 @mcp.tool(name="confirm_monitor_dispatch", title="确认首次派单", meta=APP_ONLY_META,
           description="Start the selected pending dispatch once.")
-def confirm_monitor_dispatch(dispatch_id: str, executor: str, conversation_id: str, cwd: str = "") -> CallToolResult:
-    return _route_result(lambda: routing.choose(conversation_id, executor, dispatch_id), conversation_id, dispatch_id, cwd=cwd)
+def confirm_monitor_dispatch(dispatch_id: str, executor: str, conversation_id: str, cwd: str = "",
+                             codex_speed: str | None = None) -> CallToolResult:
+    return _route_result(lambda: routing.choose(conversation_id, executor, dispatch_id, codex_speed=codex_speed),
+                         conversation_id, dispatch_id, cwd=cwd)
 
 
 @mcp.tool(name="set_monitor_executor", title="更改后续执行器", meta={"ui": {"visibility": ["model", "app"]}},

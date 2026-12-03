@@ -122,7 +122,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.3.0' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.3.1' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -161,6 +161,7 @@ type Answer = {selected: string[]; text: string};
 type QuestionDraft = {address: QuestionAddress; question?: PendingQuestion; answers: Answer[]; replyId: string;
   sending: boolean; error: string; receipt?: QuestionReceipt};
 const questionDrafts = new Map<string, QuestionDraft>();
+let choiceSpeedDraft: {dispatchId: string; speed: CodexSpeed} | undefined;
 const editorPositions = new Map<string, {editor: string; start: number; end: number; direction: HTMLTextAreaElement['selectionDirection']}>();
 
 let state: DashboardState =
@@ -186,6 +187,9 @@ let hostConversation = '';
 let hostCatalogCwd = '';
 let viewedConversation: string | null = null;
 let deferredDispatch = '';
+const confirmingDispatches = new Map<string, Executor>();
+const dispatchedChoices = new Set<string>();
+let verifyingHostChoice = '';
 const commandExpansion = new Map<string, boolean>();
 let lastRunningJumpKey = '';
 let followedStart = -1;
@@ -412,6 +416,10 @@ function speedHint(speed: CodexSpeed, enabled: boolean): string {
   return '下一个派发给 Codex 的任务' + description + value + '。点击后将设为 ' + target + '。';
 }
 
+function choiceSpeedArgs(executor: Executor, pending: NonNullable<DashboardState['pending_choice']>): Record<string, string> {
+  return executor === 'codex' && choiceSpeedDraft?.dispatchId === pending.dispatch_id
+    ? {codex_speed: choiceSpeedDraft.speed} : {};
+}
 
 let lastConfirmedAt = Date.now();
 let clockFrozen = false;
@@ -947,6 +955,17 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     syncModelSettings(showModels);
   }
   const fast = pending?.codex_speed || state.next_codex_speed || 'inherit';
+  const speedGroup = document.getElementById('choice-speed');
+  if (speedGroup && pending) {
+    speedGroup.hidden = state.executors?.codex.available === false;
+    const selected = choiceSpeedDraft?.dispatchId === pending.dispatch_id ? choiceSpeedDraft.speed : fast;
+    document.querySelectorAll<HTMLInputElement>('input[name="choice-speed"]').forEach(input => {
+      input.checked = input.value === selected;
+      input.disabled = !bound || choiceBusy || speedGroup.hidden;
+    });
+    document.getElementById('choice-speed-hint')!.textContent = state.configured_fast == null
+      ? '随配置时由 Codex 决定' : '当前配置为' + (state.configured_fast ? ' Fast' : '标准');
+  }
   const unknown = fast === 'inherit' && state.configured_fast == null;
   const enabled = fast === 'fast' || (fast === 'inherit' && state.configured_fast === true);
   const speedDescription = fast === 'inherit' ? '随 Codex 配置' : '仅用于这笔 Codex 任务';
@@ -978,10 +997,12 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const dialog = document.getElementById('first-choice') as HTMLDialogElement;
   const reopen = document.getElementById('reopen-choice') as HTMLButtonElement;
   const waiting = !!pending && bound;
+  const sendingTo = pending && confirmingDispatches.get(pending.dispatch_id);
+  const verifying = !!pending && pending.dispatch_id === verifyingHostChoice;
   (document.getElementById('cancel-pending') as HTMLButtonElement).disabled = !waiting || choiceBusy;
   if (!pending) deferredDispatch = '';
-  const show = waiting && deferredDispatch !== pending!.dispatch_id;
-  reopen.hidden = !waiting || show;
+  const show = waiting && !sendingTo && !verifying && deferredDispatch !== pending!.dispatch_id;
+  reopen.hidden = !waiting || show || !!sendingTo || verifying;
   document.getElementById('choice-summary')!.textContent = pending?.prompt || '';
   const workspaceHint = document.getElementById('choice-worktree');
   if (workspaceHint) workspaceHint.hidden = pending?.mode !== 'write';
@@ -998,9 +1019,11 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const reason = missing.length === 2 ? missing.map(e => e.reason).filter(Boolean).join(' · ') : '';
   const detect = document.getElementById('menu-detect');
   if (detect) detect.hidden = !bound;
-  const message = [choiceBusy ? '正在保存…' : choiceError, reason].filter(Boolean).join(' · ');
+  const progress = sendingTo ? `正在派给 ${executorLabel(sendingTo)}…` : verifying ? '正在确认待派任务…' : choiceBusy ? '正在保存…' : choiceError;
+  const message = [progress, reason].filter(Boolean).join(' · ');
   document.getElementById('choice-notice')!.textContent = message;
-  document.getElementById('route-notice')!.hidden = waiting || !message;
+  const routeNotice = document.getElementById('route-notice')!;
+  routeNotice.hidden = show || !message;
   document.getElementById('route-message')!.textContent = message;
   document.querySelectorAll<HTMLButtonElement>('[data-retry]').forEach((btn) => { btn.hidden = !reason; });
   const releaseDialog = document.getElementById('release-dialog') as HTMLDialogElement | null;
@@ -1008,13 +1031,62 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     dialog.showModal();
   } else if (!show && dialog.open) {
     dialog.close();
-    const focusTarget = waiting ? reopen : control.querySelector<HTMLButtonElement>('[aria-pressed="true"]');
+    const focusTarget = sendingTo || verifying ? routeNotice : waiting ? reopen : control.querySelector<HTMLButtonElement>('[aria-pressed="true"]');
     focusTarget?.focus({ preventScroll: true });
   }
   const mixed = document.getElementById('mixed-route')!;
   mixed.hidden = !route || !executor || route === executor;
   mixed.textContent = mixed.hidden ? '' : multitask ? `正在查看 ${executorLabel(executor)} · 下次派发给 ${executorLabel(route)}` : `下一个派发任务给 ${executorLabel(route)} · ${status === 'running'
     ? '当前由 ' + executorLabel(executor) + ' 执行' : '正在查看 ' + executorLabel(executor) + ' 历史任务'}`;
+}
+
+async function confirmDispatch(executor: Executor): Promise<void> {
+  const pending = state.pending_choice;
+  const conversation = state.conversation_id;
+  if (!app || choiceBusy || !pending || !conversation) return;
+  const id = pending.dispatch_id;
+  if (confirmingDispatches.has(id) || dispatchedChoices.has(id) || id === verifyingHostChoice) return;
+  const speed = choiceSpeedArgs(executor, pending);
+  confirmingDispatches.set(id, executor);
+  if (!hostConversation) viewedConversation = conversation;
+  pinnedTarget = {dispatchId:id};
+  pinResolved = false;
+  stateEpoch++;
+  choiceError = '';
+  render();
+  try {
+    const response = await app.callServerTool({name:'confirm_monitor_dispatch', arguments:{
+      dispatch_id:id, executor, conversation_id:conversation, ...speed,
+      ...(conversation === hostConversation && hostCatalogCwd ? {cwd:hostCatalogCwd} : {}),
+    }});
+    const data = response.structuredContent;
+    if (response.isError || !isDashboardState(data) || data.conversation_id !== conversation
+        || data.focus_dispatch_id !== id || data.pending_choice?.dispatch_id === id) {
+      throw Error(String(data?.error || '未收到派单回执，请重试'));
+    }
+    // A poll can already have shown this task (and the user may have moved on).
+    if (dispatchedChoices.has(id)) return;
+    dispatchedChoices.add(id);
+    if (state.conversation_id !== conversation) return;
+    stateEpoch++;
+    if (data.pending_choice) deferredDispatch = data.pending_choice.dispatch_id;
+    applyIncoming(pinnedTarget?.dispatchId === id ? data : {...data, focus_dispatch_id:undefined, focus_session_id:undefined});
+  } catch (error) {
+    if (state.conversation_id !== conversation || dispatchedChoices.has(id)) return;
+    // The worker may have started before a transport failure. Query the ledger
+    // with the same ID before offering the choice again.
+    stateEpoch++;
+    lastFingerprint = '';
+    await pollNow();
+    if (state.conversation_id === conversation && !dispatchedChoices.has(id)
+        && (!state.pending_choice || state.pending_choice.dispatch_id === id)) {
+      choiceError = error instanceof Error ? error.message : String(error);
+      if (pinnedTarget?.dispatchId === id) pinnedTarget = null;
+    }
+  } finally {
+    confirmingDispatches.delete(id);
+    if (state.conversation_id === conversation) render();
+  }
 }
 
 async function submitSetting(name: string, args: Record<string, string>): Promise<void> {
@@ -1895,6 +1967,15 @@ function isDashboardState(value: unknown): value is DashboardState {
 }
 
 function applyIncoming(next: DashboardState): void {
+  const pendingId = next.pending_choice?.dispatch_id;
+  if (pendingId && next.sessions?.some(s => matchesDispatch(s, pendingId))) {
+    dispatchedChoices.add(pendingId);
+    next = {...next, pending_choice:null};
+  } else if (pendingId && dispatchedChoices.has(pendingId)) {
+    // An embedded host can replay the original tool result after a choice.
+    if (state.conversation_id === next.conversation_id && state.pending_choice?.dispatch_id !== pendingId) return;
+    next = {...next, pending_choice:null};
+  }
   lastConfirmedAt = Date.now();
   freezeClocks(false);
   if (next.fingerprint) lastFingerprint = next.fingerprint;
@@ -1907,6 +1988,11 @@ function applyIncoming(next: DashboardState): void {
     syncFollowUi();
   }
   const sessions = next.sessions || [];
+  const previous = state.conversation_id === next.conversation_id && state.pending_choice?.dispatch_id;
+  if (previous && previous !== pendingId && sessions.some(s => matchesDispatch(s, previous))) {
+    dispatchedChoices.add(previous);
+    if (confirmingDispatches.has(previous) && pendingId) deferredDispatch = pendingId;
+  }
   for (const session of sessions) for (const turn of session.turns) {
     const receipts = [...(turn.question_replies || []), ...(turn.pending_questions || []).map(q => q.latest_reply), turn.latest_question_reply];
     for (const receipt of receipts) {
@@ -2117,7 +2203,7 @@ async function pollNow(): Promise<void> {
           last_fingerprint: lastFingerprint, all_history: allHistory, query: searchQuery, refresh_executors: sentRefresh,
           limit: allHistory ? 15 : 50, include_conversation_tasks: true,
           session_id: pinnedTarget?.sessionId || selectedSid || '',
-          dispatch_id: pinnedTarget?.dispatchId || '',
+          dispatch_id: verifyingHostChoice || pinnedTarget?.dispatchId || '',
         },
       });
       if (res.isError) throw new Error('Tool error');
@@ -2125,7 +2211,11 @@ async function pollNow(): Promise<void> {
     }
     if (epoch !== stateEpoch) return;
     if (!isDashboardState(data)) throw new Error('Invalid dashboard state');
-    applyIncoming(data);
+    const checked = verifyingHostChoice;
+    verifyingHostChoice = '';
+    const alreadyStarted = checked && !pinnedTarget && data.pending_choice?.dispatch_id !== checked
+      && data.sessions?.some(s => matchesDispatch(s, checked));
+    applyIncoming(alreadyStarted ? {...data, focus_dispatch_id:checked} : data);
     setLiveBadge(true, '实时同步');
   } catch {
     if (sentRefresh) refreshExecutors = true;
@@ -2705,7 +2795,7 @@ function wireControls(): void {
     btn.onclick = () => {
       const executor = (btn.dataset.pick || btn.dataset.routePick) as Executor;
       if (btn.dataset.pick && state.pending_choice) {
-        void submitSetting('confirm_monitor_dispatch', { executor, dispatch_id: state.pending_choice.dispatch_id });
+        void confirmDispatch(executor);
       } else if (btn.dataset.routePick) {
         void submitSetting('set_monitor_executor', { executor });
       }
@@ -2715,6 +2805,13 @@ function wireControls(): void {
     void submitSetting('set_codex_dispatch_speed', { speed,
       ...(state.pending_choice ? { dispatch_id: state.pending_choice.dispatch_id } : {}) });
   }
+  document.querySelectorAll<HTMLInputElement>('input[name="choice-speed"]').forEach(input => {
+    input.onchange = () => {
+      if (input.checked && state.pending_choice) {
+        choiceSpeedDraft = {dispatchId: state.pending_choice.dispatch_id, speed: input.value as CodexSpeed};
+      }
+    };
+  });
   document.querySelectorAll<HTMLButtonElement>('[data-fast]').forEach((btn) => {
     btn.onclick = () => saveSpeed(btn.getAttribute('aria-checked') === 'true' ? 'standard' : 'fast');
   });
@@ -2864,16 +2961,22 @@ function bindHost(host: App): void {
   };
   host.ontoolresult = (result) => {
     if (connected) releasePanel?.opened();
-    stateEpoch += 1;
     if (result.isError || !isDashboardState(result.structuredContent)) {
       setLiveBadge(false, '重连中');
       return;
     }
+    const oldPending = result.structuredContent.pending_choice?.dispatch_id;
+    if (oldPending && state.conversation_id === result.structuredContent.conversation_id &&
+        (dispatchedChoices.has(oldPending) || confirmingDispatches.has(oldPending) || verifyingHostChoice === oldPending)) return;
+    stateEpoch++;
     if (result.structuredContent.changed === false) {
       applyIncoming(result.structuredContent);
       setLiveBadge(true, '实时同步');
       return;
     }
+    // An initial tool result may be restored from host history. Resolve a new
+    // pending ID against the live ledger before offering either executor.
+    verifyingHostChoice = oldPending && state.pending_choice?.dispatch_id !== oldPending ? oldPending : '';
     hostConversation = result.structuredContent.conversation_id || '';
     const cwd = hostConversation ? result.structuredContent.catalog_cwd || '' : '';
     if (hostCatalogCwd !== cwd) {
@@ -2895,19 +2998,20 @@ function bindHost(host: App): void {
     const sameConversation = !!state.conversation_id && state.conversation_id === result.structuredContent.conversation_id;
     choiceBusy = false;
     choiceError = '';
-    if (sameConversation && !result.structuredContent.focus_dispatch_id && !result.structuredContent.focus_session_id) {
-      applyIncoming(result.structuredContent);
-      setLiveBadge(true, '实时同步');
-      return;
+    if (!sameConversation || result.structuredContent.focus_dispatch_id || result.structuredContent.focus_session_id) {
+      if (!sameConversation) autoFollow = true;
+      pinnedTarget = null;
+      runningAtPinRelease = null;
+      lastSessionTurnKey = '';
+      lastRunningJumpKey = '';
+      syncFollowUi();
     }
-    if (!sameConversation) autoFollow = true;
-    pinnedTarget = null;
-    runningAtPinRelease = null;
-    lastSessionTurnKey = '';
-    lastRunningJumpKey = '';
-    syncFollowUi();
     applyIncoming(result.structuredContent);
     setLiveBadge(true, '实时同步');
+    if (verifyingHostChoice) {
+      lastFingerprint = '';
+      void pollNow();
+    }
   };
   host.onhostcontextchanged = (ctx) => {
     if (ctx.theme && !userPinnedTheme) applyTheme(ctx.theme);

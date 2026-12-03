@@ -225,4 +225,5 @@ class LiveTransports(unittest.TestCase):
                      sandbox="danger-full-access", approvalPolicy="never"))
         with patch.dict(os.environ, ANTIGRAVITY_MONITOR_WRITE_SANDBOX="workspace-write"):
             self.assertEqual(codex_app_server.thread_params(dict(job, codex_speed="standard"), ""),
-                dict(cwd="project", serviceTier="standard", ephemeral=False, sandbox="workspace-write"))
+                dict(cwd="project", serviceTier="default", ephemeral=False, sandbox="workspace-write"))
+            self.assertNotIn("serviceTier", codex_app_server.thread_params(dict(job, codex_speed="inherit"), ""))
