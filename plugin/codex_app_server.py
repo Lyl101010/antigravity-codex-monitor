@@ -16,6 +16,7 @@ from executables import codex_command
 from interaction_io import APPROVAL_OPTIONS, answer_values, approval_decision, stdout_queue
 from question_detect import detect_text_question
 import routing
+from model_catalog import effective_setting, service_tier
 
 
 def text_input(value):
@@ -55,6 +56,23 @@ class RpcError(ValueError):
 def open_thread(job, model, rpc, project_api):
     params = thread_params(job, model)
     if job["resume"]:
+        if not model or "serviceTier" not in params:
+            config = rpc("config/read", {"cwd": job["cwd"], "includeLayers": False})["config"]
+            if "serviceTier" not in params:
+                params["serviceTier"] = service_tier(config)
+            if not model:
+                default = effective_setting(config, "model")
+                cursor = None
+                if not default:
+                    for _ in range(32):
+                        page = rpc("model/list", {"limit": 100, "cursor": cursor, "includeHidden": False})
+                        default = next((m["model"] for m in page["data"] if m.get("isDefault")), None)
+                        cursor = page.get("nextCursor")
+                        if default or not cursor:
+                            break
+                if not default:
+                    raise ValueError("无法读取 Codex 当前默认模型，请检查模型配置后再续跑")
+                params["model"] = default
         return rpc("thread/resume", params)["thread"]
     if project_api:
         source = job["project_cwd"] if "project_cwd" in job.keys() else job["cwd"]
@@ -92,6 +110,8 @@ class Turn:
         self.end = None
         self.stop_deadline = self.finish_deadline = None
         self.next_poll = 0
+        self.next_flush = 0
+        self.dirty = False
 
     def send(self, message):
         self.child.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
@@ -109,7 +129,11 @@ class Turn:
             return {}
         if line is None:
             raise EOFError("Codex app-server 在轮次结束前关闭了连接")
-        return json.loads(line)
+        try:
+            value = json.loads(line)
+            return value if isinstance(value, dict) else {}
+        except ValueError:
+            return {}
 
     def cancelled(self):
         return self.cancel.exists() or routing.attempt_cancelled(self.job["id"], self.job["attempt_id"])
@@ -210,6 +234,13 @@ class Turn:
             self.ask("text", "text:" + key, "text_question", "live_steer", [question], key)
         self.asked.add(key)
 
+    def flush(self, *, force=False):
+        now = time.monotonic()
+        if self.dirty and (force or now >= self.next_flush):
+            self.worker.save(self.job, self.trace)
+            self.dirty = False
+            self.next_flush = now + .2
+
     def item_event(self, method, item):
         kind, key = item["type"], item["id"]
         if kind not in ("commandExecution", "fileChange", "agentMessage"):
@@ -237,7 +268,8 @@ class Turn:
                 if done:
                     self.detect(item)
         self.trace["last_event_ms"] = stamp
-        self.worker.save(self.job, self.trace)
+        self.dirty = True
+        self.flush(force=method != "item/updated")
 
     def update_event(self, key, stamp, **fields):
         events = self.trace["events"]
@@ -349,13 +381,16 @@ class Turn:
             raise ValueError("Codex 返回的会话与续跑请求不符")
         self.thread = thread["id"]
         self.persist(native_rollout_path=thread.get("path"))
+        self.persist(sending_prompt=True)
         result = self.startup("turn/start", dict(threadId=self.thread, input=text_input(job["prompt"]), effort=job["effort"]))
         self.turn = result["turn"]["id"]
+        self.trace["_ack_forwarded"] = True
         self.persist(native_turn_id=self.turn)
         if not job["resume"]:
             codex_sidebar.group_unassigned(thread, self.startup, self.path.with_name("antigravity-monitor-section.lock"))
         while not self.end or self.steers:
             now = time.monotonic()
+            self.flush()
             if now >= self.next_poll:
                 self.next_poll = now + .12
                 if not self.stop_deadline and self.cancelled():
@@ -430,7 +465,7 @@ def run(cli, job, trace, diagnostics, worker):
                     command = dsh_control.command(command, cancel)
                 with subprocess.Popen(command,
                         cwd=job["cwd"], env=routing.codex_environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                        stderr=diagnostics, encoding="utf-8", start_new_session=os.name != "nt",
+                        stderr=diagnostics, encoding="utf-8", errors="replace", start_new_session=os.name != "nt",
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
                     entry["supervisor_pid" if os.name == "nt" else "cli_pid"] = child.pid
                     turn = Turn(child, job, trace, entry, path, cancel, worker)
@@ -453,6 +488,6 @@ def run(cli, job, trace, diagnostics, worker):
                 dispatch_log.publish(path, entry)
                 routing.close_open_questions_for_attempt(job["id"], job["attempt_id"], keep_text_for_continue=True)
     finally:
-        cancel.unlink(missing_ok=True)
-        lease.unlink(missing_ok=True)
+        dispatch_log.cleanup_marker(cancel)
+        dispatch_log.cleanup_marker(lease)
     return status

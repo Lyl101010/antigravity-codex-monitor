@@ -1,0 +1,146 @@
+"""Exercise the shipped iframe at narrow widths and during interleaved host events."""
+from functools import partial
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+
+from test_multitask_ui import chromium, QuietHandler, ResultParser
+
+
+def exercise_panel(panel):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        shutil.copyfile(panel, root/"panel.html")
+        (root/"index.html").write_text(PAGE, encoding="utf-8")
+        with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=directory)) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = subprocess.run([chromium(), "--headless", "--disable-gpu", "--disable-background-networking",
+                    "--no-first-run", "--no-proxy-server", "--no-sandbox", "--user-data-dir=" + str(root/"profile"),
+                    "--virtual-time-budget=40000", "--dump-dom", f"http://127.0.0.1:{server.server_port}/index.html"],
+                    capture_output=True, encoding="utf-8", errors="replace", timeout=65, check=True)
+            finally:
+                server.shutdown()
+                thread.join()
+        parser = ResultParser()
+        parser.feed(result.stdout)
+        return parser.result
+
+
+@unittest.skipUnless(chromium(), "requires Chromium")
+class BrowserAudit(unittest.TestCase):
+    def test_audit_scenarios_in_packaged_panel(self):
+        self.assertEqual(exercise_panel(Path(__file__).resolve().parents[1]/"plugin/ui/app.html"), "passed")
+
+
+PAGE = r'''<!doctype html><meta charset="utf-8"><body data-result="loading">
+<iframe style="width:360px;height:640px;border:0"></iframe><script>
+const frame=document.querySelector('iframe'), wait=ms=>new Promise(r=>setTimeout(r,ms));
+const doc=()=>frame.contentDocument, q=s=>doc().querySelector(s);
+const baseline=Date.now()-60000;
+function job(id,start) {
+  const turn={turn_id:id,dispatch_id:id,conversation_id:'chat',executor:'codex',status:'running',
+    started_ms:start,started_fmt:'10:00',prompt:'检查 '+id,final_message:'',events:[],files:[],cancel_token:'token-'+id};
+  return {session_id:id,dispatch_ids:[id],conversation_id:'chat',executor:'codex',status:'running',
+    project:'窄侧栏测试项目',cwd:'/repo',updated_ms:start,turns:[turn]};
+}
+const first=job('first',baseline), t=first.turns[0];
+const state={sessions:[first],conversation_id:'chat',route_executor:'codex',codex_model_policy:'allow_override',
+  configured_fast:true,history_version:3,executors:{codex:{available:true},dsh:{available:true}}};
+let held, cancelId, polls=0, failPoll=false, unchanged=false;
+const post=message=>frame.contentWindow.postMessage({jsonrpc:'2.0',...message},location.origin);
+const reply=(id,data)=>post({id,result:{content:[],structuredContent:data}});
+const push=()=>post({method:'ui/notifications/tool-result',params:{content:[],structuredContent:state}});
+window.addEventListener('message',({source,data})=>{
+  if(source!==frame.contentWindow||data.id==null)return;
+  if(data.method==='ui/initialize')return post({id:data.id,result:{protocolVersion:data.params.protocolVersion,
+    hostInfo:{name:'audit',version:'1'},hostCapabilities:{serverTools:{}},hostContext:{theme:'light'}}});
+  const name=data.params?.name;
+  if(name==='get_codex_state'){
+    polls++;
+    if(failPoll)return post({id:data.id,result:{isError:true,content:[]}});
+    return reply(data.id,unchanged?{changed:false}:state);
+  }
+  if(name==='set_codex_dispatch_speed'){held=data.id;return;}
+  if(name==='cancel_monitor_dispatch'){cancelId=data.id;return;}
+  if(name==='list_codex_models')return reply(data.id,{models:[{model:'one',displayName:'One',efforts:[]}]});
+  reply(data.id,{installed_version:'2.3.3'});
+});
+function check(value,label){if(!value)throw Error(label);}
+async function until(fn,label){for(let i=0;i<180;i++){if(fn())return;await wait(20);}throw Error(label);}
+async function run(){
+  frame.src='panel.html';
+  await until(()=>q('#chat-feed .round-pair'),'initial panel'); push();
+  await until(()=>q('#model-settings-btn')&&!q('#model-settings-btn').hidden,'model picker');
+  t.pending_questions=[{question_id:'Q',attempt_id:'A',kind:'text_question',source:'text',reply_route:'live_steer',
+    revision:1,questions:[{question:'选择哪个？',options:[{label:'甲'},{label:'乙'}]}]}];
+  push();await until(()=>q('#thread-meta .question-badge'),'waiting badge');
+  for(const width of [320,335,360,390,780]){
+    frame.style.width=width+'px'; await wait(45);
+    const rect=el=>el.getBoundingClientRect();
+    for(const s of ['#thread-meta .question-badge','#model-settings-btn','#route-fast [data-fast]','#more-btn']){
+      const box=rect(q(s));check(box.width>0&&box.left>=0&&box.right<=width+.5,'outside '+width+' '+s+' '+box.right);
+    }
+    const model=q('#model-settings-btn');
+    check(rect(q('.model-entry-label')).right<=rect(model).right+.5,'model text overflow at '+width);
+    check(rect(q('#thread-meta .question-badge')).top>=rect(model).bottom-1,'badge overlap '+width);
+  }
+  frame.style.width='960px';t.pending_questions=[];push();await wait(100);
+  q('#model-settings-btn').click();
+  q('#model-manual-toggle').click();
+  q('#model-id').value='-invalid';q('#model-manual').requestSubmit();
+  await until(()=>q('#model-status').textContent.includes('模型 ID'),'local validation');
+  q('#model-settings').close();await wait(50);
+  check(!q('#route-notice').textContent.includes('模型 ID'),'error escaped dialog');
+
+  q('#route-fast [data-fast]').click();await until(()=>held!=null,'setting request');
+  // Advance the view epoch with a new tool result before the save returns.
+  push();await wait(30);reply(held,state);
+  const before=polls;await until(()=>polls>before&&!q('#route-fast [data-fast]').disabled,'settings locked polling');
+
+  q('.side-item-wrap [data-more-session], .sidebar [data-more-session]').click();
+  q('[data-menu-stop]').click();
+  q('#chat-scroll').dispatchEvent(new Event('scroll'));
+  check(q('[data-stop-label]').textContent==='确认中止本单'&&!q('[data-menu-stop]').closest('[hidden]'),'menu closed on chat scroll');
+  q('[data-menu-stop]').click();await until(()=>cancelId!=null,'confirmed stop');
+  reply(cancelId,{requested:true});await wait(100);
+  cancelId=null;
+  q('[data-stop-job]').closest('details').open=true;q('[data-stop-job]').click();
+  await until(()=>cancelId!=null,'inline stop');
+  t.events.push({kind:'commentary',text:'输出发生变化'});push();await wait(60);
+  check(q('[data-stop-job]').disabled&&q('[data-stop-job]').textContent.includes('正在中止'),'lost busy stop');
+  reply(cancelId,{error:'暂时无法中止'});await wait(60);
+  t.events.push({kind:'commentary',text:'第二次变化'});push();await wait(60);
+  check(!q('[data-stop-job]').disabled&&q('[data-stop-job]').textContent.includes('暂时无法中止'),'lost stop error');
+
+  const range=doc().createRange(), selection=frame.contentWindow.getSelection();
+  range.selectNodeContents(q('#chat-feed .bubble-dispatch .rich-body'));selection.removeAllRanges();selection.addRange(range);
+  const selected=selection.toString();check(selected.length>0,'test selection');
+  t.events.push({kind:'commentary',text:'复制时的更新'});push();await wait(80);
+  check(selection.toString()===selected,'selection interrupted');selection.removeAllRanges();await wait(60);
+
+  t.status=first.status='completed';t.final_message='可以看到最终回复';t.duration_s=1;push();
+  await until(()=>q('.finishing-turn'),'finish animation');
+  failPoll=true;q('#refresh-btn').click();await until(()=>q('#live-text').textContent==='重连中','failed poll');
+  await wait(1550);failPoll=false;unchanged=true;
+  await until(()=>q('#chat-feed .reply-card')?.textContent.includes(t.final_message),'final reply after disconnect');
+  unchanged=false;const second=job('second',baseline+20000);state.sessions.unshift(second);
+  await until(()=>q('#chat-feed')?.textContent.includes('检查 second'),'follow second dispatch');
+  const receipt={conversation_id:'chat',dispatch_id:'second',question_id:'q2',reply_id:'r2',attempt_id:'a2',
+    delivery_state:'continued',child_dispatch_id:'new-child',answer_items:[{question:'问题',values:['答案']}],updated_ms:10};
+  second.turns[0].question_replies=[receipt];push();await until(()=>q('.question-reply'),'continued card');
+  check(!q('.question-reply [role=status]').textContent.includes('已送达'),'premature delivery');
+  receipt.delivery_state='delivered';receipt.updated_ms++;push();
+  await until(()=>q('.question-reply [role=status]').textContent==='已送达','confirmed delivery');
+  const hiddenCount=polls;Object.defineProperty(doc(),'hidden',{configurable:true,value:true});
+  doc().dispatchEvent(new Event('visibilitychange'));await wait(1800);check(polls===hiddenCount,'background polling');
+  Object.defineProperty(doc(),'hidden',{configurable:true,value:false});doc().dispatchEvent(new Event('visibilitychange'));
+  await until(()=>polls>hiddenCount,'foreground refresh');
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>'''

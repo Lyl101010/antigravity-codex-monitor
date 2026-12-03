@@ -57,7 +57,7 @@ def edit_event(events, index):
 
 def save(job, trace, status="running", *, native_session=None):
     events = trace.get("events")
-    data = {k: v for k, v in trace.items() if k != "_text_question"}
+    data = {k: v for k, v in trace.items() if k not in ("_text_question", "_ack_forwarded")}
     attempt = job["attempt_id"]
     stamp = routing.now_ms()
     if isinstance(events, EventJournal):
@@ -81,6 +81,8 @@ def save(job, trace, status="running", *, native_session=None):
             routing.recover_legacy_leases(db, job["id"])
             routing.claim_session(db, job, native_session)
             db.execute("UPDATE jobs SET native_session_id=? WHERE id=?", (native_session, job["id"]))
+        if trace.pop('_ack_forwarded', False):
+            routing.update_forwarded_answer(db, job, delivered=True)
         if status != "running":
             routing.release_resources(db, job["id"], attempt)
             candidate = trace.get("_text_question")
@@ -230,6 +232,8 @@ def run_dsh(job, trace, diagnostics, control=None):
         task.seek(0)
         if flag.stat().st_size:
             return "aborted"
+        trace["sending_prompt"] = True
+        save(job, trace)
         with subprocess.Popen(dsh_control.command([*args, "-"], flag), stdin=task, stdout=subprocess.PIPE, stderr=diagnostics, cwd=cwd,
                               env=env, start_new_session=os.name != "nt",
                               encoding="utf-8", errors="replace",
@@ -283,13 +287,13 @@ def run_dsh(job, trace, diagnostics, control=None):
                             trace["events"].append(dict(kind="commentary", ts="", text=f"DSH 工作区登记失败：{error}"))
                 elif record.get("type") == "final" and not current_assistant_message(trace, record):
                     continue
-                elif project_event(trace, record, routing.now_ms(), detect_final=not bridge.seen):
-                    if bridge.seen:
-                        trace.pop("_text_question", None)
+                elif project_event(trace, record, routing.now_ms()):
+                    if record.get("type") in ("text", "tool_call", "final") and not trace.get("prompt_received"):
+                        trace.update(prompt_received=True, _ack_forwarded=True)
                     save(job, trace)
             code = child.wait()
             bridge.poll(trace.get("session_id"), exiting=True)
-            if bridge.seen:
+            if (trace.get("_text_question") or {}).get("question", "").strip() in bridge.question_texts:
                 trace.pop("_text_question", None)
             if job.get("attempt_id"):
                 question = trace.pop("_text_question", None)
@@ -360,14 +364,22 @@ def run_codex(job, trace, diagnostics):
                                    "AGCM_WORKER_PID": str(os.getpid()),
                                    "AGCM_ATTEMPT_ID": (job["attempt_id"] or "") if "attempt_id" in job.keys() else ""},
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
+            forwarded = "parent_dispatch_id" in job.keys() and bool(job["parent_dispatch_id"])
+            started = f"MONITOR_CLI_STARTED: {job['attempt_id']}".encode() if forwarded else None
             error_message = ""
             for line in child.stdout:
                 if not line.startswith(b"{"):
+                    if started and line.rstrip() == started:
+                        trace["sending_prompt"] = True
+                        save(job, trace)
                     continue
                 try:
                     record = json.loads(line)
                 except (ValueError, UnicodeError):
                     continue
+                if forwarded and isinstance(record, dict) and record.get("type") == "turn.started":
+                    trace["_ack_forwarded"] = True
+                    save(job, trace)
                 if isinstance(record, dict) and record.get("type") in ("turn.failed", "error"):
                     error = record.get("error") or record
                     message = error.get("message") if isinstance(error, dict) else error

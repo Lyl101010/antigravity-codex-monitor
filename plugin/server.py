@@ -230,8 +230,8 @@ async def _update_call(action, *args):
 
 @mcp.tool(name="check_monitor_update", title="检查 Monitor 正式版", meta=APP_ONLY_META,
           description="Read update and migration notices without downloading or installing a package.")
-async def check_monitor_update() -> CallToolResult:
-    return await _update_call(updates.monitor.check)
+async def check_monitor_update(manual: bool = False) -> CallToolResult:
+    return await _update_call(updates.monitor.check, manual)
 
 
 @mcp.tool(name="install_monitor_update", title="安装所选 Monitor 正式版", meta=APP_ONLY_META,
@@ -389,7 +389,7 @@ def confirm_monitor_dispatch(dispatch_id: str, executor: str, conversation_id: s
 
 
 @mcp.tool(name="set_monitor_executor", title="更改后续执行器", meta={"ui": {"visibility": ["model", "app"]}},
-          description="Set codex or dsh for future dispatches in this Antigravity conversation.")
+          description="After the first dispatch has launched, set codex or dsh for future dispatches in this conversation. For a pending first dispatch, use the panel choice.")
 def set_monitor_executor(executor: str, conversation_id: str = "", cwd: str = "") -> CallToolResult:
     return _route_result(lambda: routing.choose(conversation_id, executor), conversation_id, cwd=cwd)
 

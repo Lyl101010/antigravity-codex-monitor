@@ -126,7 +126,7 @@ class ContinueTests(unittest.TestCase):
             self.assertEqual(routing._dispatch_receipt(db, "chat", "first", replayed=True)["origin"], "agent")
         routing.continue_dispatch("chat", "first", "child", "reply", expected_parent_revision=old["revision"], origin="panel")
         with routing.connection() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
         self.assertEqual((self.job("first")["panel_notified"], self.job("child")["panel_notified"]), (1, 0))
 
     def test_concurrent_replay_and_lease_rollback(self):

@@ -1001,7 +1001,7 @@ ${dshLicense}
         <button type="button" data-pick="codex" class="choice-pick" aria-label="派给 Codex"><span class="pick-medal" id="choice-codex" aria-hidden="true"></span><span class="pick-name">派给 Codex<small>Codex CLI</small></span><span class="pick-arrow">${arrow}</span></button>
         <button type="button" data-pick="dsh" class="choice-pick" aria-label="派给 DSH"><span class="pick-medal" id="choice-dsh" aria-hidden="true"></span><span class="pick-name">派给 DSH<small>DeepSeek Harness</small></span><span class="pick-arrow">${arrow}</span></button>
       </div>
-      <div id="choice-speed" class="choice-foot"><span>本单 Codex 加速</span>${fastControl("本单 Codex Fast")}</div>
+      <div id="choice-speed" class="choice-foot"><span data-choice-speed-label>本单速度 · 标准</span>${fastControl("本单 Codex Fast")}</div>
       <p class="choice-note">本对话会记住选择，之后可在顶栏改派。</p>
       <div id="choice-notice" class="choice-notice" role="status"></div>
       <button id="cancel-pending" type="button" class="choice-later">撤销这笔待派单</button>

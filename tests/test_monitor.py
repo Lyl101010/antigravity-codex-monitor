@@ -1276,7 +1276,7 @@ if sys.argv[1] != 'child':
             panel_names = ["set_codex_model_policy", "set_default_codex_model", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"]
             tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
-                     "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "set_monitor_executor", "set_codex_dispatch_speed")]
+                     "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "continue_monitor_dispatch", "reply_to_monitor_question", "set_monitor_executor", "set_codex_dispatch_speed")]
             tools.extend({"name": name, "_meta": {"ui": {"visibility": ["app"]}}} for name in panel_names)
             listing = fake.with_suffix(".json")
             listing.write_text(json.dumps(tools), encoding="utf-8")
@@ -1412,9 +1412,11 @@ for line in sys.stdin:
         info = {'python': {'path': sys.executable}, 'standalone_skill_conflict': False}
         with patch.object(installer, 'check_target', return_value=target), patch.object(installer, 'doctor', return_value=info), \
              patch.object(installer, 'discover_python', return_value={'path': previous}) as probe, \
+             patch.object(installer, 'ensure_log_reader') as check_reader, \
              patch.dict(os.environ, CODEX_HOME=str(self.path/'history')):
             installer.install(args)
             probe.assert_called_once_with(previous)
+            check_reader.assert_called_once_with(previous)
         self.assertEqual(json.loads((target/'mcp_config.json').read_bytes()), config)
         self.assertEqual((target/'workspace-names.json').read_bytes(), policy)
 
@@ -1742,7 +1744,7 @@ const feed = {querySelectorAll: () => []};
 const context = {
   window: {matchMedia: () => ({matches:true})},
   document: { getElementById: (id) => id === 'chat-feed' ? feed : null, querySelectorAll: () => [] },
-  app: null, refreshConversationMenu: undefined, expandedKeys: new Set(), userToggledTraces: new Map(), earlierEvents: new Map(),
+  app: null, refreshConversationMenu: undefined, stopFeedback: new Map(), expandedKeys: new Set(), userToggledTraces: new Map(), earlierEvents: new Map(),
   GEMINI_SVG: '', OPENAI_SVG: '', DSH_SVG: '', autoFollow: false, searchQuery: '', selectedSid: null,
   pinnedTarget: null, runningAtPinRelease: null,
 };

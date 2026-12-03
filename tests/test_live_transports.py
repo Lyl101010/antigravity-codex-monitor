@@ -149,7 +149,7 @@ class LiveTransports(unittest.TestCase):
                     break
                 time.sleep(.05)
             self.assertIsNotNone(successor, self.job("test"))
-            self.assertEqual((self.replies(), self.job("test")["status"]), ({"race-reply": "continued"}, "completed"))
+            self.assertEqual((self.replies(), self.job("test")["status"]), ({"race-reply": "delivered"}, "completed"))
             self.assertEqual(successor["status"], "completed", successor["trace"])
             self.assertEqual(json.loads(successor["trace"])["final_message"], "continued OK")
             self.assertEqual(successor["cwd"], str(self.cwd))
@@ -190,12 +190,14 @@ class LiveTransports(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "requires Node")
     def test_dsh_bridge_private_channel_and_ack(self):
         def reply(q):
+            if q["source"] == "text":
+                return
             self.assertEqual(q["source"], "dsh_question")
             self.assertTrue(json.loads(q["payload_json"])["questions"][0]["multiSelect"])
             self.submit(q, "r:1", {"path": ["A", "extra"]})
         self.run_peer("bridge", "dsh", reply)
-        q, = self.questions()
-        self.assertEqual(q["state"], "delivered")
+        form, followup = self.questions()
+        self.assertEqual((form["state"], followup["source"], followup["state"]), ("delivered", "text", "open"))
         self.assertEqual(self.replies(), {"r:1": "delivered"})
         self.assertEqual(self.job("test")["transport_kind"], "dsh_headless_bridge")
 
@@ -207,7 +209,7 @@ class LiveTransports(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "requires Node")
     def test_dsh_stale_and_stdout_ack_do_not_confirm_delivery(self):
-        self.run_peer("no-ack", "dsh", lambda q: self.submit(q, "r", ["A"]))
+        self.run_peer("no-ack", "dsh", lambda q: self.submit(q, "r", ["A"]) if q["source"] == "dsh_question" else None)
         self.assertEqual(self.replies(), {"r": "uncertain"})
         self.assertEqual(self.launches, [])
 

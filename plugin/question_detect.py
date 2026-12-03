@@ -19,6 +19,7 @@ def detect_text_question(text):
     tail = []
     fence = None
     reported = False
+    example_started = False
     quoted = False
     for raw in text.splitlines():
         line = raw.strip()
@@ -39,14 +40,25 @@ def detect_text_question(text):
             if not line:
                 quoted = False
             continue
-        if _REPORTED.search(line):
-            # A quotation/example may contain blank lines and unindented choices.
-            # Fail closed until an explicitly addressed new paragraph begins.
-            reported = True
+        if context := _REPORTED.search(line):
+            # A standalone lead-in can have a blank line before its example.
+            inline = line[context.end():].lstrip(" \t:：")
             tail.clear()
-            continue
+            # A complete inline example ends on this line. A bare introduction
+            # still owns the following example paragraph, even after a blank line.
+            example_started = bool(inline)
+            reported = not re.search(r"""[。！？.!?][”’」』"']*$""", inline)
+            direct = re.search(r"(?<=[。！？.!?])\s*(?:现在|接下来)[，,]?\s*请(?:你|您)?(?:选择|决定|确认|问)", inline)
+            if not direct:
+                continue
+            reported = False
+            line = inline[direct.start():].strip()
         if reported:
+            if not line and example_started:
+                reported = False
+                continue
             if not re.match(r"^(?:现在请你|现在请您|请你决定|请您决定)", line):
+                example_started |= bool(line)
                 continue
             reported = False
         tail.append(line)
@@ -56,7 +68,8 @@ def detect_text_question(text):
         return None
     options = []
     while tail and (match := _OPTION.fullmatch(tail[-1])):
-        parts = re.split(r"\s+[—–-]\s+|：|:\s+", match[1], maxsplit=1)
+        option = re.sub(r"\*\*(.+?)\*\*", r"\1", match[1])
+        parts = re.split(r"\s+[—–-]\s+|：|:\s+", option, maxsplit=1)
         label = parts[0].strip().removeprefix("**").removesuffix("**")
         options.append({"label": label, "description": parts[1].strip() if len(parts) == 2 else ""})
         tail.pop()

@@ -258,6 +258,10 @@
   #model-settings-btn svg { width: 12px; }
   #route-fast .speed-reset[hidden] { display: none !important; }
 }
+@media (max-width: 335px) {
+  #model-settings-btn .model-entry-brand, #model-settings-btn svg { display: none; }
+  #model-settings-btn .model-entry-label { overflow: hidden; text-overflow: ellipsis; }
+}
 @media (max-width: 390px) {
   #route-fast .fast-track { --track-width: 34px; }
 }

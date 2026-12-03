@@ -38,11 +38,16 @@ def request(rid, method, **fields):
 
 def main():
     assert sys.argv[1:] == ["app-server", "--listen", "stdio://"]
+    sys.stdout.buffer.write(b"startup diagnostic: " + bytes([255, 10]))
+    sys.stdout.buffer.flush()
     init = read()
     assert init["method"] == "initialize" and init["params"]["capabilities"] == {"experimentalApi": False}
     respond(init, {})
     assert read()["method"] == "initialized"
     thread = read()
+    if thread["method"] == "config/read":
+        respond(thread, {"config": {"model": "fixture-default"}})
+        thread = read()
     question = "继续只读检查，还是停止任务？"
     assert thread["method"] == "thread/resume"
     params = thread["params"]

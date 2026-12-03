@@ -239,6 +239,11 @@ antigravity-codex-monitor/
 │   ├── server.py                    # MCP 服务端（派单、状态同步、中止与切换）
 │   ├── dashboard_server.py          # 本地会话解析、日志流与指纹引擎
 │   ├── routing.py                   # 对话级执行器路由与派单去重
+│   ├── codex_app_server.py           # Codex 原生轮次、提问与流式输出
+│   ├── dispatch_status.py            # 指定派单的状态与结果
+│   ├── followup_hook.py              # 定时回执和待答提醒
+│   ├── dsh_bridge.py                 # DSH 原生表单与回答确认
+│   ├── question_detect.py            # 从最终回复中识别文字提问
 │   ├── dispatch_worker.py           # 跨平台派单调度器
 │   ├── dispatch_workspace.py        # Git 工作副本、子模块与临时目录管理
 │   ├── dispatch_log.py              # 派单状态维护、中止与归档工具

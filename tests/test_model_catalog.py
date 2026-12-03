@@ -24,7 +24,7 @@ print(json.dumps({"id": init["id"], "result": {}}), flush=True)
 assert json.loads(input())["method"] == "initialized"
 req = json.loads(input())
 assert req["method"] == "config/read" and os.path.samefile(req["params"]["cwd"], os.getcwd())
-print(json.dumps({"id":req["id"], "result":{"config":{"service_tier":"fast"}}}), flush=True)
+print(json.dumps({"id":req["id"], "result":{"config":{"profile":"work","profiles":{"work":{"service_tier":None}},"service_tier":"fast"}}}), flush=True)
 """, encoding="utf-8")
             self.assertIs(await model_catalog.query([sys.executable, str(script)], Path(folder), read_speed=True), True)
 
@@ -65,7 +65,7 @@ req = json.loads(input())
 target = Path(req["params"]["cwd"])
 assert req["method"] == "config/read" and not target.exists()
 assert Path.cwd() == Path(__file__).parent and target.is_relative_to(Path.cwd())
-print(json.dumps({"id":req["id"],"result":{"config":{"service_tier":"fast"}}}), flush=True)
+print(json.dumps({"id":req["id"],"result":{"config":{"profile":"work","profiles":{"work":{"service_tier":None}},"service_tier":"fast"}}}), flush=True)
 """, encoding="utf-8")
             pending = dict(dispatch_id="job", cwd="", resume="", mode="read-only")
             with patch.object(model_catalog.executables, "executable", return_value=sys.executable), \

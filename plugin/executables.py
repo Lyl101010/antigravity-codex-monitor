@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 import time
+from threading import Lock
 if __package__:
     from .codex_paths import codex_home
 else:
@@ -198,18 +199,34 @@ def codex_command(path, *, allow_custom=False):
     if not shim.is_absolute():
         raise ValueError("Codex 启动程序须为绝对路径")
     with shim.open("rb") as stream:
-        body = stream.read(16385).lower().replace(b"/", b"\\")
+        source = stream.read(16385)
+    body = source.lower().replace(b"/", b"\\")
     # Global npm prefixes keep node_modules beside the shim. Local npm .bin
     # shims point one level up to the package inside that same node_modules.
     local = shim.parent.name.lower() == ".bin" and shim.parent.parent.name.lower() == "node_modules"
     prefix = rb"\.\." if local else b"node_modules"
     entry_ref = rb"(?:%~dp0|%dp0%)\\?" + prefix + rb"\\@openai\\codex\\bin\\codex\.(?:js|exe)(?=[\s\x22]|$)"
-    if shim.stem.lower() != "codex" or len(body) > 16384 or not re.search(entry_ref, body):
-        if allow_custom:
-            return [str(shim)]
-        raise ValueError("模型目录不支持此自定义批处理入口")
     modules = shim.parent.parent if local else shim.parent / "node_modules"
     package = modules / "@openai/codex"
+    if shim.stem.lower() != "codex" or len(body) > 16384 or not re.search(entry_ref, body):
+        # pnpm global shims may point through a versioned global directory or its .pnpm tree.
+        refs = re.findall(r'"([^"\r\n]*[\\/]@openai[\\/]codex[\\/]bin[\\/]codex\.(?:js|exe))"', os.fsdecode(source), re.I)
+        entry = None
+        for ref in refs:
+            ref = re.sub(r"^%(?:~dp0|dp0%)[\\/]?", lambda _: str(shim.parent) + os.sep, ref, flags=re.I)
+            candidate = Path(ref)
+            if candidate.is_absolute() and candidate.is_file():
+                entry = candidate
+                break
+        if entry is None:
+            explicit = absolute(os.environ.get("ANTIGRAVITY_MONITOR_CODEX_PATH"))
+            standalone = codex_home() / "packages/standalone/current"
+            if allow_custom or (explicit and explicit == shim) or shim.parent in (standalone, standalone / "bin"):
+                return [str(shim)]
+            raise ValueError("自定义批处理入口请通过 ANTIGRAVITY_MONITOR_CODEX_PATH 指定")
+        package = entry.parent.parent
+        if entry.suffix.lower() == ".exe":
+            return [str(entry)]
     for binary in (shim.with_suffix(".exe"), package / "bin/codex.exe"):
         if binary.is_file():
             return [str(binary)]
@@ -232,6 +249,7 @@ def codex_command(path, *, allow_custom=False):
         for key in ("ProgramW6432", "ProgramFiles"):
             if folder := absolute(os.environ.get(key)):
                 folders.append(folder / "nodejs")
+        folders.extend(path for part in os.environ.get('PATH', '').split(os.pathsep) if (path := absolute(part)))
         for folder in folders:
             node = folder / "node.exe"
             if node.is_file():
@@ -239,10 +257,13 @@ def codex_command(path, *, allow_custom=False):
     raise ValueError("找不到与 npm Codex 配套的安全启动程序")
 
 
-@lru_cache(maxsize=16)
-def _probe(name, path, stamp, refresh):
+_version_cache = {}
+_version_locks = {name: Lock() for name in ("codex", "dsh")}
+
+
+def _probe(name, path):
     try:
-        command = codex_command(path, allow_custom=True) if name == "codex" else [path]
+        command = codex_command(path) if name == "codex" else [path]
         result = subprocess.run([*command, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
                                 timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -258,14 +279,24 @@ def probe(name):
     path = executable(name)
     try:
         if path:
-            return _probe(name, path, os.stat(path).st_mtime_ns, int(time.monotonic() // 60))
+            signature = (path, os.stat(path).st_mtime_ns)
+            with _version_locks[name]:
+                cached = _version_cache.get(name)
+                if cached and cached[0] == signature and time.monotonic() < cached[1]:
+                    return cached[2]
+                result = _probe(name, path)
+                ttl = 60 if result["available"] else 3
+                _version_cache[name] = (signature, time.monotonic() + ttl, result)
+                return result
     except OSError:
         pass
     return {"available": False, "path": path, "reason": f"未找到 {name} 命令，请检查安装或自定义路径"}
 
 
 def refresh():
-    _probe.cache_clear()
+    for name, lock in _version_locks.items():
+        with lock:
+            _version_cache.pop(name, None)
     registered_dirs.cache_clear()
 
 

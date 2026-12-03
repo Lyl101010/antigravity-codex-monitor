@@ -13,6 +13,9 @@
   .chat-header:has(.route-control:not([hidden])) .thread-meta:has(.question-badge) {
     display: block;
     order: 3;
+    grid-column: 1 / -1;
+    grid-row: 3;
+    min-width: 0;
     flex-basis: 100%;
   }
   .chat-header:has(.route-control:not([hidden])) .thread-meta:has(.question-badge) .thread-sub { display: none; }

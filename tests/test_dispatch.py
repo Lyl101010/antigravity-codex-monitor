@@ -123,7 +123,7 @@ class DispatchTests(unittest.TestCase):
         with patch.object(routing, "worker_alive", return_value=False):
             self.assertEqual(dispatch_status.summary("A", "watch")["status"], "aborted")
         with routing.connection() as db:
-            self.assertEqual(db.execute("SELECT status FROM jobs WHERE id='watch'").fetchone()[0], "running")
+            self.assertEqual(db.execute("SELECT status FROM jobs WHERE id='watch'").fetchone()[0], "aborted")
 
     def test_resume_receipts_track_confirmed_native_session_and_handoff(self):
         import dispatch_status
@@ -499,7 +499,8 @@ class DispatchTests(unittest.TestCase):
         routing.choose("A", "codex", "first")
         with routing.connection(True) as db:
             db.execute("UPDATE jobs SET trace=? WHERE id='first'", (json.dumps({"session_id":"codex-session"}),))
-        with patch.object(routing, "executable", side_effect=lambda name: name == "dsh"):
+        with patch.object(routing, "executable", side_effect=lambda name: name == "dsh"), \
+                patch.object(routing, "discover_executable", return_value=None):
             with self.assertRaisesRegex(ValueError, "续接原会话需要 codex"):
                 routing.prepare("A", "resume", "continue", self.cwd, resume="codex-session")
             self.assertEqual(routing.context_state("A")["route_executor"], "dsh")
@@ -1009,7 +1010,7 @@ class DispatchTests(unittest.TestCase):
         self.assertIsNone(dispatch_status.summary("A", "job")["attempt_id"])
         routing.set_speed("A", "fast", "job")
         with routing.connection() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
         self.assertEqual(routing.context_state("A")["pending_choice"]["codex_speed"], "fast")
         routing.choose("A", "codex", "job")
         self.assertEqual(dashboard_server.build_state()["sessions"][0]["turns"][0]["codex_speed"], "fast")

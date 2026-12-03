@@ -1,6 +1,6 @@
 """Atomic launcher records and per-run OS leases for directly launched Codex tasks."""
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
 import json
@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import sys
 import tempfile
 import time
@@ -79,9 +80,27 @@ def locked(path, *, wait=True, timeout=10):
         yield handle
 
 
+def retry_sharing(operation, *args, **kwargs):
+    for attempt in range(30):
+        try:
+            return operation(*args, **kwargs)
+        except PermissionError:
+            if os.name != "nt" or attempt == 29:
+                raise
+            time.sleep(.025)
+
+
+def cleanup_marker(path):
+    # A terminal receipt is authoritative even if a reader still holds its marker.
+    try:
+        retry_sharing(path.unlink, missing_ok=True)
+    except OSError:
+        pass
+
+
 def read(path):
     try:
-        records = json.loads(path.read_text(encoding="utf-8-sig"))
+        records = json.loads(retry_sharing(path.read_text, encoding="utf-8-sig"))
     except FileNotFoundError:
         return []
     if not isinstance(records, list):
@@ -94,14 +113,7 @@ def write(path, records):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(records, stream, ensure_ascii=False)
-        for i in range(30):
-            try:
-                os.replace(name, path)
-                return
-            except PermissionError:
-                if i == 29:
-                    raise
-                time.sleep(.025)
+        retry_sharing(os.replace, name, path)
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -116,6 +128,13 @@ def lease_path(path, entry):
 
 def publish(path, entry, *, first=False):
     with locked(path.with_suffix(".json.os-lock")):
+        database = path.with_name("antigravity-monitor.sqlite")
+        if first and entry.get("session_id") and database.is_file():
+            with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                if db.execute("PRAGMA user_version").fetchone()[0] >= 10 and db.execute(
+                    "SELECT 1 FROM deleting_sessions WHERE executor='codex' AND native=?", (entry["session_id"],)
+                ).fetchone():
+                    raise ValueError("正在删除这段原生会话，请等待删除完成")
         rows = read(path)
         rows = [r for r in rows if isinstance(r, dict)]
         previous = next((r for r in rows if r.get("dispatch_id") == entry["dispatch_id"]), None)
@@ -184,8 +203,8 @@ def recover(path, *, historical=None):
                 changed = True
                 lease = lease_path(path, row)
                 if lease:
-                    lease.unlink(missing_ok=True)
-                    lease.with_suffix(".cancel").unlink(missing_ok=True)
+                    cleanup_marker(lease)
+                    cleanup_marker(lease.with_suffix(".cancel"))
         if changed:
             write(path, rows)
 

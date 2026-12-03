@@ -29,6 +29,8 @@ python install.py doctor --json
    - **Windows 找不到 `codex` 时提醒**：若 `doctor` 未检测到可用 Codex（例如只安装了桌面端），引导安装独立 Codex CLI（`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` 或 `npm install -g @openai/codex`）；插件复用本机 Codex 登录态，可用 `codex login status` 检查，未登录时引导运行 `codex login`。
 3. `standalone_skill_conflict`：若为 `true`，说明用户本机已存在独立的 `~/.gemini/config/skills/codex-worker`。安装器不会覆盖它；告知用户如有需要可自行移除旧的独立目录以统一使用插件内嵌版本。
 
+Python 3.10 至 3.13 读取压缩日志需要 `backports.zstd`。在选定的解释器中执行 `python -m pip install -r requirements.txt` 可安装全部依赖。安装器也会检查压缩日志模块，并在缺少时用同一解释器补装。
+
 ## Step 2：安装插件
 
 ```bash
@@ -42,6 +44,7 @@ v2.1.1 起可直接在面板点「更新到 v…」。较早的版本用安装�
 安装器会：
 - 将自包含插件目录 `plugin/` 安装至 `~/.gemini/config/plugins/antigravity-codex-monitor/`；
 - 生成指向已验证 Python 绝对路径的 `mcp_config.json`（不写死任何开发者个人路径）；
+- 根据解释器和目标目录写入插件自己的 `hooks.json`。默认安装位置检测到 DSH 桌面配置时，会在该配置的 `profiles/desktop/cordis.patch.yml` 登记工作区分组。
 - 在 macOS / Linux 下自动为 `scripts/run-codex.sh` 赋予可执行权限。
 
 ## Step 3：真实 MCP 握手验收
@@ -53,7 +56,7 @@ python install.py verify --json
 确认返回：
 - `"verified": true`
 - `"html_bytes"` > 0 且小于 10 MiB
-- `"tools"` 包含 `open_codex_monitor`、`get_codex_state`、`confirm_monitor_dispatch`、`set_monitor_executor` 与 `set_codex_dispatch_speed`
+- `tools` 列出实际握手取得的工具，包括 `open_codex_monitor`、`get_codex_state`、`get_dispatch_status`、`continue_monitor_dispatch`、`reply_to_monitor_question`、`cancel_monitor_dispatch`，以及模型、路由、历史和更新工具。
 
 ## Step 4：启用与交付指引
 
@@ -67,4 +70,4 @@ python install.py verify --json
 python install.py uninstall --json
 ```
 
-仅移除 `~/.gemini/config/plugins/antigravity-codex-monitor/`，绝不触碰用户的 `~/.codex/` 会话日志或项目代码。
+卸载会移除插件文件和 Monitor 在 DSH 桌面配置中登记的分组。配置在插件目录内的执行器数据会保留。
