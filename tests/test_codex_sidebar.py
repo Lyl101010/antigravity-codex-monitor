@@ -63,6 +63,21 @@ class CodexSidebarTests(unittest.TestCase):
         self.assertEqual(sections, [{"id": "section-0", "name": codex_sidebar.SECTION_NAME}])
         self.assertCountEqual(moves, [("one", "section-0"), ("two", "section-0")])
 
+    def test_shared_additional_roots_do_not_steal_the_primary_project(self):
+        a, b = self.root / "project-a", self.root / "project-b"
+        nested = a / "nested"
+        projects = [
+            {"id": "b", "roots": [{"path": str(b)}, {"path": str(a)}]},
+            {"id": "a", "roots": [{"path": str(a)}, {"path": str(b)}]},
+        ]
+        match = codex_sidebar._project_for_directory
+        self.assertEqual(match(projects, a / "src"), "a")
+        self.assertEqual(match(projects, b), "b")
+        projects[0]["roots"].append({"path": str(nested)})
+        self.assertEqual(match(projects, nested / "src"), "b")
+        projects.append({"id": "another", "roots": [{"path": str(a)}]})
+        self.assertIsNone(match(projects, a))
+
     def test_keeps_existing_organization_and_tolerates_unsupported_servers(self):
         calls = []
 

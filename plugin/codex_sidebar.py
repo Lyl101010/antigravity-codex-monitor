@@ -26,16 +26,18 @@ def _pages(call, method):
 def _project_for_directory(projects, directory):
     matches = []
     for project in projects:
-        for root in project.get("roots", []):
+        for index, root in enumerate(project.get("roots", [])):
             path = workspace_path(root["path"])
             if path.is_absolute():
                 path = physical_path(path)
                 if directory.is_relative_to(path):
-                    matches.append((len(path.parts), project["id"]))
+                    # A desktop project can also include another project's main folder.
+                    # Prefer its first root only when the matching paths are equally deep.
+                    matches.append(((len(path.parts), index == 0), project["id"]))
     if not matches:
         return None
-    depth = max(length for length, _ in matches)
-    nearest = {pid for length, pid in matches if length == depth}
+    best = max(rank for rank, _ in matches)
+    nearest = {pid for rank, pid in matches if rank == best}
     return nearest.pop() if len(nearest) == 1 else None
 
 
