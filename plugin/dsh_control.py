@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import uuid
 
 if __name__ == "__main__":
@@ -87,20 +88,26 @@ def supervise(owner, token, args):
                 kill_windows_tree(child)
         return 130  # Exiting closes the Job handle, terminating every descendant.
 
-    stopping = threading.Event()
+    # A stop signal can interrupt the polling thread or its previous handler.
+    # Taking a Condition lock here can deadlock the supervisor before it reaps the CLI.
+    stopping = False
+    def request_exit(*_):
+        nonlocal stopping
+        stopping = True
+
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, lambda *_: stopping.set())
-    if os.getppid() != owner or stopping.is_set():
+        signal.signal(sig, request_exit)
+    if os.getppid() != owner or stopping:
         return 130
     child = subprocess.Popen(args, start_new_session=True)
     completed = False
     try:
         with exit_probe(child.pid) as exited:
-            while os.getppid() == owner and not stopping.is_set():
+            while os.getppid() == owner and not stopping:
                 if exited():
                     completed = True
                     break
-                stopping.wait(.15)
+                time.sleep(.15)
     finally:
         kill_posix_group(child)
     return child.returncode if completed else 130

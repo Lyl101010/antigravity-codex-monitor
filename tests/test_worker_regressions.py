@@ -72,6 +72,28 @@ class WorkerRegressions(unittest.TestCase):
                 self.assertTrue(exited())
             queue.close.assert_called_once_with()
 
+    @unittest.skipIf(os.name == "nt", "POSIX DSH supervisor")
+    def test_dsh_supervisor_stops_when_signal_interrupts_a_condition(self):
+        # Recreate a signal arriving with Event.wait's non-reentrant lock held.
+        # Isolate the supervisor so an old implementation's deadlock fails a bounded test.
+        script = """
+from contextlib import nullcontext
+import os, signal, sys, threading
+from unittest.mock import patch
+import dsh_control
+event = threading.Event()
+def interrupt():
+    with event._cond:
+        signal.raise_signal(signal.SIGTERM)
+        signal.raise_signal(signal.SIGTERM)
+    return False
+with patch.object(threading, 'Event', return_value=event), \\
+     patch.object(dsh_control, 'exit_probe', return_value=nullcontext(interrupt)):
+    status = dsh_control.supervise(os.getppid(), '', [sys.executable, '-c', 'import time; time.sleep(2)'])
+    assert status == 130, status
+"""
+        subprocess.run([sys.executable, "-c", script], cwd=PLUGIN, check=True, timeout=5)
+
     def test_app_server_shutdown_after_oneshot_macos_exit(self):
         for stopped in (True, False):
             with self.subTest(stopped=stopped):
