@@ -1926,6 +1926,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     scroller.scrollTop = prevScrollTop;
   } else if (autoFollow && (!sameTask || wasNearBottom) && !holdingActive && (turnChanged || revealIndex >= 0)) {
     if (scroller) {
+      // Initial placement must finish before the reader can scroll the new task.
+      const behavior = sameTask && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'instant';
       if (revealIndex >= 0) {
         const column = feedEl.children.item(revealIndex)?.querySelector('.codex-col');
         column?.scrollIntoView({ behavior:'instant', block:'start' });
@@ -1933,9 +1935,9 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           column.animate([{opacity:.75}, {opacity:1}], {duration:220, easing:'ease-out'});
         }
       } else if (activeTurn && activeTurn !== latest) {
-        feedEl.children.item(sess.turns.indexOf(activeTurn))?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        feedEl.children.item(sess.turns.indexOf(activeTurn))?.scrollIntoView({ behavior, block: 'start' });
       } else {
-        scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
+        scroller.scrollTo({ top: scroller.scrollHeight, behavior });
       }
     }
   }
