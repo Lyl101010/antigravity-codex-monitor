@@ -2493,6 +2493,7 @@ function session(session_id, project, turns) {
   assert.equal(web.badge.offline, false);
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 '''
-        subprocess.run([shutil.which('node'), '-e', script], cwd=ROOT/'ui-src', check=True, timeout=10)
+        subprocess.run([shutil.which('node'), '--input-type=commonjs', '-'], input=script,
+                       encoding='utf-8', cwd=ROOT/'ui-src', check=True, timeout=10)
 
 if __name__ == '__main__': unittest.main()
