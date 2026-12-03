@@ -26,6 +26,7 @@ class QuestionBridge:
         self.forms = {}
         self.pending = {}
         self.seen = set()
+        self.question_texts = set()
 
     def poll(self, session, *, exiting=False):
         attempt = self.job.get("attempt_id")
@@ -43,6 +44,7 @@ class QuestionBridge:
                 kind="user_input", source="dsh_question", source_event_key="dsh:" + qid,
                 reply_route="dsh_bridge", native_session_id=session, is_blocking=True, payload=req)
             self.forms[qid] = req["questions"]
+            self.question_texts.update(str(q.get("question") or q.get("title") or "").strip() for q in req["questions"])
             self.seen.add(qid)
 
         for qid in list(self.forms):

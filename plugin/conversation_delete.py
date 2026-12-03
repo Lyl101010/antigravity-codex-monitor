@@ -6,12 +6,17 @@ import re
 import shutil
 import sqlite3
 import subprocess
-import threading
+import queue
+import sys
+import time
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
 import dispatch_log
+import dsh_control
+from executables import codex_command
+from interaction_io import stdout_queue
 import dsh_groups
 import followup_hook
 import legacy_dispatch
@@ -32,11 +37,14 @@ def delete_codex(sid):
     cli = routing.executable("codex")
     if not cli:
         raise ValueError("请安装支持删除会话的 Codex CLI 后再试")
-    with subprocess.Popen([cli, "app-server"], env=routing.codex_environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+    command = [*codex_command(cli), "app-server"]
+    if os.name == "nt":
+        command = [sys._base_executable, "-I", str(Path(__file__).with_name("windows_job.py")), *command]
+    with subprocess.Popen(command, env=routing.codex_environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt",
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
-        timer = threading.Timer(25, proc.kill)
-        timer.start()
+        lines = stdout_queue(proc.stdout)
+        deadline = time.monotonic() + 25
         def send(method, params, request_id=None):
             msg = {"method": method, "params": params}
             if request_id is not None:
@@ -45,9 +53,18 @@ def delete_codex(sid):
             proc.stdin.flush()
 
         def response(request_id):
-            for line in proc.stdout:
-                message = json.loads(line)
-                if message.get("id") == request_id:
+            while time.monotonic() < deadline:
+                try:
+                    line = lines.get(timeout=max(0, deadline - time.monotonic()))
+                except queue.Empty:
+                    break
+                if line is None:
+                    break
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(message, dict) and message.get("id") == request_id:
                     return message
             raise ValueError("Codex 删除服务未返回结果，请刷新后重试")
         try:
@@ -70,12 +87,17 @@ def delete_codex(sid):
                                     for p in (routing.database().parent / name).rglob(f"*{sid}.jsonl*"))):
                     raise ValueError("Codex 删除失败：" + (detail or "请刷新后重试"))
         finally:
-            timer.cancel()
-            proc.stdin.close()
             try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+                proc.stdin.close()
+            except OSError:
+                pass
+            if os.name == "nt":
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    dsh_control.kill_windows_tree(proc)
+            else:
+                dsh_control.kill_posix_group(proc)
 
 
 @contextmanager
@@ -192,7 +214,7 @@ def recover_launcher_cleanup(path):
 
 
 def deletion(dispatch_id, session_id, conversation_id="", all_history=False, confirmation=""):
-    """Prepare a revision-bound confirmation, or execute the same plan under both writer locks."""
+    """Reserve the confirmed native family before releasing the ledger for slow native I/O."""
     routing.identity(dispatch_id)
     routing.identity(session_id)
     scope = "" if all_history else routing.identity(conversation_id)
@@ -201,73 +223,97 @@ def deletion(dispatch_id, session_id, conversation_id="", all_history=False, con
     path = dispatch_log.log_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     recover_launcher_cleanup(path)
-    # Use the installer's lock order so a local update cannot deadlock with deletion.
-    with routing.connection(True) as db, dispatch_log.locked(path.with_suffix(".json.os-lock")):
-        launches = dispatch_log.read(path)
-        launch_by_id = {r["dispatch_id"]: r for r in launches if isinstance(r, dict) and r.get("dispatch_id")
-                        and r.get("direction", "ag_to_codex") == "ag_to_codex"}
-        records = {}
-        for row in db.execute("""SELECT id,conversation,executor,status,updated,resume,
-                json_extract(trace,'$.session_id') AS native, json_extract(trace,'$.resume_session_id') AS resumed,
-                json_extract(trace,'$.handoff_from') AS handoff FROM jobs"""):
-            launch = launch_by_id.get(row["id"], {}) if row["executor"] == "codex" else {}
-            sid = row["native"] or launch.get("session_id") or row["resumed"] or ("" if row["handoff"] else row["resume"])
-            records[row["id"]] = Dispatch(row["executor"], sid or "", row["conversation"], row["status"], row["updated"])
-        for did, r in launch_by_id.items():
-            records.setdefault(did, Dispatch("codex", r.get("session_id") or "", "", r.get("status"), r.get("started_at")))
-        # Releases predating the job database may only have a native ID in the host's launch receipt.
-        selected = records.get(dispatch_id)
-        if selected and scope and selected.owner and selected.owner != scope:
-            raise ValueError("这条派发记录不属于当前对话")
-        if not selected or (not selected.owner and scope) or (not selected.native and session_id != dispatch_id):
-            history = legacy_dispatch.conversation_launches(scope) if scope else legacy_dispatch.history()
-            proof = next((item for item in history if item.dispatch == dispatch_id and
-                          (not selected or not selected.native or not item.session or selected.native == item.session)), None)
-            if proof:
-                selected = records[dispatch_id] = Dispatch("codex", (selected and selected.native) or proof.session,
-                    proof.conversation, selected.status if selected else "completed", selected.stamp if selected else proof.started)
-        if not selected or (scope and selected.owner != scope) or session_id not in (dispatch_id, selected.native):
-            raise ValueError("找不到所选对话的派发记录，请刷新面板")
-        executor, native = selected.executor, selected.native
-        family = {native} if native else set()
-        if native and executor == "codex":
-            family = codex_family(native)
-        group = {did: entry for did, entry in records.items() if did == dispatch_id
-                 or (entry.executor == executor and entry.native in family)}
-        if any(entry.executor is None and entry.native in family and entry.status == "pending" for entry in records.values()):
-            raise ValueError("这段对话还有待派任务，请等任务结束再删除")
-        if any(entry.status not in ("completed", "failed", "aborted") for entry in group.values()) or any(
-                launch_by_id.get(did, {}).get("status") == "running" for did in group):
-            raise ValueError("这段对话仍有未结束的派单，请等任务结束再删除")
-        if executor not in routing.EXECUTORS:
-            raise ValueError("无法确定这段对话使用的执行器")
-        revision = hashlib.sha256(json.dumps(sorted(group.items()), ensure_ascii=True).encode()).hexdigest()
-        if not confirmation:
-            return {"confirmation": revision, "count": len(group), "executor": executor, "native": bool(native)}
-        if confirmation != revision:
-            raise ValueError("这段对话已有变化，请重新打开删除菜单确认")
-        if native:
-            (delete_codex if executor == "codex" else delete_dsh)(native)
-        followup_hook.remove_receipts(db, group)
-        retired = [(launcher_key(r),) for r in launches if isinstance(r, dict) and r.get("dispatch_id") in group]
-        if retired:
-            db.execute("CREATE TABLE IF NOT EXISTS deleted_launchers(record TEXT PRIMARY KEY)")
-            db.executemany("INSERT OR IGNORE INTO deleted_launchers VALUES(?)", retired)
-        ids = [(did,) for did in group]
-        db.execute("CREATE TABLE IF NOT EXISTS retained_route_owners(conversation TEXT PRIMARY KEY)")
-        db.executemany("""INSERT OR IGNORE INTO retained_route_owners
-            SELECT conversation FROM jobs JOIN routes USING(conversation) WHERE id=? AND started IS NOT NULL""", ids)
-        for table, key in (("job_events", "job_id"), ("jobs", "id")):
-            db.executemany(f"DELETE FROM {table} WHERE {key}=?", ids)
-        if followup_hook.has_directory_index(db):
-            db.executemany("""DELETE FROM followup_directories WHERE conversation=? AND
-                NOT EXISTS (SELECT 1 FROM jobs WHERE conversation=followup_directories.conversation)""",
-                           [(owner,) for owner in {entry.owner for entry in group.values()}])
-    # Job removal and the exact JSON records to retire have committed together.
-    # Recovery can safely finish after a crash or sharing violation.
-    if retired:
+    # A process lock serializes confirmations without blocking unrelated dispatches.
+    if not confirmation:
+        with routing.connection(True) as db, dispatch_log.locked(path.with_suffix(".json.os-lock")):
+            _, group, executor, native, _, revision = deletion_plan(db, path, dispatch_id, session_id, scope)
+        return {"confirmation": revision, "count": len(group), "executor": executor, "native": bool(native)}
+    with dispatch_log.locked(path.with_suffix(".deletion.lock")):
+        with routing.connection(True) as db, dispatch_log.locked(path.with_suffix(".json.os-lock")):
+            launches, group, executor, native, family, revision = deletion_plan(db, path, dispatch_id, session_id, scope)
+            if confirmation != revision:
+                raise ValueError("这段对话已有变化，请重新打开删除菜单确认")
+            for sid in family:
+                db.execute("INSERT OR IGNORE INTO deleting_sessions VALUES (?,?,?)", (executor, sid, revision))
+                owner = db.execute("SELECT revision FROM deleting_sessions WHERE executor=? AND native=?", (executor, sid)).fetchone()[0]
+                if owner != revision:
+                    raise ValueError("这段原生会话的删除正在进行，请刷新后重试")
+        try:
+            if native:
+                (delete_codex if executor == "codex" else delete_dsh)(native)
+        except Exception:
+            with routing.connection(True) as db:
+                db.execute("DELETE FROM deleting_sessions WHERE revision=?", (revision,))
+            raise
+        with routing.connection(True) as db:
+            finish_deletion(db, group, launches)
+            db.execute("DELETE FROM deleting_sessions WHERE revision=?", (revision,))
         recover_launcher_cleanup(path)
     return {"deleted": True, "dispatch_ids": list(group)}
+
+
+def deletion_plan(db, path, dispatch_id, session_id, scope):
+    launches = dispatch_log.read(path)
+    launch_by_id = {r["dispatch_id"]: r for r in launches if isinstance(r, dict) and r.get("dispatch_id")
+                    and r.get("direction", "ag_to_codex") == "ag_to_codex"}
+    records = {}
+    for row in db.execute("""SELECT id,conversation,executor,status,updated,resume,
+            json_extract(trace,'$.session_id') AS native, json_extract(trace,'$.resume_session_id') AS resumed,
+            json_extract(trace,'$.handoff_from') AS handoff FROM jobs"""):
+        launch = launch_by_id.get(row["id"], {}) if row["executor"] == "codex" else {}
+        sid = row["native"] or launch.get("session_id") or row["resumed"] or ("" if row["handoff"] else row["resume"])
+        records[row["id"]] = Dispatch(row["executor"], sid or "", row["conversation"], row["status"], row["updated"])
+    for did, r in launch_by_id.items():
+        records.setdefault(did, Dispatch("codex", r.get("session_id") or "", "", r.get("status"), r.get("started_at")))
+    # Releases predating the job database may only have a native ID in the host's launch receipt.
+    selected = records.get(dispatch_id)
+    if selected and scope and selected.owner and selected.owner != scope:
+        raise ValueError("这条派发记录不属于当前对话")
+    if not selected or (not selected.owner and scope) or (not selected.native and session_id != dispatch_id):
+        history = legacy_dispatch.conversation_launches(scope) if scope else legacy_dispatch.history()
+        proof = next((item for item in history if item.dispatch == dispatch_id and
+                      (not selected or not selected.native or not item.session or selected.native == item.session)), None)
+        if proof:
+            selected = records[dispatch_id] = Dispatch("codex", (selected and selected.native) or proof.session,
+                proof.conversation, selected.status if selected else "completed", selected.stamp if selected else proof.started)
+    if not selected or (scope and selected.owner != scope) or session_id not in (dispatch_id, selected.native):
+        raise ValueError("找不到所选对话的派发记录，请刷新面板")
+    executor, native = selected.executor, selected.native
+    family = {native} if native else set()
+    if native and executor == "codex":
+        family = codex_family(native)
+    if native:
+        family.update(r[0] for r in db.execute("""SELECT native FROM deleting_sessions WHERE executor=? AND revision=(
+            SELECT revision FROM deleting_sessions WHERE executor=? AND native=?)""", (executor, executor, native)))
+    group = {did: entry for did, entry in records.items() if did == dispatch_id
+             or (entry.executor == executor and entry.native in family)}
+    if any(entry.executor is None and entry.native in family and entry.status == "pending" for entry in records.values()):
+        raise ValueError("这段对话还有待派任务，请等任务结束再删除")
+    if any(entry.status not in ("completed", "failed", "aborted") for entry in group.values()) or any(
+            launch_by_id.get(did, {}).get("status") == "running" for did in group):
+        raise ValueError("这段对话仍有未结束的派单，请等任务结束再删除")
+    if executor not in routing.EXECUTORS:
+        raise ValueError("无法确定这段对话使用的执行器")
+    revision = hashlib.sha256(json.dumps(sorted(group.items()), ensure_ascii=True).encode()).hexdigest()
+    return launches, group, executor, native, family, revision
+
+
+def finish_deletion(db, group, launches):
+    followup_hook.remove_receipts(db, group)
+    retired = [(launcher_key(r),) for r in launches if isinstance(r, dict) and r.get("dispatch_id") in group]
+    if retired:
+        db.execute("CREATE TABLE IF NOT EXISTS deleted_launchers(record TEXT PRIMARY KEY)")
+        db.executemany("INSERT OR IGNORE INTO deleted_launchers VALUES(?)", retired)
+    ids = [(did,) for did in group]
+    db.execute("CREATE TABLE IF NOT EXISTS retained_route_owners(conversation TEXT PRIMARY KEY)")
+    db.executemany("""INSERT OR IGNORE INTO retained_route_owners
+        SELECT conversation FROM jobs JOIN routes USING(conversation) WHERE id=? AND started IS NOT NULL""", ids)
+    for table, key in (("job_events", "job_id"), ("jobs", "id")):
+        db.executemany(f"DELETE FROM {table} WHERE {key}=?", ids)
+    if followup_hook.has_directory_index(db):
+        db.executemany("""DELETE FROM followup_directories WHERE conversation=? AND
+            NOT EXISTS (SELECT 1 FROM jobs WHERE conversation=followup_directories.conversation)""",
+                       [(owner,) for owner in {entry.owner for entry in group.values()}])
 
 
 def result(**args):

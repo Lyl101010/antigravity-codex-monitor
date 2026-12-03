@@ -91,7 +91,10 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     }
   });
   window.addEventListener('resize', () => { if (!menu!.hidden) hideMenu(true); });
-  document.addEventListener('scroll', () => { if (!menu!.hidden) hideMenu(); }, true);
+  document.addEventListener('scroll', event => {
+    const anchor = currentButton();
+    if (!menu!.hidden && anchor && event.target instanceof Node && event.target.contains(anchor)) placeMenu();
+  }, true);
   stop.onclick = async () => {
     refresh();
     const chosen = target;

@@ -59,7 +59,8 @@ def scratch_session(path, root):
 
 def load_codex_dispatches(path):
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        from dispatch_log import read
+        data = read(path)
     except (OSError, ValueError):
         return []
     if not isinstance(data, list):
@@ -149,15 +150,16 @@ def existing_speed_directory(conversation, project, pending=None):
     root = scratch_root()
     scratch = root / "conversations" / ("chat-" + digest(conversation))
     project = project or scratch
-    if pending and (pending.get("resume") or not pending.get("cwd")):
-        job = {"id": pending["dispatch_id"], "resume": pending.get("resume", ""), "conversation": conversation, "executor": "codex"}
-        previous = previous_directory(job, root, project if pending.get("cwd") else None)
-        if previous:
-            project = previous
-        elif not pending.get("cwd"):
-            project = scratch
-        if job["resume"] and pending["mode"] == "read-only":
-            return project
+    if pending:
+        job = dict(id=pending["dispatch_id"], conversation=conversation, executor="codex",
+                   resume=pending.get("resume", ""), cwd=pending.get("cwd") or "", mode=pending["mode"])
+        with routing.connection() as db:
+            busy = [row[0] for row in db.execute("""SELECT resource_path FROM resource_leases
+                WHERE kind='workspace' AND access_mode='exclusive'""")] if db and db.execute("PRAGMA user_version").fetchone()[0] >= 7 else []
+        plan = plan_working_directory(job, busy_worktrees=busy)
+        return plan.directory if not plan.target or plan.directory.is_dir() else plan.repo / plan.relative
+    if project == root:
+        project = previous_directory({"id": "", "resume": "", "conversation": conversation, "executor": "codex"}, root) or scratch
     if project.is_relative_to(root / "worktrees") or scratch_session(project, root):
         return project
     for repo in (project, *project.parents):

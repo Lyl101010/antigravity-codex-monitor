@@ -9,8 +9,10 @@ import tempfile
 
 if __package__:
     from .codex_paths import dsh_home
+    from .dispatch_log import retry_sharing
 else:
     from codex_paths import dsh_home
+    from dispatch_log import retry_sharing
 
 
 def home():
@@ -23,7 +25,7 @@ def atomic_write(path, content):
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(content)
-        os.replace(tmp, path)
+        retry_sharing(os.replace, tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 

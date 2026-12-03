@@ -27,8 +27,8 @@ def live_run():
             flag.touch(exist_ok=False)
             yield run, flag
     finally:
-        flag.unlink(missing_ok=True)
-        lease.unlink(missing_ok=True)
+        dispatch_log.cleanup_marker(flag)
+        dispatch_log.cleanup_marker(lease)
 
 
 def request_stop(token):
@@ -130,11 +130,18 @@ def kill_posix_group(child):
     child.wait()
 
 
+def taskkill_tree(pid, timeout=10):
+    taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
+    try:
+        subprocess.run([str(taskkill), "/PID", str(pid), "/T", "/F"], capture_output=True,
+                       creationflags=subprocess.CREATE_NO_WINDOW, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # The caller still owns the process handle and can terminate the supervisor.
+
+
 def kill_windows_tree(child):
     if child.poll() is None:
-        taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
-        subprocess.run([str(taskkill), "/PID", str(child.pid), "/T", "/F"], capture_output=True,
-                       creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
+        taskkill_tree(child.pid)
         if child.poll() is None:
             child.kill()
 

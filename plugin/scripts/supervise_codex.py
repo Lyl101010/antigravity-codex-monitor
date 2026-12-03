@@ -55,10 +55,8 @@ def stop_child(child):
         return
     if os.name == "nt":
         # This PID comes directly from the live Popen handle, never from the panel.
-        taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
-        subprocess.run([str(taskkill), "/PID", str(child.pid), "/T", "/F"], capture_output=True, timeout=10)
-        if child.poll() is None:
-            child.kill()
+        import dsh_control
+        dsh_control.kill_windows_tree(child)
     else:
         try:
             os.killpg(child.pid, signal.SIGTERM)
@@ -82,6 +80,33 @@ def stop_child(child):
     child.wait()
 
 
+def configure_exec_resume(cli_command, entry):
+    sid = entry["session_id"]
+    if not sid:
+        return
+    try:
+        uuid.UUID(sid)
+    except ValueError:
+        return  # The standalone launcher also accepts names resolved only by codex exec.
+    import asyncio
+    from model_catalog import TIMEOUT, native_requests, project_tier
+    cwd = Path(entry["target_root"])
+
+    async def apply():
+        async with native_requests(cli_command, cwd) as request:
+            speed = entry["codex_speed"]
+            tier = await project_tier(request, cwd) if speed == "inherit" else {"fast": "fast", "standard": "default"}[speed]
+            # A CLI -c override alone does not replace the tier stored in an existing thread.
+            result = await request(3, "thread/resume", {"threadId": sid, "serviceTier": tier})
+            if result.get("thread", {}).get("id") != sid:
+                raise ValueError("Codex 返回的会话与续跑请求不符")
+
+    try:
+        asyncio.run(asyncio.wait_for(apply(), TIMEOUT))
+    except asyncio.TimeoutError as exc:
+        raise ValueError("读取 Codex 续跑速度配置超时，请重试") from exc
+
+
 def launch_spec(args, prompt):
     env = os.environ
     if args == ["--powershell"]:
@@ -103,11 +128,12 @@ def launch_spec(args, prompt):
         shell, cli, *cli_args = args
         entry = {k: env["AGCM_" + k.upper()] for k in (
             "dispatch_id", "session_id", "target_root", "mode", "sandbox", "model", "effort", "codex_speed")}
+        cli_command = codex_command(cli, allow_custom=True)
         command = [shell, "-c", 'exec "$@"', "codex-monitor", cli, *cli_args]
     if entry["mode"] == "write" and "--skip-git-repo-check" in cli_args:
         from dispatch_workspace import require_plain_workspace, workspace_path
         require_plain_workspace(workspace_path(entry["target_root"]).resolve())
-    return entry, command, prompt
+    return entry, command, prompt, cli_command
 
 
 def stream_child(child, stop, cancel, entry, path):
@@ -166,7 +192,7 @@ def supervise(args):
         os.read(0, 1)
         stop.set()
     threading.Thread(target=watch_launcher, daemon=True).start()
-    entry, command, prompt = launch_spec(args, prompt)
+    entry, command, prompt, cli_command = launch_spec(args, prompt)
     attempt = os.environ.pop("AGCM_ATTEMPT_ID", "")
     entry.update(direction="ag_to_codex", status="running", prompt_preview=prompt.decode("utf-8", "replace")[:4000],
                  started_at=ledger.stamp(), run_token=uuid.uuid4().hex, run_host=socket.gethostname(),
@@ -205,7 +231,11 @@ def supervise(args):
                     if routing.attempt_cancelled(entry["dispatch_id"], attempt):
                         stop.set()
                 if not stop.is_set() and not cancel.exists():
+                    configure_exec_resume(cli_command, entry)
+                if not stop.is_set() and not cancel.exists():
                     child = subprocess.Popen(command, stdin=task, stdout=subprocess.PIPE, env=child_env, **options)
+                    if attempt and entry["session_id"]:
+                        print("MONITOR_CLI_STARTED: " + attempt, flush=True)
                     entry["cli_pid"] = child.pid
                     ledger.publish(path, entry)
                     code = stream_child(child, stop, cancel, entry, path)
@@ -222,8 +252,8 @@ def supervise(args):
                 ledger.publish(path, entry)
             summary(code)
     finally:
-        cancel.unlink(missing_ok=True)
-        lease.unlink(missing_ok=True)
+        ledger.cleanup_marker(cancel)
+        ledger.cleanup_marker(lease)
     return code
 
 

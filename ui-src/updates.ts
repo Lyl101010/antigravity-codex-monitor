@@ -113,7 +113,7 @@ export function wireUpdates(call: Call) {
     if (manual) showCheckToast('正在检查 GitHub 正式版…');
     draw();
     try {
-      const next = await call('check', {});
+      const next = await call('check', manual ? {manual:'true'} : {});
       if (snapshot !== revision) return;
       state = next;
       actionError = '';

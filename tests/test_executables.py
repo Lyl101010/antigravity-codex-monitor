@@ -43,6 +43,28 @@ class ExecutableTests(unittest.TestCase):
             extra.unlink()
             self.assertIsNone(executables.executable("codex"))
 
+    def test_transient_version_probe_retries_before_success_cache_expires(self):
+        cli = self.make_cli("temporary.exe")
+        with patch.object(executables, "executable", return_value=str(cli)), \
+                patch.object(executables, "_probe", side_effect=[{"available": False}, {"available": True}]) as probe, \
+                patch.object(executables.time, "monotonic", return_value=10) as now:
+            self.assertFalse(executables.probe("codex")["available"])
+            now.return_value = 12
+            self.assertFalse(executables.probe("codex")["available"])
+            now.return_value = 14
+            self.assertTrue(executables.probe("codex")["available"])
+            now.return_value = 70
+            self.assertTrue(executables.probe("codex")["available"])
+            self.assertEqual(probe.call_count, 2)
+
+    @unittest.skipUnless(os.name == "nt", "Windows pnpm shims")
+    def test_versioned_pnpm_shim_uses_the_referenced_package(self):
+        shim = self.make_cli("pnpm/codex.cmd")
+        entry = self.make_cli("pnpm/global/5/node_modules/@openai/codex/bin/codex.js")
+        shim.write_text(r'@node "%~dp0global\5\node_modules\@openai\codex\bin\codex.js" %*', encoding="ascii")
+        node = self.make_cli("pnpm/node.exe")
+        self.assertEqual(executables.codex_command(str(shim)), [str(node), str(entry)])
+
     def test_standalone_codex_with_nonstandard_home(self):
         store = self.root / "my codex home"
         cli = self.make_cli(store / "packages/standalone/current/bin" / ("codex.exe" if os.name == "nt" else "codex"))

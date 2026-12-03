@@ -271,11 +271,11 @@ class MonitorUpdates:
         return {"installed_version": installed, "reload_required": bool(installed and installed != self.loaded_version),
                 "upgrade_notice": read_notice(self.root)}
 
-    def check(self):
+    def check(self, manual=False):
         state = self.local_state()
         with self.check_lock:
             # Several panels can open at once. Coalesce that burst without putting GitHub on the live poll.
-            if time.monotonic() - self.checked_at >= 60:
+            if (manual and self.check_error) or time.monotonic() - self.checked_at >= 60:
                 try:
                     self.latest = latest_release()
                     self.check_error = ""
@@ -329,7 +329,7 @@ class MonitorUpdates:
                 cmd = [sys.executable, "-B", str(package / "install.py"), "install", "--force",
                        "--target-dir", str(self.root), "--update-from", current, "--json"]
                 result = subprocess.run(cmd, cwd=package, stdin=subprocess.DEVNULL, capture_output=True,
-                                        encoding="utf-8", errors="replace", env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+                                        encoding="utf-8", errors="replace", timeout=150, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
                 if result.returncode:
                     # A second host can finish the same update while this one downloads.
                     with install_lock(self.root):
@@ -359,5 +359,7 @@ monitor = MonitorUpdates(Path(__file__).resolve().parent)
 def update_result(action, *args):
     try:
         return action(*args)
+    except subprocess.TimeoutExpired:
+        return {"error": "安装器响应超时，请核对本机版本后重试"}
     except (ValueError, OSError, RuntimeError, http.client.HTTPException, zipfile.BadZipFile) as exc:
         return {"error": str(exc)[:400]}

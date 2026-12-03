@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![Version](https://img.shields.io/badge/version-2.3.3-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.3.4-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -239,6 +239,11 @@ antigravity-codex-monitor/
 │   ├── server.py                    # MCP 服务端（派单、状态同步、中止与切换）
 │   ├── dashboard_server.py          # 本地会话解析、日志流与指纹引擎
 │   ├── routing.py                   # 对话级执行器路由与派单去重
+│   ├── codex_app_server.py           # Codex 原生轮次、提问与流式输出
+│   ├── dispatch_status.py            # 指定派单的状态与结果
+│   ├── followup_hook.py              # 定时回执和待答提醒
+│   ├── dsh_bridge.py                 # DSH 原生表单与回答确认
+│   ├── question_detect.py            # 从最终回复中识别文字提问
 │   ├── dispatch_worker.py           # 跨平台派单调度器
 │   ├── dispatch_workspace.py        # Git 工作副本、子模块与临时目录管理
 │   ├── dispatch_log.py              # 派单状态维护、中止与归档工具

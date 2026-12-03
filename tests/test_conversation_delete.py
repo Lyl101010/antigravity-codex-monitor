@@ -46,12 +46,27 @@ class ConversationDeletionTests(unittest.TestCase):
         self.job("profile-test", sid, executor="codex")
         with patch.dict(os.environ, USERPROFILE=str(self.root), HOME=str(self.root), CODEX_HOME="~/.codex"), \
                 patch.object(routing, "executable", return_value=sys.executable), \
-                patch.object(deletion.subprocess, "Popen") as spawn:
+                patch.object(deletion.dsh_control, "kill_posix_group"), patch.object(deletion.subprocess, "Popen") as spawn:
             proc = spawn.return_value.__enter__.return_value
             proc.stdout = StringIO(json.dumps({"id":1, "result":{"codexHome":str(home)}}) + "\n"
                                    + json.dumps({"id":2, "result":{}}) + "\n")
             deletion.delete_codex(sid)
             self.assertEqual(spawn.call_args.kwargs["env"]["CODEX_HOME"], str(home.resolve()))
+
+    def test_native_deletion_leaves_unrelated_writes_and_launcher_lock_available(self):
+        self.job("first", "session-1")
+        token = self.call("first")["confirmation"]
+        def while_deleting(native):
+            self.assertEqual(native, "session-1")
+            self.job("other", "session-2")
+            with dispatch_log.locked(dispatch_log.log_path().with_suffix(".json.os-lock"), wait=False):
+                with routing.connection() as db:
+                    self.assertTrue(db.execute("SELECT 1 FROM deleting_sessions WHERE native=?", (native,)).fetchone())
+        with patch.object(deletion, "delete_dsh", side_effect=while_deleting):
+            self.assertTrue(self.call("first", token)["deleted"])
+        with routing.connection() as db:
+            self.assertTrue(db.execute("SELECT 1 FROM jobs WHERE id='other'").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM deleting_sessions").fetchone())
 
     def test_confirm_rechecks_all_rounds_and_preserves_handoff_and_neighbor(self):
         sid = "session-one"

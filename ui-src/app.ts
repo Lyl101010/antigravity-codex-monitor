@@ -122,7 +122,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.3.3' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.3.4' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -130,7 +130,7 @@ async function updateRequest(action: UpdateAction, args: Record<string, string>)
   let result: UpdateState | undefined;
   if (isWebMode) {
     const read = action === 'check';
-    const response = await fetch(read ? '/api/update' : '/api/update/' + action, read ? {cache: 'no-store'} : {
+    const response = await fetch(read ? '/api/update' + (args.manual ? '?manual=1' : '') : '/api/update/' + action, read ? {cache: 'no-store'} : {
       method: 'POST', headers: {'Content-Type': 'application/json', 'X-Monitor-Action': 'update'},
       body: JSON.stringify(args),
     });
@@ -138,7 +138,7 @@ async function updateRequest(action: UpdateAction, args: Record<string, string>)
     if (!response.ok && !result?.error) throw Error('Monitor 更新服务暂时不可用');
   } else if (app && connected) {
     const names = {check:'check_monitor_update', install:'install_monitor_update', dismiss:'dismiss_monitor_upgrade'};
-    const response = await app.callServerTool({name:names[action], arguments:args}, {timeout: 180000});
+    const response = await app.callServerTool({name:names[action], arguments:action === 'check' && args.manual ? {manual:true} : args}, {timeout: 180000});
     result = response.structuredContent as UpdateState | undefined;
     if (response.isError && !result?.error) throw Error('Monitor 更新服务暂时不可用');
   }
@@ -169,6 +169,7 @@ let state: DashboardState =
 let selectedSid: string | null = null;
 let refreshConversationMenu: (() => void) | undefined;
 let autoFollow = true;
+let inspectedSession: string | null = null;
 let searchQuery = '';
 let lastFingerprint = '';
 let stateEpoch = 0;
@@ -181,7 +182,10 @@ let userToggledTraces = new Map<string, boolean>();
 let compactListHtml: string | null = null;
 let wideListHtml: string | null = null;
 let userToggledGroups = new Map<string, boolean>();
+let settingRequest = 0;
 let choiceBusy = false;
+let modelError = '';
+const stopFeedback = new Map<string, {pending: boolean; message: string}>();
 let choiceError = '';
 let hostConversation = '';
 let hostCatalogCwd = '';
@@ -234,7 +238,8 @@ function executorLabel(executor?: Executor): string {
 
 let lastSessionTurnKey = '';
 let lastRenderedSid: string | null = null;
-let lastRenderedFeedHtml = '';
+let lastRoundMarkup: string[] = [];
+let feedUpdateDeferred = false;
 const taskScrollPositions = new Map<string, number>();
 const taskLogDetails = new Map<string, {open: string[]; inner: Map<string, number>}>();
 let deckExpanded = false;
@@ -412,8 +417,8 @@ function sessionMeta(session: Session): string {
 function speedHint(speed: CodexSpeed, enabled: boolean): string {
   const value = enabled ? 'Fast' : '标准';
   const target = enabled ? '标准' : 'Fast';
-  const description = speed === 'inherit' ? '的速度随配置，当前为 ' : '已设为 ';
-  return '下一个派发给 Codex 的任务' + description + value + '。点击后将设为 ' + target + '。';
+  const description = speed === 'inherit' ? `当前目录的 Codex 配置为 ${value}；下一单随实际工作目录读取配置` : `下一笔 Codex 任务已设为 ${value}`;
+  return `${description}。点击后将设为 ${target}。`;
 }
 
 function choiceFastEnabled(pending: NonNullable<DashboardState['pending_choice']>): boolean {
@@ -650,7 +655,19 @@ function captureExpanded(): void {
 }
 
 // Preserve an expanded command's finish animation across feed replacements.
-function replaceCommandFeed(feed: HTMLElement, html: string): void {
+function replaceCommandFeed(feed: HTMLElement, rounds: string[], sameTask: boolean): void {
+  function updateRows() {
+    if (!sameTask || !feed.ownerDocument || feed.children.length !== lastRoundMarkup.length) {
+      feed.innerHTML = rounds.join('');
+      return;
+    }
+    for (let i = 0; i < rounds.length; i++) {
+      const old = feed.children.item(i);
+      if (!old) feed.insertAdjacentHTML('beforeend', rounds[i]);
+      else if (rounds[i] !== lastRoundMarkup[i]) old.outerHTML = rounds[i];
+    }
+    while (feed.children.length > rounds.length) feed.lastElementChild!.remove();
+  }
   const motion = new Map<string, { from: string; start: number }>();
   const selector = '.trace-drawer[open] .step-box[open][data-call]';
   const now = Date.now();
@@ -675,7 +692,7 @@ function replaceCommandFeed(feed: HTMLElement, html: string): void {
       else parent.insertBefore(input, before);
     };
     move(feed.parentElement!, feed.nextElementSibling);
-    feed.innerHTML = html;
+    updateRows();
     const slot = feed.querySelector<HTMLTextAreaElement>(`textarea[data-editor="${CSS.escape(input.dataset.editor)}"]`);
     if (slot) {
       move(slot.parentElement!, slot);
@@ -685,7 +702,7 @@ function replaceCommandFeed(feed: HTMLElement, html: string): void {
         input.setSelectionRange(start, end, direction);
       }
     } else input.remove();
-  } else feed.innerHTML = html;
+  } else updateRows();
   if (!motion.size) return;
   feed.querySelectorAll<HTMLElement>(selector).forEach(box => {
     const previous = motion.get(box.dataset.key || '');
@@ -898,7 +915,7 @@ function selectSession(sessionId: string | null): void {
   runningAtPinRelease = null;
   const running = state.sessions?.find((s) => s.status === 'running' && matchesSearch(s));
   lastRunningJumpKey = running ? runningKey(running) : '';
-  selectedSid = sessionId;
+  selectedSid = inspectedSession = sessionId;
   const selected = state.sessions?.find(s => s.session_id === sessionId);
   if (selected && !matchesSearch(selected)) {
     searchQuery = '';
@@ -966,6 +983,8 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     const toggle = document.getElementById('choice-fast') as HTMLButtonElement;
     toggle.disabled = !bound || choiceBusy || speedGroup.hidden;
     toggle.setAttribute('aria-checked', String(value));
+    const label = speedGroup.querySelector?.('[data-choice-speed-label]');
+    if (label) label.textContent = value ? '本单速度 · Fast' : '本单速度 · 标准';
     toggle.title = value ? '本单使用 Fast。点击切换到标准速度。' : '本单使用标准速度。点击开启 Fast。';
     toggle.setAttribute('aria-description', toggle.title);
   }
@@ -1092,6 +1111,9 @@ async function submitSetting(name: string, args: Record<string, string>): Promis
   if (!app || choiceBusy || !state.conversation_id) return;
   const conversation = state.conversation_id;
   const epoch = ++stateEpoch;
+  const request = ++settingRequest;
+  const modelSetting = name === 'set_codex_model_policy' || name === 'set_default_codex_model';
+  if (modelSetting) modelError = '';
   choiceBusy = true;
   choiceError = '';
   render();
@@ -1105,10 +1127,15 @@ async function submitSetting(name: string, args: Record<string, string>): Promis
     }
     applyIncoming(res.structuredContent);
   } catch (error) {
-    if (epoch === stateEpoch) choiceError = error instanceof Error ? error.message : '保存失败，请重试';
-  } finally {
     if (epoch === stateEpoch) {
+      const message = error instanceof Error ? error.message : '保存失败，请重试';
+      if (modelSetting) modelError = message;
+      else choiceError = message;
+    }
+  } finally {
+    if (request === settingRequest) {
       choiceBusy = false;
+      if (epoch !== stateEpoch) lastFingerprint = '';
       render();
     }
   }
@@ -1177,7 +1204,7 @@ function questionDraft(address: QuestionAddress): QuestionDraft {
 }
 
 function isDelivered(receipt?: QuestionReceipt): boolean {
-  return receipt?.delivery_state === 'delivered' || receipt?.delivery_state === 'continued';
+  return receipt?.delivery_state === 'delivered';
 }
 
 function answerValues(answer?: Answer): string[] {
@@ -1212,7 +1239,7 @@ function recordReceipt(receipt: QuestionReceipt): void {
       previous.delivery_state === 'failed' && receipt.delivery_state !== 'failed'))) return;
   draft.receipt = receipt;
   if (draft.replyId === receipt.reply_id) draft.error = '';
-  if (isDelivered(receipt)) {
+  if (isDelivered(receipt) || receipt.delivery_state === 'continued') {
     if (draft.replyId === receipt.reply_id && receipt.child_dispatch_id &&
         (!hostConversation || hostConversation === receipt.conversation_id)) {
       pinnedTarget = {dispatchId:receipt.child_dispatch_id};
@@ -1231,7 +1258,7 @@ function submittedQuestionCard(receipt: QuestionReceipt): string {
     ${item.values.map(value => `<dd class="question-reply-value">${esc(value)}</dd>`).join('')}
   </div>`).join('');
   const failed = receipt.delivery_state === 'failed';
-  const status = isDelivered(receipt) ? '已送达' : failed ? '送达失败' : '已提交，等待执行器确认送达…';
+  const status = isDelivered(receipt) ? '已送达' : failed ? '送达失败' : receipt.delivery_state === 'continued' ? '已创建续跑，等待执行器接收…' : '已提交，等待执行器确认送达…';
   const author = receipt.origin === 'agent' ? '原对话的回复' : '我的回复';
   return `<section class="question-card question-reply" data-question="${esc(questionKey(receipt))}" aria-label="${author}">
     <div class="question-reply-heading"><strong>${author}</strong><small role="status">${status}</small></div>
@@ -1419,7 +1446,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     const inspectingLive = current && !current.conversation_id &&
       (current.status === 'running' || (cohort.length >= 2 && cohort.includes(current)));
     if (!state.conversation_id && running && nextRunningKey !== lastRunningJumpKey && (!inspectingLive || runningAtPinRelease)
-        && !document.activeElement?.closest('.reply-compose')) {
+        && !document.activeElement?.closest('.reply-compose, .question-card')) {
       runningAtPinRelease = null;
       lastRunningJumpKey = nextRunningKey;
       selectedSid = running.session_id;
@@ -1557,7 +1584,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   if (!sess) {
     for (const key of turnMeters.keys()) if (!retainedMeters.has(key)) turnMeters.delete(key);
     lastRenderedSid = null;
-    lastRenderedFeedHtml = '';
+    lastRoundMarkup = [];
     lastSessionTurnKey = '';
     paintRunningMeters();
     updateLiveTimers();
@@ -1611,13 +1638,13 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       } else if (meter && received.status === 'completed') {
         const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         if (meter.finishAt == null && !reduced) {
-          meter.finishAt = now;
+          meter.finishAt = Date.now();
           const finishingMeter = meter;
           window.setTimeout(() => {
             if (turnMeters.get(tKey) === finishingMeter) render();
           }, finishDuration);
         }
-        if (reduced || (meter.finishAt != null && now - meter.finishAt >= finishDuration)) {
+        if (reduced || (meter.finishAt != null && Date.now() - meter.finishAt >= finishDuration)) {
           meter = undefined;
           if (received === activeTurn) revealIndex = idx;
         }
@@ -1837,6 +1864,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
            </div>`;
 
       const cancelKey = tKey + ':cancel:' + received.cancel_token;
+      const stopState = received.cancel_token ? stopFeedback.get(received.cancel_token) : undefined;
       const codexBubble = `
         <div class="msg-row ${executorOnRight ? 'from-right' : 'from-left'}">
           <div class="msg-col ${executorOnRight ? 'exec-right-col' : 'codex-col'}">
@@ -1844,7 +1872,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
 
             <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
               ${(received.status === 'running' || received.worker_running) && received.cancel_token && received.dispatch_id ? `<details class="workspace-path" data-key="${esc(cancelKey)}" ${expandedKeys.has(cancelKey) ? 'open' : ''}>
-                <summary>中止本单</summary><button type="button" class="older-events" data-stop-job="${esc(received.dispatch_id)}" data-run="${esc(received.cancel_token)}">确认中止这笔 ${executorName} 任务</button></details>` : ''}
+                <summary>中止本单</summary><button type="button" class="older-events" data-stop-job="${esc(received.dispatch_id)}" data-run="${esc(received.cancel_token)}"${stopState?.pending ? ' disabled' : ''}>${esc(stopState?.message || `确认中止这笔 ${executorName} 任务`)}</button></details>` : ''}
               ${t.workspace_kind === 'worktree' ? `<details class="workspace-path" data-key="${esc(tKey)}:worktree" ${expandedKeys.has(tKey + ':worktree') ? 'open' : ''}><summary>本对话的 Git 工作副本</summary><code>${esc(t.cwd)}</code></details>` : ''}
               ${usageDetails(t.tokens, t === latest ? sess.tokens_used : undefined, tKey + ':usage')}
               ${
@@ -1890,23 +1918,29 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           <textarea rows="2" required data-editor="reply:${esc(parent)}" maxlength="1000000" aria-label="回复本轮" placeholder="写下给执行器的回复…"></textarea>
           <div class="reply-actions"><small></small><button type="submit">回复并继续</button></div>
           <p role="alert" hidden></p></form>` : ''}</div>`;
-    })
-    .join('');
+    });
 
   for (const key of turnMeters.keys()) if (!retainedMeters.has(key)) turnMeters.delete(key);
-  const replaceFeed = !sameTask || blocks !== lastRenderedFeedHtml;
+  const replaceFeed = !sameTask || blocks.length !== lastRoundMarkup.length || blocks.some((block, i) => block !== lastRoundMarkup[i]);
+  const selection = window.getSelection?.();
+  if (replaceFeed && sameTask && selection && !selection.isCollapsed && feedEl.contains(selection.anchorNode)) {
+    feedUpdateDeferred = true;
+    return;
+  }
+  feedUpdateDeferred = false;
   const innerPositions = returning?.inner ?? innerBeforeDeck ?? (sameTask && replaceFeed ? captureInner() : null);
   // Opening a native disclosure changes the DOM immediately. A later poll can simply
   // record its new open attribute if the rest of the inspector markup is identical.
   const withoutDisclosureState = (html: string) => html.replace(/(<details\b[^>]*?) open>/g, '$1 >');
-  if (replaceFeed && (!sameTask || withoutDisclosureState(blocks) !== withoutDisclosureState(lastRenderedFeedHtml))) {
-    replaceCommandFeed(feedEl, blocks);
+  if (replaceFeed && (!sameTask || blocks.length !== lastRoundMarkup.length || blocks.some((block, i) =>
+      block !== lastRoundMarkup[i] && withoutDisclosureState(block) !== withoutDisclosureState(lastRoundMarkup[i] || '')))) {
+    replaceCommandFeed(feedEl, blocks, sameTask);
   }
   if (innerPositions?.size) innerScrollers(feedEl).forEach((el, key) => {
     const position = innerPositions.get(key);
     if (position != null) el.scrollTop = position;
   });
-  lastRenderedFeedHtml = blocks;
+  lastRoundMarkup = blocks;
   feedEl.querySelectorAll<HTMLFormElement>('form[data-parent]').forEach(form => syncReply(form));
   feedEl.querySelectorAll<HTMLFormElement>('form[data-question]').forEach(syncQuestion);
   lastRenderedSid = sess.session_id;
@@ -2026,6 +2060,7 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
           taskLogDetails.delete(alias);
         }
         if (selectedSid === alias) selectedSid = s.session_id;
+        if (inspectedSession === alias) inspectedSession = s.session_id;
         if (lastRenderedSid === alias) {
           lastRenderedSid = s.session_id;
           migrated = true;
@@ -2035,6 +2070,7 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
   }
   if (conversation) {
     if (reset) {
+      inspectedSession = null;
       followedStart = -1;
       observedRounds.clear();
     }
@@ -2044,8 +2080,8 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
     const newest = ordered.find((r) => !observedRounds.has(r.key) && r.started >= followedStart);
     const currentSelected = scoped.find(s => s.session_id === selectedSid);
     const keepSelection = !reset && currentSelected &&
-      (currentSelected.status === 'running' || scoped.length >= 2);
-    if (!preserveSelection && !keepSelection && autoFollow && newest && !pinnedTarget && !document.activeElement?.closest('.reply-compose')
+      (currentSelected.status === 'running' || currentSelected.session_id === inspectedSession);
+    if (!preserveSelection && !keepSelection && autoFollow && newest && !pinnedTarget && !document.activeElement?.closest('.reply-compose, .question-card')
         && (!reset || newest.s.status === 'running' && !viewedConversation)) selectedSid = newest.s.session_id;
     if (ordered.length) followedStart = Math.max(followedStart, ordered[0].started);
     observedRounds = new Set(ordered.map((r) => r.key));
@@ -2053,6 +2089,7 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
   state = next;
   const explicitFocus = !!(next.focus_session_id || next.focus_dispatch_id);
   if (explicitFocus) {
+    inspectedSession = null;
     pinnedTarget = { sessionId: next.focus_session_id, dispatchId: next.focus_dispatch_id };
     pinResolved = false;
     runningAtPinRelease = null;
@@ -2178,7 +2215,7 @@ async function connectHost(): Promise<void> {
 
 async function pollNow(): Promise<void> {
   const epoch = stateEpoch;
-  if (choiceBusy || pollInFlight === epoch) return;
+  if (document.hidden || choiceBusy || pollInFlight === epoch) return;
   pollInFlight = epoch;
   const pendingId = state.pending_choice?.dispatch_id || '';
   const pendingCheck = choiceChecks.get(pendingId);
@@ -2354,7 +2391,7 @@ function syncModelSettings(available: boolean): void {
   document.getElementById('model-preset-status')!.textContent = saved ? '当前默认：' + saved + '（跨对话持续生效）'
     : '当前跟随配置（仅在单次传参时覆盖）';
   const status = document.getElementById('model-status')!;
-  status.textContent = choiceBusy ? '正在保存…' : choiceError;
+  status.textContent = choiceBusy ? '正在保存…' : modelError;
   status.hidden = !status.textContent;
   if (enabled && !dialog.dataset.queried) {
     dialog.dataset.queried = '1';
@@ -2437,13 +2474,14 @@ function wireModelSettings(): void {
     dialog.dataset.conversation = state.conversation_id;
     toggleManualModel(false);
     setModelListOpen(false);
-    choiceError = '';
+    modelError = '';
     dialog.showModal();
     syncModelSettings(true);
   };
   dialog.addEventListener('close', () => {
     if (dialog.open) return;
     catalogRequest++;
+    modelError = '';
     setModelListOpen(false);
   });
   document.getElementById('model-policy')!.addEventListener('click', event => {
@@ -2503,7 +2541,7 @@ function wireModelSettings(): void {
   input.oninput = () => {
     if (input.getAttribute('aria-invalid') === 'true') {
       input.setAttribute('aria-invalid', 'false');
-      choiceError = '';
+      modelError = '';
       syncModelSettings(true);
     }
   };
@@ -2513,7 +2551,7 @@ function wireModelSettings(): void {
     input.focus();
     const model = input.value.replace(/^ +| +$/g, '');
     if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) {
-      choiceError = '模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-';
+      modelError = '模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-';
       input.setAttribute('aria-invalid', 'true');
       syncModelSettings(true);
       return;
@@ -2521,7 +2559,7 @@ function wireModelSettings(): void {
     const conversation = state.conversation_id;
     input.setAttribute('aria-invalid', 'false');
     await submitSetting('set_default_codex_model', {model});
-    if (dialog.open && conversation === state.conversation_id && choiceError) {
+    if (dialog.open && conversation === state.conversation_id && modelError) {
       input.setAttribute('aria-invalid', 'true');
       input.focus();
     }
@@ -2685,6 +2723,10 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
 
 function wireControls(): void {
   const feed = document.getElementById('chat-feed');
+  document.addEventListener?.('selectionchange', () => {
+    const selection = window.getSelection?.();
+    if (feedUpdateDeferred && (!selection || selection.isCollapsed || !feed?.contains(selection.anchorNode))) render();
+  });
   feed?.addEventListener('focusout', event => {
     rememberEditor(event.target as HTMLTextAreaElement);
   });
@@ -2784,10 +2826,17 @@ function wireControls(): void {
   document.addEventListener?.('click', event => {
     const stop = (event.target as Element).closest<HTMLButtonElement>('[data-stop-job]');
     if (stop) {
+      const token = stop.dataset.run!;
+      if (stopFeedback.get(token)?.pending) return;
+      stopFeedback.set(token, {pending:true, message:'正在中止…'});
+      stop.textContent = '正在中止…';
       stop.disabled = true;
       void requestStop({dispatch_id:stop.dataset.stopJob!, run_token:stop.dataset.run!,
         conversation_id:hostConversation || viewedConversation || state.conversation_id || '', all_history:allHistory,
-      }).then(() => { stop.textContent = '正在中止…'; }).catch(error => { stop.textContent = String(error.message || '中止失败，请重试'); stop.disabled = false; });
+      }).catch(error => {
+        stopFeedback.set(token, {pending:false, message:String(error.message || '中止失败，请重试')});
+        render();
+      });
       return;
     }
     const text = (event.target as Element).closest<HTMLButtonElement>('button[data-text-field]');
@@ -2861,6 +2910,7 @@ function wireControls(): void {
       pinnedTarget = null;
       runningAtPinRelease = null;
       autoFollow = !autoFollow;
+      inspectedSession = null;
       if (state.conversation_id) {
         try { localStorage.setItem('ag_monitor_follow:' + state.conversation_id, autoFollow ? 'on' : 'off'); } catch { /* optional */ }
       }
@@ -2965,6 +3015,8 @@ function bindHost(host: App): void {
   host.onclose = () => {
     if (app !== host || !connected) return;
     connected = false;
+    settingRequest++;
+    choiceBusy = false;
     stateEpoch++;
     setLiveBadge(false, '重连中');
     app = newApp();
@@ -3157,7 +3209,9 @@ async function boot(): Promise<void> {
     setInterval(() => void pollNow(), 800);
   }
 
+  document.addEventListener?.('visibilitychange', () => { if (!document.hidden) { render(); void pollNow(); } });
   setInterval(() => {
+    if (document.hidden) return;
     updateQuietTimes();
     paintRunningMeters();
     updateLiveTimers();

@@ -27,6 +27,7 @@ class ResourceLeaseTests(unittest.TestCase):
         contexts.enter_context(patch.dict(os.environ, CODEX_HOME=str(self.root / "home"),
             ANTIGRAVITY_SCRATCH_DIR=str(self.root / "scratch"), GIT_CONFIG_COUNT="0"))
         contexts.enter_context(patch.object(routing, "executable", side_effect=lambda name: name == "codex"))
+        contexts.enter_context(patch.object(routing, "discover_executable", return_value=None))
         self.spawn = Mock()
         self.spawn.return_value.pid = os.getpid()
         popen = subprocess.Popen

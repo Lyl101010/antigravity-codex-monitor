@@ -9,10 +9,12 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from threading import Lock
 
 import dispatch_workspace
+import dsh_control
 import executables
 import routing
 from run_models import signature
@@ -45,6 +47,16 @@ def project_directory(conversation, cwd=""):
     return None
 
 
+def effective_setting(config, key):
+    profile = (config.get("profiles") or {}).get(config.get("profile")) or {}
+    return profile.get(key) or config.get(key)
+
+
+def service_tier(config):
+    tier = effective_setting(config, "service_tier")
+    return "fast" if tier in ("fast", "priority") else tier or "default"
+
+
 async def _cleanup(process):
     try:
         process.stdin.close()
@@ -54,9 +66,10 @@ async def _cleanup(process):
     finally:
         try:
             if os.name == "nt":
-                # The wrapper owns a kill-on-close Job containing all descendants.
                 if process.returncode is None:
-                    process.kill()
+                    await asyncio.to_thread(dsh_control.taskkill_tree, process.pid, 5)
+                    if process.returncode is None:
+                        process.kill()
             else:
                 # The group can still own the stdout pipe after its leader exits.
                 os.killpg(process.pid, signal.SIGKILL)
@@ -90,12 +103,9 @@ async def _finish(task):
     return result
 
 
-async def query(command, cwd, env=None, *, read_speed=False):
+@asynccontextmanager
+async def native_requests(command, launch_dir, env=None):
     command = [*command, "app-server"]
-    launch_dir = cwd
-    if read_speed and not Path(cwd).is_dir():
-        # config/read accepts the future worker path, but spawning a process there does not.
-        launch_dir = next((parent for parent in Path(cwd).parents if parent.is_dir()), cwd)
     if os.name == "nt":
         # Use the interpreter itself so the asyncio PID owns the Job, even in a venv.
         command = [sys._base_executable, "-I", str(Path(__file__).with_name("windows_job.py")), *command]
@@ -116,27 +126,43 @@ async def query(command, cwd, env=None, *, read_speed=False):
     async def request(number, method, params):
         await send(dict(id=number, method=method, params=params))
         while line := await process.stdout.readline():
-            reply = json.loads(line)
+            try:
+                reply = json.loads(line.decode('utf-8', 'replace'))
+            except ValueError:
+                continue
             if not isinstance(reply, dict):
-                raise ValueError("模型目录响应格式无效")
+                continue
             if reply.get("id") == number:
                 if "error" in reply or not isinstance(reply.get("result"), dict):
-                    raise ValueError("Codex 拒绝了模型目录请求")
+                    raise ValueError(f"Codex 拒绝了 {method} 请求")
                 return reply["result"]
-        raise ValueError("Codex 提前关闭了模型目录连接")
+        raise ValueError(f"Codex 在 {method} 返回前关闭了连接")
 
     try:
         await request(1, "initialize", {"clientInfo": {"name": "antigravity-monitor",
                                                       "title": "Codex Monitor", "version": "1"}})
         await send({"method": "initialized"})
+        yield request
+    finally:
+        await _finish(asyncio.create_task(_cleanup(process)))
+
+
+async def project_tier(request, cwd):
+    result = await request(2, "config/read", {"cwd": str(cwd), "includeLayers": False})
+    config = result.get("config")
+    if not isinstance(config, dict):
+        raise ValueError("Codex 配置响应无效")
+    return service_tier(config)
+
+
+async def query(command, cwd, env=None, *, read_speed=False):
+    launch_dir = cwd
+    if read_speed and not Path(cwd).is_dir():
+        # The next task directory may not yet exist when the toolbar reads its config.
+        launch_dir = next((parent for parent in Path(cwd).parents if parent.is_dir()), cwd)
+    async with native_requests(command, launch_dir, env) as request:
         if read_speed:
-            result = await request(2, "config/read", {"cwd": str(cwd), "includeLayers": False})
-            config = result.get("config")
-            if not isinstance(config, dict):
-                raise ValueError("Codex 配置响应无效")
-            profile = (config.get("profiles") or {}).get(config.get("profile")) or {}
-            tier = profile.get("service_tier", config.get("service_tier"))
-            return tier in ("priority", "fast")
+            return await project_tier(request, cwd) == "fast"
         cursor = None
         models = {}
         size = len('{"models": []}')
@@ -170,8 +196,6 @@ async def query(command, cwd, env=None, *, read_speed=False):
             if not cursor:
                 return list(models.values())
         raise ValueError("模型目录页数超出限制")
-    finally:
-        await _finish(asyncio.create_task(_cleanup(process)))
 
 
 _cache = {}

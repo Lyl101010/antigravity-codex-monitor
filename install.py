@@ -12,6 +12,7 @@ import tempfile
 import threading
 
 from plugin import dsh_groups, updates
+from plugin.dispatch_log import retry_sharing
 from plugin.codex_paths import codex_home, dsh_home, monitor_env
 
 ROOT = Path(__file__).resolve().parent
@@ -69,7 +70,9 @@ print(importlib.metadata.version("mcp"))
 
 
 def executor_report(target, entry, script, python):
-    result = subprocess.run([python, str(script)], env=monitor_env(entry, target), capture_output=True,
+    env = monitor_env(entry, target)
+    env.update(CODEX_HOME=str(codex_home(env, cwd=target)), DSH_HOME=str(dsh_home(env, cwd=target)))
+    result = subprocess.run([python, str(script.resolve())], cwd=target if target.is_dir() else ROOT, env=env, capture_output=True,
                             stdin=subprocess.DEVNULL, timeout=25, check=True)
     return json.loads(result.stdout)
 
@@ -138,6 +141,33 @@ def read_install_config(target):
     return json.loads(path.read_text(encoding='utf-8-sig')) if path.is_file() else {}
 
 
+PACKAGE_FILES = '.monitor-package-files.json'
+
+
+def stale_package_files(staged, target, protected):
+    previous = target / PACKAGE_FILES
+    paths = json.loads(previous.read_text(encoding='utf-8')) if previous.is_file() else []
+    if not isinstance(paths, list) or not all(isinstance(name, str) for name in paths):
+        raise ValueError('旧版插件文件清单无效')
+    # Older releases had no inventory. Only sweep bytecode beside package source.
+    folders = {target / src.parent.relative_to(staged) for src in staged.rglob('*.py')}
+    for name in paths:
+        rel = Path(name)
+        dest = target / rel
+        if rel.is_absolute() or '..' in rel.parts or dest.resolve() != dest or dest == target:
+            raise ValueError(f'Unexpected linked plugin path: {rel}')
+        if any(dest.is_relative_to(home) or home.is_relative_to(dest) for home in protected):
+            continue
+        if rel.suffix == '.py':
+            folders.add(dest.parent)
+        if not (staged / rel).exists() and dest.is_file():
+            yield dest
+    for folder in folders:
+        cache = folder / '__pycache__'
+        if cache.resolve() == cache and not any(cache.is_relative_to(home) for home in protected):
+            yield from (file for file in cache.glob('*.pyc') if file.is_file() and file.resolve() == file)
+
+
 def replace_locked_install(staged, target, finish=None, protected=()):
     # Windows hosts can hold the plugin directory as their working directory.
     # In that case its files can still be replaced atomically, one at a time.
@@ -146,6 +176,11 @@ def replace_locked_install(staged, target, finish=None, protected=()):
     sources = [p for p in staged.rglob('*') if p.is_file()]
     sources.sort(key=lambda p: (p.name == 'plugin.json', (target / p.relative_to(staged)).exists()))
     try:
+        for obsolete in stale_package_files(staged, target, protected):
+            original = saved / obsolete.relative_to(target)
+            original.parent.mkdir(parents=True, exist_ok=True)
+            retry_sharing(obsolete.replace, original)
+            changed.append((obsolete, original))
         for src in sources:
             rel = src.relative_to(staged)
             dest = target / rel
@@ -161,16 +196,16 @@ def replace_locked_install(staged, target, finish=None, protected=()):
                 original.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(dest, original)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            src.replace(dest)
+            retry_sharing(src.replace, dest)
             changed.append((dest, original))
         if finish:
             finish()
     except BaseException:
         for dest, original in reversed(changed):
             if original is None:
-                dest.unlink()
+                retry_sharing(dest.unlink)
             else:
-                original.replace(dest)
+                retry_sharing(original.replace, dest)
         raise
 
 
@@ -185,6 +220,23 @@ def install(args):
             with updates.idle_dispatches(active):
                 return install_locked(args, target, config, protected=protected)
         return install_locked(args, target)
+
+
+def hook_command(command):
+    if os.name != 'nt':
+        return shlex.join(command)
+    # An unquoted command name keeps the outer host shell from stripping the path quotes.
+    return 'cmd.exe /d /v:off /s /c "' + ' '.join('"' + value + '"' for value in command) + '"'
+
+
+def ensure_log_reader(python):
+    check = 'import sys\nif sys.version_info < (3, 14): from backports import zstd\nelse: from compression import zstd'
+    if run_checked([python, '-c', check]).returncode == 0:
+        return
+    result = subprocess.run([python, '-m', 'pip', 'install', '--disable-pip-version-check', '-r', str(ROOT / 'requirements.txt')],
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=75)
+    if result.returncode or run_checked([python, '-c', check]).returncode:
+        raise RuntimeError(f'安装压缩日志依赖失败，请用 {python} -m pip install -r requirements.txt 后重试')
 
 
 def install_locked(args, target, config=None, *, protected=()):
@@ -219,6 +271,8 @@ def install_locked(args, target, config=None, *, protected=()):
             raise RuntimeError('No Python with mcp found. Run: python -m pip install -r requirements.txt')
         py = {'path':os.path.abspath(sys.executable), 'mcp_version':None}
         warning = 'Forced installation without a verified mcp interpreter; run python -m pip install -r requirements.txt.'
+    if not warning:
+        ensure_log_reader(py['path'])
     server_script = '${PLUGIN_ROOT}/server.py'
     launch_args = monitor.get('args', [])
     if server_script not in launch_args:
@@ -244,6 +298,8 @@ def install_locked(args, target, config=None, *, protected=()):
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=f'.{target.name}-') as staging:
         staged = Path(staging)/'plugin'
         shutil.copytree(ROOT/'plugin', staged, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        inventory = sorted(path.relative_to(staged).as_posix() for path in staged.rglob('*') if path.is_file())
+        (staged / PACKAGE_FILES).write_text(json.dumps(inventory), encoding='utf-8')
         migration = notice or updates.read_notice(target)
         if migration:
             (staged / updates.NOTICE_FILE).write_text(json.dumps(migration, ensure_ascii=False), encoding='utf-8')
@@ -258,7 +314,7 @@ def install_locked(args, target, config=None, *, protected=()):
                     (hooks['monitor-followup']['PreInvocation'][0], 'followup_hook.py')]
         for handler, script in commands:
             command = [py['path'], str(target / script)]
-            handler['command'] = subprocess.list2cmdline(command) if os.name == 'nt' else shlex.join(command)
+            handler['command'] = hook_command(command)
         hooks_path.write_text(json.dumps(hooks, indent=2)+'\n', encoding='utf-8')
         if os.name != 'nt':
             (staged/'scripts/run-codex.sh').chmod(0o755)
@@ -343,7 +399,7 @@ def verify(args):
         panel_tools = {'set_codex_model_policy', 'set_default_codex_model', 'list_codex_models',
                        'cancel_pending_dispatch', 'get_monitor_text'}
         required = {'open_codex_monitor', 'get_codex_state', 'get_dispatch_status', 'get_monitor_events', 'cancel_monitor_dispatch', 'delete_monitor_chat',
-                    'confirm_monitor_dispatch', 'set_monitor_executor', 'set_codex_dispatch_speed',
+                    'confirm_monitor_dispatch', 'continue_monitor_dispatch', 'reply_to_monitor_question', 'set_monitor_executor', 'set_codex_dispatch_speed',
                     'check_monitor_update', 'install_monitor_update', 'dismiss_monitor_upgrade'} | panel_tools
         invalid = [name for name in names if len("mcp_antigravity-codex-monitor_monitor_" + name) > 64]
         if invalid:
@@ -398,28 +454,46 @@ def uninstall_locked(target):
         config = read_install_config(target)
         active, protected = configured_homes(target, config)
         with updates.idle_dispatches(active):
+            change = None
             if target == DEFAULT_TARGET.resolve():
                 entry = config.get('mcpServers', {}).get('monitor', {})
                 desktop_home = dsh_home(monitor_env(entry, target), cwd=target, resolve=False)
                 try:
-                    dsh_groups.configure_desktop(target, enable=False, data_home=desktop_home)
+                    change = dsh_groups.desktop_change(target, enable=False, data_home=desktop_home)
                 except ValueError as exc:
                     warning = f"已保留原 DSH 配置，请手动移除 antigravity-monitor workspace groups 分组段。{exc}"
+            with tempfile.TemporaryDirectory(dir=target.parent, prefix=f'.{target.name}-uninstall-') as staging:
+                saved = Path(staging)
+                moved = []
+                try:
+                    if protected:
+                        keep = {target / home.relative_to(target).parts[0] for home in protected}
+                        keep.update(target / name for name in ('plugin.json', 'mcp_config.json', RETAINED_MANIFEST))
+                        for path in target.iterdir():
+                            if path not in keep:
+                                dest = saved / path.name
+                                path.rename(dest)
+                                moved.append((path, dest))
+                        manifest = target / 'plugin.json'
+                        retained = target / RETAINED_MANIFEST
+                        manifest.replace(retained)
+                        moved.append((manifest, retained))
+                    else:
+                        backup = saved / 'plugin'
+                        try:
+                            target.rename(backup)
+                        except OSError as exc:
+                            if os.name != 'nt' or getattr(exc, 'winerror', None) not in (5, 32, 33):
+                                raise
+                            raise ValueError('插件目录正被占用，请先关闭 Monitor MCP，再重试卸载。') from exc
+                        moved.append((target, backup))
+                    dsh_groups.publish_desktop(change)
+                except BaseException:
+                    for original, dest in reversed(moved):
+                        retry_sharing(dest.rename, original)
+                    raise
             if protected:
-                # Retain the top-level directories containing history, including links.
-                keep = {target / home.relative_to(target).parts[0] for home in protected}
-                keep.update(target / name for name in ('plugin.json', 'mcp_config.json', RETAINED_MANIFEST))
-                for path in target.iterdir():
-                    if path not in keep:
-                        if path.is_dir() and not path.is_symlink():
-                            shutil.rmtree(path)
-                        else:
-                            path.unlink()
-                manifest = target / 'plugin.json'
-                if manifest.exists():
-                    manifest.replace(target / RETAINED_MANIFEST)
                 return {'uninstalled': str(target), 'preserved_data': sorted(map(str, protected)), 'warning': warning}
-            shutil.rmtree(target)
     return {'uninstalled':str(target), 'warning':warning}
 
 

@@ -75,17 +75,13 @@ def _codex_turn(job, dispatch_id, db=None):
             return turn
 
 
-def summary(conversation, dispatch_id, *, db=None):
+def summary(conversation, dispatch_id, *, db=None, reconcile=True):
     routing.identity(conversation)
     routing.identity(dispatch_id)
     job = _job(conversation, dispatch_id, db)
-    if (job["status"] == "running" and job["pid"] and routing.now_ms() - job["updated"] > 15000
-            and not routing.worker_alive(job["pid"])):
-        # A worker may have committed its final state between the read and PID check.
-        latest = _job(conversation, dispatch_id, db)
-        if latest == job:
-            latest["status"] = "aborted"
-        job = latest
+    if db is None and reconcile and job["status"] == "running" and routing.now_ms() - job["updated"] > 15000:
+        routing.reap_interrupted()
+        job = _job(conversation, dispatch_id)
     terminal = job["status"] in ("completed", "aborted", "failed")
     model = job["trace_model"] if job["executor"] == "dsh" else None
     source = "recorded" if model else None

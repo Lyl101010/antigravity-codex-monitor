@@ -35,5 +35,9 @@ def protect_windows_children():
 
 
 if __name__ == "__main__":
-    protect_windows_children()
+    try:
+        protect_windows_children()
+    except OSError:
+        # The parent still owns this process tree and uses taskkill on timeout.
+        pass
     sys.exit(subprocess.call(sys.argv[1:], stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr))

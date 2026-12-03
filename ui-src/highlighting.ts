@@ -28,14 +28,24 @@ hljs.registerAliases(['svh', 'vh', 'v'], {languageName: 'verilog'});
 
 const escapeCode = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const recent = new Map<string, string>();
+let cachedChars = 0;
 
 export function highlightCode(code: string, language: string): string {
   if (!language || !hljs.getLanguage(language) || code.length > 50000) return escapeCode(code);
   const key = language + '\0' + code;
   const previous = recent.get(key);
-  if (previous !== undefined) return previous;
+  if (previous !== undefined) {
+    recent.delete(key);
+    recent.set(key, previous);
+    return previous;
+  }
   const html = hljs.highlight(code, {language, ignoreIllegals: true}).value;
-  if (recent.size >= 32) recent.delete(recent.keys().next().value!);
+  cachedChars += key.length + html.length;
+  while (recent.size && (recent.size >= 1024 || cachedChars > 2_000_000)) {
+    const [oldKey, value] = recent.entries().next().value!;
+    cachedChars -= oldKey.length + value.length;
+    recent.delete(oldKey);
+  }
   recent.set(key, html);
   return html;
 }

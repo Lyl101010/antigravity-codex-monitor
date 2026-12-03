@@ -1124,11 +1124,11 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "server_time_ms": int(time.time() * 1000),
         "sessions": visible,
-        "pending_questions": pending_question_notices(visible),
+        "pending_questions": pending_question_notices(visible, conversation),
     }
 
 
-def pending_question_notices(sessions):
+def pending_question_notices(sessions, conversation=""):
     notices = []
     for session in sessions:
         for turn in session["turns"]:
@@ -1138,6 +1138,23 @@ def pending_question_notices(sessions):
                     session_id=session["session_id"], executor=turn["executor"], task_title=turn.get("prompt", "")[:120],
                     question_id=q["question_id"], header=first.get("header", ""), question=first.get("question", ""),
                     notification_state=q["notification_state"]))
+    visible = {(n["dispatch_id"], n["question_id"]) for n in notices}
+    with routing.connection() as db:
+        if db is None or db.execute("PRAGMA user_version").fetchone()[0] < 9:
+            return notices
+        scope = " AND q.conversation_id=?" if conversation else ""
+        for row in db.execute("""SELECT q.conversation_id,q.dispatch_id,q.question_id,q.executor,
+                coalesce(j.native_session_id,q.native_session_id,q.dispatch_id) AS session_id,
+                substr(j.prompt,1,120) AS task_title,n.state AS notification_state,
+                coalesce(json_extract(q.payload_json,'$.questions[0]'),json_extract(q.payload_json,'$[0]')) AS item
+                FROM questions q JOIN jobs j ON j.id=q.dispatch_id JOIN question_notifications n
+                USING(conversation_id,dispatch_id,question_id) WHERE q.state='open'
+                AND q.attempt_id=coalesce(j.attempt_id,'')""" + scope + " ORDER BY q.created_ms,q.rowid",
+                (conversation,) if conversation else ()):
+            if (row["dispatch_id"], row["question_id"]) not in visible:
+                notice = dict(row)
+                item = json.loads(notice.pop("item"))
+                notices.append(dict(notice, header=item.get("header", ""), question=item.get("question") or item.get("title", "")))
     return notices
 
 
@@ -1148,7 +1165,8 @@ def add_conversation_tasks(state, conversation, limit, session_id="", dispatch_i
     state["history_session_ids"] = [row["session_id"] for row in rows[:limit]]
     scoped = build_state(50, session_id, dispatch_id, conversation=conversation)
     rows.extend(row for row in scoped["sessions"] if row["session_id"] not in history)
-    state["pending_questions"] = pending_question_notices(rows)
+    state["pending_questions"] = list({(n["dispatch_id"], n["question_id"]): n for n in
+        [*state.get("pending_questions", []), *scoped["pending_questions"]]}.values())
 
 
 def compute_fingerprint(include_session_id="", include_dispatch_id=""):
@@ -1351,7 +1369,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path == "/api/update":
-            self.update_json(updates.update_result(updates.monitor.check))
+            self.update_json(updates.update_result(updates.monitor.check, parse_qs(url.query).get('manual') == ['1']))
             return
         if url.path in ("/api/state", "/api/history", "/api/text"):
             opts = parse_qs(url.query, keep_blank_values=True)

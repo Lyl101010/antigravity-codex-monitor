@@ -72,7 +72,13 @@ class HistoryCleanupTests(unittest.TestCase):
             self.assertFalse((directory / hook.receipt_filename("first")).exists())
             self.assertFalse((watches / (hook.key("first") + ".json")).exists())
             self.assertTrue((directory / hook.receipt_filename("second")).is_file())
-            self.assertTrue((watches / (hook.key("second") + ".json")).is_file())
+            self.assertFalse((watches / (hook.key("second") + ".json")).exists())
+            remaining = json.loads((directory / hook.receipt_filename("second")).read_bytes())
+            self.assertTrue(remaining["timer_pending"])
+            wake = dict(conversationId="chat", artifactDirectoryPath=str(directory),
+                        hookEventName="PreInvocation", lastUserInput="Monitor-Dispatch: second")
+            self.assertIn("second: completed", str(hook.deliver(wake)))
+            self.assertEqual(hook.deliver(wake), {})
         self.assertEqual(unrelated.read_text(), "notes")
 
     def test_legacy_receipt_discovery_and_confirmed_route_survive_last_job(self):
@@ -107,7 +113,8 @@ class HistoryCleanupTests(unittest.TestCase):
         archive.touch()
         token = self.delete("cold")["confirmation"]
         messages = [dict(id=1, result=dict(codexHome=str(home))), dict(id=2, error=dict(message=sid + " not found"))]
-        with patch.object(routing, "executable", return_value=sys.executable), patch.object(conversation_delete.subprocess, "Popen") as spawn:
+        with patch.object(routing, "executable", return_value=sys.executable), \
+                patch.object(conversation_delete.dsh_control, "kill_posix_group"), patch.object(conversation_delete.subprocess, "Popen") as spawn:
             proc = spawn.return_value.__enter__.return_value
             for retained in (True, False):
                 proc.stdout = io.StringIO("\n".join(json.dumps(message) for message in messages) + "\n")
@@ -128,8 +135,8 @@ class HistoryCleanupTests(unittest.TestCase):
         read, deleting = threading.Event(), threading.Event()
         summary, locked = dispatch_status.summary, hook.locked
 
-        def paused_summary(*args):
-            result = summary(*args)
+        def paused_summary(*args, **kwargs):
+            result = summary(*args, **kwargs)
             read.set()
             self.assertTrue(deleting.wait(5))
             return result
