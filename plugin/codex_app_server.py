@@ -10,6 +10,7 @@ import subprocess
 import time
 import uuid
 
+import codex_sidebar
 import dispatch_log
 import dsh_control
 from executables import codex_command
@@ -78,11 +79,14 @@ class Turn:
     def cancelled(self):
         return self.cancel.exists() or routing.attempt_cancelled(self.job["id"], self.job["attempt_id"])
 
-    def startup(self, method, params):
+    def startup(self, method, params, *, timeout=60):
         rid = self.call(method, params)
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self.cancelled():
+                if self.turn:
+                    # Stop optional sidebar work; the active-turn loop owns the interrupt.
+                    raise TimeoutError(method)
                 if method != "turn/start":
                     raise self.worker.Cancelled()
                 # A turn/start write is already on the wire. Give the server time to
@@ -95,9 +99,9 @@ class Turn:
                 if "error" in msg:
                     raise ValueError(f"{method}: {msg['error']}")
                 return msg["result"]
-            if method == "turn/start" or "id" in msg:
+            if self.turn or method == "turn/start" or "id" in msg:
                 self.early.append(msg)
-        if self.cancelled():
+        if not self.turn and self.cancelled():
             raise self.worker.Cancelled()
         raise TimeoutError(f"{method} 超时")
 
@@ -294,10 +298,17 @@ class Turn:
             routing.close_open_questions_for_attempt(self.job["id"], self.job["attempt_id"], keep_text_for_continue=True)
 
     def execute(self):
-        self.startup("initialize", dict(clientInfo=dict(name="dispatch_monitor", version="1"),
-                                        capabilities=dict(experimentalApi=False)))
-        self.send(dict(method="initialized"))
         job = self.job
+        init = dict(clientInfo=dict(name="dispatch_monitor", version="1"),
+                    capabilities=dict(experimentalApi=not bool(job["resume"])))
+        try:
+            self.startup("initialize", init)
+        except ValueError:
+            if not init["capabilities"]["experimentalApi"]:
+                raise
+            init["capabilities"]["experimentalApi"] = False
+            self.startup("initialize", init)
+        self.send(dict(method="initialized"))
         result = self.startup("thread/resume" if job["resume"] else "thread/start",
                               thread_params(job, self.worker.launch_model(job)))
         thread = result["thread"]
@@ -308,6 +319,9 @@ class Turn:
         result = self.startup("turn/start", dict(threadId=self.thread, input=text_input(job["prompt"]), effort=job["effort"]))
         self.turn = result["turn"]["id"]
         self.persist(native_turn_id=self.turn)
+        if not job["resume"]:
+            source = job["project_cwd"] if "project_cwd" in job.keys() else job["cwd"]
+            codex_sidebar.organize(thread, source, self.startup, self.path.with_name("antigravity-monitor-section.lock"))
         while not self.end or self.steers:
             now = time.monotonic()
             if now >= self.next_poll:

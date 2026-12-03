@@ -91,6 +91,7 @@
 >   免 Node.js 官方脚本：`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` ｜ 或 `npm install -g @openai/codex`
 > - **macOS 用户**：官方 `Codex.app` 通常自带内置 CLI，插件会自动扫到。
 > - **在哪里登录？** 插件本身**不用登录**，直接复用本机 Codex 登录态（与桌面端共用）。终端跑 `codex login status` 可查状态，未登录跑 `codex login` 即可。
+> - **为什么桌面端也有派单对话？** Monitor 通过本机 CLI 的 `codex app-server` 创建会话，桌面端可以打开同一段对话。支持归类的 CLI 会把新对话放到派单目录所属的桌面项目；临时目录或尚未加入桌面的项目统一放在「Monitor 派单」。续跑时保留你已有的归类。
 
 <details>
 <summary><strong>🔑 使用 DeepSeek Harness（DSH）？点这里看凭据与桌面端登录态配置</strong></summary>

@@ -79,6 +79,7 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
 > - **Windows users**: Run `python install.py doctor` first. If no usable Codex CLI is found (for example, if you only installed the desktop app), install the standalone Codex CLI (`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` or `npm install -g @openai/codex`).
 > - **macOS users**: Official `Codex.app` bundles an internal `codex` binary that the monitor auto-detects.
 > - **Where do I sign in?** The plugin never handles login itself—it reuses your local Codex session (shared with the desktop app). Check with `codex login status`, or sign in via `codex login`.
+> - **Why do dispatched chats appear in Codex Desktop?** Monitor starts the session through the local CLI's `codex app-server`. The desktop app can open that same chat. On CLI versions that support sidebar organization, new chats appear under the desktop project containing the dispatch directory. Chats from other directories share the **Monitor 派单** section. Resuming a chat preserves its placement.
 
 <details>
 <summary><strong>🔑 Using DeepSeek Harness (DSH)? Click for credentials & stored-auth setup</strong></summary>

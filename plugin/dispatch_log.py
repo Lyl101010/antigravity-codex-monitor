@@ -57,13 +57,13 @@ def worker_alive(pid):
 
 
 @contextmanager
-def locked(path, *, wait=True):
+def locked(path, *, wait=True, timeout=10):
     if os.name == "nt":
         import msvcrt
     else:
         import fcntl
     with path.open("a+b") as handle:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + timeout
         while True:
             try:
                 handle.seek(0)

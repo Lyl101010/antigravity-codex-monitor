@@ -480,7 +480,10 @@ def main(job_id, attempt=None):
                 if job["executor"] == "dsh":
                     job = dsh_handoff(job, trace)
             save(job, trace)
-            job = dict(job, cwd=workdir)
+            job = dict(job)
+            if job["executor"] == "codex" and not job["resume"]:
+                job["project_cwd"] = str(plan.repo / plan.relative) if plan.target else job["cwd"] or workdir
+            job["cwd"] = workdir
             check_cancel()
             if job["executor"] == "dsh":
                 status = run_dsh(job, trace, diagnostics, control)
