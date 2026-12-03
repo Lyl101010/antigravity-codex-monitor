@@ -1899,6 +1899,7 @@ assert.ok(menu.innerHTML.includes('aria-label="repo"'));
     def test_ui_focus_and_poll_races(self):
         script = r'''
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const { transformSync } = require('esbuild');
@@ -2007,13 +2008,13 @@ function session(session_id, project, turns) {
     assert.ok(parseFloat(clock.read('fill.style.width')) > parseFloat(width));
 
     const multi = fixture({web});
-    const closing = {...turn('first','completed','closing'),worker_running:true,cancel_token:'closing-token'};
-    const preparing = {...turn('second','running','prep'),cancel_token:'prep-token'};
+    const closing = {...turn('first','completed','closing'),worker_running:true,cancel_token:randomUUID()};
+    const preparing = {...turn('second','running','prep'),cancel_token:randomUUID()};
     const done = turn('last','completed','done');
     const history = {sessions:[session('shared','test',[closing,preparing,done])]};
     multi.read(`window.matchMedia = () => ({matches:true}); applyIncoming(${JSON.stringify(history)})`);
-    assert.match(multi.feed.innerHTML, /<details[^>]*:cancel:closing-token"[^>]*>\s*<summary>中止本单<\/summary><button[^>]+data-stop-job="closing" data-run="closing-token"/);
-    assert.match(multi.feed.innerHTML, /data-stop-job="prep" data-run="prep-token"/);
+    assert.match(multi.feed.innerHTML, new RegExp(String.raw`<details[^>]*:cancel:${closing.cancel_token}"[^>]*>\s*<summary>中止本单</summary><button[^>]+data-stop-job="closing" data-run="${closing.cancel_token}"`));
+    assert.ok(multi.feed.innerHTML.includes(`data-stop-job="prep" data-run="${preparing.cancel_token}"`));
     assert.doesNotMatch(multi.feed.innerHTML, /data-stop-job="done"/);
   }
   const panel = fixture({controls: true});
