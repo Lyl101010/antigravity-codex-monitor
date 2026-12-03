@@ -1,4 +1,4 @@
-from contextlib import closing
+from contextlib import closing, nullcontext
 import json
 import os
 from pathlib import Path
@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
 sys.path.insert(0, str(PLUGIN))
+import codex_app_server
 import dashboard_server
 import dispatch_log
 import dispatch_status
@@ -70,6 +71,27 @@ class WorkerRegressions(unittest.TestCase):
             with dsh_control.exit_probe(123) as exited:
                 self.assertTrue(exited())
             queue.close.assert_called_once_with()
+
+    def test_app_server_shutdown_after_oneshot_macos_exit(self):
+        for stopped in (True, False):
+            with self.subTest(stopped=stopped):
+                child = Mock(pid=123)
+                if not stopped:
+                    child.wait.side_effect = subprocess.TimeoutExpired("fixture", 1.5)
+                group_os = SimpleNamespace(killpg=Mock(side_effect=PermissionError(1, "EPERM")))
+                # A Darwin kqueue exit notification can only be consumed once.
+                probe = Mock(side_effect=[stopped])
+                with patch.object(codex_app_server, "os", SimpleNamespace(name="posix")), \
+                        patch.object(dsh_control, "os", group_os), patch.object(sys, "platform", "darwin"), \
+                        patch.object(dsh_control, "signal", SimpleNamespace(SIGKILL=9)), \
+                        patch.object(dsh_control, "exit_probe", return_value=nullcontext(probe)):
+                    if stopped:
+                        codex_app_server.shutdown(child, 0)
+                    else:
+                        with self.assertRaises(PermissionError):
+                            codex_app_server.shutdown(child, 0)
+                child.wait.assert_called_once_with(timeout=1.5)
+                probe.assert_called_once_with()
 
     def test_overlapping_codex_resumes_match_only_the_owning_turn(self):
         native = self.root / "state.sqlite"

@@ -4,7 +4,6 @@ import json
 import os
 import queue
 import re
-import signal
 import socket
 import subprocess
 import time
@@ -360,6 +359,7 @@ def shutdown(child, grace):
         except subprocess.TimeoutExpired:
             pass
         dsh_control.kill_windows_tree(child)
+        child.wait()
     else:
         # Keep the leader waitable until cleanup so its process group id cannot be
         # reused, even if a tool outlives the server and still holds the output pipe.
@@ -367,14 +367,7 @@ def shutdown(child, grace):
             deadline = time.monotonic() + grace
             while not exited() and time.monotonic() < deadline:
                 time.sleep(.03)
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                if not exited():
-                    raise
-    child.wait()
+            dsh_control.kill_posix_group(child)
 
 
 def run(cli, job, trace, diagnostics, worker):

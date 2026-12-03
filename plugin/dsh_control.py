@@ -102,20 +102,25 @@ def supervise(owner, token, args):
                     break
                 stopping.wait(.15)
     finally:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except PermissionError as exc:
-            if sys.platform != "darwin":
-                raise
-            # Darwin can report EPERM while the last group member is exiting.
-            try:
-                child.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                raise exc from None
-        child.wait()
+        kill_posix_group(child)
     return child.returncode if completed else 130
+
+
+def kill_posix_group(child):
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError as exc:
+        if sys.platform != "darwin":
+            raise
+        # Darwin can report EPERM while the last group member is exiting.
+        try:
+            child.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            raise exc from None
+        return
+    child.wait()
 
 
 def kill_windows_tree(child):
