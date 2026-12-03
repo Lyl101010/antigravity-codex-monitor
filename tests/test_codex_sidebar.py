@@ -70,13 +70,30 @@ class CodexSidebarTests(unittest.TestCase):
             {"id": "b", "roots": [{"path": str(b)}, {"path": str(a)}]},
             {"id": "a", "roots": [{"path": str(a)}, {"path": str(b)}]},
         ]
-        match = codex_sidebar._project_for_directory
-        self.assertEqual(match(projects, a / "src"), "a")
-        self.assertEqual(match(projects, b), "b")
+        def match(directory):
+            chosen = []
+            def rpc(method, params, *, timeout):
+                if method == "project/list":
+                    return {"data": projects}
+                if method == "threadSection/list":
+                    return {"data": [{"id": "monitor", "name": codex_sidebar.SECTION_NAME}]}
+                if method == "thread/section/move":
+                    self.assertEqual(params["sectionId"], "monitor")
+                    chosen.append(None)
+                    return {}
+                self.assertEqual(method, "thread/metadata/update")
+                chosen.append(params["projectId"])
+                return {"thread": {"projectId": params["projectId"]}}
+            codex_sidebar.organize({"id": "native"}, directory, rpc, self.lock)
+            choice, = chosen
+            return choice
+
+        self.assertEqual(match(a / "src"), "a")
+        self.assertEqual(match(b), "b")
         projects[0]["roots"].append({"path": str(nested)})
-        self.assertEqual(match(projects, nested / "src"), "b")
+        self.assertEqual(match(nested / "src"), "b")
         projects.append({"id": "another", "roots": [{"path": str(a)}]})
-        self.assertIsNone(match(projects, a))
+        self.assertIsNone(match(a))
 
     def test_keeps_existing_organization_and_tolerates_unsupported_servers(self):
         calls = []
