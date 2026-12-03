@@ -1446,7 +1446,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.3.1')
+        self.assertEqual(manifest['version'],'2.3.2')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -2071,6 +2071,23 @@ function session(session_id, project, turns) {
     choose('dsh');
     await finish(ui.requests.at(-1),{error:'DSH 暂时不可用'},true);
     assert.equal(ui.requests.at(-1).args.name,'get_codex_state');
+    await finish(ui.requests.at(-1),{error:'暂时离线'},true);
+    // A failed check, a replay and a fingerprint-only heartbeat cannot authorize a retry.
+    push(second);
+    assert.equal(dialog.open,false);
+    assert.equal(ui.nodes['reopen-choice'].hidden,true);
+    assert.match(ui.nodes['route-message'].textContent,/核实|确认/);
+    const count = ui.requests.length;
+    choose('codex');
+    assert.equal(ui.requests.length,count);
+    for (const unusable of [{changed:false,fingerprint:'cached'}, {...second,conversation_id:'chat-B'}]) {
+      ui.read('void pollNow()');
+      assert.equal(ui.requests.at(-1).args.arguments.dispatch_id,'second');
+      assert.equal(ui.requests.at(-1).args.arguments.last_fingerprint,'');
+      await finish(ui.requests.at(-1),unusable);
+      assert.equal(dialog.open,false);
+    }
+    ui.read('void pollNow()');
     await finish(ui.requests.at(-1),second);
     assert.equal(dialog.open,true);
     assert.match(ui.nodes['choice-notice'].textContent,/DSH 暂时不可用/);
@@ -2089,6 +2106,36 @@ function session(session_id, project, turns) {
     await finish(restored.requests.at(-1),running);
     assert.equal(restored.read('selectedSid'),'native');
     assert.equal(restored.nodes['first-choice'].open,false);
+    const reading = fixture({controls:true});
+    reading.read('window.matchMedia = () => ({matches:true}); wireControls()');
+    const history = ['old-1','old-2'].map(id => ({...session(id,'repo',[turn(id,'completed',id)]),conversation_id:'chat-A'}));
+    reading.bridge.ontoolresult({structuredContent:{...pending,sessions:history}});
+    const beforeSelection = reading.requests.at(-1);
+    reading.read("selectSession('old-2')");
+    const afterSelection = reading.requests.at(-1);
+    // The earlier, bounded page may omit the task the user just selected.
+    await finish(beforeSelection,running);
+    assert.equal(reading.read('selectedSid'),'old-2');
+    assert.equal(afterSelection.args.arguments.session_id,'old-2');
+    await finish(afterSelection,{...running,sessions:[job,...history]});
+    assert.equal(reading.read('selectedSid'),'old-2');
+    assert.equal(reading.nodes['first-choice'].open,false);
+    // A lost acknowledgment can also resolve to an already running task.
+    const lost = fixture({controls:true});
+    lost.read('window.matchMedia = () => ({matches:true}); wireControls()');
+    lost.bridge.ontoolresult({structuredContent:pending});
+    await finish(lost.requests.at(-1),pending);
+    lost.picks.find(b => b.dataset.pick === 'codex').onclick();
+    await finish(lost.requests.at(-1),{error:'回执丢失'},true);
+    await finish(lost.requests.at(-1),{error:'离线'},true);
+    lost.read('void pollNow()');
+    await finish(lost.requests.at(-1),second);
+    assert.equal(lost.read('selectedSid'),'native');
+    assert.equal(lost.nodes['first-choice'].open,false);
+    assert.equal(lost.nodes['reopen-choice'].hidden,false);
+    lost.bridge.ontoolresult({structuredContent:pending});
+    assert.equal(lost.read('state.pending_choice.dispatch_id'),'second');
+    assert.equal(lost.requests.filter(r => r.args.name === 'confirm_monitor_dispatch').length,1);
   }
   const reply = async (data) => {
     panel.requests.at(-1).resolve({structuredContent: data});
