@@ -1926,12 +1926,12 @@ function fixture({ web = false, search = '', controls = false } = {}) {
   const element = () => ({
     dataset:{}, attrs:{}, events:{}, children:[], classList:{toggle(){}},
     addEventListener(name,fn){this.events[name]=fn}, focus(){focused=this}, closest(){return null}, matches(){return false},
-    setAttribute(name,value){this.attrs[name]=value},
+    setAttribute(name,value){this.attrs[name]=value}, getAttribute(name){return this.attrs[name]},
     replaceChildren(){this.children=[]}, append(child){this.children.push(child)},
     querySelectorAll(){return this.children},
   });
   if (controls) {
-    for (const id of ['route-control','route-fast','menu-reset','full-access-note','first-choice','choice-summary','defer-choice','choice-speed','choice-speed-hint',
+    for (const id of ['route-control','route-fast','menu-reset','full-access-note','first-choice','choice-summary','defer-choice','choice-speed','choice-fast',
                       'cancel-pending','reopen-choice','choice-notice','route-notice','route-message','mixed-route']) nodes[id] = element();
     Object.assign(nodes['first-choice'], {open: false, showModal() { this.open = true; }, close() { this.open = false; }});
     nodes['reopen-choice'].focus = () => {};
@@ -1949,7 +1949,6 @@ function fixture({ web = false, search = '', controls = false } = {}) {
       querySelectorAll(){return policyButtons},
     });
     nodes.fast = {setAttribute(k,v) { this[k]=v; }, getAttribute(k) { return this[k]; }};
-    nodes.speeds = ['inherit','standard','fast'].map(value => ({value}));
   }
   const bridge = { connect: async () => {}, close: async () => {}, getHostContext: () => ({}), callServerTool: (args) => new Promise((resolve) => requests.push({ args, resolve })) };
   for (const id of ['release-update','release-message','release-toast','release-action','major-upgrade','major-title','major-message','major-dismiss','check-update-btn','menu-check-update']) nodes[id] = {};
@@ -1962,7 +1961,7 @@ function fixture({ web = false, search = '', controls = false } = {}) {
     window, location: { search }, URLSearchParams, AbortSignal, App: function () { return bridge; },
     fetch: async (url) => ({ ok: url.startsWith('/api/state?'), json: async () => ({ sessions: [] }) }),
     setInterval: (_fn, delay) => intervals.push(delay),
-    document: { addEventListener() {}, createElement: element, get activeElement() {return focused}, querySelector: () => null, getElementById: (id) => nodes[id], querySelectorAll: (s) => s.includes('#side-search') ? [input] : s.includes('[data-route-pick]') ? picks : controls && s === '[data-fast]' ? [nodes.fast] : controls && s === 'input[name="choice-speed"]' ? nodes.speeds : [], documentElement: { setAttribute() {}, classList:{toggle(){}} } },
+    document: { addEventListener() {}, createElement: element, get activeElement() {return focused}, querySelector: () => null, getElementById: (id) => nodes[id], querySelectorAll: (s) => s.includes('#side-search') ? [input] : s.includes('[data-route-pick]') ? picks : controls && s === '[data-fast]' ? [nodes.fast] : [], documentElement: { setAttribute() {}, classList:{toggle(){}} } },
   });
   vm.runInContext(code + '\nif(app){bindHost(app);connected=true;}', context);
   const read = (expression) => vm.runInContext(expression, context);
@@ -2142,16 +2141,13 @@ function session(session_id, project, turns) {
   assert.equal(nodes['first-choice'].open, false);
   assert.equal(nodes['reopen-choice'].hidden, false);
   nodes['reopen-choice'].onclick();
-  const selectSpeed = (inputs, speed) => {
-    inputs.forEach(input => { input.checked = input.value === speed; });
-    inputs.find(input => input.checked).onchange();
-  };
-  assert.equal(nodes.speeds.find(input => input.checked).value, 'inherit');
-  assert.equal(nodes['choice-speed-hint'].textContent, '当前配置为 Fast');
+  const firstFast = nodes['choice-fast'];
+  assert.equal(firstFast.getAttribute('aria-checked'), 'false');
+  assert.match(firstFast.title, /本单使用标准速度/);
   const beforeSpeed = panel.requests.length;
-  selectSpeed(nodes.speeds, 'standard');
+  firstFast.onclick();
   panel.read('applyIncoming(state)');
-  assert.equal(nodes.speeds.find(input => input.checked).value, 'standard');
+  assert.equal(firstFast.getAttribute('aria-checked'), 'true');
   assert.equal(panel.requests.length, beforeSpeed);
   picks.find(b => b.dataset.pick === 'dsh').onclick();
   assert.equal(panel.requests.at(-1).args.name, 'confirm_monitor_dispatch');
@@ -2174,15 +2170,28 @@ function session(session_id, project, turns) {
   assert.equal(panel.requests.at(-1).args.arguments.dispatch_id, undefined);
   await reply({...saved, route_executor:'codex', next_codex_speed:'fast'});
 
-  const fastPanel = fixture({controls:true});
-  fastPanel.read('wireControls()');
-  fastPanel.read('applyIncoming('+JSON.stringify({...pending,configured_fast:null})+')');
-  assert.equal(fastPanel.nodes['choice-speed-hint'].textContent, '随配置时由 Codex 决定');
-  selectSpeed(fastPanel.nodes.speeds,'fast');
-  fastPanel.picks.find(b => b.dataset.pick === 'codex').onclick();
-  assert.equal(fastPanel.requests.length, 1);
-  assert.equal(fastPanel.requests[0].args.arguments.codex_speed, 'fast');
-  assert.equal(fastPanel.requests[0].args.arguments.dispatch_id, 'first');
+  function verifyFirstSpeed({configured, requested, queued, initial = false, clicks = 0, expected}) {
+    const ui = fixture({controls:true});
+    ui.read('wireControls()');
+    ui.read('applyIncoming('+JSON.stringify({...pending, configured_fast:configured, next_codex_speed:queued,
+      pending_choice:{...pending.pending_choice, codex_speed:requested}})+')');
+    const toggle = ui.nodes['choice-fast'];
+    assert.equal(toggle.getAttribute('aria-checked'), String(initial));
+    for (let i = 0; i < clicks; i++) toggle.onclick();
+    assert.equal(toggle.getAttribute('aria-checked'), String(expected === 'fast'));
+    assert.equal(ui.requests.length, 0);
+    ui.picks.find(b => b.dataset.pick === 'codex').onclick();
+    assert.equal(ui.requests.length, 1);
+    assert.equal(ui.requests[0].args.arguments.codex_speed, expected);
+    assert.equal(ui.requests[0].args.arguments.dispatch_id, 'first');
+  }
+  for (const configured of [true, false, null]) verifyFirstSpeed({configured, expected:'standard'});
+  verifyFirstSpeed({configured:true, clicks:1, expected:'fast'});
+  verifyFirstSpeed({configured:true, clicks:2, expected:'standard'});
+  verifyFirstSpeed({configured:false, requested:'fast', initial:true, expected:'fast'});
+  verifyFirstSpeed({configured:true, queued:'fast', initial:true, clicks:1, expected:'standard'});
+  verifyFirstSpeed({configured:true, requested:'standard', queued:'fast', expected:'standard'});
+  verifyFirstSpeed({configured:true, requested:'inherit', expected:'standard'});
   assert.equal(nodes['model-settings-btn'].hidden, false);
   nodes['model-settings-btn'].onclick();
   assert.equal(nodes['model-settings'].open, true);

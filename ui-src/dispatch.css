@@ -24,7 +24,7 @@
 .fast-particles i:nth-child(5) { --y:25%; --size:2.1px; --flight:.91s; --phase:-.79s; }
 .fast-particles i:nth-child(6) { --y:52%; --size:1.7px; --flight:1.16s; --phase:-.16s; }
 .fast-switch .fast-thumb { position:relative; }
-.fast-switch[data-speed-unknown="true"] .fast-thumb { transform:translateX(calc((var(--track-width) - 21px) / 2)); opacity:.6; }
+#route-fast .fast-switch[data-speed-unknown="true"] .fast-thumb { transform:translateX(calc((var(--track-width) - 21px) / 2)); opacity:.6; }
 @media (prefers-reduced-motion:no-preference) {
   .fast-switch[aria-checked=true]:enabled .fast-particles { display:block; }
   .fast-particles i {

@@ -161,7 +161,7 @@ type Answer = {selected: string[]; text: string};
 type QuestionDraft = {address: QuestionAddress; question?: PendingQuestion; answers: Answer[]; replyId: string;
   sending: boolean; error: string; receipt?: QuestionReceipt};
 const questionDrafts = new Map<string, QuestionDraft>();
-let choiceSpeedDraft: {dispatchId: string; speed: CodexSpeed} | undefined;
+let choiceSpeedDraft: {dispatchId: string; fast: boolean} | undefined;
 const editorPositions = new Map<string, {editor: string; start: number; end: number; direction: HTMLTextAreaElement['selectionDirection']}>();
 
 let state: DashboardState =
@@ -416,9 +416,9 @@ function speedHint(speed: CodexSpeed, enabled: boolean): string {
   return '下一个派发给 Codex 的任务' + description + value + '。点击后将设为 ' + target + '。';
 }
 
-function choiceSpeedArgs(executor: Executor, pending: NonNullable<DashboardState['pending_choice']>): Record<string, string> {
-  return executor === 'codex' && choiceSpeedDraft?.dispatchId === pending.dispatch_id
-    ? {codex_speed: choiceSpeedDraft.speed} : {};
+function choiceFastEnabled(pending: NonNullable<DashboardState['pending_choice']>): boolean {
+  return choiceSpeedDraft?.dispatchId === pending.dispatch_id
+    ? choiceSpeedDraft.fast : (pending.codex_speed ?? state.next_codex_speed) === 'fast';
 }
 
 let lastConfirmedAt = Date.now();
@@ -958,13 +958,12 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const speedGroup = document.getElementById('choice-speed');
   if (speedGroup && pending) {
     speedGroup.hidden = state.executors?.codex.available === false;
-    const selected = choiceSpeedDraft?.dispatchId === pending.dispatch_id ? choiceSpeedDraft.speed : fast;
-    document.querySelectorAll<HTMLInputElement>('input[name="choice-speed"]').forEach(input => {
-      input.checked = input.value === selected;
-      input.disabled = !bound || choiceBusy || speedGroup.hidden;
-    });
-    document.getElementById('choice-speed-hint')!.textContent = state.configured_fast == null
-      ? '随配置时由 Codex 决定' : '当前配置为' + (state.configured_fast ? ' Fast' : '标准');
+    const value = choiceFastEnabled(pending);
+    const toggle = document.getElementById('choice-fast') as HTMLButtonElement;
+    toggle.disabled = !bound || choiceBusy || speedGroup.hidden;
+    toggle.setAttribute('aria-checked', String(value));
+    toggle.title = value ? '本单使用 Fast。点击切换到标准速度。' : '本单使用标准速度。点击开启 Fast。';
+    toggle.setAttribute('aria-description', toggle.title);
   }
   const unknown = fast === 'inherit' && state.configured_fast == null;
   const enabled = fast === 'fast' || (fast === 'inherit' && state.configured_fast === true);
@@ -1046,7 +1045,7 @@ async function confirmDispatch(executor: Executor): Promise<void> {
   if (!app || choiceBusy || !pending || !conversation) return;
   const id = pending.dispatch_id;
   if (confirmingDispatches.has(id) || dispatchedChoices.has(id) || id === verifyingHostChoice) return;
-  const speed = choiceSpeedArgs(executor, pending);
+  const speed = executor === 'codex' ? {codex_speed: choiceFastEnabled(pending) ? 'fast' : 'standard'} : {};
   confirmingDispatches.set(id, executor);
   if (!hostConversation) viewedConversation = conversation;
   pinnedTarget = {dispatchId:id};
@@ -2807,13 +2806,13 @@ function wireControls(): void {
     void submitSetting('set_codex_dispatch_speed', { speed,
       ...(state.pending_choice ? { dispatch_id: state.pending_choice.dispatch_id } : {}) });
   }
-  document.querySelectorAll<HTMLInputElement>('input[name="choice-speed"]').forEach(input => {
-    input.onchange = () => {
-      if (input.checked && state.pending_choice) {
-        choiceSpeedDraft = {dispatchId: state.pending_choice.dispatch_id, speed: input.value as CodexSpeed};
-      }
-    };
-  });
+  const choiceFast = document.getElementById('choice-fast') as HTMLButtonElement | null;
+  if (choiceFast) choiceFast.onclick = () => {
+    const pending = state.pending_choice;
+    if (!pending) return;
+    choiceSpeedDraft = {dispatchId: pending.dispatch_id, fast: !choiceFastEnabled(pending)};
+    render();
+  };
   document.querySelectorAll<HTMLButtonElement>('[data-fast]').forEach((btn) => {
     btn.onclick = () => saveSpeed(btn.getAttribute('aria-checked') === 'true' ? 'standard' : 'fast');
   });
