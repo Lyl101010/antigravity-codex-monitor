@@ -377,7 +377,7 @@ def model_policy(db):
 def require_override(db):
     if model_policy(db) != "allow_override":
         guide = (f"请将 {POLICY_ENV} 设为 allow_override 后重载 Monitor。" if POLICY_ENV in os.environ
-                 else "请在面板的 Codex 模型设置中开启「允许按单指定」。")
+                 else "请在面板的 Codex 模型设置中开启「自定义」。")
         raise ModelPolicyError("model_override_locked", "Codex 模型当前跟随配置。" + guide)
 
 

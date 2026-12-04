@@ -5,7 +5,6 @@ import esbuild from 'esbuild';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const outDir = path.resolve(here, '..', 'plugin', 'ui');
-const panelVersion = JSON.parse(fs.readFileSync(path.join(here, '..', 'plugin', 'plugin.json'), 'utf8')).version;
 fs.mkdirSync(outDir, { recursive: true });
 
 const built = await esbuild.build({
@@ -888,11 +887,11 @@ ${dshLicense}
           <span><span class="follow-long">自动</span>跟随</span>
         </button>
         <span class="update-anchor">
-          <button id="check-update-btn" class="icon-btn" type="button" hidden>检查更新<span class="monitor-version">v${panelVersion}</span></button>
+          <button id="check-update-btn" class="icon-btn" type="button" hidden>检查更新</button>
           <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
             <span id="more-menu" role="menu" aria-label="更多操作" hidden>
               <small id="menu-access-note" hidden>写任务完全访问</small>
-              <button role="menuitem" id="menu-check-update" hidden>检查版本更新<span class="monitor-version">v${panelVersion}</span></button>
+              <button role="menuitem" id="menu-check-update" hidden>检查更新</button>
               <button role="menuitem" id="menu-detect" hidden>重新检测执行器</button>
               <button role="menuitem" id="menu-reset" hidden>随配置</button>
               <button role="menuitem" data-target="theme-btn">切换浅色 / 深色主题</button>
@@ -960,21 +959,18 @@ ${dshLicense}
       <div class="delete-actions"><button type="button" data-delete-cancel autofocus>取消</button><button type="button" data-delete-confirm disabled>永久删除</button></div>
     </dialog>
     <dialog id="model-settings" class="choice" aria-labelledby="model-title">
-      <div class="choice-head"><h2 id="model-title">Codex 模型</h2>
+      <div class="choice-head"><h2 id="model-title" tabindex="-1" autofocus>Codex 模型</h2>
         <form method="dialog"><button class="choice-later">关闭</button></form></div>
-      <section class="model-group" aria-labelledby="model-policy-label">
-        <div class="model-group-heading">
-          <span id="model-policy-label">模型策略</span>
-          <span id="model-managed" class="model-badge" hidden>由环境配置管理</span>
-          <span class="model-scope">本机所有对话</span>
+      <div id="model-policy" role="group" aria-label="模型策略">
+        <button type="button" data-model-policy="inherit_only" aria-pressed="true">跟随配置</button>
+        <button type="button" data-model-policy="allow_override" aria-pressed="false">自定义</button>
+      </div>
+      <small id="model-managed" class="model-note" hidden>由环境配置管理</small>
+      <section id="model-preset" class="model-section" aria-labelledby="model-preset-label" hidden>
+        <div class="model-field-heading">
+          <div><span id="model-preset-label">默认模型</span><small class="model-scope">所有对话</small></div>
+          <button id="model-manual-toggle" type="button" aria-expanded="false" aria-controls="model-manual">输入模型 ID</button>
         </div>
-        <div id="model-policy" role="group" aria-labelledby="model-policy-label">
-          <button type="button" data-model-policy="inherit_only" aria-pressed="true">跟随配置</button>
-          <button type="button" data-model-policy="allow_override" aria-pressed="false">允许按单指定</button>
-        </div>
-      </section>
-      <section id="model-preset" class="model-group" aria-labelledby="model-preset-label" hidden>
-        <div class="model-group-heading"><span id="model-preset-label">默认 Codex 模型</span><span class="model-scope">本机所有对话</span></div>
         <div id="model-picker">
           <button id="model-picker-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="model-options" aria-labelledby="model-preset-label model-picker-value">
             <span id="model-picker-value">跟随配置（不固定）</span>
@@ -982,28 +978,24 @@ ${dshLicense}
           </button>
           <div id="model-options" role="listbox" aria-labelledby="model-preset-label" hidden></div>
         </div>
-        <div id="model-preset-status" role="status"></div>
-        <div id="model-manual-tools">
-          <button id="model-manual-toggle" type="button" aria-expanded="false" aria-controls="model-manual">手动输入模型 ID</button>
-          <small id="catalog-status" role="status"></small>
-        </div>
+        <small id="catalog-status" class="model-note" role="status"></small>
         <form id="model-manual" novalidate hidden>
           <input id="model-id" aria-label="模型 ID" aria-describedby="model-status" placeholder="输入准确的模型 ID" maxlength="128" autocomplete="off" spellcheck="false" required>
           <button type="submit">确认</button>
         </form>
       </section>
-      <section class="model-group" aria-labelledby="effort-title">
-        <div class="model-group-heading"><span id="effort-title">下一单思考强度</span><span class="model-scope">当前对话</span></div>
-        <div id="effort-picker">
-          <button type="button" id="next-effort" aria-expanded="false" aria-controls="effort-options" aria-labelledby="effort-title effort-value">
+      <section id="effort-picker" class="model-section" aria-labelledby="effort-title">
+        <div class="effort-row">
+          <div><span id="effort-title">下一单思考强度</span><small class="model-scope">仅当前对话</small></div>
+          <button type="button" id="next-effort" aria-expanded="false" aria-controls="effort-options" aria-labelledby="effort-title effort-value" aria-describedby="effort-model">
             <span id="effort-value">智能分档</span>${pickerChevron}
           </button>
-          <div id="effort-options" role="group" aria-labelledby="effort-title" hidden>
-            ${['', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].map(level =>
-              `<button type="button" data-effort="${level}" aria-pressed="${!level}">${level || '智能分档'}</button>`).join('')}
-          </div>
         </div>
-        <small id="effort-model"></small>
+        <div id="effort-options" role="group" aria-labelledby="effort-title" hidden>
+          ${['', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].map(level =>
+            `<button type="button" data-effort="${level}" aria-pressed="${!level}">${level || '智能分档'}</button>`).join('')}
+        </div>
+        <small id="effort-model" class="model-note"></small>
       </section>
       <p id="model-status" class="choice-notice" role="status" hidden></p>
     </dialog>

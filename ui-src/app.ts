@@ -1626,7 +1626,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     metaEl.innerHTML = `
       <div class="thread-title-group" title="${esc(sess.cwd)}">
         <div class="thread-title-row">
-          <span class="thread-context-label">当前会话</span><span class="thread-name">${esc(sess.project)}</span>
+          <span class="thread-name">${esc(sess.project)}</span>
           ${waitingBadge(sess) || (sess.status === 'running' ? '<span class="header-run-dot" title="执行中"></span>' : '')}
         </div>
         <div class="thread-sub"><span class="who">${activeExecutor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}${esc(dirLabel)}</span><span class="info">${subBits.filter(Boolean).map(bit => `<span>${esc(bit!)}</span>`).join('')}</span></div>
@@ -2394,8 +2394,6 @@ function syncModelSettings(available: boolean): void {
   picker.setAttribute('aria-disabled', String(choiceBusy));
   document.getElementById('model-picker-value')!.textContent = saved || inheritModelLabel;
   syncModelSelection(saved);
-  document.getElementById('model-preset-status')!.textContent = saved ? '当前默认：' + saved + '（跨对话持续生效）'
-    : '当前跟随配置（仅在单次传参时覆盖）';
   const status = document.getElementById('model-status')!;
   status.textContent = choiceBusy ? '正在保存…' : modelError;
   status.hidden = !status.textContent;
@@ -2427,7 +2425,10 @@ function syncEffortOptions(): void {
   trigger.disabled = !hasLevels && !saved;
   trigger.setAttribute('aria-disabled', String(trigger.disabled || choiceBusy));
   document.getElementById('effort-value')!.textContent = saved || '智能分档';
-  document.getElementById('effort-model')!.textContent = hasLevels ? row!.model : '当前模型的可选档位暂不可用';
+  const visibleModel = state.codex_model_policy === 'allow_override' && state.default_codex_model;
+  const hint = document.getElementById('effort-model')!;
+  if (hasLevels && row) hint.textContent = row.model === visibleModel ? '' : '适用模型：' + row.model;
+  else hint.textContent = '当前模型的可选档位暂不可用';
 }
 
 function appendModelOptions(models: CatalogModel[]): void {

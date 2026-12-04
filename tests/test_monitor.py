@@ -1942,7 +1942,7 @@ function fixture({ web = false, search = '', controls = false } = {}) {
       picks.push({dataset: {routePick:key}, setAttribute() {}}, {dataset:{pick:key}, setAttribute() {}});
     }
     for (const id of ['choice-model','model-settings-btn','model-entry-value','model-entry-effort','model-preset','model-managed',
-                      'model-policy','model-status','model-preset-status','model-id','model-picker','model-picker-btn',
+                      'model-policy','model-status','model-id','model-picker','model-picker-btn',
                       'model-picker-value','model-manual','model-manual-toggle','catalog-status',
                       'model-options','model-settings']) nodes[id] = element();
     policyButtons.push(...['inherit_only','allow_override'].map(modelPolicy => Object.assign(element(), {dataset:{modelPolicy}})));
@@ -2264,7 +2264,7 @@ function session(session_id, project, turns) {
   chooseModel(modelA);
   assert.equal(panel.requests.at(-1).args.arguments.model, 'vendor/A');
   await reply({...unlocked,default_codex_model:'vendor/A'});
-  assert.equal(nodes['model-preset-status'].textContent, '当前默认：vendor/A（跨对话持续生效）');
+  assert.equal(nodes['model-picker-value'].textContent, 'vendor/A');
   assert.equal(nodes['model-settings-btn'].title, 'Codex 模型：vendor/A，下一单思考强度：智能分档');
   picker.onclick();
   assert.equal(list.children.length, 3);
@@ -2296,7 +2296,7 @@ function session(session_id, project, turns) {
   chooseModel(inherit);
   assert.equal(panel.requests.at(-1).args.arguments.model, '');
   await reply({...unlocked,default_codex_model:null});
-  assert.equal(nodes['model-preset-status'].textContent, '当前跟随配置（仅在单次传参时覆盖）');
+  assert.equal(nodes['model-picker-value'].textContent, '跟随配置（不固定）');
   nodes['model-settings'].close();
   nodes['model-settings-btn'].onclick();
   await reply({models:[],error:'offline'});
@@ -2457,8 +2457,7 @@ function session(session_id, project, turns) {
   assert.equal(toast.textContent, '');
   wide.onclick();
   await settleCheck({installed_version:'2.3.5', latest_release_version:'2.3.4'});
-  assert.equal(toast.textContent, '本机已安装 v2.3.5，GitHub 正式版 v2.3.4');
-  assert.match(narrow.title, /已安装 v2\.3\.5/);
+  assert.equal(toast.textContent, '暂无可用更新');
 
   wide.onclick();
   await settleCheck({check_error: '暂时无法检查 GitHub 版本'});

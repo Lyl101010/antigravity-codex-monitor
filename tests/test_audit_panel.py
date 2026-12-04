@@ -95,8 +95,11 @@ async function run(){
   q('#model-settings-btn').click();
   await until(()=>!q('#next-effort').disabled && !q('[data-effort="ultra"]').hidden,'ultra for configured model');
   const effort=q('#next-effort'), modelPicker=q('#model-picker-btn');
-  check(effort.getBoundingClientRect().left===modelPicker.getBoundingClientRect().left &&
-        effort.getBoundingClientRect().width===modelPicker.getBoundingClientRect().width,'picker alignment');
+  const rect=el=>el.getBoundingClientRect();
+  check(q('[data-model-policy="allow_override"]').textContent==='自定义','custom policy label');
+  check(q('#check-update-btn').textContent==='检查更新' && q('#menu-check-update').textContent==='检查更新','update controls');
+  check(rect(q('#effort-title')).left===rect(modelPicker).left &&
+        Math.abs(rect(effort).right-rect(modelPicker).right)<1,'settings rows alignment');
   effort.click();q('[data-effort="ultra"]').click();
   await until(()=>q('#model-entry-effort').textContent==='ultra'&&effort.getAttribute('aria-disabled')==='false','save effort');
   q('#model-settings').close();await wait(40);
