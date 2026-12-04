@@ -506,6 +506,7 @@ class WorkspacePlan:
     create: bool = False
     resume_source: Path | None = None
     parallel_source: Path | None = None
+    plain_folder: bool = False
 
     @property
     def resource_path(self):
@@ -533,7 +534,8 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), par
             resource = checkouts / cwd.relative_to(checkouts).parts[0]
         else:
             resource = git_root(cwd, writing=True) if job["mode"] == "write" else None
-        return WorkspacePlan(cwd, repo=resource, resume_source=cwd)
+        return WorkspacePlan(cwd, repo=resource, resume_source=cwd,
+                             plain_folder=job["mode"] == "write" and resource is None)
     if job["resume"]:
         cwd = resume_directory or previous_directory(job, root, cwd) or cwd
         if cwd is None:
@@ -543,7 +545,8 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), par
         cwd = previous_directory(job, root)
         if cwd is None:
             cwd = root / "conversations" / ("chat-" + digest(conversation))
-            return WorkspacePlan(physical_path(cwd), create=True)
+            plain = job["mode"] == "write" and (not cwd.exists() or git_root(cwd, writing=True) is None)
+            return WorkspacePlan(physical_path(cwd), create=True, plain_folder=plain)
     reuse = scratch_session(cwd, root)
     writing = job["mode"] == "write"
     parent = root / "worktrees"
@@ -551,7 +554,7 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), par
         return WorkspacePlan(cwd, resume_source=native)
     repo = git_root(cwd, writing=writing)
     if repo is None or reuse:
-        return WorkspacePlan(cwd, resume_source=native)
+        return WorkspacePlan(cwd, resume_source=native, plain_folder=writing and repo is None)
     managed = repo.parent == parent
     if managed:
         # A resumed worker may point directly at a checkout created before submodules were seeded.
@@ -596,6 +599,8 @@ def working_directory(job, resume_directory=None, *, plan=None):
     plan = plan or plan_working_directory(job, resume_directory)
     if physical_path(plan.directory) != plan.directory:
         raise ValueError(localize("任务目录的物理路径已更改：{0}", plan.directory))
+    if plan.plain_folder:
+        require_plain_workspace(plan.directory)
     if plan.create:
         plan.directory.mkdir(parents=True, exist_ok=True)
     if plan.target is None:
