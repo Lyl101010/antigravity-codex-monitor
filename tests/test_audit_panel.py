@@ -68,6 +68,7 @@ window.addEventListener('message',({source,data})=>{
   }
   if(name==='set_codex_dispatch_speed'){held=data.id;return;}
   if(name==='set_codex_model_policy'){state.codex_model_policy=data.params.arguments.policy;return reply(data.id,state);}
+  if(name==='set_default_codex_model'){state.default_codex_model=data.params.arguments.model;return reply(data.id,state);}
   if(name==='set_next_codex_effort'){state.next_codex_effort=data.params.arguments.effort;return reply(data.id,state);}
   if(name==='cancel_monitor_dispatch'){cancelId=data.id;return;}
   if(name==='list_codex_models')return reply(data.id,{models:[{model:'one',displayName:'One',configured:true,efforts:['medium','max','ultra']},{model:'two',efforts:['medium','max']}]});
@@ -79,6 +80,16 @@ async function run(){
   frame.src='panel.html';
   await until(()=>q('#chat-feed .round-pair'),'initial panel'); push();
   await until(()=>q('#model-settings-btn')&&!q('#model-settings-btn').hidden,'model picker');
+  state.pending_choice={dispatch_id:'pending-settings',prompt:'查看当前项目'};push();
+  await until(()=>q('#first-choice').open,'first dispatch');
+  q('#choice-effort').click();
+  await until(()=>q('#model-settings').open && !q('#next-effort').disabled,'settings from first dispatch');
+  q('#next-effort').click();q('[data-effort="max"]').click();
+  await until(()=>!q('#model-confirm').disabled && q('#effort-value').textContent==='max','effort saved');
+  q('#model-confirm').click();
+  await until(()=>!q('#model-settings').open && q('#first-choice').open,'confirm returns to first dispatch');
+  check(q('#choice-effort').textContent.includes('max') && q('#choice-effort svg') && q('#cancel-pending svg'),'dispatch actions');
+  state.pending_choice=null;push();await until(()=>!q('#first-choice').open,'clear pending fixture');
   t.pending_questions=[{question_id:'Q',attempt_id:'A',kind:'text_question',source:'text',reply_route:'live_steer',
     revision:1,questions:[{question:'选择哪个？',options:[{label:'甲'},{label:'乙'}]}]}];
   push();await until(()=>q('#thread-meta .question-badge'),'waiting badge');
@@ -137,9 +148,11 @@ async function run(){
   state.default_codex_model='two';push();
   await until(()=>!q('[data-effort="max"]').hidden&&q('[data-effort="ultra"]').hidden,'only supported levels');
   q('#model-manual-toggle').click();
-  q('#model-id').value='-invalid';q('#model-manual').requestSubmit();
+  q('#model-id').value='-invalid';q('#model-confirm').click();
   await until(()=>q('#model-status').textContent.includes('模型 ID'),'local validation');
-  q('#model-settings').close();await wait(50);
+  check(q('#model-settings').open,'invalid manual input closed dialog');
+  q('#model-id').value='manual/A';q('#model-id').dispatchEvent(new Event('input'));q('#model-confirm').click();
+  await until(()=>!q('#model-settings').open && q('#model-entry-value').textContent==='manual/A','confirm saves typed model');
   check(!q('#route-notice').textContent.includes('模型 ID'),'error escaped dialog');
 
   q('#route-fast [data-fast]').click();await until(()=>held!=null,'setting request');

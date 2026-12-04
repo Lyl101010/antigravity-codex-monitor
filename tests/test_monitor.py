@@ -1945,7 +1945,7 @@ function fixture({ web = false, search = '', controls = false } = {}) {
     for (const id of ['choice-model','model-settings-btn','model-entry-value','model-entry-effort','model-preset','model-managed',
                       'model-policy','model-status','model-id','model-picker','model-picker-btn',
                       'model-picker-value','model-manual','model-manual-toggle','catalog-status',
-                      'model-options','model-settings','model-settings-body']) nodes[id] = element();
+                      'model-options','model-settings','model-settings-body','model-confirm']) nodes[id] = element();
     policyButtons.push(...['inherit_only','allow_override'].map(modelPolicy => Object.assign(element(), {dataset:{modelPolicy}})));
     Object.assign(nodes['model-settings'], {
       showModal(){this.open=true}, close(){this.open=false;this.events.close()},

@@ -977,7 +977,8 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   if (effortButton) {
     effortButton.hidden = !showModels;
     effortButton.disabled = choiceBusy;
-    effortButton.textContent = state.next_codex_effort ? 'Codex 思考强度 ' + state.next_codex_effort : '设置 Codex 思考强度';
+    document.getElementById('choice-effort-label')!.textContent = state.next_codex_effort
+      ? 'Codex 思考强度 ' + state.next_codex_effort : '设置 Codex 思考强度';
   }
   if (document.getElementById('model-settings-btn')) {
     syncModelSettings(showModels);
@@ -990,8 +991,6 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     const toggle = document.getElementById('choice-fast') as HTMLButtonElement;
     toggle.disabled = !bound || choiceBusy || speedGroup.hidden;
     toggle.setAttribute('aria-checked', String(value));
-    const label = speedGroup.querySelector?.('[data-choice-speed-label]');
-    if (label) label.textContent = value ? '本单速度 · Fast' : '本单速度 · 标准';
     toggle.title = value ? '本单使用 Fast。点击切换到标准速度。' : '本单使用标准速度。点击开启 Fast。';
     toggle.setAttribute('aria-description', toggle.title);
   }
@@ -2420,6 +2419,7 @@ function syncModelSettings(available: boolean): void {
   picker.setAttribute('aria-disabled', String(!enabled || choiceBusy));
   syncModelSelection(saved);
   const status = document.getElementById('model-status')!;
+  (document.getElementById('model-confirm') as HTMLButtonElement).disabled = choiceBusy;
   status.textContent = choiceBusy ? '正在保存…' : modelError;
   status.hidden = !status.textContent;
   syncEffortOptions();
@@ -2485,7 +2485,7 @@ function toggleManualModel(open: boolean): void {
   const form = document.getElementById('model-manual')!;
   if (open && form.hidden) {
     const input = document.getElementById('model-id') as HTMLInputElement;
-    input.value = state.default_codex_model || '';
+    input.defaultValue = input.value = state.default_codex_model || '';
     input.setAttribute('aria-invalid', 'false');
   }
   form.hidden = !open;
@@ -2659,9 +2659,14 @@ function wireModelSettings(): void {
       syncModelSettings(true);
     }
   };
-  (document.getElementById('model-manual') as HTMLFormElement).onsubmit = async event => {
+  const manualForm = document.getElementById('model-manual') as HTMLFormElement;
+  manualForm.onsubmit = async event => {
     event.preventDefault();
     if (choiceBusy) return;
+    if (manualForm.hidden || input.value === input.defaultValue) {
+      if (!modelError) dialog.close();
+      return;
+    }
     input.focus();
     const model = input.value.replace(/^ +| +$/g, '');
     if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) {
@@ -2673,10 +2678,11 @@ function wireModelSettings(): void {
     const conversation = state.conversation_id;
     input.setAttribute('aria-invalid', 'false');
     await submitSetting('set_default_codex_model', {model});
-    if (dialog.open && conversation === state.conversation_id && modelError) {
+    if (!dialog.open || conversation !== state.conversation_id) return;
+    if (modelError) {
       input.setAttribute('aria-invalid', 'true');
       input.focus();
-    }
+    } else if (state.default_codex_model === model && input.value.trim() === model) dialog.close();
   };
 }
 

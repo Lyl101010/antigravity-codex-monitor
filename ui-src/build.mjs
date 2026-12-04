@@ -32,6 +32,8 @@ const dshSilhouette = dshIcon.match(/<path d="(M968\.002[^"]+)"/)?.[1];
 if (!dshSilhouette) throw new Error('Missing DSH routing icon');
 const arrow = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4"/></svg>';
 const pickerChevron = '<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>';
+const slidersIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h3m4 0h7M3 14h7m4 0h3"/><circle cx="8" cy="6" r="2"/><circle cx="12" cy="14" r="2"/></svg>';
+const trashIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5h13M7.5 5.5V4A1 1 0 0 1 8.5 3h3a1 1 0 0 1 1 1v1.5M5.5 5.5l.7 10.4A1.3 1.3 0 0 0 7.5 17h5a1.3 1.3 0 0 0 1.3-1.1l.7-10.4M8.5 8.5v5M11.5 8.5v5"/></svg>';
 const fastTrack = (icon = '') => `<span class="fast-track" aria-hidden="true"><span class="fast-particles"><i></i><i></i><i></i><i></i><i></i><i></i></span><span class="fast-thumb">${icon}</span></span>`;
 const fastControl = (label) => `<span class="fast-group">
   <button type="button" class="fast-switch" role="switch" aria-label="${label}" aria-checked="false" id="choice-fast">
@@ -161,7 +163,22 @@ const css = `
 .choice-pick:hover:enabled { transform: translateY(-1px); border-color: var(--tone); box-shadow: 0 4px 12px #0001; }
 .choice-pick:hover:enabled .pick-arrow { transform: translateX(2px); }
 .choice button:disabled, .route-control button:disabled { opacity: .55; cursor: default; }
-.choice-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 12px 2px 0; color: var(--ink-2); font: 12px var(--sans); }
+.choice-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-top: 14px; color: var(--ink-2); font: 12px var(--sans); }
+.choice-foot .fast-group { margin-inline-start: auto; }
+#choice-effort, #cancel-pending { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+#choice-effort {
+  min-height: 34px; padding: 6px 11px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--clay) 23%, var(--border-soft));
+  background: var(--clay-soft); color: color-mix(in srgb, var(--clay) 65%, var(--ink)); font: 600 13px/1.4 var(--sans);
+}
+#choice-effort:hover:enabled { border-color: var(--clay); }
+#choice-effort svg, #cancel-pending svg { width: 16px; height: 16px; flex: none; }
+@media (max-width: 360px) {
+  .choice-foot { column-gap: 6px; }
+  #choice-effort { padding-inline: 8px; font-size: 12px; }
+}
+.choice-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 14px; padding-top: 8px; border-top: 1px solid var(--border-soft); }
+#cancel-pending { margin-inline-start: -5px; min-height: 30px; padding: 4px 5px; border: 0; border-radius: 8px; background: transparent; color: var(--ink-2); font: 12px/1.4 var(--sans); }
+#cancel-pending:hover:enabled { color: var(--crimson); background: var(--crimson-soft); }
 .choice-note { margin: 14px 0 0; color: var(--ink-2); font-size: 12px; }
 .choice-notice:not(:empty) { margin-top: 10px; color: var(--ink-2); font-size: 12px; }
 .reopen-choice { margin: 6px 12px; align-self: flex-start; padding: 6px 12px; background: var(--clay-soft); color: var(--ink); }
@@ -949,7 +966,7 @@ ${dshLicense}
     <button type="button" id="reopen-choice" class="reopen-choice" hidden>待派任务 · 选择执行器</button>
     <div id="conversation-menu" role="menu" aria-label="对话操作" hidden>
       <button type="button" role="menuitem" data-menu-stop disabled><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="4.5" y="4.5" width="11" height="11" rx="2"/></svg><span data-stop-label>中止本单</span></button>
-      <button type="button" role="menuitem" data-menu-delete><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5h13M7.5 5.5V4A1 1 0 0 1 8.5 3h3a1 1 0 0 1 1 1v1.5M5.5 5.5l.7 10.4A1.3 1.3 0 0 0 7.5 17h5a1.3 1.3 0 0 0 1.3-1.1l.7-10.4M8.5 8.5v5M11.5 8.5v5"/></svg>永久删除此对话</button>
+      <button type="button" role="menuitem" data-menu-delete>${trashIcon}永久删除此对话</button>
       <p data-stop-error role="alert" hidden></p>
     </div>
     <dialog id="delete-dialog" aria-labelledby="delete-heading" aria-describedby="delete-title delete-detail">
@@ -981,7 +998,6 @@ ${dshLicense}
           </div>
           <form id="model-manual" novalidate hidden>
             <input id="model-id" aria-label="模型 ID" aria-describedby="model-status" placeholder="输入准确的模型 ID" maxlength="128" autocomplete="off" spellcheck="false" required>
-            <button type="submit">确认</button>
           </form>
           <small id="catalog-status" class="model-note" role="status"></small>
         </section>
@@ -1000,6 +1016,9 @@ ${dshLicense}
         </section>
         <p id="model-status" class="choice-notice" role="status" hidden></p>
       </div>
+      <div class="model-settings-footer">
+        <button id="model-confirm" type="submit" form="model-manual">确认</button>
+      </div>
     </dialog>
     <dialog id="first-choice" class="choice" aria-labelledby="choice-title" aria-describedby="choice-summary">
       <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span>
@@ -1012,12 +1031,16 @@ ${dshLicense}
         <button type="button" data-pick="codex" class="choice-pick" aria-label="派给 Codex"><span class="pick-medal" id="choice-codex" aria-hidden="true"></span><span class="pick-name">派给 Codex<small>Codex CLI</small></span><span class="pick-arrow">${arrow}</span></button>
         <button type="button" data-pick="dsh" class="choice-pick" aria-label="派给 DSH"><span class="pick-medal" id="choice-dsh" aria-hidden="true"></span><span class="pick-name">派给 DSH<small>DeepSeek Harness</small></span><span class="pick-arrow">${arrow}</span></button>
       </div>
-      <div id="choice-speed" class="choice-foot"><span data-choice-speed-label>本单速度 · 标准</span>${fastControl("本单 Codex Fast")}</div>
-      <button id="choice-effort" class="choice-later" type="button">设置 Codex 推理档位</button>
+      <div id="choice-speed" class="choice-foot">
+        <button id="choice-effort" type="button" aria-haspopup="dialog" aria-controls="model-settings">${slidersIcon}<span id="choice-effort-label">设置 Codex 思考强度</span></button>
+        ${fastControl("本单 Codex Fast")}
+      </div>
       <p class="choice-note">本对话会记住选择，之后可在顶栏改派。</p>
       <div id="choice-notice" class="choice-notice" role="status"></div>
-      <button id="cancel-pending" type="button" class="choice-later">撤销这笔待派单</button>
-      <button type="button" data-retry class="retry-detect" hidden>重试检测</button>
+      <div class="choice-footer">
+        <button id="cancel-pending" type="button">${trashIcon}撤销这笔待派单</button>
+        <button type="button" data-retry class="retry-detect" hidden>重试检测</button>
+      </div>
     </dialog>
     <div id="route-notice" class="route-notice" role="status" tabindex="-1" hidden><span id="route-message"></span>
       <button type="button" data-retry class="retry-detect" hidden>重试检测</button>
