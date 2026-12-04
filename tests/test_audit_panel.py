@@ -53,6 +53,7 @@ const first=job('first',baseline), t=first.turns[0];
 const state={sessions:[first],conversation_id:'chat',route_executor:'codex',codex_model_policy:'allow_override',
   configured_fast:true,history_version:3,executors:{codex:{available:true},dsh:{available:true}}};
 let held, cancelId, polls=0, failPoll=false, unchanged=false;
+const modelWrites=[];let failSave=false;
 const post=message=>frame.contentWindow.postMessage({jsonrpc:'2.0',...message},location.origin);
 const reply=(id,data)=>post({id,result:{content:[],structuredContent:data}});
 const push=()=>post({method:'ui/notifications/tool-result',params:{content:[],structuredContent:state}});
@@ -67,9 +68,15 @@ window.addEventListener('message',({source,data})=>{
     return reply(data.id,unchanged?{changed:false}:state);
   }
   if(name==='set_codex_dispatch_speed'){held=data.id;return;}
-  if(name==='set_codex_model_policy'){state.codex_model_policy=data.params.arguments.policy;return reply(data.id,state);}
-  if(name==='set_default_codex_model'){state.default_codex_model=data.params.arguments.model;return reply(data.id,state);}
-  if(name==='set_next_codex_effort'){state.next_codex_effort=data.params.arguments.effort;return reply(data.id,state);}
+  if(name==='save_codex_model_settings'){
+    const args=data.params.arguments;modelWrites.push(args);
+    if(failSave)return post({id:data.id,result:{isError:true,content:[],structuredContent:{error:'保存失败，请重试'}}});
+    if('policy' in args)state.codex_model_policy=args.policy;
+    if('model' in args)state.default_codex_model=args.model;
+    if('effort' in args)state.next_codex_effort=args.effort;
+    return reply(data.id,state);
+  }
+  if(['set_codex_model_policy','set_default_codex_model','set_next_codex_effort'].includes(name))modelWrites.push(name);
   if(name==='cancel_monitor_dispatch'){cancelId=data.id;return;}
   if(name==='list_codex_models')return reply(data.id,{models:[{model:'one',displayName:'One',configured:true,efforts:['medium','max','ultra']},{model:'two',efforts:['medium','max']}]});
   reply(data.id,{installed_version:'2.3.5'});
@@ -80,15 +87,32 @@ async function run(){
   frame.src='panel.html';
   await until(()=>q('#chat-feed .round-pair'),'initial panel'); push();
   await until(()=>q('#model-settings-btn')&&!q('#model-settings-btn').hidden,'model picker');
+  state.codex_model_policy='inherit_only';
   state.pending_choice={dispatch_id:'pending-settings',prompt:'查看当前项目'};push();
   await until(()=>q('#first-choice').open,'first dispatch');
   q('#choice-effort').click();
   await until(()=>q('#model-settings').open && !q('#next-effort').disabled,'settings from first dispatch');
+  check(!q('#defer-choice'),'redundant defer button');
+  q('[data-model-policy="allow_override"]').click();q('#model-picker-btn').click();q('[data-model="one"]').click();
   q('#next-effort').click();q('[data-effort="max"]').click();
-  await until(()=>!q('#model-confirm').disabled && q('#effort-value').textContent==='max','effort saved');
+  push();await wait(50);
+  check(!modelWrites.length && q('#model-picker-value').textContent==='one' && q('#effort-value').textContent==='max'
+    && q('#model-entry-value').textContent==='跟随配置' && q('#model-entry-effort').textContent==='智能分档','edits must stay local across refresh');
+  failSave=true;q('#model-confirm').click();
+  await until(()=>q('#model-status').textContent.includes('保存失败'),'failed confirm');
+  check(q('#model-settings').open && state.codex_model_policy==='inherit_only','failed save should preserve draft');
+  failSave=false;
   q('#model-confirm').click();
   await until(()=>!q('#model-settings').open && q('#first-choice').open,'confirm returns to first dispatch');
   check(q('#choice-effort').textContent.includes('max') && q('#choice-effort svg') && q('#cancel-pending svg'),'dispatch actions');
+  check(modelWrites.length===2 && modelWrites.every(a=>a.model==='one' && a.effort==='max' && a.policy==='allow_override'),'one combined write per confirm');
+  q('#choice-effort').click();await until(()=>!q('#next-effort').disabled,'reopen');
+  q('[data-model-policy="inherit_only"]').click();q('#next-effort').click();q('[data-effort=""]').click();
+  q('#model-settings .choice-later').click();
+  q('#choice-effort').click();await until(()=>!q('#next-effort').disabled,'reopen after close');
+  check(q('[data-model-policy="allow_override"]').getAttribute('aria-pressed')==='true' &&
+    q('#effort-value').textContent==='max','close discards edits');
+  q('#model-confirm').click();await wait(40);check(modelWrites.length===2,'unchanged confirm wrote settings');
   state.pending_choice=null;push();await until(()=>!q('#first-choice').open,'clear pending fixture');
   t.pending_questions=[{question_id:'Q',attempt_id:'A',kind:'text_question',source:'text',reply_route:'live_steer',
     revision:1,questions:[{question:'选择哪个？',options:[{label:'甲'},{label:'乙'}]}]}];
@@ -134,8 +158,9 @@ async function run(){
     }
   }
   effort.click();q('[data-effort="ultra"]').click();
-  await until(()=>q('#model-entry-effort').textContent==='ultra'&&effort.getAttribute('aria-disabled')==='false','save effort');
-  q('#model-settings').close();await wait(40);
+  check(q('#model-entry-effort').textContent==='max','toolbar must show confirmed effort');
+  q('#model-confirm').click();
+  await until(()=>q('#model-entry-effort').textContent==='ultra'&&!q('#model-settings').open,'save effort');
   for(const width of [320,390,780,960]){
     frame.style.width=width+'px';await wait(40);
     const label=q('#model-entry-effort'),box=label.getBoundingClientRect(),parent=q('#model-settings-btn').getBoundingClientRect();
@@ -144,14 +169,17 @@ async function run(){
   q('#model-settings-btn').click();
   await until(()=>!q('[data-effort="ultra"]').hidden,'reopened catalog');
   effort.click();q('[data-effort=""]').click();
-  await until(()=>q('#model-entry-effort').textContent==='智能分档'&&effort.getAttribute('aria-disabled')==='false','clear effort');
+  check(q('#effort-value').textContent==='智能分档' && q('#model-entry-effort').textContent==='ultra','preview clear effort');
   state.default_codex_model='two';push();
   await until(()=>!q('[data-effort="max"]').hidden&&q('[data-effort="ultra"]').hidden,'only supported levels');
   q('#model-manual-toggle').click();
   q('#model-id').value='-invalid';q('#model-confirm').click();
   await until(()=>q('#model-status').textContent.includes('模型 ID'),'local validation');
   check(q('#model-settings').open,'invalid manual input closed dialog');
-  q('#model-id').value='manual/A';q('#model-id').dispatchEvent(new Event('input'));q('#model-confirm').click();
+  q('#model-id').value='manual/A';q('#model-id').dispatchEvent(new Event('input'));
+  const beforeConfirm=modelWrites.length;q('#model-manual').requestSubmit();await wait(30);
+  check(q('#model-settings').open && modelWrites.length===beforeConfirm,'typing a model must wait for Confirm');
+  q('#model-confirm').click();
   await until(()=>!q('#model-settings').open && q('#model-entry-value').textContent==='manual/A','confirm saves typed model');
   check(!q('#route-notice').textContent.includes('模型 ID'),'error escaped dialog');
 

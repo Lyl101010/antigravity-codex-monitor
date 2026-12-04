@@ -1017,12 +1017,11 @@ ${dshLicense}
         <p id="model-status" class="choice-notice" role="status" hidden></p>
       </div>
       <div class="model-settings-footer">
-        <button id="model-confirm" type="submit" form="model-manual">确认</button>
+        <button id="model-confirm" type="button">确认</button>
       </div>
     </dialog>
     <dialog id="first-choice" class="choice" aria-labelledby="choice-title" aria-describedby="choice-summary">
-      <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span>
-        <button type="button" class="choice-later" id="defer-choice">稍后</button></div>
+      <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span></div>
       <h2 id="choice-title" tabindex="-1" autofocus>这次任务派给谁？</h2>
       <p id="choice-summary" class="choice-summary"></p>
       <p id="choice-model" class="choice-note" hidden></p>

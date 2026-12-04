@@ -382,13 +382,17 @@ def require_override(db):
 
 
 def set_model_policy(policy):
+    with connection(True) as db:
+        _write_model_policy(db, policy)
+
+
+def _write_model_policy(db, policy):
     if policy not in MODEL_POLICIES:
         raise ValueError("无效的 Codex 模型策略")
     if POLICY_ENV in os.environ:
         raise ValueError("模型策略由环境配置管理")
-    with connection(True) as db:
-        db.execute("""INSERT INTO model_policy (id,policy) VALUES (1,?)
-                      ON CONFLICT(id) DO UPDATE SET policy=excluded.policy""", (policy,))
+    db.execute("""INSERT INTO model_policy (id,policy) VALUES (1,?)
+                  ON CONFLICT(id) DO UPDATE SET policy=excluded.policy""", (policy,))
 
 
 def saved_model(db):
@@ -397,11 +401,15 @@ def saved_model(db):
 
 
 def set_default_model(model):
-    model = normalize_model(model)
     with connection(True) as db:
-        require_override(db)
-        db.execute("""INSERT INTO model_policy (id,policy,model) VALUES (1,'inherit_only',?)
-                      ON CONFLICT(id) DO UPDATE SET model=excluded.model""", (model,))
+        _write_default_model(db, model)
+
+
+def _write_default_model(db, model):
+    model = normalize_model(model)
+    require_override(db)
+    db.execute("""INSERT INTO model_policy (id,policy,model) VALUES (1,'inherit_only',?)
+                  ON CONFLICT(id) DO UPDATE SET model=excluded.model""", (model,))
 
 
 def freeze_model(db, job, executor, retry):
@@ -1130,13 +1138,28 @@ def set_speed(conversation, speed, job_id=""):
 
 def set_next_effort(conversation, effort):
     identity(conversation)
+    with connection(True) as db:
+        _write_next_effort(db, conversation, effort)
+
+
+def _write_next_effort(db, conversation, effort):
     if effort and effort not in EFFORTS:
         raise ValueError("无效的推理档位")
+    if effort:
+        db.execute("INSERT OR REPLACE INTO next_codex_effort VALUES (?,?)", (conversation, effort))
+    else:
+        db.execute("DELETE FROM next_codex_effort WHERE conversation=?", (conversation,))
+
+
+def save_model_settings(conversation, *, policy=None, model=None, effort=None):
+    identity(conversation)
     with connection(True) as db:
-        if effort:
-            db.execute("INSERT OR REPLACE INTO next_codex_effort VALUES (?,?)", (conversation, effort))
-        else:
-            db.execute("DELETE FROM next_codex_effort WHERE conversation=?", (conversation,))
+        if policy is not None:
+            _write_model_policy(db, policy)
+        if model is not None:
+            _write_default_model(db, model)
+        if effort is not None:
+            _write_next_effort(db, conversation, effort)
 
 
 def overview_conversation():

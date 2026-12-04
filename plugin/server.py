@@ -358,6 +358,14 @@ def set_default_codex_model(model: str, conversation_id: str, cwd: str = "") -> 
     return _route_result(lambda: routing.set_default_model(model), conversation_id, cwd=cwd)
 
 
+@mcp.tool(name="save_codex_model_settings", title="确认 Codex 模型设置", meta=APP_ONLY_META,
+          description="Apply confirmed changes to policy, default model and next dispatch effort together.")
+def save_codex_model_settings(conversation_id: str, policy: str | None = None, model: str | None = None,
+                              effort: str | None = None, cwd: str = "") -> CallToolResult:
+    return _route_result(lambda: routing.save_model_settings(conversation_id, policy=policy, model=model, effort=effort),
+                         conversation_id, cwd=cwd)
+
+
 @mcp.tool(name="list_codex_models", title="读取 Codex 模型目录", meta=APP_ONLY_META,
           description="List models and reasoning efforts for the local Codex configuration.")
 async def list_codex_models(conversation_id: str, cwd: str = "") -> CallToolResult:

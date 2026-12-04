@@ -24,6 +24,20 @@ import run_models
 
 
 class DispatchTests(unittest.TestCase):
+    def test_confirm_model_settings_is_atomic_and_only_updates_requested_fields(self):
+        def settings(chat):
+            ctx = routing.context_state(chat)
+            return ctx["codex_model_policy"], ctx["default_codex_model"], ctx["next_codex_effort"]
+
+        with self.assertRaisesRegex(ValueError, "档位"):
+            routing.save_model_settings("A", policy="allow_override", model="local/A", effort="invalid")
+        self.assertEqual(settings("A"), ("inherit_only", None, None))
+        routing.save_model_settings("A", policy="allow_override", model="local/A", effort="ultra")
+        self.assertEqual(settings("A"), ("allow_override", "local/A", "ultra"))
+        self.assertEqual(settings("B"), ("allow_override", "local/A", None))
+        routing.save_model_settings("A", policy="inherit_only", effort="")
+        self.assertEqual(settings("A"), ("inherit_only", "local/A", None))
+
     def test_long_terminal_receipt_delivery_and_refresh(self):
         import followup_hook as hook
         import dispatch_status

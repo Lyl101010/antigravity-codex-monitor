@@ -806,7 +806,7 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(title, 'Poll Codex State')
                 self.assertTrue(description)
                 self.assertEqual(meta, {'ui': {'visibility': ['app']}})
-                for name in ("set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"):
+                for name in ("save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"):
                     self.assertEqual(server.mcp.tools[name][2], {"ui": {"visibility": ["app"]}})
                 self.assertEqual(server.mcp.tools["continue_monitor_dispatch"][2], {"ui": {"visibility": ["model", "app"]}})
                 self.assertEqual(server.mcp.resources[app_uri], (
@@ -1273,7 +1273,7 @@ if sys.argv[1] != 'child':
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            panel_names = ["set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"]
+            panel_names = ["save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"]
             tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
                      "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "continue_monitor_dispatch", "reply_to_monitor_question", "set_monitor_executor", "set_codex_dispatch_speed")]
@@ -1934,7 +1934,7 @@ function fixture({ web = false, search = '', controls = false } = {}) {
     querySelectorAll(){return this.children},
   });
   if (controls) {
-    for (const id of ['route-control','route-fast','menu-reset','full-access-note','first-choice','choice-summary','defer-choice','choice-speed','choice-fast',
+    for (const id of ['route-control','route-fast','menu-reset','full-access-note','first-choice','choice-summary','choice-speed','choice-fast',
                       'cancel-pending','reopen-choice','choice-notice','route-notice','route-message','mixed-route']) nodes[id] = element();
     Object.assign(nodes['first-choice'], {open: false, showModal() { this.open = true; }, close() { this.open = false; }});
     nodes['reopen-choice'].focus = () => {};
@@ -2186,7 +2186,7 @@ function session(session_id, project, turns) {
   await reply(bound);
   assert.equal(nodes['first-choice'].open, false);
   panel.read('applyIncoming('+JSON.stringify(pending)+')');
-  nodes['defer-choice'].onclick();
+  nodes['first-choice'].oncancel({preventDefault(){}});
   panel.read('applyIncoming(state)');
   assert.equal(nodes['first-choice'].open, false);
   assert.equal(nodes['reopen-choice'].hidden, false);
@@ -2250,10 +2250,10 @@ function session(session_id, project, turns) {
   assert.equal(panel.requests.at(-1).args.name, 'list_codex_models');
   await reply({models:[{model:'vendor/A',displayName:'Example A'},{model:'vendor/B',displayName:'Example B'}]});
   const allow = panel.policyButtons[1];
+  const beforeEdits = panel.requests.length;
   nodes['model-policy'].events.click({target:{closest:()=>allow}});
-  assert.equal(panel.requests.at(-1).args.name, 'set_codex_model_policy');
+  assert.equal(panel.requests.length, beforeEdits);
   const unlocked = {...saved, route_executor:'codex', codex_model_policy:'allow_override'};
-  await reply(unlocked);
   assert.equal(allow.attrs['aria-pressed'], 'true');
   const picker = nodes['model-picker-btn'];
   const list = nodes['model-options'];
@@ -2264,18 +2264,16 @@ function session(session_id, project, turns) {
   picker.onclick();
   assert.equal(list.hidden, false);
   chooseModel(modelA);
-  assert.equal(panel.requests.at(-1).args.arguments.model, 'vendor/A');
-  await reply({...unlocked,default_codex_model:'vendor/A'});
+  assert.equal(panel.requests.length, beforeEdits);
   assert.equal(nodes['model-picker-value'].textContent, 'vendor/A');
-  assert.equal(nodes['model-settings-btn'].title, 'Codex 模型：vendor/A，下一单思考强度：智能分档');
+  assert.equal(nodes['model-settings-btn'].title, 'Codex 模型：跟随配置，下一单思考强度：智能分档');
   picker.onclick();
   assert.equal(list.children.length, 3);
   assert.equal(modelA.attrs['aria-selected'], 'true');
   nodes['model-picker'].events.keydown({key:'ArrowDown',preventDefault(){},stopPropagation(){}});
   assert.equal(panel.read('document.activeElement.dataset.model'), 'vendor/B');
   chooseModel(modelB);
-  assert.equal(panel.requests.at(-1).args.arguments.model, 'vendor/B');
-  await reply({...unlocked,default_codex_model:'vendor/B'});
+  assert.equal(panel.requests.length, beforeEdits);
   nodes['model-manual-toggle'].onclick();
   assert.equal(nodes['model-id'].value, 'vendor/B');
   nodes['model-id'].value = 'draft';
@@ -2283,28 +2281,33 @@ function session(session_id, project, turns) {
   assert.equal(nodes['model-id'].value, 'draft');
   nodes['model-manual-toggle'].onclick();
   nodes['model-manual-toggle'].onclick();
-  assert.equal(nodes['model-id'].value, 'updated');
+  assert.equal(nodes['model-id'].value, 'vendor/B');
   nodes['model-id'].value = '-invalid';
-  nodes['model-manual'].onsubmit({preventDefault(){}});
+  nodes['model-confirm'].onclick();
   assert.equal(panel.read("document.activeElement === document.getElementById('model-id')"), true);
   assert.equal(nodes['model-id'].attrs['aria-invalid'], 'true');
   assert.match(nodes['model-status'].textContent, /模型 ID/);
   assert.match(fs.readFileSync('../plugin/ui/app.html','utf8'), /id="model-id"[^>]*aria-describedby="model-status"/);
+  nodes['model-manual-toggle'].onclick();
   picker.onclick();
   nodes['model-picker'].events.keydown({key:'Escape',preventDefault(){},stopPropagation(){}});
   assert.equal(list.hidden, true);
   assert.equal(nodes['model-settings'].open, true);
   picker.onclick();
   chooseModel(inherit);
+  assert.equal(panel.requests.length, beforeEdits);
+  nodes['model-confirm'].onclick();
+  assert.equal(panel.requests.at(-1).args.name, 'save_codex_model_settings');
+  assert.equal(panel.requests.at(-1).args.arguments.policy, 'allow_override');
   assert.equal(panel.requests.at(-1).args.arguments.model, '');
   await reply({...unlocked,default_codex_model:null});
   assert.equal(nodes['model-picker-value'].textContent, '跟随配置（不固定）');
-  nodes['model-settings'].close();
+  assert.equal(nodes['model-settings'].open, false);
   nodes['model-settings-btn'].onclick();
   await reply({models:[],error:'offline'});
   assert.equal(nodes['model-manual'].hidden, false);
   nodes['model-id'].value = 'manual/A';
-  nodes['model-manual'].onsubmit({preventDefault(){}});
+  nodes['model-confirm'].onclick();
   assert.equal(panel.requests.at(-1).args.arguments.model, 'manual/A');
   await reply({...unlocked,default_codex_model:'manual/A'});
   panel.read("applyIncoming({...state,codex_model_policy:'inherit_only'})");
