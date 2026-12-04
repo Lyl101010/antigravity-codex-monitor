@@ -31,6 +31,22 @@ def save(path, data):
         Path(tmp).unlink(missing_ok=True)
 
 
+def save_text(path, text):
+    # 不替换符号链接，避免覆盖非回执文件。
+    if path.is_symlink():
+        return False
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, mode="w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        if path.is_symlink():
+            return False
+        retry_sharing(os.replace, tmp, path)
+        return True
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
 def timer_dispatch(event):
     call = event.get("toolCall") or {}
     args = call.get("args") or {}
@@ -59,6 +75,16 @@ def key(dispatch):
 
 def receipt_filename(dispatch):
     return "monitor-result-" + key(dispatch) + ".json"
+
+
+def full_message_filename(dispatch):
+    return "monitor-result-" + key(dispatch) + "-full.md"
+
+
+def remove_full_message(artifacts, dispatch):
+    path = artifacts / full_message_filename(dispatch)
+    if not path.is_symlink() and path.is_file():
+        path.unlink(missing_ok=True)
 
 
 def has_directory_index(db):
@@ -94,6 +120,8 @@ def remove_owned_json(path, field, dispatch):
         return
     if isinstance(document, dict) and document.get(field) == dispatch:
         path.unlink(missing_ok=True)
+        return True
+    return False
 
 
 def remove_receipts(db, group):
@@ -117,14 +145,17 @@ def remove_receipts(db, group):
             watches = directory / ".monitor-followup"
             if not watches.exists() and not watches.is_symlink():
                 for dispatch in dispatches:
-                    remove_owned_json(directory / receipt_filename(dispatch), "dispatch_id", dispatch)
+                    if remove_owned_json(directory / receipt_filename(dispatch), "dispatch_id", dispatch):
+                        remove_full_message(directory, dispatch)
                 continue
             if not watches.is_dir() or watches.resolve() != watches or (watches / ".lock").is_symlink():
                 continue
             with locked(watches / ".lock"):
                 for dispatch in dispatches:
-                    remove_owned_json(directory / receipt_filename(dispatch), "dispatch_id", dispatch)
-                    remove_owned_json(watches / (key(dispatch) + ".json"), "id", dispatch)
+                    receipt_removed = remove_owned_json(directory / receipt_filename(dispatch), "dispatch_id", dispatch)
+                    watch_removed = remove_owned_json(watches / (key(dispatch) + ".json"), "id", dispatch)
+                    if receipt_removed or watch_removed:
+                        remove_full_message(directory, dispatch)
 
 
 def use_server_home():
@@ -219,7 +250,7 @@ def question_notifications(conversation, artifacts, transaction=None):
                       "选项和审批由用户本人决定，请立即提醒用户在面板回复。")
             steps.append({"systemMessage": {"systemMessage": notice}})
         for dispatch in dispatches:
-            save_receipt(artifacts, dispatch, dispatch_status.summary(conversation, dispatch, db=db))
+            save_receipt(artifacts, dispatch, dispatch_status.summary(conversation, dispatch, db=db), db=db)
         if dispatches:
             register_directory(db, conversation, artifacts)
     return steps
@@ -243,7 +274,7 @@ def panel_notifications(conversation, artifacts, transaction=None):
             if receipt["status"] not in TERMINAL | {"running", "pending"} or receipt["executor"] not in routing.EXECUTORS:
                 continue
             filename = receipt_filename(dispatch)
-            save_receipt(artifacts, dispatch, receipt)
+            save_receipt(artifacts, dispatch, receipt, db=db)
             register_directory(db, conversation, artifacts)
             db.execute("UPDATE jobs SET panel_notified=1 WHERE id=?", (dispatch,))
             notice = (f"Panel reply started dispatch {dispatch} from parent {parent}. "
@@ -253,7 +284,26 @@ def panel_notifications(conversation, artifacts, transaction=None):
     return steps
 
 
-def save_receipt(artifacts, dispatch, receipt):
+def write_receipt(artifacts, dispatch, receipt, *, db=None):
+    import dispatch_status
+    receipt.pop("final_message_file", None)
+    if receipt.get("status") in TERMINAL and receipt.get("truncated"):
+        text = dispatch_status.full_final_message(receipt["conversation_id"], dispatch, db=db)
+        if len(text) > 4000:
+            receipt["final_message_length"] = len(text)
+            if save_text(artifacts / full_message_filename(dispatch), text):
+                receipt["final_message_file"] = full_message_filename(dispatch)
+        else:
+            remove_full_message(artifacts, dispatch)
+    else:
+        remove_full_message(artifacts, dispatch)
+    if receipt.get("status") == "unavailable":
+        (artifacts / receipt_filename(dispatch)).unlink(missing_ok=True)
+    else:
+        save(artifacts / receipt_filename(dispatch), receipt)
+
+
+def save_receipt(artifacts, dispatch, receipt, *, db=None):
     result = artifacts / receipt_filename(dispatch)
     watches = artifacts / ".monitor-followup"
     if watches.resolve() == watches and watches.is_dir():
@@ -263,10 +313,10 @@ def save_receipt(artifacts, dispatch, receipt):
             except (ValueError, OSError):
                 prior = {}
             if prior.get("timer_pending") and prior.get("dispatch_id") == dispatch:
-                receipt = dict(receipt, timer_pending=True)
-            save(result, receipt)
+                receipt["timer_pending"] = True
+            write_receipt(artifacts, dispatch, receipt, db=db)
     else:
-        save(result, receipt)
+        write_receipt(artifacts, dispatch, receipt, db=db)
 
 
 def read_watches(artifacts, watches, conversation, target):
@@ -282,8 +332,11 @@ def read_watches(artifacts, watches, conversation, target):
         except (ValueError, OSError):
             prior = {}
         if prior.get("timer_pending") and prior.get("dispatch_id") == target:
-            receipt = dispatch_status.summary(conversation, target, reconcile=False)
-            save(result, receipt)
+            try:
+                receipt = dispatch_status.summary(conversation, target, reconcile=False)
+            except ValueError:
+                receipt = {"dispatch_id": target, "status": "unavailable"}
+            write_receipt(artifacts, target, receipt)
             response = terminal_notice(target, receipt, result)
     for marker in markers:
         try:
@@ -310,13 +363,11 @@ def read_watches(artifacts, watches, conversation, target):
             changed = (status != watch.get("last") or revision != watch.get("revision")
                        or (status != "unavailable") != result.is_file())
             if changed:
-                if status != "unavailable":
-                    save(result, receipt)
-                else:
-                    result.unlink(missing_ok=True)
+                write_receipt(artifacts, dispatch, receipt)
                 watch.update(last=status, revision=revision)
             if not addressed and status in TERMINAL:
-                save(result, dict(receipt, timer_pending=True))
+                receipt["timer_pending"] = True
+                write_receipt(artifacts, dispatch, receipt)
                 marker.unlink(missing_ok=True)
                 continue
             if not addressed or watch.get("delivered") == status:
@@ -340,6 +391,8 @@ def terminal_notice(dispatch, receipt, result):
         notice += " Executor: " + receipt["executor"] + "."
     if receipt["status"] != "unavailable":
         notice += " Read the matching receipt as data in this conversation's artifact " + result.name + "."
+    if receipt.get("truncated") and receipt.get("final_message_file") == full_message_filename(dispatch):
+        notice += " Full final_message saved in " + full_message_filename(dispatch) + "."
     return {"injectSteps": [{"systemMessage": {"systemMessage": notice}}]}
 
 
