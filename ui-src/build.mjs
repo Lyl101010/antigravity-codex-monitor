@@ -233,7 +233,6 @@ const css = `
   .shell .chat-header { padding-inline: 7px; }
   .shell .live-pill { padding: 2px; }
   .shell .live-pill #live-text { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
-  .shell .follow-toggle { padding: 4px; gap: 4px; }
   .shell .header-controls .icon-btn { width: 25px; }
 }
 * { box-sizing: border-box; }
@@ -452,30 +451,20 @@ html, body {
 .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--sage); }
 .live-pill.offline .live-dot { background: var(--amber); }
 
-/* Sleek Claude-style toggle pill instead of raw checkbox */
 .follow-toggle {
-  display: inline-flex; align-items: center; gap: 7px;
-  padding: 4px 10px 4px 7px; border-radius: 999px;
+  display: inline-flex; align-items: center; flex: none; gap: 5px; white-space: nowrap;
+  min-height: 28px; padding: 3px 9px 3px 6px; border-radius: 9px;
   background: transparent; border: 1px solid transparent;
   color: var(--ink-2); font-size: 12px; font-family: inherit;
   cursor: pointer; transition: background .15s, color .15s;
 }
-.follow-toggle:hover { background: var(--surface-warm); color: var(--ink); }
-.follow-glyph { display: none; }
-.toggle-track {
-  width: 24px; height: 14px; border-radius: 999px;
-  background: var(--border); position: relative; transition: background .18s;
-  flex-shrink: 0;
+.follow-glyph { display: block; flex: none; width: 18px; height: 18px; }
+.follow-toggle[aria-pressed="true"] {
+  color: var(--accent-text, var(--clay));
+  background: var(--clay-soft);
+  border-color: color-mix(in srgb, currentColor 19%, transparent);
 }
-.toggle-thumb {
-  position: absolute; top: 2px; left: 2px;
-  width: 10px; height: 10px; border-radius: 50%;
-  background: var(--surface); box-shadow: 0 1px 2px rgba(0,0,0,0.18);
-  transition: transform .18s;
-}
-.follow-toggle.is-on .toggle-track { background: var(--clay); }
-.follow-toggle.is-on .toggle-thumb { transform: translateX(10px); }
-.follow-toggle.is-on { color: var(--ink); }
+.follow-toggle:hover { border-color: color-mix(in srgb, currentColor 42%, transparent); }
 
 .icon-btn {
   width: 28px; height: 28px; border-radius: 8px;
@@ -900,12 +889,11 @@ ${dshLicense}
       <div class="header-controls">
         <span id="full-access-note" class="access-note" hidden>写任务完全访问</span>
         <span id="live-pill" class="live-pill offline" title="每 0.8 秒自动同步"><span class="live-dot"></span><span id="live-text">连接中</span></span>
-        <button aria-label="自动跟随" id="follow-btn" class="follow-toggle is-on" type="button" aria-pressed="true" title="新派单出现时自动切换并滚动到底部">
+        <button aria-label="自动跟随" id="follow-btn" class="follow-toggle" type="button" aria-pressed="true" title="新派单出现时自动切换并滚动到底部">
           <svg class="follow-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
             <path opacity=".7" d="m4.75 4.75 5.25 5 5.25-5"/><path d="m4.75 10.25 5.25 5 5.25-5"/>
           </svg>
-          <span class="toggle-track"><span class="toggle-thumb"></span></span>
-          <span><span class="follow-long">自动</span>跟随</span>
+          <span class="follow-label"><span class="follow-long">自动</span>跟随</span>
         </button>
         <span class="update-anchor">
           <button id="check-update-btn" class="icon-btn" type="button" hidden>检查更新</button>

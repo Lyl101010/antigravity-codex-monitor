@@ -127,6 +127,12 @@ async function run(){
     check(rect(q('.model-entry-label')).right<=rect(model).right+.5,'model text overflow at '+width);
     check(rect(q('#thread-meta .question-badge')).top>=rect(model).bottom-1,'badge overlap '+width);
   }
+  for(const width of [780,781,1280]){
+    frame.style.width=width+'px';await wait(40);
+    const glyph=q('#follow-btn .follow-glyph').getBoundingClientRect();
+    check(glyph.width>0 && glyph.left>=0 && glyph.right<=width,'follow icon missing at '+width);
+    check((q('#follow-btn .follow-label').getBoundingClientRect().width>0)===(width>780),'follow label at '+width);
+  }
   frame.style.width='960px';t.pending_questions=[];push();await wait(100);
   q('#model-settings-btn').click();
   await until(()=>!q('#next-effort').disabled && !q('[data-effort="ultra"]').hidden,'ultra for configured model');

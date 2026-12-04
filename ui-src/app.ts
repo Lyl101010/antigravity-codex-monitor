@@ -2288,7 +2288,6 @@ async function pollNow(): Promise<void> {
 function syncFollowUi(): void {
   const btn = document.getElementById('follow-btn');
   if (!btn) return;
-  btn.classList.toggle('is-on', autoFollow);
   btn.setAttribute('aria-pressed', String(autoFollow));
 }
 
