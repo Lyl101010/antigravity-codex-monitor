@@ -20,6 +20,40 @@ import routing
 
 
 class HistoryCleanupTests(unittest.TestCase):
+    def test_overflow_cleanup_requires_owned_receipt_or_watch(self):
+        from types import SimpleNamespace
+        self.job("owned")
+        directories = [self.root / name / "chat" for name in ("receipt", "watch", "foreign", "link")]
+        for directory in directories:
+            directory.mkdir(parents=True)
+        filename = hook.full_message_filename("owned")
+        for directory in directories[:3]:
+            (directory / filename).write_text("full")
+        (directories[0] / hook.receipt_filename("owned")).write_text(json.dumps({"dispatch_id": "owned"}))
+        watches = directories[1] / ".monitor-followup"
+        watches.mkdir()
+        (watches / (hook.key("owned") + ".json")).write_text(json.dumps({"id": "owned"}))
+        (directories[2] / hook.receipt_filename("owned")).write_text(json.dumps({"dispatch_id": "foreign"}))
+        unrelated = directories[0] / hook.full_message_filename("other")
+        unrelated.write_text("other")
+        target = directories[3] / "target"
+        target.write_text("safe")
+        try:
+            (directories[3] / filename).symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink unavailable")
+        (directories[3] / hook.receipt_filename("owned")).write_text(json.dumps({"dispatch_id": "owned"}))
+        with routing.connection(True) as db:
+            for directory in directories:
+                hook.register_directory(db, "chat", directory)
+            hook.remove_receipts(db, {"owned": SimpleNamespace(owner="chat")})
+        self.assertFalse((directories[0] / filename).exists())
+        self.assertFalse((directories[1] / filename).exists())
+        self.assertEqual((directories[2] / filename).read_text(), "full")
+        self.assertEqual(unrelated.read_text(), "other")
+        self.assertTrue((directories[3] / filename).is_symlink())
+        self.assertEqual(target.read_text(), "safe")
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)

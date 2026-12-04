@@ -24,6 +24,135 @@ import run_models
 
 
 class DispatchTests(unittest.TestCase):
+    def test_long_terminal_receipt_delivery_and_refresh(self):
+        import followup_hook as hook
+        import dispatch_status
+        self.prepare("A", "long")
+        folder = Path(self.cwd) / "A"
+        folder.mkdir()
+        event = dict(conversationId="A", artifactDirectoryPath=str(folder))
+        timer = dict(event, hookEventName="PostToolUse", toolCall=dict(name="schedule", args=dict(
+            DurationSeconds=30, Prompt="Monitor-Dispatch: long")))
+        wake = dict(event, hookEventName="PreInvocation", lastUserInput="Monitor-Dispatch: long")
+        text = "中文正文" * 1500
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET executor='dsh',status='completed',trace=? WHERE id='long'",
+                       (json.dumps({"final_message": text}),))
+        hook.deliver(timer)
+        notice = str(hook.deliver(wake))
+        result, = folder.glob("monitor-result-*.json")
+        receipt = json.loads(result.read_text(encoding="utf-8"))
+        filename = hook.full_message_filename("long")
+        self.assertEqual(receipt["final_message"], text[:4000])
+        self.assertEqual((receipt["truncated"], receipt["final_message_file"], receipt["final_message_length"]),
+                         (True, filename, len(text)))
+        self.assertEqual((folder / filename).read_text(encoding="utf-8"), text)
+        self.assertIn(filename, notice)
+        self.assertNotIn(text[:20], notice)
+        self.assertEqual(dispatch_status.summary("A", "long")["revision"], dispatch_status.summary("A", "long")["revision"])
+
+        # 单独唤醒的 timer_pending 分支也要恢复完整正文文件。
+        receipt["timer_pending"] = True
+        result.write_text(json.dumps(receipt), encoding="utf-8")
+        (folder / filename).unlink()
+        self.assertIn(filename, str(hook.deliver(wake)))
+        self.assertEqual((folder / filename).read_text(encoding="utf-8"), text)
+        receipt = json.loads(result.read_text(encoding="utf-8"))
+        receipt["timer_pending"] = True
+        result.write_text(json.dumps(receipt), encoding="utf-8")
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET trace=? WHERE id='long'", (json.dumps({"final_message": "短" * 4000}),))
+        hook.deliver(wake)
+        self.assertFalse((folder / filename).exists())
+        self.assertNotIn("final_message_file", json.loads(result.read_text(encoding="utf-8")))
+        result.write_text(json.dumps({"dispatch_id": "long", "timer_pending": True}), encoding="utf-8")
+        (folder / filename).write_text(text, encoding="utf-8")
+        with patch.object(dispatch_status, "summary", side_effect=ValueError("missing")):
+            notice = hook.read_watches(folder, folder / ".monitor-followup", "A", "long")
+        self.assertIn("unavailable", str(notice))
+        self.assertFalse(result.exists())
+        self.assertFalse((folder / filename).exists())
+
+    def test_long_panel_receipt_and_symlink(self):
+        import followup_hook as hook
+        self.prepare("A", "panel")
+        folder = Path(self.cwd) / "A"
+        folder.mkdir()
+        text = "长" * 5001
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET executor='dsh',status='completed',origin='panel',panel_notified=0,parent_dispatch_id='parent',trace=? WHERE id='panel'",
+                       (json.dumps({"final_message": text}),))
+        hook.panel_notifications("A", folder)
+        path = folder / hook.full_message_filename("panel")
+        self.assertEqual(path.read_text(encoding="utf-8"), text)
+        path.unlink()
+        target = folder / "other.txt"
+        target.write_text("untouched")
+        try:
+            path.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink unavailable")
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET panel_notified=0 WHERE id='panel'")
+        hook.panel_notifications("A", folder)
+        receipt = json.loads((folder / hook.receipt_filename("panel")).read_text(encoding="utf-8"))
+        self.assertNotIn("final_message_file", receipt)
+        self.assertEqual(target.read_text(), "untouched")
+        self.assertTrue(path.is_symlink())
+
+    def test_final_message_pagination_and_validation(self):
+        import dispatch_status
+        import runpy
+        from types import SimpleNamespace
+        from tests.test_monitor import MonitorTests
+        modules = MonitorTests.server_modules(SimpleNamespace(dashboard=dashboard_server))
+        with patch.dict(sys.modules, modules):
+            get_status = runpy.run_path(str(PLUGIN / "server.py"))["get_dispatch_status"]
+        self.prepare("A", "pages")
+        text = "甲乙丙" * 2001
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET executor='dsh',status='completed',trace=? WHERE id='pages'",
+                       (json.dumps({"final_message": text}),))
+        default = dispatch_status.summary("A", "pages")
+        self.assertEqual((default["final_message"], default["final_message_length"]), (text[:4000], len(text)))
+        self.assertNotIn("has_more", default)
+        for offset, limit in ((0, 1), (1, 16000), (4000, 4000), (len(text), 1), (len(text) + 2, 4)):
+            result = dispatch_status.summary("A", "pages", final_message_offset=offset, final_message_limit=limit)
+            self.assertEqual(result["final_message"], text[offset:offset + limit])
+            self.assertEqual(result["has_more"], offset + len(result["final_message"]) < len(text))
+            self.assertEqual(result["final_message_length"], len(text))
+            self.assertTrue(result["truncated"])
+        result = get_status("pages", "A", final_message_offset=4000, final_message_limit=1000)
+        self.assertEqual(result.structuredContent["final_message"], text[4000:5000])
+        for args in (dict(final_message_offset=-1), dict(final_message_offset=True), dict(final_message_offset=1.0),
+                     dict(final_message_limit=0), dict(final_message_limit=16001), dict(final_message_limit=False)):
+            with self.assertRaises(ValueError):
+                dispatch_status.summary("A", "pages", **args)
+            self.assertTrue(get_status("pages", "A", **args).isError)
+        with self.assertRaises(ValueError):
+            dispatch_status.full_final_message("B", "pages")
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET trace=? WHERE id='pages'", (json.dumps({"final_message": "abcd"}),))
+        part = dispatch_status.summary("A", "pages", final_message_limit=2)
+        self.assertEqual((part["final_message"], part["has_more"], part["truncated"]), ("ab", True, True))
+        last = dispatch_status.summary("A", "pages", final_message_offset=2, final_message_limit=2)
+        self.assertEqual((last["final_message"], last["has_more"]), ("cd", False))
+        self.assertNotIn("truncated", last)
+
+    def test_codex_rollout_fallback_pagination(self):
+        import dispatch_status
+        self.prepare("A", "fallback")
+        text = "回退" * 2600
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET executor='codex',status='completed',started=1,trace=? WHERE id='fallback'",
+                       (json.dumps({"session_id": "native"}),))
+        with patch.object(dispatch_status, "_codex_turn", return_value={"final_message": text}):
+            default = dispatch_status.summary("A", "fallback")
+            self.assertEqual(default["final_message_length"], len(text))
+            self.assertEqual(default["final_message"], text[:4000])
+            self.assertEqual(dispatch_status.full_final_message("A", "fallback"), text)
+            self.assertEqual(dispatch_status.summary("A", "fallback", final_message_offset=4000)["final_message"], text[4000:])
+
     def test_host_timer_delivers_only_its_conversations_receipt(self):
         import followup_hook as hook
         self.prepare("A", "watched")

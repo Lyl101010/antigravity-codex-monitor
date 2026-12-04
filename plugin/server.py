@@ -174,10 +174,12 @@ def reply_to_monitor_question(dispatch_id: str, question_id: str, reply_id: str,
 
 @mcp.tool(name="get_dispatch_status", title="读取本单进度", meta={"ui": {"visibility": ["model", "app"]}},
           annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-          description="Read one dispatch in the current Antigravity conversation. Returns its status, executor, model when known, workdir, and a bounded terminal reply. Use for a requested manual lookup. Scheduled follow-ups receive native plugin receipts.")
-def get_dispatch_status(dispatch_id: str, conversation_id: str = "") -> CallToolResult:
+          description="Read one dispatch in the current Antigravity conversation. Terminal replies default to a 4000-character summary; use final_message_offset and final_message_limit to read the full reply in segments. Use for a requested manual lookup. Scheduled follow-ups receive native plugin receipts.")
+def get_dispatch_status(dispatch_id: str, conversation_id: str = "", final_message_offset: int = 0,
+                        final_message_limit: int = 4000) -> CallToolResult:
     try:
-        result = dispatch_status.summary(conversation_id, dispatch_id)
+        result = dispatch_status.summary(conversation_id, dispatch_id, final_message_offset=final_message_offset,
+                                         final_message_limit=final_message_limit)
         return CallToolResult(content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False))],
                               structuredContent=result)
     except (ValueError, OSError, sqlite3.Error) as exc:

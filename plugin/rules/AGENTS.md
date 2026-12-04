@@ -10,4 +10,6 @@ On a pending or running receipt, arm one native Antigravity one-shot `schedule` 
 
 Before reporting success, check the deliverable in the worker's actual directory. Inspect the diff and run relevant tests for code. Open exported visuals to check layout, labels and clipping. For standalone HTML, use the host preview when available and link to the delivered file. Carry the user's requested formatting and metadata into the dispatch and check the exported file. If the agreed deliverable includes a project plan, update that plan when the decision changes.
 
+If a terminal receipt has `truncated: true` and `final_message_file`, read that file in the current conversation's artifact directory with the file reader for the complete reply. For a manual lookup, `get_dispatch_status` also supports `final_message_offset` and `final_message_limit` to read segments.
+
 Reply in the user's language with the result, what was verified, and any blocker requiring their attention. Use a fresh dispatch ID for a requested rerun and the original ID only for delivery retries.

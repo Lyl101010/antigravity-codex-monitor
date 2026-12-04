@@ -26,6 +26,7 @@ def _job(conversation, dispatch_id, db=None):
                 {interaction} AS interaction_revision,
                 coalesce(json_extract(trace,'$.worker'), json_extract(trace,'$.launch_pid')) AS pid,
                 substr(json_extract(trace,'$.final_message'),1,4001) AS reply,
+                length(json_extract(trace,'$.final_message')) AS reply_length,
                 substr(json_extract(trace,'$.events[#-1].text'),1,600) AS last_note,
                 json_extract(trace,'$.event_store') AS journal
                 FROM jobs WHERE id=? AND conversation=?""", (dispatch_id, conversation)).fetchone()
@@ -75,9 +76,27 @@ def _codex_turn(job, dispatch_id, db=None):
             return turn
 
 
-def summary(conversation, dispatch_id, *, db=None, reconcile=True):
+def full_final_message(conversation, dispatch_id, *, db=None):
     routing.identity(conversation)
     routing.identity(dispatch_id)
+    job = _job(conversation, dispatch_id, db)
+    with (nullcontext(db) if db is not None else routing.connection()) as connection:
+        row = connection.execute("SELECT json_extract(trace,'$.final_message') FROM jobs WHERE id=? AND conversation=?",
+                                 (dispatch_id, conversation)).fetchone()
+    reply = row[0] or "" if row else ""
+    if not reply and job["executor"] == "codex" and job["status"] in ("completed", "aborted", "failed") and job["session_id"] and job["started"]:
+        turn = _codex_turn(job, dispatch_id, db)
+        reply = turn.get("final_message") or "" if turn else ""
+    return str(reply)
+
+
+def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message_offset=0, final_message_limit=4000):
+    routing.identity(conversation)
+    routing.identity(dispatch_id)
+    if type(final_message_offset) is not int or final_message_offset < 0:
+        raise ValueError("final_message_offset must be a non-negative integer")
+    if type(final_message_limit) is not int or not 1 <= final_message_limit <= 16000:
+        raise ValueError("final_message_limit must be an integer between 1 and 16000")
     job = _job(conversation, dispatch_id, db)
     if db is None and reconcile and job["status"] == "running" and routing.now_ms() - job["updated"] > 15000:
         routing.reap_interrupted()
@@ -111,9 +130,18 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True):
                   pending_questions=pending, pending_question=pending[0] if pending else None,
                   latest_question_reply=job["latest_question_reply"])
     if terminal:
-        result["final_message"] = reply[:4000]
-        if len(reply) > 4000:
+        length = job["reply_length"] if job["reply"] else len(reply)
+        if final_message_offset or final_message_limit != 4000:
+            reply = full_final_message(conversation, dispatch_id, db=db)
+            length = len(reply)
+            part = reply[final_message_offset:final_message_offset + final_message_limit]
+            result.update(final_message=part, final_message_offset=final_message_offset,
+                          final_message_length=length, has_more=final_message_offset + len(part) < length)
+        else:
+            result["final_message"] = reply[:4000]
+        if length > 4000 or (final_message_offset or final_message_limit != 4000) and result["has_more"]:
             result["truncated"] = True
+            result["final_message_length"] = length
         if job["status"] == "failed" and job["last_note"]:
             result["error_detail"] = job["last_note"]
     result["revision"] = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
