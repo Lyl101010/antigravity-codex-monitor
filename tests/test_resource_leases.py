@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
 
@@ -129,10 +130,10 @@ class ResourceLeaseTests(unittest.TestCase):
         job = self.job("writer")
         plan = workspace.plan_working_directory(job)
         self.assertFalse(plan.target.parent.exists())
-        self.denied("second", "writer")
-        sub = self.project / "src"
-        sub.mkdir()
-        self.denied("scoped-writer", "writer", path=sub)
+        with patch.object(routing, "executable", return_value=True):
+            routing.choose("room", "dsh")
+            self.denied("dsh-writer", "writer")
+            routing.choose("room", "codex")
         self.assertFalse(plan.target.parent.exists())
         self.assertEqual(self.submit("other-repo", repo2)["status"], "running")
         checkout = workspace.working_directory(job, plan=plan)
@@ -151,6 +152,49 @@ class ResourceLeaseTests(unittest.TestCase):
         self.assertEqual(self.job("followup")["status"], "completed")
         self.assertFalse((self.project / "result").exists())
         self.assertEqual(self.submit("second")["status"], "running")
+
+    def test_same_chat_parallel_codex_workers_and_continuations(self):
+        subprocess.run(["git", "-C", str(self.project), "init", "-q"], check=True)
+        modules = ("frontend", "backend")
+        for module in modules:
+            source = self.project / module
+            source.mkdir()
+            (source / "input").write_text(module)
+
+        with ThreadPoolExecutor(2) as pool:
+            receipts = list(pool.map(lambda m: self.submit(m, self.project / m), modules))
+        self.assertEqual([r["status"] for r in receipts], ["running", "running"])
+        roots = {m: Path(self.leases(m)[0]["resource_path"]) for m in modules}
+        self.assertNotEqual(roots["frontend"], roots["backend"])
+        self.assertTrue(self.submit("frontend", self.project / "frontend")["replayed"])
+        self.assertEqual(self.spawn.call_count, 2)
+
+        both_wrote = Barrier(2, timeout=15)
+        def write(job, trace, diagnostics):
+            module = job["id"]
+            directory = Path(job["cwd"])
+            self.assertEqual(directory, roots[module] / module)
+            self.assertEqual((directory / "input").read_text(), module)
+            (directory / "result").write_text(module)
+            both_wrote.wait()
+            other = next(m for m in modules if m != module)
+            self.assertFalse((directory.parent / other / "result").exists())
+            trace["session_id"] = "native-" + module
+            dispatch_worker.save(job, trace, native_session=trace["session_id"])
+            return "completed"
+
+        with patch.object(dispatch_worker, "run_codex", side_effect=write), ThreadPoolExecutor(2) as pool:
+            list(pool.map(dispatch_worker.main, modules))
+        for module in modules:
+            job = self.job(module)
+            self.assertEqual(job["status"], "completed", job["trace"])
+            self.assertFalse((self.project / module / "result").exists())
+            child = module + "-next"
+            routing.continue_dispatch("room", module, child, "keep working")
+            self.assertEqual(self.job(child)["resume"], "native-" + module)
+            workspace_lease, = [row for row in self.leases(child) if row["kind"] == "workspace"]
+            self.assertEqual(Path(workspace_lease["resource_path"]), roots[module])
+            self.assertEqual((Path(self.job(child)["cwd"]) / "result").read_text(), module)
 
     def test_concurrent_claim_has_one_winner_and_pending_confirmation_is_clean(self):
         def compete(did):

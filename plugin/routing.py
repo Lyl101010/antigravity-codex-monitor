@@ -324,7 +324,7 @@ def recover_legacy_leases(db, job_id):
             WHERE status='running' AND id!=? AND {field}!='' AND executor IS NOT NULL""", (now_ms(), job_id))
 
 
-def claim_job_resources(db, job, plan=None, *, handing_off=""):
+def claim_job_resources(db, job, plan=None, *, handing_off="", parallel_write=False):
     """Called under the job ledger's BEGIN IMMEDIATE, before any workspace mutation."""
     import dispatch_workspace as workspace
     clean_leases(db)
@@ -332,10 +332,10 @@ def claim_job_resources(db, job, plan=None, *, handing_off=""):
     if job["resume"]:
         claim_session(db, job, job["resume"], handing_off)
     leases = list(active_leases(db, "workspace", job["id"], handing_off))
-    busy = [row["path"] for row in leases if row["access_mode"] == "exclusive"]
-    if plan is None:
-        plan = workspace.plan_working_directory(job, busy_worktrees=busy)
     access = workspace_access(job)
+    busy = [row["path"] for row in leases if access == "exclusive" or row["access_mode"] == "exclusive"]
+    if plan is None:
+        plan = workspace.plan_working_directory(job, busy_worktrees=busy, parallel_write=parallel_write)
     path = plan.resource_path
     conflicts = [dict(row) for row in leases if (access == "exclusive" or row["access_mode"] == "exclusive")
                  and workspace.paths_overlap(path, row["path"])]
@@ -460,7 +460,12 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
     attempt = uuid.uuid4().hex
     db.execute("""UPDATE jobs SET executor=?,status='running',started=?,updated=?,attempt_id=?,
                   ended_ms=NULL,cancel_requested=0 WHERE id=?""", (executor, stamp, stamp, attempt, job_id))
-    plan = claim_job_resources(db, dict(job, executor=executor, attempt_id=attempt), handing_off=handing_off)
+    previous_plan = json.loads(job["trace"]).get("workspace_plan") if retry else None
+    if previous_plan:
+        from dispatch_workspace import WorkspacePlan
+        previous_plan = WorkspacePlan.from_record(previous_plan)
+    plan = claim_job_resources(db, dict(job, executor=executor, attempt_id=attempt), previous_plan,
+                               handing_off=handing_off, parallel_write=True)
     # The worker obtains its row after this write transaction commits.
     worker = subprocess.Popen([sys.executable, str(ROOT / "dispatch_worker.py"), job_id, attempt],
                      env=codex_environment(),

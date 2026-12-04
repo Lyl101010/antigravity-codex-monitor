@@ -485,6 +485,8 @@ def main(job_id, attempt=None):
             workdir = str(dispatch_workspace.working_directory(job, plan=plan))
             native_dir = plan.resume_source if job["mode"] == "write" else None
             trace["workdir"] = workdir
+            if plan.parallel_source:
+                trace["parallel_source"] = str(plan.parallel_source)
             check_cancel()
             if Path(workdir).is_relative_to(dispatch_workspace.scratch_root() / "worktrees"):
                 trace["workspace_kind"] = "worktree"
@@ -512,6 +514,8 @@ def main(job_id, attempt=None):
         except Exception as exc:
             if "workdir" not in trace:
                 trace["failure_stage"] = "workspace"
+                if planned:
+                    trace["workspace_plan"] = planned
             trace["events"].append(dict(kind="commentary", ts="", text=str(exc)))
             status = "failed"
         for i, event in enumerate(trace["events"]):

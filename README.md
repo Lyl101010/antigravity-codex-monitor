@@ -4,7 +4,7 @@
 
 面板首次打开时默认使用简体中文。在窄侧栏点 **⋯ → Language / 语言**，宽面板点主题按钮旁的 **Language / 语言**，即可切换英文。语言选择对本机各对话生效，升级后保留。
 
-[![Version](https://img.shields.io/badge/version-2.4.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.4.1-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -61,6 +61,8 @@
 
 - **Codex 专属 Fast 速度开关**  
   首次派单弹窗里，Fast 关闭时本单使用标准速度，打开后本单使用 Fast。手动切换 Fast 会记住当前对话的速度，后续 Codex 派单和续跑沿用该设置。顶栏的「随配置」可恢复使用项目速度。
+- **同一个反重力对话里，让多个 Codex 同时改一个 Git 项目**
+  例如说「前端和后端分两单交给 Codex，同时做，分别验收」。每单启动自己的 Codex 会话，已有任务占用工作副本时，新写入单会从原项目另建副本。打开对应任务卡点「回复并继续」，就能接着修改那一单的文件。各单的改动留在自己的副本中，验收后再合并。
 - **先只读看方案、再无缝接着改，Git 安全副本自动护航**  
   同一个 Git 项目里，可以先让 Codex / DSH 只读查代码，拍板后直接无缝转入独立工作副本开写。第一次建副本会自动带走你**本地未提交的修改/删除/新文件**以及**已初始化的 Git 子模块**（还没首次 commit 的仓库需 Git 2.42+）。本机 Git 异常或子模块未就绪时会在启动前安全拦停，修好后用原派单编号就能重试；普通文件夹、只读任务不依赖 Git，未选项目时两种执行器共用一个临时目录。
 - **按对话隔离、不误触、随时「中止本单」或「删除对话」**  
