@@ -1,3 +1,4 @@
+from monitor_language import localize, preferred_language, save_language
 import asyncio
 import hashlib
 import json
@@ -140,7 +141,7 @@ def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation
     )
 
 
-@mcp.tool(name="continue_monitor_dispatch", title="回复并继续", meta={"ui": {"visibility": ["model", "app"]}},
+@mcp.tool(name="continue_monitor_dispatch", title="回复并继续 / Reply and continue", meta={"ui": {"visibility": ["model", "app"]}},
           description="Continue the latest finished parent dispatch in its native session and original executor. Reuse the child dispatch_id when retrying the same reply.")
 def continue_monitor_dispatch(parent_dispatch_id: str, reply: str, dispatch_id: str = "", conversation_id: str = "",
                               expected_parent_revision: str = "", origin: str = "agent", effort: str | None = None,
@@ -156,7 +157,7 @@ if len("mcp_antigravity-codex-monitor_monitor_" + QUESTION_REPLY_TOOL) > 64:
     raise ValueError("Monitor question reply tool exceeds the host name limit")
 
 
-@mcp.tool(name=QUESTION_REPLY_TOOL, title="提交本单回答", meta={"ui": {"visibility": ["model", "app"]}},
+@mcp.tool(name=QUESTION_REPLY_TOOL, title="提交本单回答 / Submit task answer", meta={"ui": {"visibility": ["model", "app"]}},
           description="Submit the user's own answers to an open Monitor question. Reuse reply_id for retries. Never select options or approve on the user's behalf.")
 def reply_to_monitor_question(dispatch_id: str, question_id: str, reply_id: str, answers: dict | list,
                               conversation_id: str = "", attempt_id: str = "",
@@ -172,7 +173,7 @@ def reply_to_monitor_question(dispatch_id: str, question_id: str, reply_id: str,
                               isError=True)
 
 
-@mcp.tool(name="get_dispatch_status", title="读取本单进度", meta={"ui": {"visibility": ["model", "app"]}},
+@mcp.tool(name="get_dispatch_status", title="读取本单进度 / Read task progress", meta={"ui": {"visibility": ["model", "app"]}},
           annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
           description="Read one dispatch in the current Antigravity conversation. Terminal replies default to a 4000-character summary; use final_message_offset and final_message_limit to read the full reply in segments. Use for a requested manual lookup. Scheduled follow-ups receive native plugin receipts.")
 def get_dispatch_status(dispatch_id: str, conversation_id: str = "", final_message_offset: int | None = None,
@@ -204,13 +205,14 @@ def get_codex_state(last_fingerprint: str = "", limit: int | None = None, sessio
         scope = "" if all_history else cid
         limit = _state_limit(limit, scope)
         query = query.strip()[:240]
+        context["language"] = preferred_language()
         context["history_scope"] = "all" if all_history else "current"
         if query:
             context["history_query"] = query
         deck = cid if include_conversation_tasks and (all_history or query) else ""
         fp = _fingerprint(limit, session_id, dispatch_id, [context, deck] if deck else context)
         if fp == last_fingerprint:
-            payload = {"changed": False, "fingerprint": fp, "server_time_ms": int(time.time() * 1000)}
+            payload = {"language": preferred_language(), "changed": False, "fingerprint": fp, "server_time_ms": int(time.time() * 1000)}
             if _payload_size(payload) > MAX_PAYLOAD_BYTES:
                 raise ValueError("Dashboard payload exceeds its byte budget")
             return CallToolResult(content=[TextContent(type="text", text="unchanged")], structuredContent=payload)
@@ -224,53 +226,63 @@ def get_codex_state(last_fingerprint: str = "", limit: int | None = None, sessio
     )
 
 
+@mcp.tool(name="set_monitor_language", title="Language / 语言", meta=APP_ONLY_META,
+          description="Save the local panel language selected by the user (zh-CN or en).")
+def set_monitor_language(language: str) -> CallToolResult:
+    try:
+        result = save_language(language)
+    except (OSError, ValueError) as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+    return CallToolResult(content=[TextContent(type="text", text=language)], structuredContent=result)
+
+
 async def _update_call(action, *args):
     result = await asyncio.to_thread(updates.update_result, action, *args)
     return CallToolResult(content=[TextContent(type="text", text=result.get("error") or "Monitor update status")],
                           structuredContent=result, isError=bool(result.get("error")))
 
 
-@mcp.tool(name="check_monitor_update", title="检查 Monitor 正式版", meta=APP_ONLY_META,
+@mcp.tool(name="check_monitor_update", title="检查 Monitor 正式版 / Check for Monitor releases", meta=APP_ONLY_META,
           description="Read update and migration notices without downloading or installing a package.")
 async def check_monitor_update(manual: bool = False) -> CallToolResult:
     return await _update_call(updates.monitor.check, manual)
 
 
-@mcp.tool(name="install_monitor_update", title="安装所选 Monitor 正式版", meta=APP_ONLY_META,
+@mcp.tool(name="install_monitor_update", title="安装所选 Monitor 正式版 / Install selected Monitor release", meta=APP_ONLY_META,
           description="Install the exact release version selected by the user in the panel.")
 async def install_monitor_update(version: str) -> CallToolResult:
     return await _update_call(updates.monitor.install, version)
 
 
-@mcp.tool(name="dismiss_monitor_upgrade", title="关闭大版本升级提醒", meta=APP_ONLY_META,
+@mcp.tool(name="dismiss_monitor_upgrade", title="关闭大版本升级提醒 / Dismiss major upgrade notice", meta=APP_ONLY_META,
           description="Acknowledge the installed major-version migration notice.")
 async def dismiss_monitor_upgrade(from_version: str, to_version: str) -> CallToolResult:
     return await _update_call(updates.monitor.acknowledge, from_version, to_version)
 
 
-@mcp.tool(name="cancel_monitor_dispatch", title="中止本单任务", meta=APP_ONLY_META,
+@mcp.tool(name="cancel_monitor_dispatch", title="中止本单任务 / Stop task", meta=APP_ONLY_META,
           description="Request cancellation of the selected live Codex or DSH dispatch on an explicit panel action.")
 def cancel_monitor_dispatch(dispatch_id: str, run_token: str, conversation_id: str = "",
                             all_history: bool = False) -> CallToolResult:
     try:
         scope = "" if all_history else routing.identity(conversation_id)
         result = dashboard_server_loader.stop_dispatch(dispatch_id, run_token, scope)
-        return CallToolResult(content=[TextContent(type="text", text="已请求中止该任务")], structuredContent=result)
+        return CallToolResult(content=[TextContent(type="text", text=localize("已请求中止该任务"))], structuredContent=result)
     except (OSError, ValueError) as exc:
         return CallToolResult(content=[TextContent(type="text", text=str(exc))], structuredContent={"error": str(exc)}, isError=True)
 
 
-@mcp.tool(name="delete_monitor_chat", title="永久删除此对话", meta=APP_ONLY_META,
+@mcp.tool(name="delete_monitor_chat", title="永久删除此对话 / Delete conversation permanently", meta=APP_ONLY_META,
           description="Prepare or confirm deletion of one monitor-dispatched conversation.")
 async def delete_monitor_chat(dispatch_id: str, session_id: str, conversation_id: str = "",
                                       all_history: bool = False, confirmation: str = "") -> CallToolResult:
     result = await asyncio.to_thread(conversation_delete.result, dispatch_id=dispatch_id, session_id=session_id,
                                      conversation_id=conversation_id, all_history=all_history, confirmation=confirmation)
-    return CallToolResult(content=[TextContent(type="text", text=result.get("error") or "已处理删除请求")],
+    return CallToolResult(content=[TextContent(type="text", text=result.get("error") or localize("已处理删除请求"))],
                           structuredContent=result, isError="error" in result)
 
 
-@mcp.tool(name="get_monitor_events", title="读取更早执行记录", meta=APP_ONLY_META,
+@mcp.tool(name="get_monitor_events", title="读取更早执行记录 / Read earlier events", meta=APP_ONLY_META,
           description="Read a bounded page of earlier events for the selected turn.")
 def get_monitor_events(session_id: str, turn_id: str, before: int, conversation_id: str = "",
                        all_history: bool = False, dispatch_id: str = "") -> CallToolResult:
@@ -283,7 +295,7 @@ def get_monitor_events(session_id: str, turn_id: str, before: int, conversation_
         return _state_error(exc)
 
 
-@mcp.tool(name="get_monitor_text", title="读取完整派单或答复", meta=APP_ONLY_META,
+@mcp.tool(name="get_monitor_text", title="读取完整派单或答复 / Read the full request or reply", meta=APP_ONLY_META,
           description="Read a bounded text page for the selected turn and revision.")
 def get_monitor_text(session_id: str, turn_id: str, field: str, revision: str, start: int,
                      conversation_id: str = "", all_history: bool = False, dispatch_id: str = "") -> CallToolResult:
@@ -299,21 +311,21 @@ def get_monitor_text(session_id: str, turn_id: str, field: str, revision: str, s
 def _dispatch_message(receipt, route):
     job_id = receipt["dispatch_id"]
     executor = {"codex": "Codex", "dsh": "DSH"}.get(receipt["executor"])
-    status = {"pending": "等待选择执行器", "running": "执行中", "completed": "已完成",
-              "failed": "执行失败", "aborted": "已中止"}.get(receipt["status"], receipt["status"])
+    status = {"pending": localize("等待选择执行器"), "running": localize("执行中"), "completed": localize("已完成"),
+              "failed": localize("执行失败"), "aborted": localize("已中止")}.get(receipt["status"], receipt["status"])
     actual = f"{executor} · {status}" if executor else status
     if receipt["replayed"]:
-        message = f"已找到原派单 {job_id}（{actual}）。本次重复提交没有启动新任务。"
+        message = localize("已找到原派单 {0}（{1}）。本次重复提交没有启动新任务。", job_id, actual)
         if route:
-            message += f" 本对话下一单派给 {route}。"
-        return message + " 用户已要求再执行一轮时，请直接使用新的 dispatch_id 提交；仅查询或重试原请求时沿用原 ID。"
-    return f"派单 {job_id}：{actual}。"
+            message += localize(" 本对话下一单派给 {0}。", route)
+        return message + localize(" 用户已要求再执行一轮时，请直接使用新的 dispatch_id 提交；仅查询或重试原请求时沿用原 ID。")
+    return localize("派单 {0}：{1}。", job_id, actual)
 
 
 def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd=""):
     try:
         if not conversation_id:
-            raise ValueError("缺少当前反重力对话的 conversation_id。请在工具参数中补上当前对话 ID 后重试；提交任务时沿用原 dispatch_id。")
+            raise ValueError(localize("缺少当前反重力对话的 conversation_id。请在工具参数中补上当前对话 ID 后重试；提交任务时沿用原 dispatch_id。"))
         routing.identity(conversation_id)
         receipt = action()
         context = _panel_context(conversation_id, cwd)
@@ -336,29 +348,29 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd=""):
     if receipt:
         message = _dispatch_message(receipt, state["route_executor"])
         if "followup_artifact" in state:
-            message += " 定时跟进时读取本对话的回执文件 " + state["followup_artifact"] + "。"
+            message += localize(" 定时跟进时读取本对话的回执文件 ") + state["followup_artifact"] + "。"
     elif state["pending_choice"]:
-        message = "等待选择执行器"
+        message = localize("等待选择执行器")
     elif state["route_executor"]:
-        message = f"后续派给 {state['route_executor']}"
+        message = localize("后续派给 {0}", state['route_executor'])
     else:
-        message = "设置已保存，首次派单时可选择执行器。"
+        message = localize("设置已保存，首次派单时可选择执行器。")
     return CallToolResult(content=[TextContent(type="text", text=message)], structuredContent=state)
 
 
-@mcp.tool(name="set_codex_model_policy", title="设置 Codex 模型策略", meta=APP_ONLY_META,
+@mcp.tool(name="set_codex_model_policy", title="设置 Codex 模型策略 / Set Codex model policy", meta=APP_ONLY_META,
           description="Set the persistent Codex model override policy for this conversation.")
 def set_codex_model_policy(policy: str, conversation_id: str, cwd: str = "") -> CallToolResult:
     return _route_result(lambda: routing.save_model_settings(conversation_id, policy=policy), conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="set_default_codex_model", title="设置对话默认 Codex 模型", meta=APP_ONLY_META,
+@mcp.tool(name="set_default_codex_model", title="设置对话默认 Codex 模型 / Set the default Codex model for this chat", meta=APP_ONLY_META,
           description="Set or clear the persistent default Codex model for this conversation.")
 def set_default_codex_model(model: str, conversation_id: str, cwd: str = "") -> CallToolResult:
     return _route_result(lambda: routing.save_model_settings(conversation_id, model=model), conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="save_codex_model_settings", title="确认 Codex 模型设置", meta=APP_ONLY_META,
+@mcp.tool(name="save_codex_model_settings", title="确认 Codex 模型设置 / Confirm Codex model settings", meta=APP_ONLY_META,
           description="Save the confirmed policy, default model and reasoning effort together for this conversation.")
 def save_codex_model_settings(conversation_id: str, policy: str | None = None, model: str | None = None,
                               effort: str | None = None, cwd: str = "") -> CallToolResult:
@@ -366,37 +378,37 @@ def save_codex_model_settings(conversation_id: str, policy: str | None = None, m
                          conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="list_codex_models", title="读取 Codex 模型目录", meta=APP_ONLY_META,
+@mcp.tool(name="list_codex_models", title="读取 Codex 模型目录 / Read Codex model catalog", meta=APP_ONLY_META,
           description="List models and reasoning efforts for the local Codex configuration.")
 async def list_codex_models(conversation_id: str, cwd: str = "") -> CallToolResult:
     try:
         models = await model_catalog.available_models(conversation_id, cwd)
         return CallToolResult(content=[], structuredContent={"models": models})
     except (ValueError, OSError, asyncio.TimeoutError):
-        message = "模型目录暂不可用，可跟随配置或手动输入模型 ID。"
+        message = localize("模型目录暂不可用，可跟随配置或手动输入模型 ID。")
         return CallToolResult(content=[TextContent(type="text", text=message)],
                               structuredContent={"models": [], "error": message}, isError=True)
 
 
-@mcp.tool(name="set_next_codex_effort", title="设置对话 Codex 思考强度", meta=APP_ONLY_META,
+@mcp.tool(name="set_next_codex_effort", title="设置对话 Codex 思考强度 / Set Codex reasoning effort", meta=APP_ONLY_META,
           description="Set the reasoning effort for Codex dispatches in this conversation until changed. An empty string restores automatic selection.")
 def set_next_codex_effort(effort: str, conversation_id: str, cwd: str = "") -> CallToolResult:
     return _route_result(lambda: routing.save_model_settings(conversation_id, effort=effort), conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="set_codex_dispatch_speed", title="设置对话 Codex 速度", meta=APP_ONLY_META,
+@mcp.tool(name="set_codex_dispatch_speed", title="设置对话 Codex 速度 / Set Codex speed", meta=APP_ONLY_META,
           description="Save this conversation's Codex speed. With a pending dispatch ID, also apply it to that dispatch.")
 def set_codex_dispatch_speed(speed: str, conversation_id: str, dispatch_id: str = "", cwd: str = "") -> CallToolResult:
     return _route_result(lambda: routing.set_speed(conversation_id, speed, dispatch_id), conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="cancel_pending_dispatch", title="撤销这笔待派单", meta=APP_ONLY_META,
+@mcp.tool(name="cancel_pending_dispatch", title="撤销这笔待派单 / Cancel pending task", meta=APP_ONLY_META,
           description="Withdraw this conversation's dispatch while it is still pending.")
 def cancel_pending_dispatch(dispatch_id: str, conversation_id: str, cwd: str = "") -> CallToolResult:
     return _route_result(lambda: routing.cancel_pending(conversation_id, dispatch_id), conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="confirm_monitor_dispatch", title="确认首次派单", meta=APP_ONLY_META,
+@mcp.tool(name="confirm_monitor_dispatch", title="确认首次派单 / Confirm first dispatch", meta=APP_ONLY_META,
           description="Start the selected pending dispatch once.")
 def confirm_monitor_dispatch(dispatch_id: str, executor: str, conversation_id: str, cwd: str = "",
                              codex_speed: str | None = None, conversation_speed: str | None = None) -> CallToolResult:
@@ -405,7 +417,7 @@ def confirm_monitor_dispatch(dispatch_id: str, executor: str, conversation_id: s
                          conversation_id, dispatch_id, cwd=cwd)
 
 
-@mcp.tool(name="set_monitor_executor", title="更改后续执行器", meta={"ui": {"visibility": ["model", "app"]}},
+@mcp.tool(name="set_monitor_executor", title="更改后续执行器 / Change the next executor", meta={"ui": {"visibility": ["model", "app"]}},
           description="After the first dispatch has launched, set codex or dsh for future dispatches in this conversation. For a pending first dispatch, use the panel choice.")
 def set_monitor_executor(executor: str, conversation_id: str = "", cwd: str = "") -> CallToolResult:
     return _route_result(lambda: routing.choose(conversation_id, executor), conversation_id, cwd=cwd)

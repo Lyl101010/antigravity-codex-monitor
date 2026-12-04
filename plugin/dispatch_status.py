@@ -1,4 +1,5 @@
 """Read one routed dispatch without building the dashboard or returning its event log."""
+from monitor_language import localize
 import hashlib
 import json
 from contextlib import nullcontext
@@ -41,7 +42,7 @@ def _job(conversation, dispatch_id, db=None, *, page=None):
                     if note:
                         job["last_note"] = note[0]
                 return job
-    raise ValueError("当前对话找不到这笔派单，请核对派单编号。")
+    raise ValueError(localize("当前对话找不到这笔派单，请核对派单编号。"))
 
 
 def _codex_turn(job, dispatch_id, db=None):
@@ -84,7 +85,7 @@ def full_final_message(conversation, dispatch_id, *, db=None):
         row = (connection.execute("SELECT json_extract(trace,'$.final_message') FROM jobs WHERE id=? AND conversation=?",
                                   (dispatch_id, conversation)).fetchone() if connection is not None else None)
     if not row:
-        raise ValueError("当前对话找不到这笔派单，请核对派单编号。")
+        raise ValueError(localize("当前对话找不到这笔派单，请核对派单编号。"))
     if row[0]:
         return str(row[0])
     job = _job(conversation, dispatch_id, db)
@@ -130,7 +131,7 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
     result = dict(dispatch_id=dispatch_id, conversation_id=conversation, status=job["status"], executor=job["executor"],
                   parent_dispatch_id=job["parent_dispatch_id"], origin=job["origin"],
                   attempt_id=job["attempt_id"], native_session_id=native, resume_session_id=native,
-                  can_resume=bool(native), resume_unavailable_reason=None if native else "尚未收到执行器的原生会话 ID",
+                  can_resume=bool(native), resume_unavailable_reason=None if native else localize("尚未收到执行器的原生会话 ID"),
                   handoff_from=job["handoff_from"] if native and native != job["handoff_from"] else None,
                   model=model, model_source=source, workdir=job["workdir"] or job["cwd"] or None,
                   updated_ms=job["updated"])

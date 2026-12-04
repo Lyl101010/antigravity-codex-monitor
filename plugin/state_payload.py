@@ -1,4 +1,5 @@
 """Size-limited monitor snapshots shared by the MCP resource and local web preview."""
+from monitor_language import localize
 import hashlib
 import json
 
@@ -198,7 +199,7 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
         if _payload_size(state) <= max_bytes:
             return state
     # At the smallest budgets preserve the focused turn, its action tokens and the poll fingerprint.
-    for key in ("opened_at_ms", "server_time_ms", "write_sandbox"):
+    for key in ("language", "opened_at_ms", "server_time_ms", "write_sandbox"):
         if key in state:
             state.pop(key)
             if _payload_size(state) <= max_bytes:
@@ -208,17 +209,17 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
 
 def turn_text_page(snapshot, session_id, turn_id, dispatch_id, field, revision, start, max_bytes):
     if field not in ("prompt", "final_message"):
-        raise ValueError("无效的任务文本类型")
+        raise ValueError(localize("无效的任务文本类型"))
     turn = next((t for s in snapshot["sessions"] if s["session_id"] == session_id
                  for t in s["turns"] if t["turn_id"] == turn_id and
                  (not dispatch_id or t.get("dispatch_id") == dispatch_id)), None)
     if turn is None:
-        raise ValueError("找不到当前范围内的这轮任务")
+        raise ValueError(localize("找不到当前范围内的这轮任务"))
     value = turn.get(field, "")
     if not revision or _text_revision(value) != revision:
-        raise ValueError("任务文本已更新，请刷新后重试")
+        raise ValueError(localize("任务文本已更新，请刷新后重试"))
     if not 0 <= start < len(value):
-        raise ValueError("无效的文本起始位置")
+        raise ValueError(localize("无效的文本起始位置"))
     # Even an escaped control character occupies at most six UTF-8 bytes in JSON.
     available = max_bytes - _payload_size({"text": "", "next": len(value)}) - 4
     count = min(64_000, available // 6)
@@ -233,7 +234,7 @@ def event_page(snapshot, session_id, turn_id, before, max_bytes):
     turn = next((t for s in snapshot["sessions"] if s["session_id"] == session_id
                  for t in s["turns"] if t["turn_id"] == turn_id), None)
     if turn is None:
-        raise ValueError("找不到当前范围内的这轮任务")
+        raise ValueError(localize("找不到当前范围内的这轮任务"))
     events = turn.get("events", [])
     end = min(max(0, before), len(events))
     start = max(0, end - 60)
@@ -251,5 +252,5 @@ def event_page(snapshot, session_id, turn_id, before, max_bytes):
             event["changes"] = [dict(change, diff=change.get("diff", "")[:2000]) for change in event.get("changes", [])[:20]]
         page["events"] = [event]
         if _payload_size(page) > max_bytes:
-            page["events"] = [dict(kind="commentary", ts="", text="这一条记录超过面板单次传输上限，请在本机原始日志中查看。")]
+            page["events"] = [dict(kind="commentary", ts="", text=localize("这一条记录超过面板单次传输上限，请在本机原始日志中查看。"))]
     return page

@@ -608,3 +608,16 @@
 .question-reply-item .question-reply-value { margin-top: 3px; padding-inline-start: 9px; border-inline-start: 2px solid var(--clay); color: var(--ink); font: 500 14px/1.6 var(--sans); }
 .question-reply-note { margin: 6px 0 0; }
 .question-card [role=alert] { color: var(--crimson); }
+
+/* English model labels and catalog diagnostics need an extra line in the narrow pane. */
+html[lang="en"] #model-settings {
+  height: min(calc(344px + clamp(36px, 8vw, 56px)), calc(100% - 20px));
+}
+#language-btn { width: auto; padding-inline: 8px; white-space: nowrap; }
+#language-dialog { max-width: min(280px, calc(100vw - 28px)); }
+#language-dialog h2 { margin: 0; }
+.language-options { display: flex; gap: 8px; }
+.language-options button { flex: 1; min-height: 40px; color: var(--ink); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+.language-options button[aria-pressed="true"] { color: var(--clay); border-color: currentColor; }
+#language-error:empty { display: none; }
+@media (max-width: 780px) { #language-btn { display: none; } }

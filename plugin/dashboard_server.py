@@ -1,3 +1,4 @@
+from monitor_language import localize, preferred_language, save_language
 import conversation_delete
 import routing
 import updates
@@ -579,7 +580,7 @@ def parse_rollout(path_str, *, summary_only=False):
                     command.update(phase=phase, exit_code=code, duration_s=dur_s, output=out)
                 elif itype == "FileChange":
                     if item.get("status") in ("failed", "declined") or item.get("success") is False:
-                        reason = "文件补丁被拒绝" if item.get("status") == "declined" else "文件补丁执行失败"
+                        reason = localize("文件补丁被拒绝") if item.get("status") == "declined" else localize("文件补丁执行失败")
                         detail = str(item.get("stderr") or "").strip()[:4000]
                         tr["events"].append(dict(kind="commentary", started_ms=to_epoch_ms(ts), ts=fmt_ts(ts),
                                                  text=reason + ("\n" + detail if detail else "")))
@@ -968,7 +969,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
             "cwd": cwd,
             "prompt": strip_discipline_footer(d.get("prompt_preview") or ""),
             "final_message": "",
-            "events": [{"kind": "commentary", "ts": fmt_ts(d.get("started_at")), "text": "任务已派发，等待 Codex 启动并写入事件流..."}] if status == "running" else [],
+            "events": [{"kind": "commentary", "ts": fmt_ts(d.get("started_at")), "text": localize("任务已派发，等待 Codex 启动并写入事件流...")}] if status == "running" else [],
             "files": [],
             "cmd_count": 0,
             "tokens": None,
@@ -1136,14 +1137,14 @@ def pending_question_notices(sessions, conversation=""):
                 first = q["questions"][0]
                 notices.append(dict(conversation_id=turn["conversation_id"], dispatch_id=turn["dispatch_id"],
                     session_id=session["session_id"], executor=turn["executor"], task_title=turn.get("prompt", "")[:120],
-                    question_id=q["question_id"], header=first.get("header", ""), question=first.get("question", ""),
+                    question_id=q["question_id"], source=q.get("source"), header=first.get("header", ""), question=first.get("question", ""),
                     notification_state=q["notification_state"]))
     visible = {(n["dispatch_id"], n["question_id"]) for n in notices}
     with routing.connection() as db:
         if db is None or db.execute("PRAGMA user_version").fetchone()[0] < 9:
             return notices
         scope = " AND q.conversation_id=?" if conversation else ""
-        for row in db.execute("""SELECT q.conversation_id,q.dispatch_id,q.question_id,q.executor,
+        for row in db.execute("""SELECT q.conversation_id,q.dispatch_id,q.question_id,q.executor,q.source,
                 coalesce(j.native_session_id,q.native_session_id,q.dispatch_id) AS session_id,
                 substr(j.prompt,1,120) AS task_title,n.state AS notification_state,
                 coalesce(json_extract(q.payload_json,'$.questions[0]'),json_extract(q.payload_json,'$[0]')) AS item
@@ -1226,7 +1227,7 @@ def compute_fingerprint(include_session_id="", include_dispatch_id=""):
 
 def stop_dispatch(dispatch_id, run_token, scope):
     if not isinstance(dispatch_id, str) or not dispatch_id or not isinstance(run_token, str) or not run_token:
-        raise ValueError("请刷新面板后再中止当前任务")
+        raise ValueError(localize("请刷新面板后再中止当前任务"))
     with routing.connection() as db:
         job = None
         if db is not None:
@@ -1234,7 +1235,7 @@ def stop_dispatch(dispatch_id, run_token, scope):
             job = db.execute(f"""SELECT conversation,executor,status,{column} AS attempt_id,
                 json_extract(trace,'$.dsh_control.run_token') AS control FROM jobs WHERE id=?""", (dispatch_id,)).fetchone()
     if job and scope and job["conversation"] != scope:
-        raise ValueError("当前范围内找不到这笔正在运行的任务")
+        raise ValueError(localize("当前范围内找不到这笔正在运行的任务"))
     attempt = job["attempt_id"] if job else None
     if attempt == run_token:
         with routing.connection(True) as db:
@@ -1242,7 +1243,7 @@ def stop_dispatch(dispatch_id, run_token, scope):
                 WHERE id=? AND conversation=? AND attempt_id=? AND status='running'""",
                 (dispatch_id, job["conversation"], run_token)).rowcount
             if not changed:
-                raise ValueError("这笔任务已结束或已重新启动")
+                raise ValueError(localize("这笔任务已结束或已重新启动"))
             control = db.execute("SELECT json_extract(trace,'$.dsh_control.run_token') FROM jobs WHERE id=?",
                                  (dispatch_id,)).fetchone()[0]
         if job["executor"] == "codex":
@@ -1258,10 +1259,10 @@ def stop_dispatch(dispatch_id, run_token, scope):
         snapshot = build_state(1, include_dispatch_id=dispatch_id, conversation=scope)
         if not any(t.get("dispatch_id") == dispatch_id and t.get("cancel_token") == run_token
                    for session in snapshot["sessions"] for t in session["turns"]):
-            raise ValueError("当前范围内找不到这笔正在运行的任务")
+            raise ValueError(localize("当前范围内找不到这笔正在运行的任务"))
     if job and job["executor"] == "dsh":
         if job["status"] != "running" or job["control"] != run_token:
-            raise ValueError("这笔任务已结束或已重新启动")
+            raise ValueError(localize("这笔任务已结束或已重新启动"))
         dsh_control.request_stop(run_token)
     else:
         dispatch_log.request_stop(dispatch_id, run_token, DISPATCH_LOG, attempt_id=attempt)
@@ -1306,7 +1307,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self):
-        action = {"/api/conversation/delete": "delete", "/api/dispatch/stop": "stop",
+        action = {"/api/language": "language", "/api/conversation/delete": "delete", "/api/dispatch/stop": "stop",
                   "/api/dispatch/continue": "continue", "/api/dispatch/question/reply": "question_reply",
                   "/api/update/install": "update", "/api/update/dismiss": "update"}.get(self.path)
         reply_action = action in ("continue", "question_reply")
@@ -1317,7 +1318,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 or self.headers.get("X-Monitor-Action") != action
                 or self.headers.get_content_type() != "application/json"):
             if reply_action:
-                self.update_json({"error": "请求来源、动作或内容类型无效", "code": "forbidden", "conflicts": []}, 403)
+                self.update_json({"error": localize("请求来源、动作或内容类型无效"), "code": "forbidden", "conflicts": []}, 403)
             else:
                 self.send_error(403)
             try:
@@ -1328,15 +1329,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
         try:
             size = int(self.headers.get("Content-Length", "0"))
             if reply_action and size > 262144:
-                self.update_json({"error": "回复请求超过 256 KiB", "code": "request_too_large", "conflicts": []}, 413)
+                self.update_json({"error": localize("回复请求超过 256 KiB"), "code": "request_too_large", "conflicts": []}, 413)
                 self.finish_rejected_upload(size)
                 return
             if size <= 0 or (not reply_action and size > 1024):
-                raise ValueError("请求大小无效")
+                raise ValueError(localize("请求大小无效"))
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
-                raise ValueError("无效的请求")
-            if action == "question_reply":
+                raise ValueError(localize("无效的请求"))
+            if action == "language":
+                result = save_language(data.get("language"))
+            elif action == "question_reply":
                 receipt = routing.submit_question_reply(data.get("conversation_id"), data.get("dispatch_id"),
                     data.get("question_id"), data.get("reply_id"), data.get("answers"), attempt_id=data.get("attempt_id", ""),
                     expected_question_revision=data.get("expected_question_revision"), origin="panel")
@@ -1346,7 +1349,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 with routing.connection() as db:
                     owner = db.execute("SELECT conversation FROM jobs WHERE id=?", (parent,)).fetchone() if db else None
                 if not owner or data.get("conversation_id", owner[0]) != owner[0]:
-                    raise ValueError("当前对话找不到该父派单")
+                    raise ValueError(localize("当前对话找不到该父派单"))
                 receipt = routing.continue_dispatch(owner[0], parent, data.get("dispatch_id"), data.get("reply"),
                     expected_parent_revision=data.get("expected_parent_revision", ""), origin="panel",
                     effort=data.get("effort"), codex_speed=data.get("codex_speed"), codex_model=data.get("codex_model"))
@@ -1393,9 +1396,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             else:
                 # An explicit empty ID selects standalone Codex history.
                 selected = opts.get("conversation_id", [None])[0]
-                fp = hashlib.sha256(json.dumps([query, sid, did, selected, compute_fingerprint(sid, did)]).encode()).hexdigest()
+                language = preferred_language()
+                fp = hashlib.sha256(json.dumps([language, query, sid, did, selected, compute_fingerprint(sid, did)]).encode()).hexdigest()
                 if fp == get("last_fingerprint"):
-                    data = {"changed": False, "fingerprint": fp, "server_time_ms": routing.now_ms()}
+                    data = {"language": language, "changed": False, "fingerprint": fp, "server_time_ms": routing.now_ms()}
                 else:
                     data = build_state(25, sid, did, query=query)
                     if selected is None:
@@ -1408,7 +1412,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             self.send_error(400)
                             return
                         add_conversation_tasks(data, selected, 25, sid, did)
-                    data.update(changed=True, fingerprint=fp, history_query=query, conversation_id=selected)
+                    data.update(language=language, changed=True, fingerprint=fp, history_query=query, conversation_id=selected)
                     data = _fit_state(data, MAX_PAYLOAD_BYTES, sid, did)
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             content_type = "application/json; charset=utf-8"

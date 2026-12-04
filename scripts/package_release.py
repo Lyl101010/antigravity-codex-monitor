@@ -10,7 +10,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("revision")
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--notes-file", type=Path, help="Markdown used for the GitHub Release, for rate-limited panels")
+    parser.add_argument("--notes-file", type=Path, help="GitHub Release Markdown with ## 简体中文 and ## English sections; also used by rate-limited panels")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     sha = subprocess.check_output(["git", "rev-parse", "--verify", f"{args.revision}^{{commit}}"], cwd=root, text=True).strip()
@@ -19,7 +19,7 @@ def main():
     args.destination.mkdir(parents=True, exist_ok=True)
     archive = (args.destination / f"{name}-{tag}.zip").resolve()
     subprocess.run(["git", "archive", "--format=zip", f"--prefix={name}-{tag}/", "-o", str(archive), sha,
-                    "--", "plugin", "install.py", "requirements.txt", "INSTALL_SKILL.md", "README.md",
+                    "--", "plugin", "install.py", "requirements.txt", "INSTALL_SKILL.md", "INSTALL_SKILL.en.md", "README.md",
                     "README.en.md", "SECURITY.md", "LICENSE", "assets", "examples"], cwd=root, check=True)
     asset = {"name": archive.name, "state": "uploaded", "size": archive.stat().st_size,
              "browser_download_url": f"https://github.com/Lyl101010/{name}/releases/download/{tag}/{archive.name}",

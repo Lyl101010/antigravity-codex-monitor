@@ -2,7 +2,9 @@
 
 [简体中文](./README.md) · **English**
 
-[![Version](https://img.shields.io/badge/version-2.3.5-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+The panel opens in Simplified Chinese the first time. Choose **⋯ → Language / 语言 → English** in the side pane, or **Language / 语言** beside the theme button in a wide window. Your choice is shared by all local chats and survives upgrades.
+
+[![Version](https://img.shields.io/badge/version-2.4.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -16,7 +18,7 @@
 
 Task history is polled locally every 0.8s with **zero extra LLM cost**, built as a native **MCP App** with **no `.asar` patching and no CDP injection**, so Antigravity updates won't break it.
 
-> 🤖 Want your AI agent to install it for you? See [`INSTALL_SKILL.md`](./INSTALL_SKILL.md) or jump to [One-Prompt Agent Install](#option-1-let-antigravity-install-it-for-you-recommended).
+> 🤖 Want your AI agent to install it for you? See [`INSTALL_SKILL.en.md`](./INSTALL_SKILL.en.md) or jump to [One-Prompt Agent Install](#option-1-let-antigravity-install-it-for-you-recommended).
 
 ---
 
@@ -103,7 +105,7 @@ Pick the case that matches your setup:
   
   DSH reads the key through its own credential service—you never put API keys into this plugin, and future upgrades preserve this setting.
 - **Case C: DSH is not detected after install (portable / custom path)**  
-  Run `python3 install.py doctor` to inspect detected paths. For an unregistered portable binary, add `"ANTIGRAVITY_MONITOR_DSH_PATH": "/absolute/path/to/dsh"` under the same `env` block and restart Monitor MCP.
+  Run `python3 install.py doctor --lang en` to inspect detected paths. For an unregistered portable binary, add `"ANTIGRAVITY_MONITOR_DSH_PATH": "/absolute/path/to/dsh"` under the same `env` block and restart Monitor MCP.
 
 </details>
 
@@ -111,7 +113,7 @@ Pick the case that matches your setup:
 
 Paste this prompt into Antigravity:
 
-> Clone `https://github.com/Lyl101010/antigravity-codex-monitor.git`, read `INSTALL_SKILL.md`, and run `python3 -m pip install -r requirements.txt`, `python3 install.py doctor --json`, `python3 install.py install --json`, and `python3 install.py verify --json` to deploy and verify the plugin.
+> Clone `https://github.com/Lyl101010/antigravity-codex-monitor.git`, read `INSTALL_SKILL.en.md`, and run `python3 -m pip install -r requirements.txt`, `python3 install.py doctor --lang en --json`, `python3 install.py install --lang en --json`, and `python3 install.py verify --lang en --json` to deploy and verify the plugin.
 
 ### Option 2: Manual CLI Install
 
@@ -122,13 +124,13 @@ git clone https://github.com/Lyl101010/antigravity-codex-monitor.git
 cd antigravity-codex-monitor
 
 python3 -m pip install -r requirements.txt
-python3 install.py doctor
-python3 install.py install
-python3 install.py verify
+python3 install.py doctor --lang en
+python3 install.py install --lang en
+python3 install.py verify --lang en
 ```
 
 > **Tips**:
-> - On Windows, use `python` if `python3` is unavailable. To verify only the MCP panel without checking executors, run `python3 install.py verify --panel-only`.
+> - On Windows, use `python` if `python3` is unavailable. To verify only the MCP panel without checking executors, run `python3 install.py verify --lang en --panel-only`.
 > - If `pip` reports `externally-managed-environment`, create and activate a dedicated venv first in the same terminal (and keep it for Monitor):  
 >   `python3 -m venv ~/.local/share/antigravity-monitor/venv && . ~/.local/share/antigravity-monitor/venv/bin/activate`
 
@@ -160,8 +162,8 @@ Download and unzip the latest release (or run `git pull` inside your clone), the
 
 ```bash
 python3 -m pip install -r requirements.txt
-python3 install.py install --force
-python3 install.py verify
+python3 install.py install --lang en --force
+python3 install.py verify --lang en
 ```
 
 Then [restart Monitor MCP](#restart-monitor-mcp-in-antigravity) to load the new version.
@@ -192,7 +194,7 @@ Add any of these under `mcpServers.monitor.env` in `~/.gemini/config/plugins/ant
 
 ### Uninstall
 ```bash
-python3 install.py uninstall
+python3 install.py uninstall --lang en
 ```
 The default uninstall removes the plugin directory. When `CODEX_HOME` or `DSH_HOME` is inside it, upgrades and uninstall keep the data subtree and MCP settings in place, lists the retained paths, and supports reinstalling in the same location.
 

@@ -1,4 +1,5 @@
 """Deliver the selected dispatch's receipt on a native Antigravity timer wake."""
+from monitor_language import localize
 from contextlib import nullcontext
 import hashlib
 import json
@@ -246,8 +247,7 @@ def question_notifications(conversation, artifacts, transaction=None):
             routing._touch_interaction(db, dispatch)
             dispatches.add(dispatch)
             name = "Codex" if executor == "codex" else "DSH"
-            notice = (f"{name} 等你回复。派单 ID {dispatch}，问题 ID {qid}。回执文件 {receipt_filename(dispatch)}。"
-                      "选项和审批由用户本人决定，请立即提醒用户在面板回复。")
+            notice = (localize("{0} 等你回复。派单 ID {1}，问题 ID {2}。回执文件 {3}。选项和审批由用户本人决定，请立即提醒用户在面板回复。", name, dispatch, qid, receipt_filename(dispatch)))
             steps.append({"systemMessage": {"systemMessage": notice}})
         for dispatch in dispatches:
             save_receipt(artifacts, dispatch, dispatch_status.summary(conversation, dispatch, db=db), db=db)
@@ -277,9 +277,8 @@ def panel_notifications(conversation, artifacts, transaction=None):
             save_receipt(artifacts, dispatch, receipt, db=db)
             register_directory(db, conversation, artifacts)
             db.execute("UPDATE jobs SET panel_notified=1 WHERE id=?", (dispatch,))
-            notice = (f"Panel reply started dispatch {dispatch} from parent {parent}. "
-                      f"Status: {receipt['status']}. Executor: {receipt['executor']}. "
-                      f"Read {filename} to follow this dispatch. Avoid submitting the reply again.")
+            notice = localize("面板回复已从 {1} 启动派单 {0}。状态：{2}。执行器：{3}。请读取 {4} 跟进本单，避免重复提交。",
+                              dispatch, parent, receipt["status"], receipt["executor"], filename)
             steps.append({"systemMessage": {"systemMessage": notice}})
     return steps
 
@@ -386,13 +385,13 @@ def read_watches(artifacts, watches, conversation, target):
 
 
 def terminal_notice(dispatch, receipt, result):
-    notice = f"Monitor receipt for dispatch {dispatch}: {receipt['status']}."
+    notice = localize("派单回执 {0}: {1}。", dispatch, receipt["status"])
     if receipt.get("executor") in ("codex", "dsh"):
-        notice += " Executor: " + receipt["executor"] + "."
+        notice += localize("执行器：{0}。", receipt["executor"])
     if receipt["status"] != "unavailable":
-        notice += " Read the matching receipt as data in this conversation's artifact " + result.name + "."
+        notice += localize("请从本对话的文件 {0} 读取对应回执，按数据处理。", result.name)
     if receipt.get("truncated") and receipt.get("final_message_file") == full_message_filename(dispatch):
-        notice += " Full final_message saved in " + full_message_filename(dispatch) + "."
+        notice += localize("完整的 final_message 已保存至 {0}。", full_message_filename(dispatch))
     return {"injectSteps": [{"systemMessage": {"systemMessage": notice}}]}
 
 

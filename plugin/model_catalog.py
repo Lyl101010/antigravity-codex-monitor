@@ -1,4 +1,5 @@
 """Read picker-visible models from the local Codex app-server over stdio."""
+from monitor_language import localize
 import asyncio
 import hashlib
 import json
@@ -31,7 +32,7 @@ def project_directory(conversation, cwd=""):
     if cwd:
         project = Path(cwd)
         if not project.is_absolute() or not project.is_dir():
-            raise ValueError("找不到面板所选的项目目录")
+            raise ValueError(localize("找不到面板所选的项目目录"))
         return project.resolve()
     with routing.connection() as db:
         if db is not None:
@@ -134,9 +135,9 @@ async def native_requests(command, launch_dir, env=None):
                 continue
             if reply.get("id") == number:
                 if "error" in reply or not isinstance(reply.get("result"), dict):
-                    raise ValueError(f"Codex 拒绝了 {method} 请求")
+                    raise ValueError(localize("Codex 拒绝了 {0} 请求", method))
                 return reply["result"]
-        raise ValueError(f"Codex 在 {method} 返回前关闭了连接")
+        raise ValueError(localize("Codex 在 {0} 返回前关闭了连接", method))
 
     try:
         await request(1, "initialize", {"clientInfo": {"name": "antigravity-monitor",
@@ -151,7 +152,7 @@ async def project_tier(request, cwd):
     result = await request(2, "config/read", {"cwd": str(cwd), "includeLayers": False})
     config = result.get("config")
     if not isinstance(config, dict):
-        raise ValueError("Codex 配置响应无效")
+        raise ValueError(localize("Codex 配置响应无效"))
     return service_tier(config)
 
 
@@ -170,7 +171,7 @@ async def query(command, cwd, env=None, *, read_speed=False):
         for page in range(32):
             result = await request(page + 2, "model/list", dict(cursor=cursor, limit=100, includeHidden=False))
             if not isinstance(result.get("data"), list):
-                raise ValueError("模型目录格式无效")
+                raise ValueError(localize("模型目录格式无效"))
             if page == 0 and result["data"] and not configured_model:
                 try:
                     settings = await request(1000, "config/read", {"cwd": str(cwd), "includeLayers": False})
@@ -206,7 +207,7 @@ async def query(command, cwd, env=None, *, read_speed=False):
             cursor = result.get("nextCursor")
             if not cursor:
                 return list(models.values())
-        raise ValueError("模型目录页数超出限制")
+        raise ValueError(localize("模型目录页数超出限制"))
 
 
 _cache = {}
@@ -220,7 +221,7 @@ def _configuration(conversation, cwd="", *, catalog=True, pending=None):
         cwd = dispatch_workspace.existing_speed_directory(conversation, cwd, pending)
     cli = executables.executable("codex")  # Discovery only. Never run a custom batch version probe here.
     if not cli:
-        raise ValueError("未找到 Codex CLI")
+        raise ValueError(localize("未找到 Codex CLI"))
     command = executables.codex_command(cli)
     env = routing.codex_environment()
     home = Path(env["CODEX_HOME"])

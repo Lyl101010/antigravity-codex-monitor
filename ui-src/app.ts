@@ -2,6 +2,7 @@ import {
   App,
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
+import { bindShell, language, tr, type Language } from './language';
 import { wireConversationMenu, type DeleteReply, type StopTarget } from './conversation-menu';
 import { wireUpdates, type UpdateAction, type UpdateState } from './updates';
 import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from './highlighting';
@@ -18,12 +19,12 @@ type TurnEvent =
 type TokenStats = { input?: number; cached?: number; output?: number; reasoning?: number; total: number; scope?: 'request' | 'session' | 'turn' };
 type TextField = 'prompt' | 'final_message';
 type QuestionAddress = {conversation_id: string; dispatch_id: string; question_id: string};
-type QuestionNotice = QuestionAddress & {session_id: string; executor: Executor; task_title: string; header?: string; question?: string};
+type QuestionNotice = QuestionAddress & {session_id: string; executor: Executor; task_title: string; source?: string; header?: string; question?: string};
 type SubmittedAnswer = {question: string; values: string[]};
 type QuestionReceipt = QuestionAddress & {reply_id: string; delivery_state: string; attempt_id: string;
   origin?: 'agent' | 'panel'; answer_items?: SubmittedAnswer[]; answer_items_truncated?: boolean;
   child_dispatch_id?: string; error_message?: string; updated_ms?: number};
-type QuestionItem = {id?: string; header?: string; title?: string; question?: string; multi_select?: boolean;
+type QuestionItem = {id?: string; header?: string; title?: string; question?: string; approval_label_lines?: number[]; multi_select?: boolean;
   multiSelect?: boolean; options?: {label: string; description?: string}[]};
 type PendingQuestion = {question_id: string; attempt_id: string; revision: number; kind: string; source: string;
   reply_route: string; notification_state: string; questions: QuestionItem[]; latest_reply?: QuestionReceipt};
@@ -94,6 +95,7 @@ type Session = {
   turns: Turn[];
 };
 type DashboardState = {
+  language?: Language;
   pending_questions?: QuestionNotice[];
   history_version?: number;
   history_query?: string;
@@ -123,7 +125,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.3.5' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.4.0' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -136,15 +138,15 @@ async function updateRequest(action: UpdateAction, args: Record<string, string>)
       body: JSON.stringify(args),
     });
     result = await response.json();
-    if (!response.ok && !result?.error) throw Error('Monitor 更新服务暂时不可用');
+    if (!response.ok && !result?.error) throw Error(tr("Monitor 更新服务暂时不可用"));
   } else if (app && connected) {
     const names = {check:'check_monitor_update', install:'install_monitor_update', dismiss:'dismiss_monitor_upgrade'};
     const response = await app.callServerTool({name:names[action], arguments:action === 'check' && args.manual ? {manual:true} : args}, {timeout: 180000});
     result = response.structuredContent as UpdateState | undefined;
-    if (response.isError && !result?.error) throw Error('Monitor 更新服务暂时不可用');
+    if (response.isError && !result?.error) throw Error(tr("Monitor 更新服务暂时不可用"));
   }
   if (result?.error) throw Error(result.error);
-  if (!result?.installed_version) throw Error('请重新加载 Monitor MCP 后再试');
+  if (!result?.installed_version) throw Error(tr("请重新加载 Monitor MCP 后再试"));
   return result;
 }
 let connected = false;
@@ -312,9 +314,9 @@ function compactCommandText(raw: string): string {
 
 function commandActivity(ev: CommandEvent): string {
   const cmd = '$ ' + compactCommandText(ev.cmd || '').replace(/\s+/g, ' ').trim();
-  if (commandFailed(ev)) return (ev.exit_code == null ? '命令失败' : '命令退出 ' + ev.exit_code) + '：' + cmd;
-  if (ev.phase === 'interrupted') return '未收到结果：' + cmd;
-  return ev.phase === 'waiting' || (!ev.phase && ev.exit_code == null) ? cmd + '（等待结果）' : '已执行：' + cmd;
+  if (commandFailed(ev)) return (ev.exit_code == null ? tr("命令失败") : tr("命令退出 ") + ev.exit_code) + tr('：') + cmd;
+  if (ev.phase === 'interrupted') return tr("未收到结果：") + cmd;
+  return ev.phase === 'waiting' || (!ev.phase && ev.exit_code == null) ? cmd + tr("（等待结果）") : tr("已执行：") + cmd;
 }
 
 const fileKinds = new Map([
@@ -328,32 +330,32 @@ function latestTaskActivity(s: Session): {text: string; waiting?: boolean} {
   const t = s.turns.at(-1);
   const events = t?.events || [];
   const commands = t?.cmd_count ?? events.filter(e => e.kind === 'command').length;
-  if (s.status === 'aborted') return {text: '任务已中止' + (commands ? ' · 共执行 ' + commands + ' 条命令' : '')};
+  if (s.status === 'aborted') return {text: tr("任务已中止") + (commands ? tr(" · 共执行 {0} 条命令", commands) : '')};
   if (s.status === 'completed' || s.status === 'failed') {
     const final = cleanActivityLine(t?.final_message);
     if (final) return {text: final};
     if (s.status === 'failed') {
       const failed = [...events].reverse().find((e): e is CommandEvent => e.kind === 'command' && commandFailed(e));
-      return {text: failed ? commandActivity(failed) : '执行失败，点击查看日志'};
+      return {text: failed ? commandActivity(failed) : tr("执行失败，点击查看日志")};
     }
-    const counts = [commands && '共执行 ' + commands + ' 条命令', t?.files?.length && '涉及 ' + t.files.length + ' 个文件'];
-    return {text: counts.filter(Boolean).join(' · ') || '已完成'};
+    const counts = [commands && tr("共执行 {0} 条命令", commands), t?.files?.length && tr("涉及 {0} 个文件", t.files.length)];
+    return {text: counts.filter(Boolean).join(' · ') || tr("已完成")};
   }
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i];
     if (ev.kind === 'command') return {text: commandActivity(ev)};
     if (ev.kind === 'file_change' && ev.changes.length) {
       const file = ev.changes[0];
-      const action = (fileKinds.get(file.kind) || updatedFile).label;
-      return {text: action + '文件：' + relPath(file.path, s.cwd) + (ev.changes.length > 1 ? ' 等 ' + ev.changes.length + ' 个文件' : '')};
+      const action = tr((fileKinds.get(file.kind) || updatedFile).label);
+      return {text: action + tr("文件：") + relPath(file.path, s.cwd) + (ev.changes.length > 1 ? tr(" 等 ") + ev.changes.length + tr(" 个文件") : '')};
     }
     if (ev.kind === 'commentary') {
       const text = cleanActivityLine(ev.text);
-      if (text && !/^任务已派发，等待 Codex 启动并写入事件流[.…]*$/.test(text)) return {text};
+      if (text && !/^(?:任务已派发，等待 Codex 启动并写入事件流[.…]*|Task sent\. Waiting for the first Codex event…)$/.test(text)) return {text};
     }
   }
-  if (s.status !== 'running') return {text: '状态待核实'};
-  return {text: taskExecutor(s) === 'dsh' ? '等待 DSH 返回首条活动…' : '等待 Codex 启动并写入活动…', waiting:true};
+  if (s.status !== 'running') return {text: tr("状态待核实")};
+  return {text: taskExecutor(s) === 'dsh' ? tr("等待 DSH 返回首条活动…") : tr("等待 Codex 启动并写入活动…"), waiting:true};
 }
 
 function taskTitle(session: Session): string {
@@ -361,14 +363,14 @@ function taskTitle(session: Session): string {
   const firstLine = (session.turns[0]?.prompt || '').trim().split('\n', 1)[0].trim();
   const shortened = firstLine.replace(/^请(?=.{2})/u, '')
     .replace(/^在当前工作目录中[，,]\s*(?=(?:读取|检查|定位)(?:文件|README))/u, '');
-  return shortened || firstLine || executorLabel(session.executor) + ' 任务';
+  return shortened || firstLine || executorLabel(session.executor) + tr(" 任务");
 }
 
 function conversationRow(session: Session, list: string, selectButton: string): string {
   if (!session.dispatch_ids?.length) return selectButton;
   return `<div class="conversation-row">${selectButton}<button type="button" class="conversation-more"
-    data-more-session="${esc(session.session_id)}" data-list="${list}" aria-label="${esc(taskTitle(session))} · 更多操作"
-    aria-haspopup="menu" aria-controls="conversation-menu" aria-expanded="false" title="更多操作">
+    data-more-session="${esc(session.session_id)}" data-list="${list}" aria-label="${tr("{0} · 更多操作", esc(taskTitle(session)))}"
+    aria-haspopup="menu" aria-controls="conversation-menu" aria-expanded="false" title="${tr("更多操作")}">
     <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="3" r="1.35"/><circle cx="8" cy="8" r="1.35"/><circle cx="8" cy="13" r="1.35"/></svg></button></div>`;
 }
 
@@ -376,8 +378,8 @@ function turnModel(turn?: Turn): string {
   if (!turn) return '';
   const actual = turn.model_display || turn.model;
   const requested = turn.launch_codex_model;
-  if (actual && requested && actual !== requested) return '请求 ' + requested + ' / 运行记录 ' + actual;
-  return actual || (requested ? '请求 ' + requested : '');
+  if (actual && requested && actual !== requested) return tr("请求 ") + requested + tr(" / 运行记录 ") + actual;
+  return actual || (requested ? tr("请求 ") + requested : '');
 }
 
 function sessionMeta(session: Session): string {
@@ -407,7 +409,7 @@ function sessionMeta(session: Session): string {
   }
   const last = session.turns.at(-1);
   const model = last ? turnModel(last) : session.model || '';
-  const rounds = session.turns.length + ' 轮' + (session.direction === 'local_codex' ? ' · 独立 Codex' : '');
+  const rounds = tr('{0} 轮', session.turns.length) + (session.direction === 'local_codex' ? tr(" · 独立 Codex") : '');
   const modelHtml = model ? '<span class="model"><span class="long-model"> · ' + esc(model)
     + '</span><span class="short-model"> · ' + esc(model.replace(/^DeepSeek-/, 'DS-')) + '</span></span>' : '';
   return '<span class="session-fields' + (suffix ? ' same-second' : '') + '" title="'
@@ -416,10 +418,10 @@ function sessionMeta(session: Session): string {
 }
 
 function speedHint(speed: CodexSpeed, enabled: boolean): string {
-  const value = enabled ? 'Fast' : '标准';
-  const target = enabled ? '标准' : 'Fast';
-  const description = speed === 'inherit' ? `跟随项目配置，当前为${value}` : `当前对话使用${value}速度`;
-  return `${description}。点击后将设为 ${target}。`;
+  const value = enabled ? 'Fast' : tr("标准");
+  const target = enabled ? tr("标准") : 'Fast';
+  const description = speed === 'inherit' ? tr("跟随项目配置，当前为{0}", value) : tr("当前对话使用{0}速度", value);
+  return tr("{0}。点击后将设为 {1}。", description, target);
 }
 
 function choiceFastEnabled(pending: NonNullable<DashboardState['pending_choice']>): boolean {
@@ -446,16 +448,16 @@ function freezeClocks(frozen: boolean): void {
 function updateQuietTimes(): void {
   document.querySelectorAll<HTMLElement>('.quiet-time').forEach((el) => {
     const seconds = (displayTime() - Number(el.dataset.since)) / 1000;
-    el.textContent = seconds >= 15 ? ' · ' + (el.dataset.first === 'true' ? '已等待 ' : '距上次更新 ') + fmtDur(seconds) : '';
+    el.textContent = seconds >= 15 ? ' · ' + (el.dataset.first === 'true' ? tr("已等待 ") : tr("距上次更新 ")) + fmtDur(seconds) : '';
   });
 }
 
 function runLabel(model: string | undefined, effort: string | undefined, status: string, fast = false): string {
   const waiting = status === 'running';
   const knownModel = model && !['unknown', 'config default'].includes(model);
-  if (waiting && !knownModel && !effort && !fast) return '<span class="model-tag">等待读取模型与强度…</span>';
-  const name = knownModel ? model : waiting ? '模型待确认' : '模型未记录';
-  const level = effort ? effort.replace(/^./, c => c.toUpperCase()) : waiting ? '强度待确认' : '强度未记录';
+  if (waiting && !knownModel && !effort && !fast) return `<span class="model-tag">${tr("等待读取模型与强度…")}</span>`;
+  const name = knownModel ? model : waiting ? tr("模型待确认") : tr("模型未记录");
+  const level = effort ? effort.replace(/^./, c => c.toUpperCase()) : waiting ? tr("强度待确认") : tr("强度未记录");
   const bolt = fast ? '<span class="run-fast" role="img" aria-label="Codex Fast" title="Codex Fast"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="m9.8 1-7 8.4h4.5l-1.1 5.7 7.1-9H8.9z"/></svg></span>' : '';
   return `<span class="model-tag" title="${esc(name)} · ${esc(level)}">${esc(name)} · ${esc(level)}${bolt}</span>`;
 }
@@ -472,7 +474,7 @@ function fmtDur(s: number | null | undefined): string {
   const sec = Math.max(0, Math.floor(s));
   const m = Math.floor(sec / 60);
   const r = sec % 60;
-  return m > 0 ? `${m}分${String(r).padStart(2, '0')}秒` : `${r}秒`;
+  return m > 0 ? tr("{0}分{1}秒", m, String(r).padStart(2, '0')) : tr("{0}秒", r);
 }
 
 function fmtClock(ts: string | undefined): string {
@@ -688,7 +690,7 @@ function replaceCommandFeed(feed: HTMLElement, rounds: string[], sameTask: boole
   const input = document.activeElement?.matches('textarea') ? document.activeElement as HTMLTextAreaElement : null;
   if (input?.dataset.editor && feed.contains(input)) {
     const start = input.selectionStart, end = input.selectionEnd, direction = input.selectionDirection;
-    const move = (parent: HTMLElement, before: Element | null) => {
+    const move = (parent: HTMLElement & {moveBefore?: (node: Node, before: Node | null) => void}, before: Element | null) => {
       if (parent.moveBefore) parent.moveBefore(input, before);
       else parent.insertBefore(input, before);
     };
@@ -799,15 +801,15 @@ function turnProgressRail(executor: Executor, key: string, meter?: TurnMeter): s
   const style = finishAt == null ? '--turn-phase:0ms;--turn-width:4%'
     : `--turn-width:${meterPercent(meter!, finishAt)}%;--finish-duration:${finishDuration}ms;--finish-delay:0ms`;
   const sparks = running ? '<span class="turn-sheen"></span><i></i><i></i><i></i><i></i><i></i><i></i>' : '';
-  return `<span class="turn-progress${running ? ' is-waiting' : finishAt != null ? ' is-finishing' : ''}" role="progressbar" aria-label="${executorLabel(executor)} 任务进度"
-    ${running ? 'aria-valuetext="执行中"' : 'aria-valuenow="100"'} style="${style}">
+  return `<span class="turn-progress${running ? ' is-waiting' : finishAt != null ? ' is-finishing' : ''}" role="progressbar" aria-label="${tr("{0} 任务进度", executorLabel(executor))}"
+    ${running ? `aria-valuetext="${tr("执行中")}"` : 'aria-valuenow="100"'} style="${style}">
     <span class="turn-track" aria-hidden="true"><span class="turn-fill" data-meter-key="${esc(key)}">${sparks}</span></span></span>`;
 }
 
 function commandProgressRail(waiting: boolean, started?: number | null): string {
   const phase = (started ?? 0) % 3000;
-  return `<span class="command-progress${waiting ? ' is-waiting' : ''}" role="progressbar" aria-label="命令执行进度"
-    ${waiting ? `aria-valuetext="等待结果" style="--progress-offset:-${phase}ms"` : 'aria-valuenow="100"'}>
+  return `<span class="command-progress${waiting ? ' is-waiting' : ''}" role="progressbar" aria-label="${tr("命令执行进度")}"
+    ${waiting ? `aria-valuetext="${tr("等待结果")}" style="--progress-offset:-${phase}ms"` : 'aria-valuenow="100"'}>
     <span class="command-track"><i></i></span>${waiting ? '' : '<span class="command-percent" aria-hidden="true">100%</span>'}</span>`;
 }
 
@@ -817,7 +819,8 @@ function setLiveBadge(live: boolean, label: string): void {
   const txt = document.getElementById('live-text');
   if (!pill || !txt) return;
   pill.classList.toggle('offline', !live);
-  txt.textContent = label;
+  txt.setAttribute?.('data-label', label);
+  txt.textContent = tr(label);
 }
 
 function fmtCompactTok(n: number): string {
@@ -828,7 +831,7 @@ function fmtCompactTok(n: number): string {
 
 function usageSummary(tokens: TokenStats): string {
   const percent = typeof tokens.input === 'number' && tokens.input > 0 && typeof tokens.cached === 'number'
-    ? ' · 缓存 ' + Math.round(tokens.cached / tokens.input * 100) + '%' : '';
+    ? tr(" · 缓存 ") + Math.round(tokens.cached / tokens.input * 100) + '%' : '';
   return fmtCompactTok(tokens.total) + ' tokens' + percent;
 }
 
@@ -837,14 +840,14 @@ function usageDetails(tokens: TokenStats | null, sessionTotal: number | undefine
   const counts: [string, number | undefined][] = [];
   let summary: string;
   if (tokens && typeof tokens.total === 'number') {
-    const scope = {request: '最近一次调用', turn: '本轮合计', session: '会话累计'}[tokens.scope!] || '已记录用量';
+    const scope = {request: tr("最近一次调用"), turn: tr("本轮合计"), session: tr("会话累计")}[tokens.scope!] || tr("已记录用量");
     summary = scope + ' · ' + usageSummary(tokens);
-    counts.push(['总计', tokens.total], ['输入', tokens.input], ['其中缓存命中', tokens.cached],
-      ['输出', tokens.output], ['其中推理', tokens.reasoning]);
-    if (sessionTotal && tokens.scope !== 'session') counts.push(['会话累计', sessionTotal]);
+    counts.push([tr("总计"), tokens.total], [tr("输入"), tokens.input], [tr("其中缓存命中"), tokens.cached],
+      [tr("输出"), tokens.output], [tr("其中推理"), tokens.reasoning]);
+    if (sessionTotal && tokens.scope !== 'session') counts.push([tr("会话累计"), sessionTotal]);
   } else {
-    summary = '会话累计 · ' + fmtCompactTok(sessionTotal!) + ' tokens';
-    counts.push(['会话累计', sessionTotal]);
+    summary = tr("会话累计 · ") + fmtCompactTok(sessionTotal!) + ' tokens';
+    counts.push([tr("会话累计"), sessionTotal]);
   }
   const values = counts.filter(([, n]) => typeof n === 'number').map(([name, n]) =>
     `<div><dt>${name}</dt><dd>${n!.toLocaleString('en-US')}</dd></div>`).join('');
@@ -857,7 +860,7 @@ function applyTheme(theme: string | undefined): void {
   const themeBtn = document.getElementById('theme-btn');
   if (themeBtn) {
     themeBtn.innerHTML = mode === 'dark' ? SUN_SVG : MOON_SVG;
-    themeBtn.title = mode === 'dark' ? '切换浅色主题' : '切换深色主题';
+    themeBtn.title = mode === 'dark' ? tr("切换浅色主题") : tr("切换深色主题");
   }
   if (app) {
     try {
@@ -958,7 +961,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const note = document.getElementById('choice-model');
   if (note) {
     note.hidden = !requested;
-    note.textContent = requested ? '本单指定 Codex 模型 · ' + requested : '';
+    note.textContent = requested ? tr("本单指定 Codex 模型 · ") + requested : '';
   }
   document.documentElement.setAttribute('data-route', route || 'neutral');
   const brand = document.getElementById('brand-executor');
@@ -978,7 +981,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     effortButton.hidden = !showModels;
     effortButton.disabled = choiceBusy;
     document.getElementById('choice-effort-label')!.textContent = state.next_codex_effort
-      ? 'Codex 思考强度 ' + state.next_codex_effort : '设置 Codex 思考强度';
+      ? tr("Codex 思考强度 ") + state.next_codex_effort : tr("设置 Codex 思考强度");
   }
   if (document.getElementById('model-settings-btn')) {
     syncModelSettings(showModels);
@@ -991,17 +994,17 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     const toggle = document.getElementById('choice-fast') as HTMLButtonElement;
     toggle.disabled = !bound || choiceBusy || speedGroup.hidden;
     toggle.setAttribute('aria-checked', String(value));
-    toggle.title = value ? '本单使用 Fast。切换为标准速度后，当前对话会记住选择。' : '本单使用标准速度。开启 Fast 后，当前对话会记住选择。';
+    toggle.title = value ? tr("本单使用 Fast。切换为标准速度后，当前对话会记住选择。") : tr("本单使用标准速度。开启 Fast 后，当前对话会记住选择。");
     toggle.setAttribute('aria-description', toggle.title);
   }
   const unknown = fast === 'inherit' && state.configured_fast == null;
   const enabled = fast === 'fast' || (fast === 'inherit' && state.configured_fast === true);
-  const speedDescription = fast === 'inherit' ? '随 Codex 配置' : '仅当前对话生效';
+  const speedDescription = fast === 'inherit' ? tr("随 Codex 配置") : tr("仅当前对话生效");
   document.querySelectorAll<HTMLButtonElement>('[data-fast]').forEach((btn) => {
     btn.disabled = !bound || choiceBusy || state.executors?.codex.available === false;
     btn.setAttribute('data-speed-unknown', String(unknown));
     btn.setAttribute('aria-checked', String(enabled));
-    btn.title = `Codex Fast · ${unknown ? '待确认' : enabled ? '开' : '关'}（${speedDescription}）`;
+    btn.title = `Codex Fast · ${unknown ? tr("待确认") : enabled ? tr("开") : tr("关")}${tr('（{0}）', speedDescription)}`;
   });
   document.querySelectorAll<HTMLButtonElement>('[data-reset-speed]').forEach((btn) => {
     btn.hidden = fast === 'inherit';
@@ -1010,7 +1013,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const toolbarFast = control.querySelector?.<HTMLButtonElement>('#route-fast [data-fast]');
   if (toolbarFast) {
     toolbarFast.dataset.source = fast;
-    toolbarFast.title = unknown ? '跟随项目配置，当前速度待确认。点击开启 Fast。' : speedHint(fast, enabled);
+    toolbarFast.title = unknown ? tr("跟随项目配置，当前速度待确认。点击开启 Fast。") : speedHint(fast, enabled);
     toolbarFast.setAttribute('aria-label', toolbarFast.title);
   }
   const menuReset = document.getElementById('menu-reset') as HTMLButtonElement | null;
@@ -1040,15 +1043,15 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     btn.disabled = !bound || choiceBusy || !!(btn.dataset.pick && (sendingTo || verifying))
       || info?.available === false || !!(btn.dataset.pick === 'dsh' && requested);
     if (btn.dataset.routePick) btn.setAttribute('aria-pressed', String(route === key));
-    const destination = btn.dataset.routePick ? '下一个派发任务给 ' + executorLabel(key) : executorLabel(key);
-    btn.title = info?.available === false ? info.reason || '不可用' : destination;
+    const destination = btn.dataset.routePick ? tr("下一个派发任务给 ") + executorLabel(key) : executorLabel(key);
+    btn.title = info?.available === false ? info.reason || tr("不可用") : destination;
     if (btn.dataset.routePick) btn.setAttribute('aria-label', destination);
   });
   const missing = bound && state.executors ? Object.values(state.executors).filter(e => !e.available) : [];
   const reason = missing.length === 2 ? missing.map(e => e.reason).filter(Boolean).join(' · ') : '';
   const detect = document.getElementById('menu-detect');
   if (detect) detect.hidden = !bound;
-  const progress = sendingTo ? `正在派给 ${executorLabel(sendingTo)}…` : verifying ? '正在确认待派任务…' : choiceBusy ? '正在保存…' : choiceError;
+  const progress = sendingTo ? tr("正在派给 {0}…", executorLabel(sendingTo)) : verifying ? tr("正在确认待派任务…") : choiceBusy ? tr("正在保存…") : choiceError;
   const message = [progress, reason].filter(Boolean).join(' · ');
   document.getElementById('choice-notice')!.textContent = message;
   const routeNotice = document.getElementById('route-notice')!;
@@ -1065,8 +1068,8 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   }
   const mixed = document.getElementById('mixed-route')!;
   mixed.hidden = !route || !executor || route === executor;
-  mixed.textContent = mixed.hidden ? '' : multitask ? `正在查看 ${executorLabel(executor)} · 下次派发给 ${executorLabel(route)}` : `下一个派发任务给 ${executorLabel(route)} · ${status === 'running'
-    ? '当前由 ' + executorLabel(executor) + ' 执行' : '正在查看 ' + executorLabel(executor) + ' 历史任务'}`;
+  mixed.textContent = mixed.hidden ? '' : multitask ? tr("正在查看 {0} · 下次派发给 {1}", executorLabel(executor), executorLabel(route)) : tr("下一个派发任务给 {0} · {1}", executorLabel(route), status === 'running'
+    ? tr("当前由 {0} 执行", executorLabel(executor)) : tr("正在查看 {0} 历史任务", executorLabel(executor)));
 }
 
 async function confirmDispatch(executor: Executor): Promise<void> {
@@ -1092,7 +1095,7 @@ async function confirmDispatch(executor: Executor): Promise<void> {
     const data = response.structuredContent;
     if (response.isError || !isDashboardState(data) || data.conversation_id !== conversation
         || data.focus_dispatch_id !== id || data.pending_choice?.dispatch_id === id) {
-      throw Error(String(data?.error || '未收到派单回执，请重试'));
+      throw Error(String((data as {error?: string} | undefined)?.error || tr("未收到派单回执，请重试")));
     }
     // A poll can already have shown this task (and the user may have moved on).
     if (dispatchedChoices.has(id)) return;
@@ -1130,13 +1133,13 @@ async function submitSetting(name: string, args: Record<string, string>): Promis
     });
     if (request !== settingRequest || conversation !== state.conversation_id) return false;
     if (res.isError || !isDashboardState(res.structuredContent)) {
-      throw new Error(String(res.structuredContent?.error || '保存失败，请重试'));
+      throw new Error(String((res.structuredContent as {error?: string} | undefined)?.error || tr("保存失败，请重试")));
     }
     if (epoch === stateEpoch) applyIncoming(res.structuredContent);
     return true;
   } catch (error) {
     if (epoch === stateEpoch || modelSetting && request === settingRequest && conversation === state.conversation_id) {
-      const message = error instanceof Error ? error.message : '保存失败，请重试';
+      const message = error instanceof Error ? error.message : tr("保存失败，请重试");
       if (modelSetting) modelError = message;
       else choiceError = message;
     }
@@ -1173,7 +1176,7 @@ function questionKey(address: QuestionAddress): string {
 
 function waitingBadge(session: Session): string {
   const turn = session.turns.find(t => t.pending_questions?.length);
-  return turn ? `<span class="question-badge">${executorLabel(turn.executor || session.executor)} 等你回复</span>` : '';
+  return turn ? `<span class="question-badge">${tr("{0} 等你回复", executorLabel(turn.executor || session.executor))}</span>` : '';
 }
 
 function renderQuestionNotices(): void {
@@ -1181,7 +1184,7 @@ function renderQuestionNotices(): void {
   if (!bar) return;
   const notices = state.pending_questions || [];
   const html = notices.map(n => `<button type="button" data-sid="${esc(n.session_id)}" data-target-question="${esc(questionKey(n))}">
-    <strong>${executorLabel(n.executor)} 等你回复</strong> · ${esc(n.task_title)}<small>${esc(n.header || n.question)}</small></button>`).join('');
+    <strong>${tr("{0} 等你回复", executorLabel(n.executor))}</strong> · ${esc(n.task_title)}<small>${esc(n.source === "codex_approval" && n.header ? tr(n.header) : n.header || n.question)}</small></button>`).join('');
   if (html !== noticeHtml) bar.innerHTML = noticeHtml = html;
   bar.hidden = !notices.length;
 }
@@ -1221,8 +1224,18 @@ function answerValues(answer?: Answer): string[] {
   return [...(answer?.selected || []), ...(typed ? [typed] : [])];
 }
 
+function approvalQuestion(question: string, labelLines: number[] = []): string {
+  return question.split('\n').map((line, index) => {
+    if (!index) return tr(line);
+    const separator = line.indexOf('：');
+    if (!labelLines.includes(index) || separator < 0 || language !== 'en') return line;
+    const label = line.slice(0, separator);
+    return tr(label) === label ? line : tr(label) + ': ' + line.slice(separator + 1);
+  }).join('\n');
+}
+
 function questionTitle(item: QuestionItem): string {
-  return item.question || item.title || item.header || '问题';
+  return item.question || item.title || item.header || tr("问题");
 }
 
 function recordReceipt(receipt: QuestionReceipt): void {
@@ -1267,12 +1280,12 @@ function submittedQuestionCard(receipt: QuestionReceipt): string {
     ${item.values.map(value => `<dd class="question-reply-value">${esc(value)}</dd>`).join('')}
   </div>`).join('');
   const failed = receipt.delivery_state === 'failed';
-  const status = isDelivered(receipt) ? '已送达' : failed ? '送达失败' : receipt.delivery_state === 'continued' ? '已创建续跑，等待执行器接收…' : '已提交，等待执行器确认送达…';
-  const author = receipt.origin === 'agent' ? '原对话的回复' : '我的回复';
+  const status = isDelivered(receipt) ? tr("已送达") : failed ? tr("送达失败") : receipt.delivery_state === 'continued' ? tr("已创建续跑，等待执行器接收…") : tr("已提交，等待执行器确认送达…");
+  const author = receipt.origin === 'agent' ? tr("原对话的回复") : tr("我的回复");
   return `<section class="question-card question-reply" data-question="${esc(questionKey(receipt))}" aria-label="${author}">
     <div class="question-reply-heading"><strong>${author}</strong><small role="status">${status}</small></div>
     ${rows ? `<dl>${rows}</dl>` : ''}
-    ${receipt.answer_items_truncated ? '<p class="question-reply-note">仅显示部分回复内容</p>' : ''}
+    ${receipt.answer_items_truncated ? `<p class="question-reply-note">${tr("仅显示部分回复内容")}</p>` : ''}
     ${failed && receipt.error_message ? `<p role="alert">${esc(receipt.error_message)}</p>` : ''}
   </section>`;
 }
@@ -1293,22 +1306,23 @@ function questionCards(turn: Turn, owned: boolean): string {
       continue;
     }
     const questions = (q?.questions || []).map((item, i) => {
-      const title = questionTitle(item);
+      const approval = q?.source === 'codex_approval';
+      const title = approval ? approvalQuestion(questionTitle(item), item.approval_label_lines) : questionTitle(item);
       const options = (item.options || []).map((option, j) => `<button type="button" class="question-option"
-        data-choice="${j}" aria-pressed="false"><strong>${esc(option.label)}</strong>${option.description ? `<small>${esc(option.description)}</small>` : ''}</button>`).join('');
-      return `<fieldset data-item="${i}"><legend>${item.header && item.header !== title ? `<small>${esc(item.header)}</small>` : ''}${esc(title)}</legend>
+        data-choice="${j}" aria-pressed="false"><strong>${esc(approval ? tr(option.label) : option.label)}</strong>${option.description ? `<small>${esc(option.description)}</small>` : ''}</button>`).join('');
+      return `<fieldset data-item="${i}"><legend>${item.header && item.header !== title ? `<small>${esc(approval ? tr(item.header) : item.header)}</small>` : ''}${esc(title)}</legend>
         <div class="question-options">${options}</div>
-        <textarea rows="2" data-editor="${esc(key)}:${i}" aria-label="${esc(title)} · 自由输入" placeholder="${q?.kind === 'approval' ? '可输入上方审批选项…' : '自由输入…'}"></textarea></fieldset>`;
+        <textarea rows="2" data-editor="${esc(key)}:${i}" aria-label="${tr("{0} · 自由输入", esc(title))}" placeholder="${q?.kind === 'approval' ? tr("可输入上方审批选项…") : tr("自由输入…")}"></textarea></fieldset>`;
     }).join('');
     cards.push(`<form class="reply-compose question-card" tabindex="-1" data-question="${esc(key)}"
       data-open="${!!open && owned}">${questions}
-      ${open && q?.reply_route === 'continue_session' ? '<small class="question-route">本轮已结束，回复将在原会话继续。</small>' : ''}
-      <div class="reply-actions"><small class="notification">${open ? (q?.notification_state === 'notified' ? '已提醒原对话' : '面板已提醒，等待原对话同步') : ''}</small>
-        <button type="submit">回复本次提问</button></div>
+      ${open && q?.reply_route === 'continue_session' ? `<small class="question-route">${tr("本轮已结束，回复将在原会话继续。")}</small>` : ''}
+      <div class="reply-actions"><small class="notification">${open ? (q?.notification_state === 'notified' ? tr("已提醒原对话") : tr("面板已提醒，等待原对话同步")) : ''}</small>
+        <button type="submit">${tr("回复本次提问")}</button></div>
       <p role="alert" hidden></p></form>`);
   }
   const omitted = turn.omitted_question_replies || 0;
-  return (omitted ? `<p class="question-reply-note">另有 ${esc(omitted)} 条较早的回复</p>` : '') + cards.join('');
+  return (omitted ? `<p class="question-reply-note">${tr("另有 {0} 条较早的回复", esc(omitted))}</p>` : '') + cards.join('');
 }
 
 function syncQuestion(form: HTMLFormElement): void {
@@ -1327,11 +1341,11 @@ function syncQuestion(form: HTMLFormElement): void {
     if (input && input.value !== (answer?.text || '')) input.value = answer?.text || '';
   });
   const submit = form.querySelector<HTMLButtonElement>('[type=submit]')!;
-  submit.textContent = draft.sending ? '发送中…' : '回复本次提问';
+  submit.textContent = draft.sending ? tr("发送中…") : tr("回复本次提问");
   submit.disabled = locked || !draft.answers.some(a => a.selected.length || a.text.trim());
   const error = form.querySelector<HTMLElement>('[role=alert]')!;
-  error.textContent = draft.error || receipt?.error_message || (receipt?.delivery_state === 'failed' ? '回答送达失败' :
-    closed && !draft.sending ? '此问题已关闭或不属于当前对话' : '');
+  error.textContent = draft.error || receipt?.error_message || (receipt?.delivery_state === 'failed' ? tr("回答送达失败") :
+    closed && !draft.sending ? tr("此问题已关闭或不属于当前对话") : '');
   error.hidden = !error.textContent;
 }
 
@@ -1349,7 +1363,7 @@ function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now
   if (expand) {
     expand.hidden = cohort.length < 4;
     expand.setAttribute('aria-expanded', String(deckExpanded));
-    expand.textContent = deckExpanded ? '收起' : '展开全部';
+    expand.textContent = deckExpanded ? tr("收起") : tr("展开全部");
   }
   if (!list) return;
   if (!active) {
@@ -1359,9 +1373,9 @@ function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now
   const summary = document.getElementById('multi-deck-summary');
   const counts = [...taskStatuses].flatMap(([status, [,label]]) => {
     const count = cohort.filter(s => s.status === status).length;
-    return count ? [count + ' ' + label] : [];
+    return count ? [count + ' ' + tr(label)] : [];
   });
-  if (cohort.length >= 3) counts.unshift('共 ' + cohort.length + ' 笔');
+  if (cohort.length >= 3) counts.unshift(tr("共 {0} 笔", cohort.length));
   if (summary) summary.textContent = counts.join(' · ');
 
   const existing = new Map([...list.children].map(el => [(el as HTMLElement).dataset.sid, el as HTMLButtonElement]));
@@ -1376,20 +1390,20 @@ function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now
     const [statusClass, label] = taskStatuses.get(s.status) || taskStatuses.get('unverified')!;
     const selected = s.session_id === selectedSid;
     const activity = latestTaskActivity(s);
-    let status = label;
+    let status = tr(label);
     let progress = '';
     if (s.status === 'running') {
-      status = '<span class="mt-dot"></span>运行中' + (t?.started_ms != null ? ' ' + liveTimer(t.started_ms) : '');
+      status = `<span class="mt-dot"></span>${tr("运行中")}` + (t?.started_ms != null ? ' ' + liveTimer(t.started_ms) : '');
       const key = runningKey(s);
       const meter = observeRunningTurn(key, t, executor, state.sessions || [], now);
       retainedMeters.add(key);
       progress = '<span class="mt-progress">' + turnProgressRail(executor, key, meter) + '</span>';
-    } else if (s.status === 'completed') status = ('✓ 已完成 ' + fmtDur(t?.duration_s)).trim();
-    else if (s.status === 'failed') status = '✕ 执行失败';
-    else if (s.status === 'aborted') status = '■ 已中止';
+    } else if (s.status === 'completed') status = (tr("✓ 已完成 ") + fmtDur(t?.duration_s)).trim();
+    else if (s.status === 'failed') status = tr("✕ 执行失败");
+    else if (s.status === 'aborted') status = tr("■ 已中止");
     const title = esc(taskTitle(s));
     const html = `<span class="mt-card-top"><span class="mt-exec">${executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}${executorLabel(executor)}</span>${chip}<span class="mt-title" title="${title}">${title}</span>${waitingBadge(s) || `<span class="mt-status ${statusClass}">${status}</span>`}</span>
-      <span class="mt-card-bottom"><span class="mt-activity${activity.waiting ? ' is-waiting' : ''}" title="${esc(activity.text)}">${esc(activity.text)}</span><span class="mt-view-tag">${selected ? '正在查看' : '查看日志'}</span></span>${progress}`;
+      <span class="mt-card-bottom"><span class="mt-activity${activity.waiting ? ' is-waiting' : ''}" title="${esc(activity.text)}">${esc(activity.text)}</span><span class="mt-view-tag">${selected ? tr("正在查看") : tr("查看日志")}</span></span>${progress}`;
     const previousKey = existing.has(s.session_id) ? s.session_id : s.dispatch_ids?.find(id => existing.has(id));
     const card = existing.get(previousKey) || document.createElement('button');
     existing.delete(previousKey);
@@ -1430,8 +1444,8 @@ function turnText(sessionId: string, turn: Turn, field: TextField) {
   const key = turnTextKey(sessionId, turn, field);
   const saved = expandedTurnTexts.get(key);
   if (saved?.text !== undefined) return {text:saved.text, button:''};
-  const name = field === 'prompt' ? '派单内容' : '答复';
-  const label = saved?.loading ? '正在加载完整' + name + '…' : saved?.error ? '加载失败，点击重试' : '仅显示部分内容 · 查看完整' + name;
+  const name = field === 'prompt' ? tr("派单内容") : tr("答复");
+  const label = saved?.loading ? tr("正在加载完整") + name + '…' : saved?.error ? tr("加载失败，点击重试") : tr("仅显示部分内容 · 查看完整") + name;
   const button = `<button type="button" class="older-events" data-text-field="${field}" data-turn="${esc(turn.turn_id)}"${saved?.loading ? ' disabled' : ''}>${label}</button>`;
   return {text:turn[field], button};
 }
@@ -1476,7 +1490,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     const gKey = s.project_key || s.cwd || s.project || 'unknown';
     let g = groupMap.get(gKey);
     if (!g) {
-      g = { key: gKey, name: s.project || '未命名项目', root: s.project_root || s.cwd, hasRunning: false, sessions: [] };
+      g = { key: gKey, name: s.project || tr("未命名项目"), root: s.project_root || s.cwd, hasRunning: false, sessions: [] };
       groupMap.set(gKey, g);
       groups.push(g);
     }
@@ -1491,8 +1505,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     const active = list.find(s => s.session_id === selectedSid);
     const avatar = (s: Session) => s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG;
     const trigger = document.getElementById('task-trigger')!;
-    trigger.innerHTML = active ? `${avatar(active)}<span class="task-trigger-title">${esc(taskTitle(active))}</span>${waitingBadge(active) || `<span class="task-count">${active.turns.length}轮</span>`}`
-      : '<span class="task-trigger-title">暂无历史任务</span>';
+    trigger.innerHTML = active ? `${avatar(active)}<span class="task-trigger-title">${esc(taskTitle(active))}</span>${waitingBadge(active) || `<span class="task-count">${tr("{0}轮", active.turns.length)}</span>`}`
+      : `<span class="task-trigger-title">${tr("暂无历史任务")}</span>`;
     const menu = document.getElementById('task-options')!;
     const html = groups.map((g, i) => `<details class="task-section" data-key="proj:${esc(g.key)}" ${groupOpen(g, i) ? 'open' : ''}>
       <summary class="task-group" aria-label="${esc(g.name)}" title="${esc(g.root)}">${PROJECT_ICONS}<span class="proj-name">${esc(g.name)}</span><span class="proj-count">${g.sessions.length}</span></summary>
@@ -1504,7 +1518,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       const previous = document.activeElement as HTMLElement | null;
       const focused = previous?.closest<HTMLButtonElement>('.task-option')?.dataset.sid;
       const folder = previous?.closest('.task-group')?.parentElement?.dataset.key;
-      menu.innerHTML = html || '<div class="empty-side">暂无历史任务</div>';
+      menu.innerHTML = html || `<div class="empty-side">${tr("暂无历史任务")}</div>`;
       compactListHtml = html;
       if (picker.open && (focused || folder)) {
         const target = [...menu.querySelectorAll<HTMLElement>('.task-option,.task-group')].find(el =>
@@ -1525,7 +1539,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
             const itemsHtml = g.sessions
               .map((s) => {
                 const firstPrompt = taskTitle(s);
-                const dirIcons = s.direction === 'local_codex' ? '<span class="dir-icons" title="独立 Codex">' + MINI_OPENAI_SVG + '</span>' : `<span class="dir-icons" title="Antigravity → ${executorLabel(s.executor)}">${MINI_GEMINI_SVG}${MINI_ARROW_SVG}${s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}</span>`;
+                const dirIcons = s.direction === 'local_codex' ? `<span class="dir-icons" title="${tr("独立 Codex")}">` + MINI_OPENAI_SVG + '</span>' : `<span class="dir-icons" title="Antigravity → ${executorLabel(s.executor)}">${MINI_GEMINI_SVG}${MINI_ARROW_SVG}${s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}</span>`;
                 return conversationRow(s, 'side-list', `
                   <button class="side-item ${s.session_id === selectedSid ? 'active' : ''}" data-executor="${s.executor || 'codex'}" data-sid="${esc(s.session_id)}">
                     <div class="side-item-head">
@@ -1549,7 +1563,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               </details>`;
           })
           .join('')
-      : '<div class="empty-side">暂无历史派单</div>';
+      : `<div class="empty-side">${tr("暂无历史派单")}</div>`;
 
     if (sideHtml !== wideListHtml) {
       const previous = document.activeElement as HTMLElement | null;
@@ -1602,8 +1616,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     feedEl.innerHTML = `
       <div class="empty-chat">
         <div class="empty-emblem">✦</div>
-        <div class="empty-title">暂无执行记录</div>
-        <div class="empty-sub">任务启动后，这里会显示执行过程和回复。</div>
+        <div class="empty-title">${tr("暂无执行记录")}</div>
+        <div class="empty-sub">${tr("任务启动后，这里会显示执行过程和回复。")}</div>
       </div>`;
     return;
   }
@@ -1617,19 +1631,19 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
 
   if (metaEl) {
     metaEl.setAttribute?.('data-executor', activeExecutor);
-    const dirLabel = sess.direction === 'local_codex' ? '独立 Codex' : executorLabel(activeExecutor);
+    const dirLabel = sess.direction === 'local_codex' ? tr("独立 Codex") : executorLabel(activeExecutor);
     const subBits = [
       activeTurn ? turnModel(activeTurn) : sess.model,
       activeTurn?.effort,
-      `${sess.turns.length} 轮`,
+      tr("{0} 轮", sess.turns.length),
     ];
     if (tok && typeof tok.total === 'number') subBits.push(usageSummary(tok));
-    else if (sess.tokens_used > 0) subBits.push('会话累计 ' + fmtCompactTok(sess.tokens_used) + ' tokens');
+    else if (sess.tokens_used > 0) subBits.push(tr("会话累计 ") + fmtCompactTok(sess.tokens_used) + ' tokens');
     metaEl.innerHTML = `
       <div class="thread-title-group" title="${esc(sess.cwd)}">
         <div class="thread-title-row">
           <span class="thread-name">${esc(sess.project)}</span>
-          ${waitingBadge(sess) || (sess.status === 'running' ? '<span class="header-run-dot" title="执行中"></span>' : '')}
+          ${waitingBadge(sess) || (sess.status === 'running' ? `<span class="header-run-dot" title="${tr("执行中")}"></span>` : '')}
         </div>
         <div class="thread-sub"><span class="who">${activeExecutor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}${esc(dirLabel)}</span><span class="info">${subBits.filter(Boolean).map(bit => `<span>${esc(bit!)}</span>`).join('')}</span></div>
       </div>`;
@@ -1671,7 +1685,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       // Fixed speaker positions: Codex is ALWAYS on the LEFT, Antigravity is ALWAYS on the RIGHT
       const standalone = (t.direction || sess.direction) === 'local_codex';
       const panelReply = received.origin === 'panel';
-      const dispatcherName = panelReply ? '面板回复' : standalone ? '本机用户' : 'Antigravity';
+      const dispatcherName = panelReply ? tr("面板回复") : standalone ? tr("本机用户") : 'Antigravity';
       const dispatcherAvatar = standalone ? '⌘' : GEMINI_SVG;
       const dispatcherAvatarCls = 'avatar-ag';
       const dispatcherOnLeft = false;
@@ -1698,13 +1712,13 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
              <span class="avatar ${dispatcherAvatarCls}" title="${dispatcherName}">${dispatcherAvatar}</span>
              <span class="speaker-name">${dispatcherName}</span>
              ${dispatcherLabel}
-             <span class="round-tag">第 ${idx + 1} 轮${standalone ? '本机任务' : '派单'}</span>
+             <span class="round-tag">${tr("第 {0} 轮{1}", idx + 1, standalone ? tr("本机任务") : tr("派单"))}</span>
              <span class="speaker-time">${esc(fmtClock(t.started_fmt))}</span>
            </div>`
         : `<div class="speaker-line right">
              ${dispatcherLabel}
              <span class="speaker-time">${esc(fmtClock(t.started_fmt))}</span>
-             <span class="round-tag">第 ${idx + 1} 轮${standalone ? '本机任务' : '派单'}</span>
+             <span class="round-tag">${tr("第 {0} 轮{1}", idx + 1, standalone ? tr("本机任务") : tr("派单"))}</span>
              <span class="speaker-name">${dispatcherName}</span>
              <span class="avatar ${dispatcherAvatarCls}" title="${dispatcherName}">${dispatcherAvatar}</span>
            </div>`;
@@ -1718,10 +1732,10 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
                 isLongPrompt
                   ? `<div class="rich-body">${formatRichText(previewText)}</div>
                      <details class="more-prompt" data-key="${esc(pKey)}" ${promptOpen ? 'open' : ''}>
-                       <summary>${promptOpen ? '收起派单内容' : `展开${prompt.button ? '已载入的' : '完整'}派单内容（共 ${promptLines.length} 行）`}</summary>
+                       <summary>${promptOpen ? tr("收起派单内容") : tr("展开{0}派单内容（共 {1} 行）", prompt.button ? tr("已载入的") : tr("完整"), promptLines.length)}</summary>
                        <pre class="prompt-full">${esc(prompt.text)}</pre>
                      </details>`
-                  : `<div class="rich-body">${formatRichText(prompt.text || (prompt.button ? '' : '(等待指令)'))}</div>`
+                  : `<div class="rich-body">${formatRichText(prompt.text || (prompt.button ? '' : tr("(等待指令)")))}</div>`
               }${prompt.button}
             </div>
           </div>
@@ -1747,19 +1761,19 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       }
 
       const terminalBadge = t.status === 'failed'
-        ? '<span class="step-pill st-err">执行失败</span>'
+        ? `<span class="step-pill st-err">${tr("执行失败")}</span>`
         : t.status === 'aborted'
-          ? '<span class="step-pill st-run">已中止</span>'
-          : t.status === 'unverified' ? '<span class="step-pill">旧任务 · 状态待核实</span>' : '';
+          ? `<span class="step-pill st-run">${tr("已中止")}</span>`
+          : t.status === 'unverified' ? `<span class="step-pill">${tr("旧任务 · 状态待核实")}</span>` : '';
       const waitingCall = t.events.some((ev) => ev.kind === 'command' && ev.phase === 'waiting');
       const waitingFirst = executor === 'dsh' && !t.events.length && !t.last_event_ms;
-      const progress = finishing ? '执行完成' : waitingFirst ? '已派出，等待执行记录' : waitingCall ? '等待命令结果' : '正在执行';
-      const summaryBits = [terminalBadge || (isRun ? progress : '已完成执行')];
+      const progress = finishing ? tr("执行完成") : waitingFirst ? tr("已派出，等待执行记录") : waitingCall ? tr("等待命令结果") : tr("正在执行");
+      const summaryBits = [terminalBadge || (isRun ? progress : tr("已完成执行"))];
       const lastUpdate = t.last_event_ms || t.started_ms;
       const quiet = isRun && !finishing && executor === 'dsh' && lastUpdate
         ? `<span class="quiet-time" data-since="${lastUpdate}" data-first="${!!waitingFirst}"></span>` : '';
-      if (t.cmd_count > 0) summaryBits.push(`${t.cmd_count} 条命令`);
-      if (dedupFiles.length > 0) summaryBits.push(`${dedupFiles.length} 个文件`);
+      if (t.cmd_count > 0) summaryBits.push(tr("{0} 条命令", t.cmd_count));
+      if (dedupFiles.length > 0) summaryBits.push(tr("{0} 个文件", dedupFiles.length));
       if (!isRun && durHtml) summaryBits.push(durHtml);
       const turnRail = isRun || t.status === 'completed' ? turnProgressRail(executor, tKey, meter) : '';
       const eventKey = JSON.stringify([sess.session_id, t.turn_id]);
@@ -1774,7 +1788,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           <span class="trace-icon">${finishing ? '✓' : isRun ? '<span class="spinner"></span>' : '✦'}</span>
           <span class="trace-label">${summaryBits.join(' · ')}${quiet}</span>
           ${isRun && durHtml ? `<span class="turn-time">${durHtml}</span>` : ''}
-          ${turnRail}${t.status === 'completed' ? '<svg class="success-tick" viewBox="0 0 16 16" aria-label="已完成"><path d="m3 8.5 3 3 7-8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>' : ''}${hasSteps ? '<span class="trace-chevron">▾</span>' : ''}
+          ${turnRail}${t.status === 'completed' ? `<svg class="success-tick" viewBox="0 0 16 16" aria-label="${tr("已完成")}"><path d="m3 8.5 3 3 7-8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>` : ''}${hasSteps ? '<span class="trace-chevron">▾</span>' : ''}
         </${summaryTag}>`;
 
       const stepsHtml = displayed
@@ -1792,8 +1806,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
             const pending = received.status === 'running' && missingResult;
             const failed = commandFailed(ev);
             const stCls = pending ? 'st-run' : failed ? 'st-err' : ev.exit_code === 0 ? 'st-ok' : '';
-            const stText = pending ? (ev.call_id ? '等待结果' : '运行中') : ev.phase === 'interrupted' || missingResult ? '未收到结果'
-              : failed ? (ev.exit_code != null ? `退出 ${ev.exit_code}` : '调用失败') : ev.exit_code === 0 ? '通过' : '已返回';
+            const stText = pending ? (ev.call_id ? tr("等待结果") : tr("运行中")) : ev.phase === 'interrupted' || missingResult ? tr("未收到结果")
+              : failed ? (ev.exit_code != null ? tr("退出 {0}", ev.exit_code) : tr("调用失败")) : ev.exit_code === 0 ? tr("通过") : tr("已返回");
             const open = ev.call_id ? (commandExpansion.get(eKey) ?? pending) : expandedKeys.has(eKey);
             const time = pending && ev.started_ms != null ? ' ' + liveTimer(ev.started_ms)
               : ev.duration_s != null ? ' · ' + fmtDur(ev.duration_s) : '';
@@ -1810,11 +1824,11 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
                 <details class="step-box" data-key="${esc(eKey)}" ${ev.call_id ? 'data-call="1"' : ''} ${open ? 'open' : ''}>
                   <summary>
                     <span class="step-icon mono">$</span>
-                    <span class="cmd-preview">${ev.call_id ? '已调用 ' : ''}${highlightCommand(ev)}</span>
+                    <span class="cmd-preview">${ev.call_id ? tr("已调用 ") : ''}${highlightCommand(ev)}</span>
                     <span class="step-pill ${stCls}">${stText}${time}</span>
                   </summary>
                   ${commandProgress}
-                  ${pending && !ev.output ? '' : `<div class="command-output"><div>${renderCommandOutput(ev, ev.output || '(无终端输出)')}</div></div>`}
+                  ${pending && !ev.output ? '' : `<div class="command-output"><div>${renderCommandOutput(ev, ev.output || tr("(无终端输出)"))}</div></div>`}
                 </details>
               </div>`;
           }
@@ -1823,14 +1837,14 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               .map((ch, cIdx) => {
                 const cKey = `${eKey}:f:${cIdx}`;
                 const type = fileKinds.get(ch.kind) || updatedFile;
-                const missingDiff = ch.kind === 'write' ? 'DSH 未提供原文件状态，无法区分新建或覆盖。' : '本次工具记录未附逐行差异。';
+                const missingDiff = ch.kind === 'write' ? tr("DSH 未提供原文件状态，无法区分新建或覆盖。") : tr("本次工具记录未附逐行差异。");
                 return `
                   <div class="step">
                     <details class="step-box" data-key="${esc(cKey)}" ${expandedKeys.has(cKey) ? 'open' : ''}>
                       <summary>
-                        <span class="file-kind ${type.css}">${type.label}</span>
+                        <span class="file-kind ${type.css}">${tr(type.label)}</span>
                         <span class="file-name">${esc(relPath(ch.path, sess.cwd))}</span>
-                        <span class="diff-hint">${ch.diff ? '查看变更 ▾' : ch.kind === 'write' ? '查看记录 ▾' : '文件已更新'}</span>
+                        <span class="diff-hint">${ch.diff ? tr("查看变更 ▾") : ch.kind === 'write' ? tr("查看记录 ▾") : tr("文件已更新")}</span>
                       </summary>
                       ${ch.diff ? `<pre class="diff-view"><code>${diffRows(ch.diff, ch.path)}</code></pre>` : `<div class="diff-view">${missingDiff}</div>`}
                     </details>
@@ -1848,7 +1862,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               ${dedupFiles
                 .map((f) => {
                   const type = fileKinds.get(f.kind) || updatedFile;
-                  return `<span class="touched-chip"><span class="chip-mark ${type.css}">${type.mark}</span><span>${esc(relPath(f.path, sess.cwd))}</span></span>`;
+                  return `<span class="touched-chip"><span class="chip-mark ${type.css}">${tr(type.mark)}</span><span>${esc(relPath(f.path, sess.cwd))}</span></span>`;
                 })
                 .join('')}
             </div>`
@@ -1860,7 +1874,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
 
       const execSpeaker = executorOnRight
         ? `<div class="speaker-line right">
-             ${isRun ? `<span class="live-chip">${finishing ? '✓ 已完成' : '<span class="pulse-dot"></span>执行中'}</span>` : ''}
+             ${isRun ? `<span class="live-chip">${finishing ? tr("✓ 已完成") : `<span class="pulse-dot"></span>${tr("执行中")}`}</span>` : ''}
              ${execLabel}
              <span class="speaker-name">${executorName}</span>
              <span class="avatar ${executorAvatarCls}" title="${executorName}">${executorAvatar}</span>
@@ -1869,7 +1883,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
              <span class="avatar ${executorAvatarCls}" title="${executorName}">${executorAvatar}</span>
              <span class="speaker-name">${executorName}</span>
              ${execLabel}
-             ${isRun ? `<span class="live-chip">${finishing ? '✓ 已完成' : '<span class="pulse-dot"></span>执行中'}</span>` : ''}
+             ${isRun ? `<span class="live-chip">${finishing ? tr("✓ 已完成") : `<span class="pulse-dot"></span>${tr("执行中")}`}</span>` : ''}
            </div>`;
 
       const cancelKey = tKey + ':cancel:' + received.cancel_token;
@@ -1881,17 +1895,17 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
 
             <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
               ${(received.status === 'running' || received.worker_running) && received.cancel_token && received.dispatch_id ? `<details class="workspace-path" data-key="${esc(cancelKey)}" ${expandedKeys.has(cancelKey) ? 'open' : ''}>
-                <summary>中止本单</summary><button type="button" class="older-events" data-stop-job="${esc(received.dispatch_id)}" data-run="${esc(received.cancel_token)}"${stopState?.pending ? ' disabled' : ''}>${esc(stopState?.message || `确认中止这笔 ${executorName} 任务`)}</button></details>` : ''}
-              ${t.workspace_kind === 'worktree' ? `<details class="workspace-path" data-key="${esc(tKey)}:worktree" ${expandedKeys.has(tKey + ':worktree') ? 'open' : ''}><summary>本对话的 Git 工作副本</summary><code>${esc(t.cwd)}</code></details>` : ''}
+                <summary>${tr("中止本单")}</summary><button type="button" class="older-events" data-stop-job="${esc(received.dispatch_id)}" data-run="${esc(received.cancel_token)}"${stopState?.pending ? ' disabled' : ''}>${esc(stopState?.message || tr("确认中止这笔 {0} 任务", executorName))}</button></details>` : ''}
+              ${t.workspace_kind === 'worktree' ? `<details class="workspace-path" data-key="${esc(tKey)}:worktree" ${expandedKeys.has(tKey + ':worktree') ? 'open' : ''}><summary>${tr("本对话的 Git 工作副本")}</summary><code>${esc(t.cwd)}</code></details>` : ''}
               ${usageDetails(t.tokens, t === latest ? sess.tokens_used : undefined, tKey + ':usage')}
               ${
                 hasSteps
                   ? `<details class="trace-drawer ${isRun ? 'is-running' : ''}" data-key="${esc(traceKey)}" ${traceOpen ? 'open' : ''}>
                       ${traceSummary}
                       <div class="trace-body">
-                        ${before ? `<button type="button" class="older-events" data-turn="${esc(t.turn_id)}" data-before="${before}">查看更早记录（还有 ${before} 条）</button>` : ''}
-                        ${t.omitted_files ? `<small>另有 ${t.omitted_files} 条文件记录</small>` : ''}
-                        ${stepsHtml || `<div class="step-wait">${waitingFirst ? '已派给 DSH，等待第一条执行记录…' : executor === 'dsh' ? '等待 DSH 下一步' : '正在等待返回第一步动作...'}</div>`}
+                        ${before ? `<button type="button" class="older-events" data-turn="${esc(t.turn_id)}" data-before="${before}">${tr("查看更早记录（还有 {0} 条）", before)}</button>` : ''}
+                        ${t.omitted_files ? `<small>${tr("另有 {0} 条文件记录", t.omitted_files)}</small>` : ''}
+                        ${stepsHtml || `<div class="step-wait">${waitingFirst ? tr("已派给 DSH，等待第一条执行记录…") : executor === 'dsh' ? tr("等待 DSH 下一步") : tr("正在等待返回第一步动作...")}</div>`}
                       </div>
                     </details>`
                   : (turnRail || t.status === 'completed') ? `<div class="trace-drawer">${traceSummary}</div>` : terminalBadge
@@ -1910,7 +1924,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
                       ${fileChipsHtml}
                     </div>`
                   : isRun && (executor !== 'dsh' || (!waitingCall && t.events.length > 0))
-                    ? `<div class="thinking-line"><span class="typing-dots"><span></span><span></span><span></span></span><span>${executor === 'dsh' ? '等待 DSH 下一步' : 'Codex 正在整理执行结果...'}</span></div>`
+                    ? `<div class="thinking-line"><span class="typing-dots"><span></span><span></span><span></span></span><span>${executor === 'dsh' ? tr("等待 DSH 下一步") : tr("Codex 正在整理执行结果...")}</span></div>`
                     : fileChipsHtml
               }
             </div>
@@ -1924,8 +1938,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       return `<div class="round-pair${finishing ? ' finishing-turn' : ''}" data-executor="${executor}">${agBubble}${codexBubble}
         ${parent && received.conversation_id ? questionCards(received, !!owned) : ''}
         ${composing ? `<form class="reply-compose" data-parent="${esc(parent)}">
-          <textarea rows="2" required data-editor="reply:${esc(parent)}" maxlength="1000000" aria-label="回复本轮" placeholder="写下给执行器的回复…"></textarea>
-          <div class="reply-actions"><small></small><button type="submit">回复并继续</button></div>
+          <textarea rows="2" required data-editor="reply:${esc(parent)}" maxlength="1000000" aria-label="${tr("回复本轮")}" placeholder="${tr("写下给执行器的回复…")}"></textarea>
+          <div class="reply-actions"><small></small><button type="submit">${tr("回复并继续")}</button></div>
           <p role="alert" hidden></p></form>` : ''}</div>`;
     });
 
@@ -2153,7 +2167,7 @@ async function loadEarlier(button: HTMLButtonElement): Promise<void> {
     render();
   } catch {
     button.disabled = false;
-    button.textContent = '加载失败，点击重试';
+    button.textContent = tr("加载失败，点击重试");
   }
 }
 
@@ -2211,7 +2225,7 @@ async function connectHost(): Promise<void> {
     retryDelay = 500;
     applyTheme(userPinnedTheme || current.getHostContext()?.theme);
   } catch {
-    setLiveBadge(false, '重连中');
+    setLiveBadge(false, "重连中");
     await current.close().catch(() => {});
     app = newApp();
     bindHost(app);
@@ -2224,6 +2238,7 @@ async function connectHost(): Promise<void> {
 
 async function pollNow(): Promise<void> {
   const epoch = stateEpoch;
+  const localeAtRequest = languageRevision;
   if (document.hidden || choiceBusy || pollInFlight === epoch) return;
   pollInFlight = epoch;
   const pendingId = state.pending_choice?.dispatch_id || '';
@@ -2262,9 +2277,12 @@ async function pollNow(): Promise<void> {
     }
     if (epoch !== stateEpoch) return;
     if (!isDashboardState(data)) throw new Error('Invalid dashboard state');
+    if (!savingLanguage && localeAtRequest === languageRevision && (data.language === 'en' || data.language === 'zh-CN')) {
+      displayLanguage(data.language);
+    }
     let next = data;
     if (check) {
-      if (data.changed === false || data.conversation_id !== check.conversation) throw new Error('缺少本对话的派单状态');
+      if (data.changed === false || data.conversation_id !== check.conversation) throw new Error(tr("缺少本对话的派单状态"));
       choiceChecks.delete(pendingId);
       const started = data.sessions?.some(s => matchesDispatch(s, pendingId));
       if (started) {
@@ -2277,10 +2295,10 @@ async function pollNow(): Promise<void> {
       }
     }
     applyIncoming(next, check?.focusOnStart === false);
-    setLiveBadge(true, '实时同步');
+    setLiveBadge(true, "实时同步");
   } catch {
     if (sentRefresh) refreshExecutors = true;
-    if (epoch === stateEpoch) setLiveBadge(false, '重连中');
+    if (epoch === stateEpoch) setLiveBadge(false, "重连中");
   } finally {
     if (pollInFlight === epoch) pollInFlight = null;
   }
@@ -2290,6 +2308,66 @@ function syncFollowUi(): void {
   const btn = document.getElementById('follow-btn');
   if (!btn) return;
   btn.setAttribute('aria-pressed', String(autoFollow));
+}
+
+let languageRevision = 0;
+let savingLanguage = false;
+let translateShell: ReturnType<typeof bindShell>;
+
+function displayLanguage(next: Language): void {
+  if (next === language) return;
+  translateShell(next);
+  render();
+  applyTheme(document.documentElement.dataset.theme);
+  const badge = document.getElementById('live-text');
+  if (badge?.dataset.label) badge.textContent = tr(badge.dataset.label);
+  releasePanel?.redraw();
+}
+
+async function chooseLanguage(next: Language): Promise<void> {
+  const dialog = document.getElementById('language-dialog') as HTMLDialogElement;
+  if (savingLanguage) return;
+  if (next === language) { dialog.close(); return; }
+  languageRevision++;
+  savingLanguage = true;
+  const error = document.getElementById('language-error')!;
+  error.textContent = '';
+  try {
+    let saved;
+    if (isWebMode) {
+      const response = await fetch('/api/language', {method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'language'},
+        body:JSON.stringify({language:next})});
+      if (response.ok) saved = await response.json();
+    } else if (app && connected) {
+      const response = await app.callServerTool({name:'set_monitor_language', arguments:{language:next}});
+      if (!response.isError) saved = response.structuredContent;
+    }
+    if (saved?.language !== next) throw Error();
+    displayLanguage(next);
+    dialog.close();
+  } catch {
+    error.textContent = tr('保存语言失败，请重试。');
+  } finally {
+    savingLanguage = false;
+    languageRevision++;
+  }
+}
+
+function wireLanguage(): void {
+  translateShell = bindShell();
+  const dialog = document.getElementById('language-dialog') as HTMLDialogElement;
+  if (!dialog) return;
+  const options = dialog.querySelectorAll<HTMLButtonElement>('[data-language]');
+  for (const opener of document.querySelectorAll<HTMLButtonElement>('[data-open-language]')) {
+    opener.onclick = () => {
+      document.getElementById('language-error')!.textContent = '';
+      for (const button of options) button.setAttribute('aria-pressed', String(button.dataset.language === language));
+      if (!dialog.open) dialog.showModal();
+      dialog.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus();
+    };
+  }
+  for (const button of options) button.onclick = () => void chooseLanguage(button.dataset.language as Language);
 }
 
 function wireOverflowMenu(): void {
@@ -2420,12 +2498,12 @@ function syncModelSettings(available: boolean): void {
   const dialog = document.getElementById('model-settings') as HTMLDialogElement;
   const enabled = state.codex_model_policy === 'allow_override';
   const saved = enabled ? state.default_codex_model || '' : '';
-  const label = saved || (enabled ? '自定义' : '跟随配置');
-  const effortLabel = state.next_codex_effort || '智能分档';
+  const label = saved || (enabled ? tr("自定义") : tr("跟随配置"));
+  const effortLabel = state.next_codex_effort || tr("智能分档");
   trigger.hidden = !available;
   trigger.classList.toggle('has-preset', !!saved);
   trigger.classList.toggle('has-effort', !!state.next_codex_effort);
-  trigger.title = `当前对话的 Codex 模型：${label}，思考强度：${effortLabel}`;
+  trigger.title = tr("当前对话的 Codex 模型：{0}，思考强度：{1}", label, effortLabel);
   trigger.setAttribute('aria-label', trigger.title);
   document.getElementById('model-entry-value')!.textContent = label;
   document.getElementById('model-entry-effort')!.textContent = effortLabel;
@@ -2450,7 +2528,7 @@ function syncModelSettings(available: boolean): void {
   syncModelSelection(edit.model);
   const status = document.getElementById('model-status')!;
   (document.getElementById('model-confirm') as HTMLButtonElement).disabled = choiceBusy;
-  status.textContent = choiceBusy ? '正在保存…' : modelError;
+  status.textContent = choiceBusy ? tr("正在保存…") : modelError;
   status.hidden = !status.textContent;
   syncEffortOptions();
   if (!dialog.dataset.queried) {
@@ -2469,7 +2547,7 @@ function syncEffortOptions(): void {
   picker.disabled = !enabled || choiceBusy || !catalogModels.length;
   picker.setAttribute('aria-disabled', String(picker.disabled));
   document.getElementById('model-picker-value')!.textContent = preset
-    || (enabled ? '选择模型' : configured?.model || 'Codex 默认模型');
+    || (enabled ? tr("选择模型") : configured?.model || tr("Codex 默认模型"));
   const trigger = document.getElementById('next-effort') as HTMLButtonElement | null;
   if (!trigger) return;
   const requested = state.pending_choice?.requested_codex_model;
@@ -2484,10 +2562,10 @@ function syncEffortOptions(): void {
   }
   trigger.disabled = !hasLevels && !effort;
   trigger.setAttribute('aria-disabled', String(trigger.disabled || choiceBusy));
-  document.getElementById('effort-value')!.textContent = effort || '智能分档';
+  document.getElementById('effort-value')!.textContent = effort || tr("智能分档");
   const hint = document.getElementById('effort-model')!;
-  if (hasLevels) hint.textContent = requested && requested !== (preset || configured?.model) ? '本单指定模型：' + requested : '';
-  else hint.textContent = '当前模型的可选档位暂不可用';
+  if (hasLevels) hint.textContent = requested && requested !== (preset || configured?.model) ? tr("本单指定模型：") + requested : '';
+  else hint.textContent = tr("当前模型的可选档位暂不可用");
 }
 
 function appendModelOptions(models: CatalogModel[]): void {
@@ -2510,13 +2588,13 @@ function toggleManualModel(open: boolean): void {
   if (open && form.hidden) {
     const input = document.getElementById('model-id') as HTMLInputElement;
     input.defaultValue = input.value = editedModelSettings().model;
-    input.placeholder = input.value ? '留空可清除默认模型' : '输入模型 ID';
+    input.placeholder = input.value ? tr("留空可清除默认模型") : tr("输入模型 ID");
     input.setAttribute('aria-invalid', 'false');
   }
   form.hidden = !open;
   const toggle = document.getElementById('model-manual-toggle')!;
   toggle.setAttribute('aria-expanded', String(open));
-  toggle.textContent = open ? '从列表选择' : '输入模型 ID';
+  toggle.textContent = open ? tr("从列表选择") : tr("输入模型 ID");
 }
 
 let catalogRequest = 0;
@@ -2529,14 +2607,14 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
   setModelListOpen(false);
   syncEffortOptions();
   document.getElementById('model-options')!.replaceChildren();
-  status.textContent = '正在加载模型…';
+  status.textContent = tr("正在加载模型…");
   const current = () => dialog.open && request === catalogRequest && state.conversation_id === conversation;
   try {
     const cwd = state.pending_choice?.cwd || (conversation === hostConversation ? hostCatalogCwd : '');
     const reply = await app.callServerTool({name: 'list_codex_models',
       arguments: {conversation_id: conversation, ...(cwd ? {cwd} : {})}});
     if (!current()) return;
-    const models = reply.structuredContent?.models;
+    const models = (reply.structuredContent as {models?: unknown} | undefined)?.models;
     const rows = Array.isArray(models) ? models.filter((row): row is CatalogModel => typeof row?.model === 'string' && !!row.model) : [];
     if (reply.isError || !rows.length) throw new Error();
     catalogModels = rows;
@@ -2545,7 +2623,7 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
     status.textContent = '';
   } catch {
     if (!current()) return;
-    status.textContent = '模型目录暂不可用';
+    status.textContent = tr("模型目录暂不可用");
     if (editedModelSettings().policy === 'allow_override') toggleManualModel(true);
   }
 }
@@ -2700,7 +2778,7 @@ function wireModelSettings(): void {
     if (!manualForm.hidden && input.value !== input.defaultValue) {
       const model = input.value.replace(/^ +| +$/g, '');
       if (model && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) {
-        modelError = '模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-';
+        modelError = tr("模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-");
         input.setAttribute('aria-invalid', 'true');
         input.focus();
         syncModelSettings(true);
@@ -2732,7 +2810,7 @@ async function requestStop(run: StopTarget): Promise<void> {
     const reply = await app.callServerTool({name:'cancel_monitor_dispatch', arguments:run});
     result = reply.structuredContent;
   }
-  if (!result?.requested) throw Error(String(result?.error || '终止失败，请刷新面板后重试'));
+  if (!result?.requested) throw Error(String(result?.error || tr("终止失败，请刷新面板后重试")));
   if (epoch === stateEpoch) { lastFingerprint = ''; void pollNow(); }
 }
 
@@ -2787,16 +2865,16 @@ async function sendQuestion(form: HTMLFormElement): Promise<void> {
       const response = await fetch('/api/dispatch/question/reply', {method:'POST',
         headers:{'Content-Type':'application/json', 'X-Monitor-Action':'question_reply'}, body:JSON.stringify(args)});
       result = await response.json();
-      if (!response.ok) throw Error(result?.error || '提交失败，请重试');
+      if (!response.ok) throw Error(result?.error || tr("提交失败，请重试"));
     } else {
-      if (!app || !connected) throw Error('面板尚未连接，请稍后重试');
+      if (!app || !connected) throw Error(tr("面板尚未连接，请稍后重试"));
       const response = await app.callServerTool({name:'reply_to_monitor_question', arguments:args});
       result = response.structuredContent;
-      if (response.isError) throw Error(result?.error || '提交失败，请重试');
+      if (response.isError) throw Error(result?.error || tr("提交失败，请重试"));
     }
     const receipt = result?.reply_receipt;
     if (!receipt || receipt.reply_id !== args.reply_id || questionKey(receipt) !== questionKey(address) ||
-        receipt.attempt_id !== question.attempt_id) throw Error('未收到匹配的答题回执，请重试');
+        receipt.attempt_id !== question.attempt_id) throw Error(tr("未收到匹配的答题回执，请重试"));
     recordReceipt(receipt);
   } catch (error) {
     if (!draft.receipt || draft.receipt.reply_id !== args.reply_id) draft.error = error instanceof Error ? error.message : String(error);
@@ -2817,12 +2895,12 @@ function syncReply(form: HTMLFormElement): void {
   const text = draft?.text || '';
   if (input.value !== text) input.value = text;
   input.readOnly = !!draft?.sending;
-  input.setCustomValidity(text.trim() ? '' : '请先填写回复。');
+  input.setCustomValidity(text.trim() ? '' : tr("请先填写回复。"));
   const button = form.querySelector('button')!;
   button.disabled = !canContinue(turn) || input.readOnly;
-  button.textContent = input.readOnly ? '发送中…' : '回复并继续';
-  form.querySelector('small')!.textContent = canContinue(turn) ? '发送后，将在原会话开始下一轮。'
-    : turn?.worker_running || turn?.status === 'running' ? '本轮正在执行，可先写草稿。需要你确认时会提醒你，本轮结束后也可以继续。' : '请从最新可续跑轮次发送';
+  button.textContent = input.readOnly ? tr("发送中…") : tr("回复并继续");
+  form.querySelector('small')!.textContent = canContinue(turn) ? tr("发送后，将在原会话开始下一轮。")
+    : turn?.worker_running || turn?.status === 'running' ? tr("本轮正在执行，可先写草稿。需要你确认时会提醒你，本轮结束后也可以继续。") : tr("请从最新可续跑轮次发送");
   const error = form.querySelector('p')!;
   error.textContent = draft?.error || '';
   error.hidden = !error.textContent;
@@ -2846,14 +2924,14 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
       const response = await fetch('/api/dispatch/continue', {method:'POST',
         headers:{'Content-Type':'application/json', 'X-Monitor-Action':'continue'}, body:JSON.stringify(args)});
       result = await response.json();
-      if (!response.ok) throw Error(result?.error || '发送失败，请重试');
+      if (!response.ok) throw Error(result?.error || tr("发送失败，请重试"));
     } else {
-      if (!app || !connected) throw Error('面板尚未连接，请稍后重试');
+      if (!app || !connected) throw Error(tr("面板尚未连接，请稍后重试"));
       const response = await app.callServerTool({name:'continue_monitor_dispatch', arguments:args});
       result = response.structuredContent as ReplyResult;
-      if (response.isError) throw Error(result?.error || '发送失败，请重试');
+      if (response.isError) throw Error(result?.error || tr("发送失败，请重试"));
     }
-    if (result?.dispatch_receipt?.dispatch_id !== args.dispatch_id) throw Error(result?.error || '未收到匹配的派单回执，请重试');
+    if (result?.dispatch_receipt?.dispatch_id !== args.dispatch_id) throw Error(result?.error || tr("未收到匹配的派单回执，请重试"));
     replyDrafts.delete(parent);
     if (hostConversation && hostConversation !== args.conversation_id) return;
     turn.can_continue = false;
@@ -2966,7 +3044,7 @@ function wireControls(): void {
       const reply = await app.callServerTool({name:'delete_monitor_chat', arguments:args});
       result = reply.structuredContent as DeleteReply | undefined;
     }
-    if (!result || result.error) throw Error(result?.error || '请重新加载 Monitor MCP 后重试');
+    if (!result || result.error) throw Error(result?.error || tr("请重新加载 Monitor MCP 后重试"));
     return result;
   }, (target, ids) => {
     stateEpoch++;
@@ -2983,13 +3061,13 @@ function wireControls(): void {
     if (stop) {
       const token = stop.dataset.run!;
       if (stopFeedback.get(token)?.pending) return;
-      stopFeedback.set(token, {pending:true, message:'正在中止…'});
-      stop.textContent = '正在中止…';
+      stopFeedback.set(token, {pending:true, message:tr("正在中止…")});
+      stop.textContent = tr("正在中止…");
       stop.disabled = true;
       void requestStop({dispatch_id:stop.dataset.stopJob!, run_token:stop.dataset.run!,
         conversation_id:hostConversation || viewedConversation || state.conversation_id || '', all_history:allHistory,
       }).catch(error => {
-        stopFeedback.set(token, {pending:false, message:String(error.message || '中止失败，请重试')});
+        stopFeedback.set(token, {pending:false, message:String(error.message || tr("中止失败，请重试"))});
         render();
       });
       return;
@@ -3172,18 +3250,18 @@ function bindHost(host: App): void {
     settingRequest++;
     choiceBusy = false;
     stateEpoch++;
-    setLiveBadge(false, '重连中');
+    setLiveBadge(false, "重连中");
     app = newApp();
     bindHost(app);
   };
   host.onteardown = () => { releasePanel?.cancelWaiting(); return {}; };
   host.ontoolinput = () => {
-    setLiveBadge(true, '同步中');
+    setLiveBadge(true, "同步中");
   };
   host.ontoolresult = (result) => {
     if (connected) releasePanel?.opened();
     if (result.isError || !isDashboardState(result.structuredContent)) {
-      setLiveBadge(false, '重连中');
+      setLiveBadge(false, "重连中");
       return;
     }
     const oldPending = result.structuredContent.pending_choice?.dispatch_id;
@@ -3193,7 +3271,7 @@ function bindHost(host: App): void {
     stateEpoch++;
     if (result.structuredContent.changed === false) {
       applyIncoming(result.structuredContent);
-      setLiveBadge(true, '实时同步');
+      setLiveBadge(true, "实时同步");
       return;
     }
     // An initial tool result may be restored from host history. Resolve a new
@@ -3231,7 +3309,7 @@ function bindHost(host: App): void {
       syncFollowUi();
     }
     applyIncoming(result.structuredContent);
-    setLiveBadge(true, '实时同步');
+    setLiveBadge(true, "实时同步");
     if (oldPending && choiceChecks.has(oldPending)) void pollNow();
   };
   host.onhostcontextchanged = (ctx) => {
@@ -3240,6 +3318,7 @@ function bindHost(host: App): void {
 }
 
 async function boot(): Promise<void> {
+  wireLanguage();
   wireControls();
   const params = new URLSearchParams(location.search);
   if (params.get('demo') === '1') {
@@ -3358,7 +3437,7 @@ async function boot(): Promise<void> {
     setInterval(() => void pollNow(), 800);
   } else if (app) {
     bindHost(app);
-    setLiveBadge(false, '连接中');
+    setLiveBadge(false, "连接中");
     await pollNow();
     setInterval(() => void pollNow(), 800);
   }

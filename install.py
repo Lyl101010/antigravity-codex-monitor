@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 
+from plugin.monitor_language import active_language, localize, use_language
 from plugin import dsh_groups, updates
 from plugin.dispatch_log import retry_sharing
 from plugin.codex_paths import codex_home, dsh_home, monitor_env
@@ -72,6 +73,7 @@ print(importlib.metadata.version("mcp"))
 def executor_report(target, entry, script, python):
     env = monitor_env(entry, target)
     env.update(CODEX_HOME=str(codex_home(env, cwd=target)), DSH_HOME=str(dsh_home(env, cwd=target)))
+    env["ANTIGRAVITY_MONITOR_PROBE_LANG"] = active_language()
     result = subprocess.run([python, str(script.resolve())], cwd=target if target.is_dir() else ROOT, env=env, capture_output=True,
                             stdin=subprocess.DEVNULL, timeout=25, check=True)
     return json.loads(result.stdout)
@@ -89,7 +91,7 @@ def doctor(args):
     previous = updates.installed_version(args.target_dir)
     package = updates.installed_version(ROOT / 'plugin')
     return {'installed_version': previous, 'package_version': package,
-            'major_upgrade': updates.major_notice(previous, package), 'python':python, 'codex':report['codex']['path'], 'codex_version':report['codex'].get('version'), 'dsh':report['dsh']['path'], 'executors':report, 'installed':(args.target_dir/'plugin.json').is_file(), 'source_ui_exists':(ROOT/'plugin/ui/app.html').is_file(), 'installed_ui_exists':(args.target_dir/'ui/app.html').is_file(), 'standalone_skill_conflict':conflict.exists(), 'warning':'Standalone codex-worker skill exists; it will not be overwritten.' if conflict.exists() else None}
+            'major_upgrade': updates.major_notice(previous, package), 'python':python, 'codex':report['codex']['path'], 'codex_version':report['codex'].get('version'), 'dsh':report['dsh']['path'], 'executors':report, 'installed':(args.target_dir/'plugin.json').is_file(), 'source_ui_exists':(ROOT/'plugin/ui/app.html').is_file(), 'installed_ui_exists':(args.target_dir/'ui/app.html').is_file(), 'standalone_skill_conflict':conflict.exists(), 'warning':localize('检测到独立的 codex-worker 技能，将保留现有文件。') if conflict.exists() else None}
 
 
 def check_target(target):
@@ -100,7 +102,7 @@ def check_target(target):
         or target == ROOT or target in ROOT.parents or ROOT in target.parents
         or any(target == home or home in target.parents for home in data_homes)
     ):
-        raise ValueError('Unsafe target directory')
+        raise ValueError(localize('目标目录不适合安装插件'))
     return target
 
 
@@ -120,7 +122,7 @@ def require_owned_plugin(target):
             data = None
         if isinstance(data, dict) and data.get('name') == PLUGIN_NAME:
             return
-    raise ValueError(f'Refusing to modify a directory without an owned {PLUGIN_NAME} manifest')
+    raise ValueError(localize('目标目录缺少 {0} 插件清单，无法修改', PLUGIN_NAME))
 
 
 def configured_homes(target, config):
@@ -132,7 +134,7 @@ def configured_homes(target, config):
             path = data_home(env, cwd=target, resolve=False)
             homes.update((path, path.resolve()))
     if any(target.is_relative_to(home) for home in homes):
-        raise ValueError('插件目录与执行器数据目录重叠，请将插件安装在独立目录。')
+        raise ValueError(localize("插件目录与执行器数据目录重叠，请将插件安装在独立目录。"))
     return codex_home(service_env, cwd=target), {home for home in homes if home.is_relative_to(target)}
 
 
@@ -148,14 +150,14 @@ def stale_package_files(staged, target, protected):
     previous = target / PACKAGE_FILES
     paths = json.loads(previous.read_text(encoding='utf-8')) if previous.is_file() else []
     if not isinstance(paths, list) or not all(isinstance(name, str) for name in paths):
-        raise ValueError('旧版插件文件清单无效')
+        raise ValueError(localize("旧版插件文件清单无效"))
     # Older releases had no inventory. Only sweep bytecode beside package source.
     folders = {target / src.parent.relative_to(staged) for src in staged.rglob('*.py')}
     for name in paths:
         rel = Path(name)
         dest = target / rel
         if rel.is_absolute() or '..' in rel.parts or dest.resolve() != dest or dest == target:
-            raise ValueError(f'Unexpected linked plugin path: {rel}')
+            raise ValueError(localize('插件目录中存在意外的链接路径：{0}', rel))
         if any(dest.is_relative_to(home) or home.is_relative_to(dest) for home in protected):
             continue
         if rel.suffix == '.py':
@@ -185,9 +187,9 @@ def replace_locked_install(staged, target, finish=None, protected=()):
             rel = src.relative_to(staged)
             dest = target / rel
             if dest.resolve() != dest or not dest.is_relative_to(target):
-                raise ValueError(f'Unexpected linked plugin path: {rel}')
+                raise ValueError(localize('插件目录中存在意外的链接路径：{0}', rel))
             if any(dest.is_relative_to(home) or home.is_relative_to(dest) for home in protected):
-                raise ValueError(f'插件文件与需要保留的目录重叠：{dest}。请先迁移该目录。')
+                raise ValueError(localize("插件文件与需要保留的目录重叠：{0}。请先迁移该目录。", dest))
             original = None
             if dest.exists():
                 if src.read_bytes() == dest.read_bytes():
@@ -236,7 +238,7 @@ def ensure_log_reader(python):
     result = subprocess.run([python, '-m', 'pip', 'install', '--disable-pip-version-check', '-r', str(ROOT / 'requirements.txt')],
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=75)
     if result.returncode or run_checked([python, '-c', check]).returncode:
-        raise RuntimeError(f'安装压缩日志依赖失败，请用 {python} -m pip install -r requirements.txt 后重试')
+        raise RuntimeError(localize("安装压缩日志依赖失败，请用 {0} -m pip install -r requirements.txt 后重试", python))
 
 
 def install_locked(args, target, config=None, *, protected=()):
@@ -245,14 +247,14 @@ def install_locked(args, target, config=None, *, protected=()):
     expected = getattr(args, 'update_from', None)
     if expected and (previous != expected or not updates.version_number(previous)
                      or updates.version_number(version) <= updates.version_number(previous)):
-        raise ValueError('本机版本已变化，请重新检查更新')
+        raise ValueError(localize("本机版本已变化，请重新检查更新"))
     notice = updates.major_notice(previous, version)
     if target.exists():
         require_owned_plugin(target)
         if not args.force and not retained_install(target):
-            raise FileExistsError('Target exists; use --force to replace it')
+            raise FileExistsError(localize('目标已存在。如需升级，请添加 --force'))
     if notice:
-        print(f"大版本更新 v{previous} → v{version}。{notice['message']}", file=sys.stderr, flush=True)
+        print(localize("大版本更新 v{0} → v{1}。{2}", previous, version, notice['message']), file=sys.stderr, flush=True)
     config_file = target / 'mcp_config.json'
     if config is None:
         config = json.loads(config_file.read_text(encoding='utf-8-sig')) if config_file.is_file() else {}
@@ -266,11 +268,11 @@ def install_locked(args, target, config=None, *, protected=()):
     warning = None
     if not py:
         if args.python is not None:
-            raise RuntimeError(f'Explicit Python interpreter failed the mcp check: {args.python}')
+            raise RuntimeError(localize('指定的 Python 解释器未通过 MCP 检查：{0}', args.python))
         if not args.force or target.exists():
-            raise RuntimeError('No Python with mcp found. Run: python -m pip install -r requirements.txt')
+            raise RuntimeError(localize('找不到已安装 MCP 的 Python。请运行 python -m pip install -r requirements.txt'))
         py = {'path':os.path.abspath(sys.executable), 'mcp_version':None}
-        warning = 'Forced installation without a verified mcp interpreter; run python -m pip install -r requirements.txt.'
+        warning = localize('已强制安装，请运行 python -m pip install -r requirements.txt 配置 MCP 依赖。')
     if not warning:
         ensure_log_reader(py['path'])
     server_script = '${PLUGIN_ROOT}/server.py'
@@ -353,7 +355,7 @@ def install_locked(args, target, config=None, *, protected=()):
         try:
             subprocess.run([py['path'], str(target / 'workspace_names.py')], check=True, env=service_env, cwd=target)
         except (OSError, subprocess.SubprocessError) as exc:
-            warning = f"插件已安装，已有工作区名称同步失败：{exc}"
+            warning = localize("插件已安装，已有工作区名称同步失败：{0}", exc)
     return {'installed':str(target), 'version':version, 'major_upgrade':notice, 'python':py, 'warning':warning, 'standalone_skill_conflict':info['standalone_skill_conflict'], 'dsh_desktop_groups':grouped}
 
 
@@ -383,9 +385,9 @@ def verify(args):
             try:
                 item = responses.get(timeout=15)
             except queue.Empty as exc:
-                raise RuntimeError('MCP response timed out: '+method) from exc
+                raise RuntimeError(localize('MCP 响应超时：')+method) from exc
             if item is None:
-                raise RuntimeError('MCP server closed unexpectedly: '+method)
+                raise RuntimeError(localize('MCP 服务意外退出：')+method)
             if item.get('id') == number:
                 if 'error' in item:
                     raise RuntimeError(str(item['error']))
@@ -403,29 +405,29 @@ def verify(args):
                     'check_monitor_update', 'install_monitor_update', 'dismiss_monitor_upgrade'} | panel_tools
         invalid = [name for name in names if len("mcp_antigravity-codex-monitor_monitor_" + name) > 64]
         if invalid:
-            raise RuntimeError("MCP tool name exceeds the Antigravity host limit: " + ", ".join(sorted(invalid)))
+            raise RuntimeError(localize('MCP 工具名称超出 Antigravity 的长度限制：') + ", ".join(sorted(invalid)))
         if not required <= names:
-            raise RuntimeError('Missing MCP tools: ' + ', '.join(sorted(required - names)))
+            raise RuntimeError(localize('缺少 MCP 工具：') + ', '.join(sorted(required - names)))
         for name in sorted(panel_tools):
             meta = listed[name].get('_meta') or {}
             ui = meta.get('ui') if isinstance(meta, dict) else None
             if not isinstance(ui, dict) or ui.get('visibility') != ['app']:
-                raise RuntimeError('Expected app-only visibility for ' + name)
+                raise RuntimeError(localize('此工具应仅对面板可见：') + name)
         resource = request(3,'resources/read',{'uri':APP_URI})
         html = resource['contents'][0].get('text','')
         size = len(html.encode('utf-8'))
         if not 0 < size < 10*1024*1024 or '<html' not in html.lower():
-            raise RuntimeError('Invalid UI resource')
+            raise RuntimeError(localize('面板资源无效'))
         state = request(4, 'tools/call', {'name': 'get_codex_state', 'arguments': {'all_history': True, 'limit': 1}})
         if state.get('isError') or not isinstance((state.get('structuredContent') or {}).get('sessions'), list):
-            raise RuntimeError('无法读取已安装面板的任务状态，请检查配置和本地历史记录。')
+            raise RuntimeError(localize("无法读取已安装面板的任务状态，请检查配置和本地历史记录。"))
         panel_only = getattr(args, 'panel_only', False)
         facts = {'verified': True, 'panel_verified': True, 'state_verified': True, 'html_bytes': size, 'tools': sorted(names)}
         if not panel_only:
             executors = executor_report(target, entry, target / 'executables.py', command)
             if not any(item['available'] for item in executors.values()):
                 reasons = ', '.join(f"{name}: {info['reason']}" for name, info in executors.items())
-                raise RuntimeError(f'MCP 面板正常，两个执行器均未通过启动检测。{reasons}')
+                raise RuntimeError(localize("MCP 面板正常，两个执行器均未通过启动检测。{0}", reasons))
             facts['executors'] = executors
         return facts
     finally:
@@ -461,7 +463,7 @@ def uninstall_locked(target):
                 try:
                     change = dsh_groups.desktop_change(target, enable=False, data_home=desktop_home)
                 except ValueError as exc:
-                    warning = f"已保留原 DSH 配置，请手动移除 antigravity-monitor workspace groups 分组段。{exc}"
+                    warning = localize("已保留原 DSH 配置，请手动移除 antigravity-monitor workspace groups 分组段。{0}", exc)
             with tempfile.TemporaryDirectory(dir=target.parent, prefix=f'.{target.name}-uninstall-') as staging:
                 saved = Path(staging)
                 moved = []
@@ -485,7 +487,7 @@ def uninstall_locked(target):
                         except OSError as exc:
                             if os.name != 'nt' or getattr(exc, 'winerror', None) not in (5, 32, 33):
                                 raise
-                            raise ValueError('插件目录正被占用，请先关闭 Monitor MCP，再重试卸载。') from exc
+                            raise ValueError(localize("插件目录正被占用，请先关闭 Monitor MCP，再重试卸载。")) from exc
                         moved.append((target, backup))
                     dsh_groups.publish_desktop(change)
                 except BaseException:
@@ -501,6 +503,7 @@ def main(argv=None):
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument('--target-dir', type=Path, default=DEFAULT_TARGET)
     common.add_argument('--python')
+    common.add_argument('--lang', choices=('zh-CN', 'en'), default='zh-CN', help='安装提示语言 / Installer language')
     common.add_argument('--json', action='store_true')
     common.add_argument('--panel-only', action='store_true', help='Verify just the MCP tools and panel (no executors required)')
     common.add_argument('--force', action='store_true')
@@ -517,7 +520,11 @@ def main(argv=None):
                 sub._add_action(clone)
     args = parser.parse_args(argv)
     try:
-        result = globals()[args.command](args)
+        with use_language(args.lang):
+            result = globals()[args.command](args)
+            if not args.json:
+                summary = {"doctor": "环境检查完成。", "install": "插件已安装。", "verify": "插件验证通过。", "uninstall": "插件已卸载。"}
+                print(localize(summary[args.command]), file=sys.stderr)
         if args.json:
             print(json.dumps(result))  # A machine-readable receipt must survive any redirected code page.
         else:

@@ -1,4 +1,5 @@
 """Resolve the physical working directory shared by a conversation's executors."""
+from monitor_language import localize
 from contextlib import closing
 from dataclasses import dataclass
 import hashlib
@@ -131,9 +132,9 @@ def previous_directory(job, root, requested=None):
     recorded = isolated or recorded
     if recorded is not None:
         if not recorded.is_dir():
-            raise ValueError(f"续跑会话的工作目录已不存在：{recorded}")
+            raise ValueError(localize("续跑会话的工作目录已不存在：{0}", recorded))
         if requested and requested != recorded and requested not in aliases:
-            raise ValueError(f"所选项目与此续跑会话不符，请使用原项目或记录的目录：{recorded}")
+            raise ValueError(localize("所选项目与此续跑会话不符，请使用原项目或记录的目录：{0}", recorded))
     return recorded
 
 
@@ -178,10 +179,9 @@ def require_plain_workspace(cwd):
             if not ((directory / "HEAD").is_file() and (directory / "objects").is_dir()
                     and (directory / "refs").is_dir()):
                 continue
-        raise ValueError(f"已停止写任务：检测到 Git 仓库 {directory}，但 Git 未能确认工作树。"
-                         "请确认 Antigravity 的 PATH 中有 git 且能读取该仓库，然后重试原派单。")
+        raise ValueError(localize("已停止写任务：检测到 Git 仓库 {0}，但 Git 未能确认工作树。请确认 Antigravity 的 PATH 中有 git 且能读取该仓库，然后重试原派单。", directory))
     if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
-        raise ValueError("已停止写任务：Git 无法确认环境变量指定的工作树。请检查 Git 配置后重试原派单。")
+        raise ValueError(localize("已停止写任务：Git 无法确认环境变量指定的工作树。请检查 Git 配置后重试原派单。"))
 
 
 def git_root(cwd, *, writing=False):
@@ -207,7 +207,7 @@ def git(repo, *args, check=True, input_data=None):
         **io,
     )
     if check and result.returncode:
-        raise ValueError(result.stderr.decode("utf-8", "replace").strip() or f"Git 退出码 {result.returncode}")
+        raise ValueError(result.stderr.decode("utf-8", "replace").strip() or localize("Git 退出码 {0}", result.returncode))
     return result
 
 
@@ -220,7 +220,7 @@ def copy_project_files(repo, destination, scope, *, untracked_only=False):
         relative = Path(entry.decode("utf-8", "surrogateescape"))
         source = repo / relative
         if relative.is_absolute() or ".." in relative.parts or ".git" in relative.parts:
-            raise ValueError(f"Git 返回了无效的项目路径：{relative}")
+            raise ValueError(localize("Git 返回了无效的项目路径：{0}", relative))
         if source.parent.resolve() != source.parent or not os.path.lexists(source):
             continue
         mode = source.lstat().st_mode
@@ -228,7 +228,7 @@ def copy_project_files(repo, destination, scope, *, untracked_only=False):
             continue
         dest = destination / relative.relative_to(scope)
         if dest.parent.resolve() != dest.parent or dest.is_symlink():
-            raise ValueError(f"工作副本中的路径已重定向：{relative}")
+            raise ValueError(localize("工作副本中的路径已重定向：{0}", relative))
         dest.parent.mkdir(parents=True, exist_ok=True)
         if stat.S_ISLNK(mode):
             if os.path.isabs(os.readlink(source)):
@@ -272,7 +272,7 @@ def module_entries(repo, revision=None):
         if mode != b"160000" and path != b".gitmodules":
             continue
         if revision is None and third != b"0":
-            raise ValueError(f"请先解决子模块的合并冲突：{repo / os.fsdecode(path)}")
+            raise ValueError(localize("请先解决子模块的合并冲突：{0}", repo / os.fsdecode(path)))
         oid = third if revision is not None else second
         entries[os.fsdecode(path)] = (mode + b" " + oid).decode("ascii")
     return entries
@@ -281,7 +281,7 @@ def module_entries(repo, revision=None):
 def module_manifest(repo):
     path = repo / ".gitmodules"
     if path.is_symlink():
-        raise ValueError(f"子模块清单不是普通文件：{path}")
+        raise ValueError(localize("子模块清单不是普通文件：{0}", path))
     if not path.exists():
         return None
     return git(repo, "hash-object", "--", ".gitmodules").stdout.decode("ascii").strip()
@@ -298,7 +298,7 @@ def prepare_submodules(repo, target, base, scope, covered, previous=None, *, mig
     local = module_manifest(target)
     update_manifest = manifest != before and local != manifest
     if update_manifest and local != before:
-        raise ValueError(f"原项目与工作副本都修改了子模块清单，已保留工作副本：{target / '.gitmodules'}")
+        raise ValueError(localize("原项目与工作副本都修改了子模块清单，已保留工作副本：{0}", target / '.gitmodules'))
 
     removals, additions, new_links = [], [], set()
     for name in sorted(original.keys() | desired.keys()):
@@ -306,7 +306,7 @@ def prepare_submodules(repo, target, base, scope, covered, previous=None, *, mig
         if new == old or new == current.get(name):
             continue
         if current.get(name) != old:
-            raise ValueError(f"原项目与工作副本都修改了子模块登记，已保留工作副本：{target / name}")
+            raise ValueError(localize("原项目与工作副本都修改了子模块登记，已保留工作副本：{0}", target / name))
         path = os.fsencode(name)
         if old:
             removals.append(b"0 " + b"0" * len(old.split()[1]) + b"\t" + path + b"\0")
@@ -327,7 +327,7 @@ def prepare_submodules(repo, target, base, scope, covered, previous=None, *, mig
             if raw:
                 path = Path(os.fsdecode(raw))
                 if path in new_links or any(parent in new_links for parent in path.parents):
-                    raise ValueError(f"子模块与工作副本里已暂存的文件冲突，已保留文件：{target / path}")
+                    raise ValueError(localize("子模块与工作副本里已暂存的文件冲突，已保留文件：{0}", target / path))
     # Only seed registrations we own. A module removed or staged differently by a worker stays that way.
     to_seed = {name: entry for name, entry in desired.items()
                if current.get(name) == entry or original.get(name) != entry}
@@ -363,20 +363,20 @@ def seed_submodules(repo, target, scope, covered, entries, *, migrate):
         dest = target / relative
         if (relative.is_absolute() or ".." in relative.parts or
                 source.resolve() != source or dest.resolve() != dest):
-            raise ValueError(f"无效的子模块目录：{relative}")
+            raise ValueError(localize("无效的子模块目录：{0}", relative))
         if visited and not ((dest / ".git").exists() and (source / ".git").exists()):
             continue  # Its content was seeded before the upgrade; retain later deletions.
         if not source.exists():  # A locally removed module has no working files to copy.
             continue
         if not (source / ".git").exists() or git_root(source) != source:
-            raise ValueError(f"子模块尚未就绪：{source}。请先在原项目初始化该子模块，再重试原派单。")
+            raise ValueError(localize("子模块尚未就绪：{0}。请先在原项目初始化该子模块，再重试原派单。", source))
         if dest.is_dir() and any(dest.iterdir()):
             if git_root(dest) == dest:
                 # Upgrade nested registrations in copies created by an older Monitor.
                 prepare_submodules(source, dest, checkout_base(dest), Path("."),
                                    {Path(".")} if visited else set(), migrate=visited, module_clone=True)
                 continue
-            raise ValueError(f"工作副本的子模块目录已有文件，已保留：{dest}")
+            raise ValueError(localize("工作副本的子模块目录已有文件，已保留：{0}", dest))
         dest.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".module-") as staging:
             clone = Path(staging) / "checkout"
@@ -394,7 +394,7 @@ def seed_submodules(repo, target, scope, covered, entries, *, migrate):
                     dest.rmdir()  # Git creates an empty placeholder for a gitlink.
                 clone.rename(dest)
             except (ValueError, OSError) as exc:
-                raise ValueError(f"未能建立子模块的本地工作副本 {source}：{exc}") from exc
+                raise ValueError(localize("未能建立子模块的本地工作副本 {0}：{1}", source, exc)) from exc
 
 
 def snapshot_patch(repo, revision, scope, *, cached=False):
@@ -422,7 +422,7 @@ def create_checkout(repo, target, scope=Path(".")):
                         raise ValueError(applied.stderr.decode("utf-8", "replace").strip())
                 selected = stage / scope
                 if selected.resolve() != selected:
-                    raise ValueError(f"无效的工作副本目录：{scope}")
+                    raise ValueError(localize("无效的工作副本目录：{0}", scope))
                 selected.mkdir(parents=True, exist_ok=True)
                 copy_project_files(repo, selected, scope, untracked_only=True)
                 git(repo, "worktree", "move", "--force", stage, target)
@@ -432,7 +432,7 @@ def create_checkout(repo, target, scope=Path(".")):
         return
     ref = git(repo, "symbolic-ref", "--quiet", "HEAD").stdout.decode("utf-8").strip()
     if git(repo, "show-ref", "--verify", "--quiet", ref, check=False).returncode != 1:
-        raise ValueError("Git HEAD 无法解析，请检查仓库引用。")
+        raise ValueError(localize("Git HEAD 无法解析，请检查仓库引用。"))
     # Publish only a fully seeded tree. A failed copy leaves the real project,
     # its branch, its index and any previously used worktrees untouched.
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".dispatch-") as staging:
@@ -531,7 +531,7 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=()):
     if job["resume"]:
         cwd = resume_directory or previous_directory(job, root, cwd) or cwd
         if cwd is None:
-            raise ValueError("找不到续跑会话的工作目录，请传入该轮记录的 cwd")
+            raise ValueError(localize("找不到续跑会话的工作目录，请传入该轮记录的 cwd"))
         cwd = native = physical_path(cwd)
     elif cwd is None or cwd == root:
         cwd = previous_directory(job, root)
@@ -573,14 +573,14 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=()):
     relative = cwd.relative_to(repo)
     directory = physical_path(target / relative)
     if physical_path(target) != target or not directory.is_relative_to(target):
-        raise ValueError(f"任务路径超出会话工作树：{target / relative}")
+        raise ValueError(localize("任务路径超出会话工作树：{0}", target / relative))
     return WorkspacePlan(directory, repo, target, relative, managed, resume_source=native)
 
 
 def working_directory(job, resume_directory=None, *, plan=None):
     plan = plan or plan_working_directory(job, resume_directory)
     if physical_path(plan.directory) != plan.directory:
-        raise ValueError(f"任务目录的物理路径已更改：{plan.directory}")
+        raise ValueError(localize("任务目录的物理路径已更改：{0}", plan.directory))
     if plan.create:
         plan.directory.mkdir(parents=True, exist_ok=True)
     if plan.target is None:
@@ -592,7 +592,7 @@ def working_directory(job, resume_directory=None, *, plan=None):
     with closing(sqlite3.connect(parent / "worktrees.sqlite", timeout=120)) as lock:
         lock.execute("BEGIN IMMEDIATE")
         if physical_path(target) != target or physical_path(target / relative) != plan.directory:
-            raise ValueError(f"任务路径超出会话工作树：{target / relative}")
+            raise ValueError(localize("任务路径超出会话工作树：{0}", target / relative))
         lock.execute("CREATE TABLE IF NOT EXISTS coverage (target TEXT, scope TEXT, base TEXT, PRIMARY KEY(target,scope))")
         lock.execute("CREATE TABLE IF NOT EXISTS submodule_scopes (target TEXT, scope TEXT, PRIMARY KEY(target,scope))")
         lock.execute("CREATE TABLE IF NOT EXISTS submodule_layouts (target TEXT PRIMARY KEY, layout TEXT NOT NULL)")
@@ -603,10 +603,10 @@ def working_directory(job, resume_directory=None, *, plan=None):
             lock.execute("DELETE FROM submodule_scopes WHERE target=?", (str(target),))
             lock.execute("DELETE FROM submodule_layouts WHERE target=?", (str(target),))
         elif git_root(target) != target or not (target / ".git").is_file():
-            raise ValueError(f"会话的 Git 工作树不可用：{target}")
+            raise ValueError(localize("会话的 Git 工作树不可用：{0}", target))
         workdir = target / relative
         if physical_path(workdir) != plan.directory:
-            raise ValueError(f"任务路径超出会话工作树：{relative}")
+            raise ValueError(localize("任务路径超出会话工作树：{0}", relative))
         rows = lock.execute("SELECT scope,base FROM coverage WHERE target=?", (str(target),)).fetchall()
         covered = {Path(row[0]) for row in rows}
         if rows:

@@ -1,4 +1,5 @@
 """A single Monitor attempt owns one stdio app-server and one native turn."""
+from monitor_language import localize
 from collections import deque
 import json
 import os
@@ -71,7 +72,7 @@ def open_thread(job, model, rpc, project_api):
                         if default or not cursor:
                             break
                 if not default:
-                    raise ValueError("无法读取 Codex 当前默认模型，请检查模型配置后再续跑")
+                    raise ValueError(localize("无法读取 Codex 当前默认模型，请检查模型配置后再续跑"))
                 params["model"] = default
         return rpc("thread/resume", params)["thread"]
     if project_api:
@@ -128,7 +129,7 @@ class Turn:
         except queue.Empty:
             return {}
         if line is None:
-            raise EOFError("Codex app-server 在轮次结束前关闭了连接")
+            raise EOFError(localize("Codex app-server 在轮次结束前关闭了连接"))
         try:
             value = json.loads(line)
             return value if isinstance(value, dict) else {}
@@ -162,7 +163,7 @@ class Turn:
                 self.early.append(msg)
         if not self.turn and self.cancelled():
             raise self.worker.Cancelled()
-        raise TimeoutError(f"{method} 超时")
+        raise TimeoutError(localize("{0} 超时", method))
 
     def persist(self, **fields):
         self.trace.update(fields)
@@ -190,13 +191,18 @@ class Turn:
             source, kind = "codex_approval", "approval"
             details = dict(self.items.get(item, {}), **params)
             lines = ["是否允许 Codex 执行这条命令？" if "commandExecution" in method else "是否允许 Codex 修改文件？"]
+            label_lines = []
+            next_line = 1
             for field, label in (("command", "命令"), ("cwd", "工作目录"), ("reason", "原因"),
                                  ("grantRoot", "请求授权的目录"), ("networkApprovalContext", "网络访问"),
                                  ("changes", "文件变更"), ("itemId", "操作 ID")):
                 if value := details.get(field):
-                    lines.append(label + "：" + (value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)))
+                    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                    label_lines.append(next_line)
+                    next_line += 1 + text.count("\n")
+                    lines.append(label + "：" + text)
             form = {**details, "questions": [{"id": "decision", "header": "Codex 原生审批",
-                    "question": "\n".join(lines),
+                    "question": "\n".join(lines), "approval_label_lines": label_lines,
                     "options": [{"label": label, "description": ""} for label in APPROVAL_OPTIONS]}]}
         else:
             self.send(dict(id=rid, error={"code": -32601, "message": "Unsupported server request"}))
@@ -320,7 +326,7 @@ class Turn:
         if method == "serverRequest/resolved" and p.get("threadId") == self.thread:
             for qid, (rid, _, _) in list(self.pending.items()):
                 if rid == p.get("requestId"):
-                    routing.resolve_native_question(self.job["id"], self.job["attempt_id"], qid, "Codex 已关闭原生请求")
+                    routing.resolve_native_question(self.job["id"], self.job["attempt_id"], qid, localize("Codex 已关闭原生请求"))
                     del self.pending[qid]
                     self.active_questions.discard(qid)
             return
@@ -378,7 +384,7 @@ class Turn:
         self.send(dict(method="initialized"))
         thread = open_thread(job, self.worker.launch_model(job), self.startup, init["capabilities"]["experimentalApi"])
         if job["resume"] and thread["id"] != job["resume"]:
-            raise ValueError("Codex 返回的会话与续跑请求不符")
+            raise ValueError(localize("Codex 返回的会话与续跑请求不符"))
         self.thread = thread["id"]
         self.persist(native_rollout_path=thread.get("path"))
         self.persist(sending_prompt=True)

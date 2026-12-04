@@ -1329,11 +1329,11 @@ for line in sys.stdin:
         ):
             for operation in (installer.install, installer.uninstall):
                 with self.subTest(operation=operation.__name__):
-                    with self.assertRaisesRegex(ValueError, 'Refusing'):
+                    with self.assertRaisesRegex(ValueError, '目标目录缺少.*插件清单'):
                         operation(args)
                     self.assertEqual(json.loads(manifest.read_text(encoding='utf-8'))['name'], 'foreign-plugin')
             for target in (codex_home, codex_home/'nested'):
-                with self.subTest(target=target), self.assertRaisesRegex(ValueError, 'Unsafe target'):
+                with self.subTest(target=target), self.assertRaisesRegex(ValueError, '目标目录'):
                     installer.check_target(target)
             self.assertEqual(installer.check_target(foreign), foreign)
 
@@ -1448,7 +1448,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.3.5')
+        self.assertEqual(manifest['version'],'2.4.0')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1741,6 +1741,8 @@ const source = fs.readFileSync('app.ts', 'utf8');
 const start = source.indexOf('function esc(');
 const end = source.indexOf('function applyIncoming(');
 const { code } = transformSync(source.slice(start, end), { loader: 'ts' });
+const languageModule = require('esbuild').buildSync({entryPoints:['language.ts'], bundle:true,
+  format:'iife', globalName:'languageModule', write:false}).outputFiles[0].text;
 const syntax = require('esbuild').buildSync({entryPoints:['highlighting.ts'], bundle:true,
   format:'iife', globalName:'syntax', write:false}).outputFiles[0].text;
 const feed = {querySelectorAll: () => []};
@@ -1751,7 +1753,7 @@ const context = {
   GEMINI_SVG: '', OPENAI_SVG: '', DSH_SVG: '', autoFollow: false, searchQuery: '', selectedSid: null,
   pinnedTarget: null, runningAtPinRelease: null,
 };
-vm.runInNewContext(syntax + '\nObject.assign(this, syntax);\n' + code, context);
+vm.runInNewContext(languageModule + '\nObject.assign(this, languageModule);\n' + syntax + '\nObject.assign(this, syntax);\n' + code, context);
 const fileRead = {tool:'read', is_shell:false, cmd:'read example.md'};
 const readTurn = {prompt:'只读任务：读取项目说明', started_ms:1000, cmd_count:0, files:[]};
 const largeTurn = {...readTurn, prompt:'重构跨模块的发布流程'};

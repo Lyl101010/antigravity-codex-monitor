@@ -7,6 +7,8 @@ description: Automated deployment, verification, and uninstallation contract for
 
 本文件面向执行自动安装的 AI Agent（Antigravity / Claude Code / Codex / Cursor 等）。仓库内已预编译单文件前端 `plugin/ui/app.html`，**最终用户安装全程无需 Node.js / npm**，只需 Python 3.10+（含 `mcp` 包）与至少一个可用的本机执行器（Codex CLI 或 DeepSeek Harness）。
 
+[English installation guide](./INSTALL_SKILL.en.md)。安装提示默认使用中文，添加 `--lang en` 可查看英文提示。面板语言可安装后单独切换。
+
 ## Step 1：前置环境诊断
 
 在 macOS 或 Linux 遇到 `externally-managed-environment` 时，运行 `python3 -m venv ~/.local/share/antigravity-monitor/venv` 并使用该环境的 `bin/python` 完成依赖安装、体检、安装和验收。保留该解释器供 Monitor 启动。

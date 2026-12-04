@@ -918,12 +918,14 @@ ${dshLicense}
               <button role="menuitem" id="menu-check-update" hidden>检查更新</button>
               <button role="menuitem" id="menu-detect" hidden>重新检测执行器</button>
               <button role="menuitem" id="menu-reset" hidden>随配置</button>
+              <button role="menuitem" data-target="language-btn">Language / 语言</button>
               <button role="menuitem" data-target="theme-btn">切换浅色 / 深色主题</button>
               <button role="menuitem" data-target="refresh-btn">刷新</button>
             </span>
           </span>
           <span id="release-toast" role="status" aria-atomic="true"></span>
         </span>
+        <button id="language-btn" type="button" class="icon-btn" aria-haspopup="dialog" data-open-language>Language / 语言</button>
         <button id="theme-btn" class="icon-btn" type="button" title="切换浅色 / 深色主题">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.2 12.1A6.5 6.5 0 0 1 7.9 3.8a6.5 6.5 0 1 0 8.3 8.3z"/></svg>
         </button>
@@ -976,6 +978,11 @@ ${dshLicense}
       <button type="button" role="menuitem" data-menu-delete>${trashIcon}永久删除此对话</button>
       <p data-stop-error role="alert" hidden></p>
     </div>
+    <dialog id="language-dialog" class="choice" aria-labelledby="language-title">
+      <div class="choice-head"><h2 id="language-title">Language / 语言</h2><form method="dialog"><button class="choice-later">关闭</button></form></div>
+      <div class="language-options"><button type="button" data-language="zh-CN" lang="zh-CN">简体中文</button><button type="button" data-language="en" lang="en">English</button></div>
+      <p id="language-error" role="alert"></p>
+    </dialog>
     <dialog id="delete-dialog" aria-labelledby="delete-heading" aria-describedby="delete-title delete-detail">
       <h2 id="delete-heading">永久删除此对话？</h2>
       <p id="delete-title" data-delete-title></p><p id="delete-detail" data-delete-detail></p>
@@ -1028,7 +1035,7 @@ ${dshLicense}
       </div>
     </dialog>
     <dialog id="first-choice" class="choice" aria-labelledby="choice-title" aria-describedby="choice-summary">
-      <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span></div>
+      <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span><button type="button" class="choice-later" aria-haspopup="dialog" data-open-language>Language / 语言</button></div>
       <h2 id="choice-title" tabindex="-1" autofocus>这次任务派给谁？</h2>
       <p id="choice-summary" class="choice-summary"></p>
       <p id="choice-model" class="choice-note" hidden></p>

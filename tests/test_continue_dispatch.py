@@ -225,7 +225,7 @@ class ContinueTests(unittest.TestCase):
         routing.continue_dispatch("chat", "other", "another-child", "reply", origin="panel")
         messages = [step["systemMessage"]["systemMessage"] for step in followup_hook.deliver(wake)["injectSteps"]]
         self.assertEqual(len(messages), 2)
-        self.assertTrue(any("dispatch first: completed" in message for message in messages))
+        self.assertTrue(any("派单回执 first: completed" in message for message in messages))
         self.assertTrue(any("another-child" in message for message in messages))
         self.assertEqual(followup_hook.deliver(wake), {})
 

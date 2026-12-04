@@ -12,8 +12,10 @@ import sys
 import time
 from threading import Lock
 if __package__:
+    from .monitor_language import active_language, localize, use_language
     from .codex_paths import codex_home
 else:
+    from monitor_language import active_language, localize, use_language
     from codex_paths import codex_home
 
 
@@ -197,7 +199,7 @@ def codex_command(path, *, allow_custom=False):
     if sys.platform != "win32" or shim.suffix.lower() not in (".cmd", ".bat"):
         return [str(shim)]
     if not shim.is_absolute():
-        raise ValueError("Codex 启动程序须为绝对路径")
+        raise ValueError(localize("Codex 启动程序须为绝对路径"))
     with shim.open("rb") as stream:
         source = stream.read(16385)
     body = source.lower().replace(b"/", b"\\")
@@ -223,7 +225,7 @@ def codex_command(path, *, allow_custom=False):
             standalone = codex_home() / "packages/standalone/current"
             if allow_custom or (explicit and explicit == shim) or shim.parent in (standalone, standalone / "bin"):
                 return [str(shim)]
-            raise ValueError("自定义批处理入口请通过 ANTIGRAVITY_MONITOR_CODEX_PATH 指定")
+            raise ValueError(localize("自定义批处理入口请通过 ANTIGRAVITY_MONITOR_CODEX_PATH 指定"))
         package = entry.parent.parent
         if entry.suffix.lower() == ".exe":
             return [str(entry)]
@@ -254,7 +256,7 @@ def codex_command(path, *, allow_custom=False):
             node = folder / "node.exe"
             if node.is_file():
                 return [str(node), str(entry)]
-    raise ValueError("找不到与 npm Codex 配套的安全启动程序")
+    raise ValueError(localize("找不到与 npm Codex 配套的安全启动程序"))
 
 
 _version_cache = {}
@@ -267,11 +269,11 @@ def _probe(name, path):
         result = subprocess.run([*command, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
                                 timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return {"available": False, "path": path, "reason": f"版本检测失败（{type(exc).__name__}）"}
+        return {"available": False, "path": path, "reason": localize("版本检测失败（{0}）", type(exc).__name__)}
     output = (result.stdout + b"\n" + result.stderr).decode("utf-8", "replace")
     version = next((line.strip()[:160] for line in output.splitlines() if re.search(r"\b\d+\.\d+(?:\.\d+)?\b", line)), "")
     if result.returncode or not version:
-        return {"available": False, "path": path, "reason": f"版本检测失败（退出码 {result.returncode}）"}
+        return {"available": False, "path": path, "reason": localize("版本检测失败（退出码 {0}）", result.returncode)}
     return {"available": True, "path": path, "version": version}
 
 
@@ -279,7 +281,7 @@ def probe(name):
     path = executable(name)
     try:
         if path:
-            signature = (path, os.stat(path).st_mtime_ns)
+            signature = (path, os.stat(path).st_mtime_ns, active_language())
             with _version_locks[name]:
                 cached = _version_cache.get(name)
                 if cached and cached[0] == signature and time.monotonic() < cached[1]:
@@ -290,7 +292,7 @@ def probe(name):
                 return result
     except OSError:
         pass
-    return {"available": False, "path": path, "reason": f"未找到 {name} 命令，请检查安装或自定义路径"}
+    return {"available": False, "path": path, "reason": localize("未找到 {0} 命令，请检查安装或自定义路径", name)}
 
 
 def refresh():
@@ -306,4 +308,5 @@ def ready_executable(name):
 
 
 if __name__ == "__main__":
-    print(json.dumps({name: probe(name) for name in ("codex", "dsh")}, ensure_ascii=True))
+    with use_language(os.environ.get("ANTIGRAVITY_MONITOR_PROBE_LANG") or active_language()):
+        print(json.dumps({name: probe(name) for name in ("codex", "dsh")}, ensure_ascii=True))

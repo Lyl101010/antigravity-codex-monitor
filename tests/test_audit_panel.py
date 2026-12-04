@@ -11,11 +11,11 @@ import unittest
 from test_multitask_ui import chromium, QuietHandler, ResultParser
 
 
-def exercise_panel(panel):
+def exercise_panel(panel, page=None):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         shutil.copyfile(panel, root/"panel.html")
-        (root/"index.html").write_text(PAGE, encoding="utf-8")
+        (root/"index.html").write_text(PAGE if page is None else page, encoding="utf-8")
         with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=directory)) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()

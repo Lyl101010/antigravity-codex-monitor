@@ -1,9 +1,11 @@
-type Notice = {from_version: string; to_version: string; message: string};
+import { language, tr } from './language';
+type Notice = {from_version: string; to_version: string; message: string; message_key?: string};
 export type UpdateState = {
   installed_version: string;
   latest_release_version?: string;
   available_version?: string;
   release_highlights?: string[];
+  localized_highlights?: Partial<Record<typeof language, string[]>>;
   reload_required?: boolean;
   upgrade_notice?: Notice | null;
   major_update?: Notice | null;
@@ -45,11 +47,11 @@ export function wireUpdates(call: Call) {
     const version = state.available_version;
     if (!offerPending || !version || document.hidden || (!dialog.open && document.querySelector('dialog[open]'))) return;
     offerPending = false;
-    document.getElementById('release-current')!.textContent = '当前 v' + state.installed_version;
+    document.getElementById('release-current')!.textContent = tr("当前 v") + state.installed_version;
     document.getElementById('release-title')!.textContent = 'v' + version;
     const link = document.getElementById('release-link') as HTMLAnchorElement;
     link.href = 'https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v' + encodeURIComponent(version);
-    const highlights = state.release_highlights || [];
+    const highlights = state.localized_highlights?.[language] ?? state.release_highlights ?? [];
     notes.replaceChildren(...highlights.map(text => {
       const item = document.createElement('li');
       item.textContent = text;
@@ -58,9 +60,9 @@ export function wireUpdates(call: Call) {
     notes.hidden = !highlights.length;
     document.getElementById('release-empty')!.hidden = !!highlights.length;
     const major = document.getElementById('release-major')!;
-    major.textContent = state.major_update?.message || '';
+    major.textContent = state.major_update ? tr(state.major_update.message_key || state.major_update.message) : '';
     major.hidden = !major.textContent;
-    installButton.textContent = '更新到 v' + version;
+    installButton.textContent = tr("更新到 v") + version;
     if (!dialog.open) dialog.showModal();
   }
 
@@ -92,18 +94,18 @@ export function wireUpdates(call: Call) {
     const notice = state.upgrade_notice;
     migration.hidden = !notice;
     if (notice) {
-      migrationTitle.textContent = '大版本更新 · v' + notice.from_version + ' → v' + notice.to_version;
-      migrationBody.textContent = notice.message;
+      migrationTitle.textContent = tr("大版本更新 · v") + notice.from_version + ' → v' + notice.to_version;
+      migrationBody.textContent = tr(notice.message_key || notice.message);
     }
     const available = state.available_version;
     bar.hidden = !actionError && !state.reload_required && !waiting && !installing;
-    const reload = '已安装 v' + state.installed_version + '。重新加载 Monitor MCP 或重启 Antigravity 后生效。';
-    message.textContent = installing ? '正在下载、安装并验证新版…'
-      : waiting ? '任务还在运行。完成后将更新到 v' + waiting + '，等待期间请保持面板打开。'
+    const reload = tr("已安装 v{0}。重新加载 Monitor MCP 或重启 Antigravity 后生效。", state.installed_version);
+    message.textContent = installing ? tr("正在下载、安装并验证新版…")
+      : waiting ? tr("任务还在运行。完成后将更新到 v{0}，等待期间请保持面板打开。", waiting)
       : state.reload_required ? reload : actionError;
     button.hidden = installing || !!state.reload_required || (!waiting && !available);
     button.disabled = installing;
-    button.textContent = waiting ? '取消等待' : '查看更新';
+    button.textContent = waiting ? tr("取消等待") : tr("查看更新");
   }
 
   async function check(manual = false): Promise<void> {
@@ -111,7 +113,7 @@ export function wireUpdates(call: Call) {
     checking = true;
     const snapshot = revision;
     lastCheck = Date.now();
-    if (manual) showCheckToast('正在检查 GitHub 正式版…');
+    if (manual) showCheckToast(tr("正在检查 GitHub 正式版…"));
     draw();
     try {
       const next = await call('check', manual ? {manual:'true'} : {});
@@ -125,10 +127,10 @@ export function wireUpdates(call: Call) {
       if (manual) {
         if (next.check_error) showCheckToast(next.check_error);
         else if (next.available_version || next.reload_required) showCheckToast('');
-        else showCheckToast('已经是最新版 v' + next.installed_version);
+        else showCheckToast(tr("已经是最新版 v") + next.installed_version);
       }
     } catch {
-      if (manual && snapshot === revision) showCheckToast('检查失败，请稍后再试。刚完成升级时，请先重新加载 Monitor MCP。');
+      if (manual && snapshot === revision) showCheckToast(tr("检查失败，请稍后再试。刚完成升级时，请先重新加载 Monitor MCP。"));
     } finally {
       checking = false;
       draw();
@@ -155,7 +157,7 @@ export function wireUpdates(call: Call) {
       }
     } catch (err) {
       waiting = '';
-      actionError = err instanceof Error ? err.message : '更新失败，请稍后重试。';
+      actionError = err instanceof Error ? err.message : tr("更新失败，请稍后重试。");
       // Refresh a superseded offer without approving a different version.
       try { state = await call('check', {}); } catch { /* Keep the last known version for retry. */ }
     } finally {
@@ -189,7 +191,7 @@ export function wireUpdates(call: Call) {
       revision++;
       state.upgrade_notice = next.upgrade_notice;
     } catch {
-      actionError = '提醒暂未关闭，请稍后再试。';
+      actionError = tr("提醒暂未关闭，请稍后再试。");
     } finally { dismiss.disabled = false; draw(); }
   };
   for (const control of checkButtons) {
@@ -202,5 +204,8 @@ export function wireUpdates(call: Call) {
     if (!document.hidden && Date.now() - lastCheck >= SIX_HOURS) void check();
   });
   window.addEventListener('pagehide', cancelWaiting);
-  return {cancelWaiting, opened() { if (Date.now() - lastCheck >= 60000) void check(); }};
+  return {cancelWaiting, redraw() {
+    draw();
+    if (dialog.open) { offerPending = true; showOffer(); }
+  }, opened() { if (Date.now() - lastCheck >= 60000) void check(); }};
 }

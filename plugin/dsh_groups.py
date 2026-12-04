@@ -8,9 +8,11 @@ import re
 import tempfile
 
 if __package__:
+    from .monitor_language import localize
     from .codex_paths import dsh_home
     from .dispatch_log import retry_sharing
 else:
+    from monitor_language import localize
     from codex_paths import dsh_home
     from dispatch_log import retry_sharing
 
@@ -98,7 +100,7 @@ def insert_desktop_group(text, plugin, newline):
             return text[:pos] + newline.join(item) + text[pos:]
         if re.match(r"\.\.\.(?:\s|$)", value):
             break
-        raise ValueError("DSH 桌面配置的根节点须为补丁列表，请检查 cordis.patch.yml。")
+        raise ValueError(localize("DSH 桌面配置的根节点须为补丁列表，请检查 cordis.patch.yml。"))
     # An empty document (possibly comments or a document header) is an empty
     # patch list. Leave that list in place when the bridge is later removed.
     prefix = text[:offset]
@@ -120,7 +122,7 @@ def desktop_change(plugin, enable=True, *, data_home=None):
     try:
         text = raw[len(bom):].decode(encoding)
     except UnicodeError as exc:
-        raise ValueError(f"请将 DSH 配置保存为 UTF-8 或带 BOM 的 UTF-16：{patch}") from exc
+        raise ValueError(localize("请将 DSH 配置保存为 UTF-8 或带 BOM 的 UTF-16：{0}", patch)) from exc
     newline = "\r\n" if "\r\n" in text else "\n"
     start, end = re.escape(GROUP_START), re.escape(GROUP_END)
     clean = re.sub(r"(?m) " + start + r" \(flow\)\r?\n[\s\S]*?^" + end + r" \(flow\)(?:\r?\n|$)", "", text)
@@ -138,7 +140,7 @@ def publish_desktop(change):
         return False
     patch, original, result = change
     if (patch.read_bytes() if patch.exists() else None) != original:
-        raise RuntimeError(f"DSH 配置在安装期间发生了变化，请重试：{patch}")
+        raise RuntimeError(localize("DSH 配置在安装期间发生了变化，请重试：{0}", patch))
     if result != (original or b""):
         atomic_write(patch, result)
     return True

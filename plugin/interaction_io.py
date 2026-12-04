@@ -1,4 +1,5 @@
 """Line-oriented child output and native question answer envelopes."""
+from monitor_language import localize
 import queue
 import threading
 
@@ -51,12 +52,12 @@ def answer_values(questions, answers):
     if isinstance(answers, list) and len(questions) == 1:
         answers = {questions[0]["id"]: answers}
     if not isinstance(answers, dict) or set(answers) != {q["id"] for q in questions}:
-        raise ValueError("答案必须与这条请求中的题目 ID 对应")
+        raise ValueError(localize("答案必须与这条请求中的题目 ID 对应"))
     result = {}
     for q in questions:
         value = _answer_list(answers[q["id"]])
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-            raise ValueError("每题的答案应为文字数组")
+            raise ValueError(localize("每题的答案应为文字数组"))
         result[q["id"]] = value
     return result
 
@@ -67,8 +68,9 @@ APPROVAL_OPTIONS = {"允许本次操作": "accept", "拒绝本次操作": "decli
 def approval_decision(values):
     choice = values.get("decision")
     if len(values) != 1 or not choice or len(choice) != 1:
-        raise ValueError("请选择一项原生审批决定")
-    decision = APPROVAL_OPTIONS.get(choice[0], choice[0])
+        raise ValueError(localize("请选择一项原生审批决定"))
+    english_options = {"Allow this action": "accept", "Decline this action": "decline"}
+    decision = APPROVAL_OPTIONS.get(choice[0], english_options.get(choice[0], choice[0]))
     if decision not in APPROVAL_OPTIONS.values():
-        raise ValueError("请选择允许本次操作或拒绝本次操作")
+        raise ValueError(localize("请选择允许本次操作或拒绝本次操作"))
     return decision
