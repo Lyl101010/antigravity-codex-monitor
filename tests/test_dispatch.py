@@ -24,6 +24,64 @@ import run_models
 
 
 class DispatchTests(unittest.TestCase):
+    def test_confirm_model_settings_is_atomic_and_only_updates_requested_fields(self):
+        def settings(chat):
+            ctx = routing.context_state(chat)
+            return ctx["codex_model_policy"], ctx["default_codex_model"], ctx["next_codex_effort"]
+
+        with self.assertRaisesRegex(ValueError, "档位"):
+            routing.save_model_settings("A", policy="allow_override", model="local/A", effort="invalid")
+        self.assertEqual(settings("A"), ("inherit_only", None, None))
+        routing.save_model_settings("A", policy="allow_override", model="local/A", effort="ultra")
+        self.assertEqual(settings("A"), ("allow_override", "local/A", "ultra"))
+        self.assertEqual(settings("B"), ("inherit_only", None, None))
+        routing.save_model_settings("A", policy="inherit_only", effort="")
+        self.assertEqual(settings("A"), ("inherit_only", "local/A", None))
+
+    def test_confirm_first_dispatch_and_remember_settings_for_this_conversation(self):
+        def actual(job):
+            with routing.connection() as db:
+                return tuple(db.execute("SELECT launch_codex_model,effort,codex_speed FROM jobs WHERE id=?",
+                                        (job,)).fetchone())
+
+        self.prepare("A", "first")
+        routing.save_model_settings("A", policy="allow_override", model="custom/A", effort="ultra")
+        routing.choose("A", "codex", "first", codex_speed="fast", conversation_speed="fast")
+        self.prepare("A", "second")
+        self.assertEqual(actual("first"), ("custom/A", "ultra", "fast"))
+        self.assertEqual(actual("second"), actual("first"))
+
+        self.prepare("B", "fresh")
+        routing.choose("B", "codex", "fresh")
+        self.assertEqual(actual("fresh"), (None, "medium", "inherit"))
+        routing.save_model_settings("B", policy="allow_override", model="custom/B", effort="low")
+        routing.set_speed("B", "standard")
+        self.prepare("B", "changed")
+        self.assertEqual(actual("changed"), ("custom/B", "low", "standard"))
+        self.prepare("A", "third")
+        self.assertEqual(actual("third"), actual("first"))
+
+        routing.save_model_settings("A", policy="inherit_only", effort="")
+        routing.set_speed("A", "inherit")
+        routing.choose("A", "codex", "first", codex_speed="fast", conversation_speed="fast")
+        self.prepare("A", "reset")
+        self.assertEqual(actual("reset"), (None, "medium", "inherit"))
+
+    def test_migrate_existing_conversation_settings_and_start_new_chats_clean(self):
+        self.prepare("A", "old-job")
+        with routing.connection(True) as db:
+            db.execute("DROP TABLE conversation_settings")
+            db.execute("INSERT INTO model_policy VALUES (1,'allow_override','previous/A')")
+            db.execute("INSERT INTO next_codex_speed VALUES ('A','fast')")
+            db.execute("INSERT INTO next_codex_effort VALUES ('A','high')")
+            db.execute("PRAGMA user_version=11")
+        routing.migrate_existing_database()
+        for chat, expected in [("A", ("allow_override", "previous/A", "high", "fast")),
+                               ("new", ("inherit_only", None, None, "inherit"))]:
+            state = routing.context_state(chat)
+            self.assertEqual(tuple(state[key] for key in ("codex_model_policy", "default_codex_model",
+                                                          "next_codex_effort", "next_codex_speed")), expected)
+
     def test_long_terminal_receipt_delivery_and_refresh(self):
         import followup_hook as hook
         import dispatch_status
@@ -116,7 +174,7 @@ class DispatchTests(unittest.TestCase):
         default = dispatch_status.summary("A", "pages")
         self.assertEqual((default["final_message"], default["final_message_length"]), (text[:4000], len(text)))
         self.assertNotIn("has_more", default)
-        for offset, limit in ((0, 1), (1, 16000), (4000, 4000), (len(text), 1), (len(text) + 2, 4)):
+        for offset, limit in ((0, 4000), (0, 1), (1, 16000), (4000, 4000), (len(text), 1), (len(text) + 2, 4)):
             result = dispatch_status.summary("A", "pages", final_message_offset=offset, final_message_limit=limit)
             self.assertEqual(result["final_message"], text[offset:offset + limit])
             self.assertEqual(result["has_more"], offset + len(result["final_message"]) < len(text))
@@ -715,7 +773,7 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(self.spawn.call_count, 2)
         with routing.connection() as db:
             self.assertEqual(db.execute("SELECT codex_speed FROM jobs WHERE id='one'").fetchone()[0], "fast")
-            self.assertEqual(db.execute("SELECT speed FROM next_codex_speed WHERE conversation='A'").fetchone()[0], "standard")
+            self.assertEqual(db.execute("SELECT speed FROM conversation_settings WHERE conversation='A'").fetchone()[0], "standard")
 
     def test_windows_venv_worker_can_claim_its_redirector_once(self):
         self.prepare("A", "one")
@@ -969,12 +1027,12 @@ class DispatchTests(unittest.TestCase):
             submit()
         self.assertEqual(error.exception.code, "model_override_locked")
         self.assertFalse(self.spawn.called)
-        routing.set_model_policy("allow_override")
-        self.assertEqual(routing.context_state("B")["codex_model_policy"], "allow_override")
+        routing.save_model_settings("A", policy="allow_override")
+        self.assertEqual(routing.context_state("B")["codex_model_policy"], "inherit_only")
         with patch.dict(os.environ, {routing.POLICY_ENV: "inherit_only"}):
             self.assertTrue(routing.context_state("A")["model_policy_managed"])
             with self.assertRaisesRegex(ValueError, "由环境配置管理"):
-                routing.set_model_policy("allow_override")
+                routing.save_model_settings("A", policy="allow_override")
             with self.assertRaises(routing.ModelPolicyError):
                 submit()
         submit()
@@ -996,13 +1054,13 @@ class DispatchTests(unittest.TestCase):
             self.assertTrue(submit()["replayed"])
         self.assertEqual(self.spawn.call_count, 1)
 
-    def test_persistent_model_across_dispatches_conversations_and_workspace_retry(self):
-        routing.set_model_policy("allow_override")
-        routing.set_default_model("Panel")
+    def test_model_persists_within_conversation_and_workspace_retry(self):
+        routing.save_model_settings("A", policy="allow_override")
+        routing.save_model_settings("A", model="Panel")
         self.prepare("A", "first")
         routing.choose("A", "dsh", "first")
         self.assertEqual(routing.context_state("A")["default_codex_model"], "Panel")
-        self.assertEqual(routing.context_state("B")["default_codex_model"], "Panel")
+        self.assertIsNone(routing.context_state("B")["default_codex_model"])
         routing.choose("A", "codex")
         with patch.object(subprocess, "Popen", side_effect=OSError), self.assertRaises(OSError):
             self.prepare("A", "second")
@@ -1018,11 +1076,11 @@ class DispatchTests(unittest.TestCase):
         routing.choose("B", "codex", "three")
         with routing.connection() as db:
             rows = db.execute("SELECT id,launch_codex_model,codex_model_source FROM jobs WHERE id IN ('followup','three')")
-            self.assertEqual({tuple(row) for row in rows}, {("followup", "Panel", "panel"), ("three", "Panel", "panel")})
+            self.assertEqual({tuple(row) for row in rows}, {("followup", "Panel", "panel"), ("three", None, "cli")})
         did = "one"
         with routing.connection(True) as db:
             db.execute("UPDATE jobs SET status='failed',trace=? WHERE id=?", ('{"failure_stage":"workspace"}', did))
-        routing.set_default_model("Next")
+        routing.save_model_settings("A", model="Next")
         self.prepare("A", did)
         self.assertEqual(routing.context_state("A")["default_codex_model"], "Next")
         with routing.connection() as db:
@@ -1049,18 +1107,18 @@ class DispatchTests(unittest.TestCase):
                     self.assertIn("native", argv)
 
     def test_follow_configuration_suspends_saved_model_and_restores_it(self):
-        routing.set_model_policy("allow_override")
-        routing.set_default_model("Panel")
-        routing.set_model_policy("inherit_only")
+        routing.save_model_settings("A", policy="allow_override")
+        routing.save_model_settings("A", model="Panel")
+        routing.save_model_settings("A", policy="inherit_only")
         env = "ANTIGRAVITY_MONITOR_CODEX_MODEL"
         with patch.dict(os.environ, {env: "Env"}):
             self.prepare("A", "env")
             routing.choose("A", "codex", "env")
         with patch.dict(os.environ, {env: ""}):
             self.prepare("A", "cli")
-        routing.set_model_policy("allow_override")
+        routing.save_model_settings("A", policy="allow_override")
         self.prepare("A", "restored")
-        routing.set_default_model("")
+        routing.save_model_settings("A", model="")
         with patch.dict(os.environ, {env: "Env"}):
             self.prepare("A", "cleared")
         with routing.connection() as db:
@@ -1080,7 +1138,7 @@ class DispatchTests(unittest.TestCase):
         def turns(summary):
             path.write_text("\n".join(json.dumps(dict(type=k, payload=v)) for k,v in events), encoding="utf-8")
             return dashboard_server.parse_rollout(str(path), summary_only=summary)
-        routing.set_model_policy("allow_override")
+        routing.save_model_settings("A", policy="allow_override")
         routing.prepare("A", "job", "inspect", self.cwd, codex_model="B")
         routing.choose("A", "codex", "job")
         for summary in (False, True):
@@ -1096,7 +1154,7 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual((turn["launch_codex_model"], turn["model"], turn["requested_codex_model"]), ("B", "C", "B"))
             self.assertEqual(native[0]["model"], "A")
 
-    def test_codex_speed_is_per_dispatch_and_consumed_once(self):
+    def test_codex_speed_persists_until_reset_and_can_be_overridden_per_request(self):
         self.prepare("A", "first")
         routing.set_speed("A", "fast", "first")
         routing.choose("A", "codex", "first")
@@ -1112,12 +1170,14 @@ class DispatchTests(unittest.TestCase):
         with routing.connection(True) as db:
             db.execute("UPDATE jobs SET status='completed',trace=? WHERE id='normal'", (json.dumps({"session_id": "prior"}),))
         routing.prepare("A", "resumed", "task", self.cwd, "read-only", resume="prior", codex_speed="standard")
+        self.prepare("A", "still-fast")
+        routing.set_speed("A", "inherit")
         self.prepare("A", "default")
         routing.set_speed("A", "fast")
         self.prepare("A", "quick")
         turns = {s["session_id"]: s["turns"][0] for s in dashboard_server.build_state()["sessions"]}
         for did, speed in [("first","fast"), ("normal","standard"), ("resumed","standard"),
-                           ("default","inherit"), ("quick","fast")]:
+                           ("still-fast","fast"), ("default","inherit"), ("quick","fast")]:
             self.assertEqual(turns[did]["codex_speed"], speed)
         self.assertNotIn("codex_speed", turns["deep"])
         with self.assertRaises(ValueError):
@@ -1139,7 +1199,7 @@ class DispatchTests(unittest.TestCase):
         self.assertIsNone(dispatch_status.summary("A", "job")["attempt_id"])
         routing.set_speed("A", "fast", "job")
         with routing.connection() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
         self.assertEqual(routing.context_state("A")["pending_choice"]["codex_speed"], "fast")
         routing.choose("A", "codex", "job")
         self.assertEqual(dashboard_server.build_state()["sessions"][0]["turns"][0]["codex_speed"], "fast")
@@ -1159,7 +1219,7 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual([t.get("service_tier") for t in turns], [None, "priority", "default"])
 
     def test_shared_sqlite_rejects_old_writer_and_preserves_pre_constraint_rows(self):
-        routing.set_model_policy("allow_override")
+        routing.save_model_settings("A", policy="allow_override")
         routing.prepare("A", "explicit", "inspect", self.cwd, codex_model="A")
         insert = """INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,status,
                     created,updated,requested_codex_model,executor,launch_codex_model)
@@ -1170,10 +1230,10 @@ class DispatchTests(unittest.TestCase):
             old.execute("PRAGMA user_version=4")
             old.execute(insert, ("historical", "completed", "dsh", None))
         with patch.dict(os.environ, ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY="1"):
-            routing.migrate_existing_model_jobs()
+            routing.migrate_existing_database()
         with routing.connection() as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
-        routing.migrate_existing_model_jobs()
+        routing.migrate_existing_database()
         with closing(sqlite3.connect(routing.database())) as old, old:
             self.assertEqual(old.execute("SELECT executor FROM jobs WHERE id='historical'").fetchone(), ("dsh",))
             for status, executor, launch in (("pending", "dsh", "A"), ("running", "codex", None)):
@@ -1187,10 +1247,10 @@ class DispatchTests(unittest.TestCase):
                 old.execute("UPDATE jobs SET launch_codex_model=NULL WHERE id='explicit'")
 
     def test_withdraw_pending_after_relock_and_executor_loss(self):
-        routing.set_model_policy("allow_override")
+        routing.save_model_settings("A", policy="allow_override")
         routing.prepare("A", "first", "task", self.cwd, codex_model="A")
         self.prepare("A", "next")
-        routing.set_model_policy("inherit_only")
+        routing.save_model_settings("A", policy="inherit_only")
         with patch.object(routing, "executable", return_value=None):
             with self.assertRaises(ValueError):
                 routing.cancel_pending("B", "first")

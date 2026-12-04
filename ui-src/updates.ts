@@ -1,6 +1,7 @@
 type Notice = {from_version: string; to_version: string; message: string};
 export type UpdateState = {
   installed_version: string;
+  latest_release_version?: string;
   available_version?: string;
   release_highlights?: string[];
   reload_required?: boolean;
@@ -122,8 +123,9 @@ export function wireUpdates(call: Call) {
       if (dialog.open && !offerPending) dialog.close();
       showOffer();
       if (manual) {
-        const current = !next.available_version && !next.reload_required;
-        showCheckToast(next.check_error || (current ? '已是最新正式版 v' + next.installed_version : ''));
+        if (next.check_error) showCheckToast(next.check_error);
+        else if (next.available_version || next.reload_required) showCheckToast('');
+        else showCheckToast('已经是最新版 v' + next.installed_version);
       }
     } catch {
       if (manual && snapshot === revision) showCheckToast('检查失败，请稍后再试。刚完成升级时，请先重新加载 Monitor MCP。');

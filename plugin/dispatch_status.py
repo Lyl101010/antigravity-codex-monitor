@@ -8,7 +8,7 @@ import routing
 import run_models
 
 
-def _job(conversation, dispatch_id, db=None):
+def _job(conversation, dispatch_id, db=None, *, page=None):
     with (nullcontext(db) if db is not None else routing.connection()) as db:
         if db is not None:
             # Old installations can still have a pre-model-schema job table.
@@ -19,6 +19,7 @@ def _job(conversation, dispatch_id, db=None):
             registered = "native_session_id," if version >= 9 else ""
             interaction = "interaction_revision" if version >= 9 else "0"
             native_fields = "native_turn_id,native_rollout_path" if version >= 9 else "NULL AS native_turn_id,NULL AS native_rollout_path"
+            page_sql = "substr(json_extract(trace,'$.final_message'),?,?)" if page else "NULL"
             row = db.execute(f"""SELECT executor,status,cwd,started,updated,{native_fields},{lineage},{launch} AS launch_model,
                 {attempt} AS attempt_id, json_extract(trace,'$.handoff_from') AS handoff_from,
                 json_extract(trace,'$.workdir') AS workdir, json_extract(trace,'$.model') AS trace_model,
@@ -26,10 +27,10 @@ def _job(conversation, dispatch_id, db=None):
                 {interaction} AS interaction_revision,
                 coalesce(json_extract(trace,'$.worker'), json_extract(trace,'$.launch_pid')) AS pid,
                 substr(json_extract(trace,'$.final_message'),1,4001) AS reply,
-                length(json_extract(trace,'$.final_message')) AS reply_length,
+                length(json_extract(trace,'$.final_message')) AS reply_length, {page_sql} AS reply_page,
                 substr(json_extract(trace,'$.events[#-1].text'),1,600) AS last_note,
                 json_extract(trace,'$.event_store') AS journal
-                FROM jobs WHERE id=? AND conversation=?""", (dispatch_id, conversation)).fetchone()
+                FROM jobs WHERE id=? AND conversation=?""", (*(page or ()), dispatch_id, conversation)).fetchone()
             if row:
                 job = dict(row)
                 job.update(routing.interaction_snapshot(db, dispatch_id, job["attempt_id"], version))
@@ -79,28 +80,36 @@ def _codex_turn(job, dispatch_id, db=None):
 def full_final_message(conversation, dispatch_id, *, db=None):
     routing.identity(conversation)
     routing.identity(dispatch_id)
-    job = _job(conversation, dispatch_id, db)
     with (nullcontext(db) if db is not None else routing.connection()) as connection:
-        row = connection.execute("SELECT json_extract(trace,'$.final_message') FROM jobs WHERE id=? AND conversation=?",
-                                 (dispatch_id, conversation)).fetchone()
-    reply = row[0] or "" if row else ""
-    if not reply and job["executor"] == "codex" and job["status"] in ("completed", "aborted", "failed") and job["session_id"] and job["started"]:
+        row = (connection.execute("SELECT json_extract(trace,'$.final_message') FROM jobs WHERE id=? AND conversation=?",
+                                  (dispatch_id, conversation)).fetchone() if connection is not None else None)
+    if not row:
+        raise ValueError("当前对话找不到这笔派单，请核对派单编号。")
+    if row[0]:
+        return str(row[0])
+    job = _job(conversation, dispatch_id, db)
+    if job["executor"] == "codex" and job["status"] in ("completed", "aborted", "failed") and job["session_id"] and job["started"]:
         turn = _codex_turn(job, dispatch_id, db)
-        reply = turn.get("final_message") or "" if turn else ""
-    return str(reply)
+        return (turn or {}).get("final_message") or ""
+    return ""
 
 
-def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message_offset=0, final_message_limit=4000):
+def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message_offset=None, final_message_limit=None):
     routing.identity(conversation)
     routing.identity(dispatch_id)
+    paged = final_message_offset is not None or final_message_limit is not None
+    final_message_offset = 0 if final_message_offset is None else final_message_offset
+    final_message_limit = 4000 if final_message_limit is None else final_message_limit
     if type(final_message_offset) is not int or final_message_offset < 0:
         raise ValueError("final_message_offset must be a non-negative integer")
     if type(final_message_limit) is not int or not 1 <= final_message_limit <= 16000:
         raise ValueError("final_message_limit must be an integer between 1 and 16000")
-    job = _job(conversation, dispatch_id, db)
+    # SQLite uses signed 64-bit indices. An offset beyond that is beyond any stored text.
+    page = (min(final_message_offset + 1, (1 << 63) - 1), final_message_limit) if paged else None
+    job = _job(conversation, dispatch_id, db, page=page)
     if db is None and reconcile and job["status"] == "running" and routing.now_ms() - job["updated"] > 15000:
         routing.reap_interrupted()
-        job = _job(conversation, dispatch_id)
+        job = _job(conversation, dispatch_id, page=page)
     terminal = job["status"] in ("completed", "aborted", "failed")
     model = job["trace_model"] if job["executor"] == "dsh" else None
     source = "recorded" if model else None
@@ -131,15 +140,13 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
                   latest_question_reply=job["latest_question_reply"])
     if terminal:
         length = job["reply_length"] if job["reply"] else len(reply)
-        if final_message_offset or final_message_limit != 4000:
-            reply = full_final_message(conversation, dispatch_id, db=db)
-            length = len(reply)
-            part = reply[final_message_offset:final_message_offset + final_message_limit]
+        if paged:
+            part = job["reply_page"] if job["reply"] else reply[final_message_offset:final_message_offset + final_message_limit]
             result.update(final_message=part, final_message_offset=final_message_offset,
                           final_message_length=length, has_more=final_message_offset + len(part) < length)
         else:
             result["final_message"] = reply[:4000]
-        if length > 4000 or (final_message_offset or final_message_limit != 4000) and result["has_more"]:
+        if length > 4000 or paged and result["has_more"]:
             result["truncated"] = True
             result["final_message_length"] = length
         if job["status"] == "failed" and job["last_note"]:

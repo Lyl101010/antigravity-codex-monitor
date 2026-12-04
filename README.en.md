@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English**
 
-[![Version](https://img.shields.io/badge/version-2.3.4-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.3.5-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -47,9 +47,9 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
 - **Adaptive Executor-Colored Progress Bars**  
   Amber for Codex, blue for DSH. Pace adapts to the task description, similar completed runs, and observed work. With auto-follow enabled, the bar stays pinned above long command lists and briefly brightens on completion before revealing the summary.
 - **Live Commands, Highlighted Diffs & Token Breakdown**  
-  Expand live shell/PowerShell output, syntax-highlighted source & Markdown reads, and red/green diffs. Check the real dispatcher and executor model, reasoning effort, and input/output/cache token totals at a glance. When long logs shorten a prompt or reply in the panel, use the inline button to read the full text.
+  Expand live shell/PowerShell output, syntax-highlighted source & Markdown reads, and red/green diffs. Check the real dispatcher and executor model, reasoning effort, and input/output/cache token totals at a glance. When long logs shorten a prompt or reply in the panel, use the inline button to read the full text. A terminal receipt previews 4,000 characters and links to the full reply when it is longer. Manual status lookups support paging.
 - **Two-Mode Codex Model Control (v2.2)**  
-  Defaults to **Follow configuration** (`ANTIGRAVITY_MONITOR_CODEX_MODEL` or local CLI default, blocking accidental model overrides). Switch to **Allow per-dispatch override** in the toolbar's Codex model settings (next to Codex Fast in narrow panes) to pick a persistent default across all local conversations from your live Codex CLI catalog, or pass an explicit `codex_model` for a single dispatch (`param > panel default > env > CLI default`). DSH preserves the selection, returning to **Follow configuration** suspends it, and **Antigravity keeps auto-selecting `effort` in both modes**.
+  Defaults to **Follow configuration** (`ANTIGRAVITY_MONITOR_CODEX_MODEL` or local CLI default, blocking accidental model overrides). Switch to **Customize** in the toolbar's Codex model settings to pick a default for the current conversation from your live Codex CLI catalog, or pass an explicit `codex_model` for a single dispatch (`param > panel default > env > CLI default`). DSH preserves the selection, returning to **Follow configuration** suspends it, and Antigravity chooses the task effort by default. The Codex model dialog lets you choose a reasoning effort for all Codex dispatches and resumes in this conversation until you change it. Available levels come from the selected model and can include `max` and `ultra`. Both new and resumed dispatches accept `effort`. Choose Confirm to apply the policy, model and reasoning effort together. Closing the dialog discards your edits.
 - **Answer Codex and DSH questions in the task card**
   Draft a reply while a task runs. When the executor asks a question, select its notification to jump to the right card, then pick an option or enter your own text. The card keeps the submitted answers under each question and shows delivery status. You can reopen the panel to read them. After a task finishes, use the reply button to continue in the same executor session and working directory.
 - **Built-in proactive delegation rules**
@@ -58,7 +58,7 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
   With Antigravity's built-in scheduler and the plugin's follow-up hook enabled, choosing an executor is enough. Each wake delivers a scoped receipt to the original conversation. It reads the terminal result from its own artifacts, verifies the deliverable and reports back. Automatic follow-up needs no separate status-tool approval. Each dispatch has at most 20 checks. Wake-ups use normal host model usage. The panel remains available if the hook is disabled.
 
 - **Per-Task Codex Fast Toggle**  
-  In the first-dispatch dialog, leave Fast off for standard speed or turn it on for that Codex task. For subsequent tasks, the toolbar offers Fast, standard, or the project's CLI-configured speed. Switching to DSH preserves the next Codex preset. After one Codex dispatch, the toolbar returns to the project setting.
+  In the first-dispatch dialog, leave Fast off for standard speed or turn it on for that Codex task. For subsequent tasks, the toolbar offers Fast, standard, or the project's CLI-configured speed. A manual speed change applies to future Codex tasks and resumes in this conversation. Choose Follow configuration to return to the project setting.
 - **Read-Only → Write Resumes & Safe Git Checkouts**  
   Start with a read-only inspection in a Git repo and continue seamlessly in an isolated writable worktree. The initial checkout carries over your **uncommitted edits/deletions/new files** as well as **initialized Git submodules** (Git 2.42+ required before a repo's first commit). If Git is missing or a submodule isn't ready, write tasks pause safely before launching so you can retry with the same dispatch ID once fixed; plain folders and read-only runs don't require Git, and no-project conversations share one scratch directory across both executors.
 - **Conversation-Scoped History, One-Click Cancel & Cleanup**  

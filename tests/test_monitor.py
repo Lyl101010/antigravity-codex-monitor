@@ -806,7 +806,7 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(title, 'Poll Codex State')
                 self.assertTrue(description)
                 self.assertEqual(meta, {'ui': {'visibility': ['app']}})
-                for name in ("set_codex_model_policy", "set_default_codex_model", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"):
+                for name in ("save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"):
                     self.assertEqual(server.mcp.tools[name][2], {"ui": {"visibility": ["app"]}})
                 self.assertEqual(server.mcp.tools["continue_monitor_dispatch"][2], {"ui": {"visibility": ["model", "app"]}})
                 self.assertEqual(server.mcp.resources[app_uri], (
@@ -1273,7 +1273,7 @@ if sys.argv[1] != 'child':
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            panel_names = ["set_codex_model_policy", "set_default_codex_model", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"]
+            panel_names = ["save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"]
             tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
                      "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "continue_monitor_dispatch", "reply_to_monitor_question", "set_monitor_executor", "set_codex_dispatch_speed")]
@@ -1448,7 +1448,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.3.4')
+        self.assertEqual(manifest['version'],'2.3.5')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1463,6 +1463,9 @@ for line in sys.stdin:
         for parent in ('plugin','ui-src'):
             for file in (ROOT/parent).rglob('*'):
                 if file.is_file() and 'node_modules' not in file.parts and '__pycache__' not in file.parts:
+                    if file.suffix == '.woff2':
+                        self.assertEqual(file.read_bytes()[:4], b'wOF2', str(file))
+                        continue
                     text = file.read_text(encoding='utf-8')
                     for term in forbidden: self.assertNotIn(term.lower(),text.lower(),str(file))
         bash = shutil.which('bash')
@@ -1676,9 +1679,9 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
         portable.write_text('#!/usr/bin/env bash\nexport TEST_EXIT=0\nexec "$TEST_PYTHON" "$TEST_STUB" "$@"\n',
                             encoding='utf-8', newline='\n')
         portable.chmod(0o755)
-        self.check_launcher(command+['--codex-path', portable.as_posix(), '--speed', 'fast', '--resume', 'test-session',
+        self.check_launcher(command+['--codex-path', portable.as_posix(), '--effort', 'ultra', '--speed', 'fast', '--resume', 'test-session',
                                      '--dispatch-id', '/explicit/bash'], result, dict(env, TEST_EXIT='91'),
-                            ['exec', *options, '-c', 'service_tier=fast', '-m', 'test-model', 'resume', 'test-session', '--json', '-'],
+                            ['exec', *options[:2], 'model_reasoning_effort="ultra"', '-c', 'service_tier=fast', '-m', 'test-model', 'resume', 'test-session', '--json', '-'],
                             dispatch_id='/explicit/bash')
         records = json.loads(self.dashboard.DISPATCH_LOG.read_text(encoding='utf-8'))
         self.assertEqual([d['dispatch_id'] for d in records], [generated, '/explicit/bash'])
@@ -1708,9 +1711,9 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
                             ['exec', '-C', str(target), *options, '--worktree', '-m', 'test-model', '--json', '-'])
         portable = self.path / 'outside PATH [codex].cmd'
         portable.write_text('@set "TEST_EXIT=0"\n@"%TEST_PYTHON%" "%TEST_STUB%" %*\n', encoding='utf-8')
-        self.check_launcher(command+['-CodexPath', str(portable), '-Speed', 'standard', '-ResumeSessionId', 'test-session',
+        self.check_launcher(command+['-CodexPath', str(portable), '-Effort', 'max', '-Speed', 'standard', '-ResumeSessionId', 'test-session',
                                      '-DispatchId', 'ps:explicit'], result, dict(env, TEST_EXIT='91'),
-                            ['exec', *options, '-c', 'service_tier=default', '-m', 'test-model', 'resume', 'test-session', '--json', '-'],
+                            ['exec', *options[:2], 'model_reasoning_effort="max"', '-c', 'service_tier=default', '-m', 'test-model', 'resume', 'test-session', '--json', '-'],
                             dispatch_id='ps:explicit')
         env.update(TEST_GIT_ROOT='', TEST_EXIT='9')
         self.check_launcher(command, result, env,
@@ -1926,14 +1929,15 @@ function fixture({ web = false, search = '', controls = false } = {}) {
   const picks = [], policyButtons = [];
   let focused;
   const element = () => ({
-    dataset:{}, attrs:{}, events:{}, children:[], classList:{toggle(){}},
+    dataset:{}, attrs:{}, style:{}, events:{}, children:[], classList:{toggle(){}},
+    getBoundingClientRect:()=>({top:230,bottom:269,width:340,right:530}),
     addEventListener(name,fn){this.events[name]=fn}, focus(){focused=this}, closest(){return null}, matches(){return false},
     setAttribute(name,value){this.attrs[name]=value}, getAttribute(name){return this.attrs[name]},
     replaceChildren(){this.children=[]}, append(child){this.children.push(child)},
     querySelectorAll(){return this.children},
   });
   if (controls) {
-    for (const id of ['route-control','route-fast','menu-reset','full-access-note','first-choice','choice-summary','defer-choice','choice-speed','choice-fast',
+    for (const id of ['route-control','route-fast','menu-reset','full-access-note','first-choice','choice-summary','choice-speed','choice-fast',
                       'cancel-pending','reopen-choice','choice-notice','route-notice','route-message','mixed-route']) nodes[id] = element();
     Object.assign(nodes['first-choice'], {open: false, showModal() { this.open = true; }, close() { this.open = false; }});
     nodes['reopen-choice'].focus = () => {};
@@ -1941,10 +1945,10 @@ function fixture({ web = false, search = '', controls = false } = {}) {
     for (const key of ['codex','dsh']) {
       picks.push({dataset: {routePick:key}, setAttribute() {}}, {dataset:{pick:key}, setAttribute() {}});
     }
-    for (const id of ['choice-model','model-settings-btn','model-entry-value','model-preset','model-managed',
-                      'model-policy','model-status','model-preset-status','model-id','model-picker','model-picker-btn',
+    for (const id of ['choice-model','model-settings-btn','model-entry-value','model-entry-effort','model-preset','model-managed',
+                      'model-policy','model-status','model-id','model-picker','model-picker-btn',
                       'model-picker-value','model-manual','model-manual-toggle','catalog-status',
-                      'model-options','model-settings']) nodes[id] = element();
+                      'model-options','model-settings','model-settings-body','model-confirm']) nodes[id] = element();
     policyButtons.push(...['inherit_only','allow_override'].map(modelPolicy => Object.assign(element(), {dataset:{modelPolicy}})));
     Object.assign(nodes['model-settings'], {
       showModal(){this.open=true}, close(){this.open=false;this.events.close()},
@@ -2162,7 +2166,7 @@ function session(session_id, project, turns) {
   secondCatalog.resolve({structuredContent:{models:[{model:'project-two'}]}});
   firstCatalog.resolve({structuredContent:{models:[{model:'project-one'}]}});
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(pickerPanel.nodes['model-options'].children.map(e => e.dataset.model), ['', 'project-two']);
+  assert.deepEqual(pickerPanel.nodes['model-options'].children.map(e => e.dataset.model), ['project-two']);
   openPickerProject('chat-B', undefined);
   pickerPanel.nodes['model-settings-btn'].onclick();
   assert.equal(pickerPanel.requests.at(-1).args.arguments.conversation_id, 'chat-B');
@@ -2185,7 +2189,7 @@ function session(session_id, project, turns) {
   await reply(bound);
   assert.equal(nodes['first-choice'].open, false);
   panel.read('applyIncoming('+JSON.stringify(pending)+')');
-  nodes['defer-choice'].onclick();
+  nodes['first-choice'].oncancel({preventDefault(){}});
   panel.read('applyIncoming(state)');
   assert.equal(nodes['first-choice'].open, false);
   assert.equal(nodes['reopen-choice'].hidden, false);
@@ -2232,6 +2236,7 @@ function session(session_id, project, turns) {
     ui.picks.find(b => b.dataset.pick === 'codex').onclick();
     assert.equal(ui.requests.length, 1);
     assert.equal(ui.requests[0].args.arguments.codex_speed, expected);
+    assert.equal(ui.requests[0].args.arguments.conversation_speed, clicks ? expected : undefined);
     assert.equal(ui.requests[0].args.arguments.dispatch_id, 'first');
   }
   for (const configured of [true, false, null]) verifyFirstSpeed({configured, expected:'standard'});
@@ -2244,36 +2249,34 @@ function session(session_id, project, turns) {
   assert.equal(nodes['model-settings-btn'].hidden, false);
   nodes['model-settings-btn'].onclick();
   assert.equal(nodes['model-settings'].open, true);
-  assert.equal(nodes['model-preset'].hidden, true);
-  const allow = panel.policyButtons[1];
-  nodes['model-policy'].events.click({target:{closest:()=>allow}});
-  assert.equal(panel.requests.at(-1).args.name, 'set_codex_model_policy');
-  const unlocked = {...saved, route_executor:'codex', codex_model_policy:'allow_override'};
-  await reply(unlocked);
-  assert.equal(allow.attrs['aria-pressed'], 'true');
+  assert.equal(nodes['model-picker-btn'].disabled, true);
+  assert.equal(nodes['model-manual-toggle'].hidden, true);
   assert.equal(panel.requests.at(-1).args.name, 'list_codex_models');
   await reply({models:[{model:'vendor/A',displayName:'Example A'},{model:'vendor/B',displayName:'Example B'}]});
+  const allow = panel.policyButtons[1];
+  const beforeEdits = panel.requests.length;
+  nodes['model-policy'].events.click({target:{closest:()=>allow}});
+  assert.equal(panel.requests.length, beforeEdits);
+  const unlocked = {...saved, route_executor:'codex', codex_model_policy:'allow_override'};
+  assert.equal(allow.attrs['aria-pressed'], 'true');
   const picker = nodes['model-picker-btn'];
   const list = nodes['model-options'];
-  const [inherit, modelA, modelB] = list.children;
-  assert.equal(inherit.children[0].textContent, '跟随配置（不固定）');
-  assert.deepEqual(modelA.children.map(e=>e.textContent), ['Example A','vendor/A']);
+  const [modelA, modelB] = list.children;
+  assert.deepEqual(list.children.map(e=>[e.dataset.model,e.textContent]), [['vendor/A','vendor/A'],['vendor/B','vendor/B']]);
   const chooseModel = option => list.events.click({target:{closest:()=>option}});
   picker.onclick();
   assert.equal(list.hidden, false);
   chooseModel(modelA);
-  assert.equal(panel.requests.at(-1).args.arguments.model, 'vendor/A');
-  await reply({...unlocked,default_codex_model:'vendor/A'});
-  assert.equal(nodes['model-preset-status'].textContent, '当前默认：vendor/A（跨对话持续生效）');
-  assert.equal(nodes['model-settings-btn'].title, 'Codex 模型 · vendor/A');
+  assert.equal(panel.requests.length, beforeEdits);
+  assert.equal(nodes['model-picker-value'].textContent, 'vendor/A');
+  assert.equal(nodes['model-settings-btn'].title, '当前对话的 Codex 模型：跟随配置，思考强度：智能分档');
   picker.onclick();
-  assert.equal(list.children.length, 3);
+  assert.equal(list.children.length, 2);
   assert.equal(modelA.attrs['aria-selected'], 'true');
   nodes['model-picker'].events.keydown({key:'ArrowDown',preventDefault(){},stopPropagation(){}});
   assert.equal(panel.read('document.activeElement.dataset.model'), 'vendor/B');
   chooseModel(modelB);
-  assert.equal(panel.requests.at(-1).args.arguments.model, 'vendor/B');
-  await reply({...unlocked,default_codex_model:'vendor/B'});
+  assert.equal(panel.requests.length, beforeEdits);
   nodes['model-manual-toggle'].onclick();
   assert.equal(nodes['model-id'].value, 'vendor/B');
   nodes['model-id'].value = 'draft';
@@ -2281,32 +2284,39 @@ function session(session_id, project, turns) {
   assert.equal(nodes['model-id'].value, 'draft');
   nodes['model-manual-toggle'].onclick();
   nodes['model-manual-toggle'].onclick();
-  assert.equal(nodes['model-id'].value, 'updated');
+  assert.equal(nodes['model-id'].value, 'vendor/B');
   nodes['model-id'].value = '-invalid';
-  nodes['model-manual'].onsubmit({preventDefault(){}});
+  nodes['model-confirm'].onclick();
   assert.equal(panel.read("document.activeElement === document.getElementById('model-id')"), true);
   assert.equal(nodes['model-id'].attrs['aria-invalid'], 'true');
   assert.match(nodes['model-status'].textContent, /模型 ID/);
   assert.match(fs.readFileSync('../plugin/ui/app.html','utf8'), /id="model-id"[^>]*aria-describedby="model-status"/);
+  nodes['model-manual-toggle'].onclick();
   picker.onclick();
   nodes['model-picker'].events.keydown({key:'Escape',preventDefault(){},stopPropagation(){}});
   assert.equal(list.hidden, true);
   assert.equal(nodes['model-settings'].open, true);
-  picker.onclick();
-  chooseModel(inherit);
+  nodes['model-manual-toggle'].onclick();
+  nodes['model-id'].value = '';
+  nodes['model-id'].oninput();
+  assert.equal(panel.requests.length, beforeEdits);
+  nodes['model-confirm'].onclick();
+  assert.equal(panel.requests.at(-1).args.name, 'save_codex_model_settings');
+  assert.equal(panel.requests.at(-1).args.arguments.policy, 'allow_override');
   assert.equal(panel.requests.at(-1).args.arguments.model, '');
   await reply({...unlocked,default_codex_model:null});
-  assert.equal(nodes['model-preset-status'].textContent, '当前跟随配置（仅在单次传参时覆盖）');
-  nodes['model-settings'].close();
+  assert.equal(nodes['model-picker-value'].textContent, '选择模型');
+  assert.equal(nodes['model-entry-value'].textContent, '自定义');
+  assert.equal(nodes['model-settings'].open, false);
   nodes['model-settings-btn'].onclick();
   await reply({models:[],error:'offline'});
   assert.equal(nodes['model-manual'].hidden, false);
   nodes['model-id'].value = 'manual/A';
-  nodes['model-manual'].onsubmit({preventDefault(){}});
+  nodes['model-confirm'].onclick();
   assert.equal(panel.requests.at(-1).args.arguments.model, 'manual/A');
   await reply({...unlocked,default_codex_model:'manual/A'});
   panel.read("applyIncoming({...state,codex_model_policy:'inherit_only'})");
-  assert.equal(nodes['model-settings-btn'].title, 'Codex 模型 · 跟随配置');
+  assert.equal(nodes['model-settings-btn'].title, '当前对话的 Codex 模型：跟随配置，思考强度：智能分档');
   panel.read("applyIncoming({...state,codex_model_policy:'allow_override',route_executor:'dsh'})");
   assert.equal(nodes['model-settings'].open, false);
   assert.equal(nodes['model-settings-btn'].hidden, true);
@@ -2444,8 +2454,8 @@ function session(session_id, project, turns) {
     assert.equal(updates.requests.length, before + 1);
     assert.equal(toast.textContent, '正在检查 GitHub 正式版…');
     assert.equal(bar.hidden, true);
-    await settleCheck({});
-    assert.equal(toast.textContent, '已是最新正式版 v2.1.1');
+    await settleCheck({latest_release_version:'2.1.1'});
+    assert.equal(toast.textContent, '已经是最新版 v2.1.1');
     assert.equal(bar.hidden, true);
     assert.equal(timers.size, 1); // Checking again replaces the preceding toast's timeout.
     assert.equal(wide.disabled, false);
@@ -2455,6 +2465,12 @@ function session(session_id, project, turns) {
   assert.equal(expiry.delay, 3000);
   expiry.run();
   assert.equal(toast.textContent, '');
+  wide.onclick();
+  await settleCheck({installed_version:'2.3.5', latest_release_version:'2.3.4'});
+  assert.equal(toast.textContent, '已经是最新版 v2.3.5');
+  narrow.onclick();
+  await settleCheck({installed_version:'2.3.5'});
+  assert.equal(toast.textContent, '已经是最新版 v2.3.5');
 
   wide.onclick();
   await settleCheck({check_error: '暂时无法检查 GitHub 版本'});

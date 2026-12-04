@@ -4,6 +4,8 @@ const tiers = {
   medium: ['medium', 'high', 'low'],
   high: ['high', 'medium', 'max'],
   xhigh: ['xhigh', 'max', 'high', 'medium'],
+  max: ['max', 'xhigh', 'high', 'medium'],
+  ultra: ['ultra', 'max', 'xhigh', 'high', 'medium'],
 };
 
 export function apply(ctx) {

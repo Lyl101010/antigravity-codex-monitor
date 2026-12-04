@@ -114,7 +114,7 @@ def _state_error(exc):
 @mcp.tool(
     name="open_codex_monitor",
     title="antigravity-codex-monitor",
-    description="Open or restore the current conversation monitor. Submit prompt and a fresh dispatch_id for each requested run, even for identical work after switching executor. Reuse an ID only to recover the same submission; check dispatch_receipt for its actual executor and status. Include cwd when available. A new conversation starts with the sole detected executor, or waits for a panel choice if both are detected. Choose effort for each dispatch or resume: low for mechanical work, medium for everyday tasks, high for difficult changes, xhigh for critical algorithms or concurrency. Optional codex_speed (fast, standard or inherit) applies to this Codex task only. Omit codex_model unless the user or their explicit routing rule supplies the exact Codex model ID and overrides are enabled. Never guess an ID from speed or cost. Pass the current Antigravity conversation_id on submission and route changes, including inside call_mcp_tool.Arguments. The hook also binds the host conversation when available. For pending or running receipts follow the codex-worker Skill: arm a host one-shot schedule whose Prompt starts with 'Monitor-Dispatch: <actual dispatch_id>'; the bundled hook delivers status to this conversation.",
+    description="Open or restore the current conversation monitor. Submit prompt and a fresh dispatch_id for each requested run, even for identical work after switching executor. Reuse an ID only to recover the same submission; check dispatch_receipt for its actual executor and status. Include cwd when available. A new conversation starts with the sole detected executor, or waits for a panel choice if both are detected. Choose effort for each dispatch or resume: low for mechanical work, medium for everyday tasks, high for difficult changes, xhigh for critical algorithms or concurrency. You may request max or ultra when the selected Codex model supports it. Optional codex_speed (fast, standard or inherit) applies to this Codex task only. Omit codex_model unless the user or their explicit routing rule supplies the exact Codex model ID and overrides are enabled. Never guess an ID from speed or cost. Pass the current Antigravity conversation_id on submission and route changes, including inside call_mcp_tool.Arguments. The hook also binds the host conversation when available. For pending or running receipts follow the codex-worker Skill: arm a host one-shot schedule whose Prompt starts with 'Monitor-Dispatch: <actual dispatch_id>'; the bundled hook delivers status to this conversation.",
     meta=PANE_META,
 )
 def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation_id: str = "", prompt: str = "",
@@ -175,8 +175,8 @@ def reply_to_monitor_question(dispatch_id: str, question_id: str, reply_id: str,
 @mcp.tool(name="get_dispatch_status", title="读取本单进度", meta={"ui": {"visibility": ["model", "app"]}},
           annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
           description="Read one dispatch in the current Antigravity conversation. Terminal replies default to a 4000-character summary; use final_message_offset and final_message_limit to read the full reply in segments. Use for a requested manual lookup. Scheduled follow-ups receive native plugin receipts.")
-def get_dispatch_status(dispatch_id: str, conversation_id: str = "", final_message_offset: int = 0,
-                        final_message_limit: int = 4000) -> CallToolResult:
+def get_dispatch_status(dispatch_id: str, conversation_id: str = "", final_message_offset: int | None = None,
+                        final_message_limit: int | None = None) -> CallToolResult:
     try:
         result = dispatch_status.summary(conversation_id, dispatch_id, final_message_offset=final_message_offset,
                                          final_message_limit=final_message_limit)
@@ -347,15 +347,23 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd=""):
 
 
 @mcp.tool(name="set_codex_model_policy", title="设置 Codex 模型策略", meta=APP_ONLY_META,
-          description="Set the persistent local Codex model override policy.")
+          description="Set the persistent Codex model override policy for this conversation.")
 def set_codex_model_policy(policy: str, conversation_id: str, cwd: str = "") -> CallToolResult:
-    return _route_result(lambda: routing.set_model_policy(policy), conversation_id, cwd=cwd)
+    return _route_result(lambda: routing.save_model_settings(conversation_id, policy=policy), conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="set_default_codex_model", title="设置本机默认 Codex 模型", meta=APP_ONLY_META,
-          description="Set or clear the persistent default Codex model for all local conversations.")
+@mcp.tool(name="set_default_codex_model", title="设置对话默认 Codex 模型", meta=APP_ONLY_META,
+          description="Set or clear the persistent default Codex model for this conversation.")
 def set_default_codex_model(model: str, conversation_id: str, cwd: str = "") -> CallToolResult:
-    return _route_result(lambda: routing.set_default_model(model), conversation_id, cwd=cwd)
+    return _route_result(lambda: routing.save_model_settings(conversation_id, model=model), conversation_id, cwd=cwd)
+
+
+@mcp.tool(name="save_codex_model_settings", title="确认 Codex 模型设置", meta=APP_ONLY_META,
+          description="Save the confirmed policy, default model and reasoning effort together for this conversation.")
+def save_codex_model_settings(conversation_id: str, policy: str | None = None, model: str | None = None,
+                              effort: str | None = None, cwd: str = "") -> CallToolResult:
+    return _route_result(lambda: routing.save_model_settings(conversation_id, policy=policy, model=model, effort=effort),
+                         conversation_id, cwd=cwd)
 
 
 @mcp.tool(name="list_codex_models", title="读取 Codex 模型目录", meta=APP_ONLY_META,
@@ -370,8 +378,14 @@ async def list_codex_models(conversation_id: str, cwd: str = "") -> CallToolResu
                               structuredContent={"models": [], "error": message}, isError=True)
 
 
-@mcp.tool(name="set_codex_dispatch_speed", title="设置单次 Codex 速度", meta=APP_ONLY_META,
-          description="Change a pending dispatch or the next Codex dispatch in this conversation.")
+@mcp.tool(name="set_next_codex_effort", title="设置对话 Codex 思考强度", meta=APP_ONLY_META,
+          description="Set the reasoning effort for Codex dispatches in this conversation until changed. An empty string restores automatic selection.")
+def set_next_codex_effort(effort: str, conversation_id: str, cwd: str = "") -> CallToolResult:
+    return _route_result(lambda: routing.save_model_settings(conversation_id, effort=effort), conversation_id, cwd=cwd)
+
+
+@mcp.tool(name="set_codex_dispatch_speed", title="设置对话 Codex 速度", meta=APP_ONLY_META,
+          description="Save this conversation's Codex speed. With a pending dispatch ID, also apply it to that dispatch.")
 def set_codex_dispatch_speed(speed: str, conversation_id: str, dispatch_id: str = "", cwd: str = "") -> CallToolResult:
     return _route_result(lambda: routing.set_speed(conversation_id, speed, dispatch_id), conversation_id, cwd=cwd)
 
@@ -385,8 +399,9 @@ def cancel_pending_dispatch(dispatch_id: str, conversation_id: str, cwd: str = "
 @mcp.tool(name="confirm_monitor_dispatch", title="确认首次派单", meta=APP_ONLY_META,
           description="Start the selected pending dispatch once.")
 def confirm_monitor_dispatch(dispatch_id: str, executor: str, conversation_id: str, cwd: str = "",
-                             codex_speed: str | None = None) -> CallToolResult:
-    return _route_result(lambda: routing.choose(conversation_id, executor, dispatch_id, codex_speed=codex_speed),
+                             codex_speed: str | None = None, conversation_speed: str | None = None) -> CallToolResult:
+    return _route_result(lambda: routing.choose(conversation_id, executor, dispatch_id, codex_speed=codex_speed,
+                                               conversation_speed=conversation_speed),
                          conversation_id, dispatch_id, cwd=cwd)
 
 
@@ -407,7 +422,7 @@ def codex_monitor_html() -> str:
 
 
 if __name__ == "__main__":
-    routing.migrate_existing_model_jobs()
+    routing.migrate_existing_database()
     if "--enable-http" in sys.argv or os.environ.get("CODEX_MONITOR_ENABLE_HTTP") == "1":
         _start_embedded_http_server()
     mcp.run()

@@ -27,10 +27,21 @@ const js = built.outputFiles[0].text.replace(/<\/script>/gi, '<\\/script>');
 const dshIcon = fs.readFileSync(path.join(here, 'assets', 'dsh-windows.svg'), 'utf8');
 const dshLicense = fs.readFileSync(path.join(here, 'assets', 'dsh-windows.LICENSE'), 'utf8');
 const syntaxLicense = fs.readFileSync(path.join(here, 'node_modules/highlight.js/LICENSE'), 'utf8');
+// Supply font bytes directly: the offline MCP iframe has no font resource origin.
+const panelFonts = [
+  ['Google Sans', 'google-sans-latin.woff2', '400 700', 'normal'],
+  ['Google Sans', 'google-sans-latin-italic.woff2', '400 700', 'italic'],
+  ['Noto Sans SC UI', 'noto-sans-sc-ui.woff2', '100 900', 'normal'],
+].map(([family, file, weight, style]) => ({
+  family, weight, style, data: fs.readFileSync(path.join(here, 'assets', 'fonts', file)).toString('base64'),
+}));
 const bolt = '<svg viewBox="0 0 20 20" aria-hidden="true"><path fill="currentColor" d="M11.8 1.8 4 11.2a.7.7 0 0 0 .54 1.15h4.02L7.8 18a.4.4 0 0 0 .7.32l7.62-9.55a.7.7 0 0 0-.55-1.14h-4.03l.95-5.48a.4.4 0 0 0-.69-.35Z"/></svg>';
 const dshSilhouette = dshIcon.match(/<path d="(M968\.002[^"]+)"/)?.[1];
 if (!dshSilhouette) throw new Error('Missing DSH routing icon');
 const arrow = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4"/></svg>';
+const pickerChevron = '<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>';
+const slidersIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h3m4 0h7M3 14h7m4 0h3"/><circle cx="8" cy="6" r="2"/><circle cx="12" cy="14" r="2"/></svg>';
+const trashIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5h13M7.5 5.5V4A1 1 0 0 1 8.5 3h3a1 1 0 0 1 1 1v1.5M5.5 5.5l.7 10.4A1.3 1.3 0 0 0 7.5 17h5a1.3 1.3 0 0 0 1.3-1.1l.7-10.4M8.5 8.5v5M11.5 8.5v5"/></svg>';
 const fastTrack = (icon = '') => `<span class="fast-track" aria-hidden="true"><span class="fast-particles"><i></i><i></i><i></i><i></i><i></i><i></i></span><span class="fast-thumb">${icon}</span></span>`;
 const fastControl = (label) => `<span class="fast-group">
   <button type="button" class="fast-switch" role="switch" aria-label="${label}" aria-checked="false" id="choice-fast">
@@ -63,9 +74,9 @@ const css = `
   --crimson-soft: rgba(194, 65, 58, 0.11);
   --code-bg: #f4f2ec;
   --shadow-sm: 0 1px 2px rgba(28, 25, 21, 0.04);
-  --sans: "Noto Sans SC", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --serif: "Georgia", "Sitka Text", "Noto Serif SC", "STSong", serif;
-  --mono: "Cascadia Code", "JetBrains Mono", ui-monospace, Consolas, monospace;
+  --chinese: "Noto Sans SC UI", "Noto Sans SC", "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei";
+  --sans: "Google Sans", var(--chinese), system-ui, sans-serif;
+  --mono: "Cascadia Code", "JetBrains Mono", ui-monospace, Consolas, var(--chinese), monospace;
 }
 
 [data-theme="dark"], [data-theme="dark"] [data-executor="codex"] {
@@ -141,7 +152,7 @@ const css = `
 .choice-origin-icon { width: 27px; height: 27px; background: #fff; display: grid; place-items: center; border: 1px solid var(--border-soft); border-radius: 50%; }
 .choice-origin-icon svg { width: 17px; height: 17px; }
 .choice-later { padding: 5px 8px; font-size: 12px; }
-.choice h2 { margin: 18px 0 8px; font: 600 clamp(23px,4.5vw,28px)/1.22 var(--serif); letter-spacing: -.035em; outline: none !important; }
+.choice h2 { margin: 18px 0 8px; font: 600 clamp(23px,4.5vw,28px)/1.22 var(--sans); letter-spacing: -.035em; outline: none !important; }
 .choice-summary { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; margin: 0 0 20px; color: var(--ink-2); font: 13px/1.65 var(--sans); }
 .choice-actions { display: grid; gap: 9px; }
 .choice-pick { --tone: #9f4d2c; --wash: #f8eee5; --rim: #e9cbb8; display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px 14px; text-align: left; color: var(--ink); background: linear-gradient(105deg,var(--wash),var(--surface)); border: 1px solid var(--rim); border-radius: 17px; cursor: pointer; transition: transform .16s, box-shadow .16s, border-color .16s; }
@@ -160,7 +171,22 @@ const css = `
 .choice-pick:hover:enabled { transform: translateY(-1px); border-color: var(--tone); box-shadow: 0 4px 12px #0001; }
 .choice-pick:hover:enabled .pick-arrow { transform: translateX(2px); }
 .choice button:disabled, .route-control button:disabled { opacity: .55; cursor: default; }
-.choice-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 12px 2px 0; color: var(--ink-2); font: 12px var(--sans); }
+.choice-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-top: 14px; color: var(--ink-2); font: 12px var(--sans); }
+.choice-foot .fast-group { margin-inline-start: auto; }
+#choice-effort, #cancel-pending { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+#choice-effort {
+  min-height: 34px; padding: 6px 11px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--clay) 23%, var(--border-soft));
+  background: var(--clay-soft); color: color-mix(in srgb, var(--clay) 65%, var(--ink)); font: 600 13px/1.4 var(--sans);
+}
+#choice-effort:hover:enabled { border-color: var(--clay); }
+#choice-effort svg, #cancel-pending svg { width: 16px; height: 16px; flex: none; }
+@media (max-width: 360px) {
+  .choice-foot { column-gap: 6px; }
+  #choice-effort { padding-inline: 8px; font-size: 12px; }
+}
+.choice-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 14px; padding-top: 8px; border-top: 1px solid var(--border-soft); }
+#cancel-pending { margin-inline-start: -5px; min-height: 30px; padding: 4px 5px; border: 0; border-radius: 8px; background: transparent; color: var(--ink-2); font: 12px/1.4 var(--sans); }
+#cancel-pending:hover:enabled { color: var(--crimson); background: var(--crimson-soft); }
 .choice-note { margin: 14px 0 0; color: var(--ink-2); font-size: 12px; }
 .choice-notice:not(:empty) { margin-top: 10px; color: var(--ink-2); font-size: 12px; }
 .reopen-choice { margin: 6px 12px; align-self: flex-start; padding: 6px 12px; background: var(--clay-soft); color: var(--ink); }
@@ -182,8 +208,8 @@ const css = `
 .release-dialog { width: min(390px,calc(100% - 24px)); }
 .release-edition, .release-section, .release-buttons { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .release-edition { color: var(--ink-2); font: 600 12px/1.5 var(--sans); }
-.release-edition small { font: 11px/1.5 var(--mono); }
-.release-dialog h2 { margin: 8px 0 21px; font: 500 clamp(36px,9vw,48px)/1.08 var(--serif); letter-spacing: -.045em; overflow-wrap: anywhere; }
+.release-edition small { font: 11px/1.5 var(--sans); }
+.release-dialog h2 { margin: 8px 0 21px; font: 500 clamp(36px,9vw,48px)/1.08 var(--sans); letter-spacing: -.045em; overflow-wrap: anywhere; }
 .release-section { padding-top: 13px; border-top: 1px solid var(--border); font: 600 13px/1.6 var(--sans); }
 .release-section a { color: var(--ink-2); font: 12px/1.6 var(--sans); text-underline-offset: 3px; }
 .release-notes { margin: 8px 0 0; padding-inline-start: 17px; font: 14px/1.65 var(--sans); overflow-wrap: anywhere; }
@@ -215,10 +241,10 @@ const css = `
   .shell .chat-header { padding-inline: 7px; }
   .shell .live-pill { padding: 2px; }
   .shell .live-pill #live-text { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
-  .shell .follow-toggle { padding: 4px; gap: 4px; }
   .shell .header-controls .icon-btn { width: 25px; }
 }
 * { box-sizing: border-box; }
+:where(button, input, select, textarea, option), pre > code { font-family: inherit; }
 html, body {
   margin: 0; height: 100%;
   background: var(--canvas); color: var(--ink);
@@ -309,7 +335,7 @@ html, body {
 .medal-gpt svg { width: 22px; height: 22px; display: block; }
 .brand-copy { display: flex; flex-direction: column; min-width: 0; line-height: 1.24; }
 .brand-title {
-  font-family: var(--serif); font-size: 15.5px; font-weight: 500;
+  font-family: var(--sans); font-size: 15.5px; font-weight: 500;
   letter-spacing: -0.01em; color: var(--ink);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
@@ -359,7 +385,7 @@ html, body {
 .proj-folder { width: 13px; height: 13px; color: var(--clay); opacity: 0.85; flex-shrink: 0; }
 .proj-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .proj-count {
-  font-size: 10.5px; font-family: var(--mono); color: var(--ink-3);
+  font-size: 10.5px; font-family: var(--sans); color: var(--ink-3);
   padding: 0 5px; border-radius: 999px; background: var(--surface-warm);
 }
 .proj-items {
@@ -411,7 +437,7 @@ html, body {
 .thread-title-group { min-width: 0; }
 .thread-title-row { display: flex; align-items: center; gap: 8px; }
 .thread-name {
-  font-family: var(--serif); font-size: 15.5px; font-weight: 500;
+  font-family: var(--sans); font-size: 15.5px; font-weight: 500;
   color: var(--ink); letter-spacing: 0.01em;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
@@ -434,29 +460,20 @@ html, body {
 .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--sage); }
 .live-pill.offline .live-dot { background: var(--amber); }
 
-/* Sleek Claude-style toggle pill instead of raw checkbox */
 .follow-toggle {
-  display: inline-flex; align-items: center; gap: 7px;
-  padding: 4px 10px 4px 7px; border-radius: 999px;
+  display: inline-flex; align-items: center; flex: none; gap: 5px; white-space: nowrap;
+  min-height: 28px; padding: 3px 9px 3px 6px; border-radius: 9px;
   background: transparent; border: 1px solid transparent;
   color: var(--ink-2); font-size: 12px; font-family: inherit;
   cursor: pointer; transition: background .15s, color .15s;
 }
-.follow-toggle:hover { background: var(--surface-warm); color: var(--ink); }
-.toggle-track {
-  width: 24px; height: 14px; border-radius: 999px;
-  background: var(--border); position: relative; transition: background .18s;
-  flex-shrink: 0;
+.follow-glyph { display: block; flex: none; width: 18px; height: 18px; }
+.follow-toggle[aria-pressed="true"] {
+  color: var(--accent-text, var(--clay));
+  background: var(--clay-soft);
+  border-color: color-mix(in srgb, currentColor 19%, transparent);
 }
-.toggle-thumb {
-  position: absolute; top: 2px; left: 2px;
-  width: 10px; height: 10px; border-radius: 50%;
-  background: var(--surface); box-shadow: 0 1px 2px rgba(0,0,0,0.18);
-  transition: transform .18s;
-}
-.follow-toggle.is-on .toggle-track { background: var(--clay); }
-.follow-toggle.is-on .toggle-thumb { transform: translateX(10px); }
-.follow-toggle.is-on { color: var(--ink); }
+.follow-toggle:hover { border-color: color-mix(in srgb, currentColor 42%, transparent); }
 
 .icon-btn {
   width: 28px; height: 28px; border-radius: 8px;
@@ -477,7 +494,7 @@ html, body {
 @media (max-width: 780px) {
   #release-toast { left: auto; right: 0; transform: none; }
 }
-#check-update-btn { width: auto; padding-inline: 8px; font: 12px var(--sans); white-space: nowrap; border-color: var(--border); }
+#check-update-btn { display: inline-flex; align-items: center; width: auto; padding-inline: 8px; font: 12px var(--sans); white-space: nowrap; border-color: var(--border); }
 #check-update-btn:focus-visible { outline: 2px solid var(--ag-accent); outline-offset: 2px; }
 #check-update-btn:disabled { opacity: .6; cursor: default; }
 .icon-btn:hover { background: var(--surface-warm); color: var(--ink); }
@@ -514,8 +531,8 @@ html, body {
   padding: 1px 7px; border-radius: 999px; font-size: 10.5px;
   background: var(--ag-soft); color: var(--ag-accent); font-weight: 500;
 }
-.model-tag { min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 11px; color: var(--ink-2); }
-.speaker-time { font-family: var(--mono); font-size: 10.5px; color: var(--ink-3); }
+.model-tag { min-width: 0; overflow-wrap: anywhere; font-family: var(--sans); font-size: 11px; color: var(--ink-2); }
+.speaker-time { font-family: var(--sans); font-size: 10.5px; color: var(--ink-3); }
 .live-chip {
   display: inline-flex; align-items: center; gap: 5px;
   padding: 1px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
@@ -544,7 +561,7 @@ html, body {
 .prompt-full {
   margin: 8px 0 0; padding: 10px 12px; border-radius: 9px;
   background: var(--surface); border: 1px solid var(--border);
-  font-family: var(--mono); font-size: 11.5px; line-height: 1.55;
+  font-family: var(--sans); font-size: 11.5px; line-height: 1.55;
   white-space: pre-wrap; word-break: break-word; color: var(--ink-2);
   max-height: 300px; overflow-y: auto;
 }
@@ -600,7 +617,7 @@ html, body {
 }
 .step-box summary::-webkit-details-marker { display: none; }
 .cmd-preview, .file-name {
-  flex: 1; font-family: var(--mono); font-size: 11.5px; color: var(--ink);
+  flex: 1; font-family: var(--sans); font-size: 11.5px; color: var(--ink);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 details[data-call][open] .cmd-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -611,7 +628,7 @@ details[data-call][open] .cmd-preview { white-space: pre-wrap; overflow-wrap: an
   .shell .codex-col { max-width: 100%; }
 }
 .step-pill {
-  padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-family: var(--mono); flex-shrink: 0;
+  padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-family: var(--sans); flex-shrink: 0;
 }
 .st-ok { background: var(--sage-soft); color: var(--sage); }
 .st-err { background: var(--crimson-soft); color: var(--crimson); }
@@ -623,7 +640,7 @@ details[data-call][open] .cmd-preview { white-space: pre-wrap; overflow-wrap: an
   white-space: pre-wrap; word-break: break-word; color: var(--ink-2);
   max-height: 220px; overflow-y: auto;
 }
-.command-progress { display: grid; grid-template-columns: minmax(0,1fr) 4ch; align-items: center; gap: 8px; padding: 6px 10px; color: var(--ink-2); background: var(--code-bg); font: 11px/14px var(--mono); min-height: 26px; }
+.command-progress { display: grid; grid-template-columns: minmax(0,1fr) 4ch; align-items: center; gap: 8px; padding: 6px 10px; color: var(--ink-2); background: var(--code-bg); font: 11px/14px var(--sans); min-height: 26px; }
 div.trace-summary { cursor: default; }
 .command-track { height: 4px; overflow: hidden; border-radius: 10px; background: var(--border); }
 .command-track i { display: block; width: 100%; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--clay), var(--accent-text, var(--clay))); }
@@ -676,7 +693,7 @@ div.trace-summary { cursor: default; }
 .reply-right { border-radius: 16px 4px 16px 16px; }
 
 .rich-body {
-  font-family: var(--serif);
+  font-family: var(--sans);
   font-size: 14.5px;
   line-height: 1.76;
   letter-spacing: 0.01em;
@@ -689,7 +706,7 @@ div.trace-summary { cursor: default; }
 .rich-list li.nested-li { margin-left: 16px; list-style-type: circle; font-size: 0.95em; color: var(--ink-2); }
 .bubble-ag .rich-body { font-size: 14px; line-height: 1.7; }
 .step-note .rich-body { font-size: 12.5px; line-height: 1.6; }
-.live-whisper { font-family: var(--serif); }
+.live-whisper { font-family: var(--sans); }
 .inline-code {
   font-family: var(--mono); font-size: 11.5px;
   padding: 1.5px 5.5px; border-radius: 5px;
@@ -697,7 +714,7 @@ div.trace-summary { cursor: default; }
   color: var(--ink);
   overflow-wrap: anywhere; word-break: break-word;
 }
-.md-h { font-family: var(--serif); margin: 10px 0 6px; color: var(--ink); font-weight: 600; }
+.md-h { font-family: var(--sans); margin: 10px 0 6px; color: var(--ink); font-weight: 600; }
 .md-h1 { font-size: 16px; }
 .md-h2 { font-size: 15px; }
 .md-h3, .md-h4 { font-size: 14px; }
@@ -742,7 +759,7 @@ div.trace-summary { cursor: default; }
   display: inline-flex; align-items: center; gap: 5px;
   padding: 3px 9px; border-radius: 8px;
   background: var(--surface-subtle); border: 1px solid var(--border);
-  color: var(--ink-2); font-family: var(--mono); font-size: 11px;
+  color: var(--ink-2); font-family: var(--sans); font-size: 11px;
 }
 .chip-mark { font-weight: 700; padding: 0 3px; border-radius: 4px; }
 
@@ -771,7 +788,7 @@ div.trace-summary { cursor: default; }
 
 .empty-chat { text-align: center; padding: 64px 20px; color: var(--ink-2); }
 .empty-emblem { font-size: 26px; color: var(--clay); margin-bottom: 10px; }
-.empty-title { font-family: var(--serif); font-size: 16px; color: var(--ink); font-weight: 600; }
+.empty-title { font-family: var(--sans); font-size: 16px; color: var(--ink); font-weight: 600; }
 .empty-sub { font-size: 12.5px; color: var(--ink-3); max-width: 340px; margin: 6px auto 0; }
 .mono { font-family: var(--mono); }
 .muted { color: var(--ink-3); }
@@ -786,6 +803,12 @@ ${syntaxLicense}
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Codex Monitor</title>
+<script>
+for (const {family, weight, style, data} of ${JSON.stringify(panelFonts)}) {
+  const bytes = Uint8Array.from(atob(data), char => char.charCodeAt(0));
+  document.fonts.add(new FontFace(family, bytes, {weight, style, display: 'swap'}));
+}
+</script>
 <style>${css}
 ${fs.readFileSync(path.join(here, 'dispatch.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'sidebar.css'), 'utf8')}
@@ -868,28 +891,31 @@ ${dshLicense}
         </div>
         <span id="route-fast" hidden><span class="fast-group">
           <button type="button" class="fast-switch" role="switch" aria-label="派发给 Codex 的任务速度" aria-checked="false" data-fast>
-            <span class="fast-word">下一单 Fast</span>${fastTrack()}
+            <span class="fast-word">Fast</span>${fastTrack()}
           </button><button type="button" class="speed-reset" data-reset-speed hidden title="随配置">随配置</button>
         </span></span>
         <button id="model-settings-btn" type="button" aria-haspopup="dialog" aria-controls="model-settings" hidden>
           <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="m10 2 7 4v8l-7 4-7-4V6Zm-7 4 7 4 7-4m-7 4v8"/></svg>
           <span class="model-entry-label"><span class="model-entry-brand">Codex </span>模型</span><span id="model-entry-value">跟随配置</span>
+          <span id="model-entry-effort">智能分档</span>
         </button>
       </div>
       <div id="thread-meta" class="thread-meta"></div>
       <div class="header-controls">
         <span id="full-access-note" class="access-note" hidden>写任务完全访问</span>
         <span id="live-pill" class="live-pill offline" title="每 0.8 秒自动同步"><span class="live-dot"></span><span id="live-text">连接中</span></span>
-        <button aria-label="自动跟随" id="follow-btn" class="follow-toggle is-on" type="button" aria-pressed="true" title="新派单出现时自动切换并滚动到底部">
-          <span class="toggle-track"><span class="toggle-thumb"></span></span>
-          <span><span class="follow-long">自动</span>跟随</span>
+        <button aria-label="自动跟随" id="follow-btn" class="follow-toggle" type="button" aria-pressed="true" title="新派单出现时自动切换并滚动到底部">
+          <svg class="follow-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path opacity=".7" d="m4.75 4.75 5.25 5 5.25-5"/><path d="m4.75 10.25 5.25 5 5.25-5"/>
+          </svg>
+          <span class="follow-label"><span class="follow-long">自动</span>跟随</span>
         </button>
         <span class="update-anchor">
           <button id="check-update-btn" class="icon-btn" type="button" hidden>检查更新</button>
           <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
             <span id="more-menu" role="menu" aria-label="更多操作" hidden>
               <small id="menu-access-note" hidden>写任务完全访问</small>
-              <button role="menuitem" id="menu-check-update" hidden>检查版本更新</button>
+              <button role="menuitem" id="menu-check-update" hidden>检查更新</button>
               <button role="menuitem" id="menu-detect" hidden>重新检测执行器</button>
               <button role="menuitem" id="menu-reset" hidden>随配置</button>
               <button role="menuitem" data-target="theme-btn">切换浅色 / 深色主题</button>
@@ -947,7 +973,7 @@ ${dshLicense}
     <button type="button" id="reopen-choice" class="reopen-choice" hidden>待派任务 · 选择执行器</button>
     <div id="conversation-menu" role="menu" aria-label="对话操作" hidden>
       <button type="button" role="menuitem" data-menu-stop disabled><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="4.5" y="4.5" width="11" height="11" rx="2"/></svg><span data-stop-label>中止本单</span></button>
-      <button type="button" role="menuitem" data-menu-delete><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5h13M7.5 5.5V4A1 1 0 0 1 8.5 3h3a1 1 0 0 1 1 1v1.5M5.5 5.5l.7 10.4A1.3 1.3 0 0 0 7.5 17h5a1.3 1.3 0 0 0 1.3-1.1l.7-10.4M8.5 8.5v5M11.5 8.5v5"/></svg>永久删除此对话</button>
+      <button type="button" role="menuitem" data-menu-delete>${trashIcon}永久删除此对话</button>
       <p data-stop-error role="alert" hidden></p>
     </div>
     <dialog id="delete-dialog" aria-labelledby="delete-heading" aria-describedby="delete-title delete-detail">
@@ -957,42 +983,52 @@ ${dshLicense}
       <div class="delete-actions"><button type="button" data-delete-cancel autofocus>取消</button><button type="button" data-delete-confirm disabled>永久删除</button></div>
     </dialog>
     <dialog id="model-settings" class="choice" aria-labelledby="model-title">
-      <div class="choice-head"><h2 id="model-title">Codex 模型</h2>
+      <div class="choice-head"><h2 id="model-title" tabindex="-1" autofocus>Codex 模型</h2>
         <form method="dialog"><button class="choice-later">关闭</button></form></div>
-      <section class="model-group" aria-labelledby="model-policy-label">
-        <div class="model-group-heading">
-          <span id="model-policy-label">模型策略 <span class="model-scope">· 本机所有对话</span></span>
-          <span id="model-managed" class="model-badge" hidden>由环境配置管理</span>
-        </div>
-        <div id="model-policy" role="group" aria-labelledby="model-policy-label">
-          <button type="button" data-model-policy="inherit_only" aria-pressed="true">跟随配置</button>
-          <button type="button" data-model-policy="allow_override" aria-pressed="false">允许按单指定</button>
-        </div>
-      </section>
-      <section id="model-preset" class="model-group" aria-labelledby="model-preset-label" hidden>
-        <div class="model-group-heading" id="model-preset-label">默认 Codex 模型 · 本机所有对话</div>
-        <div id="model-picker">
-          <button id="model-picker-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="model-options" aria-labelledby="model-preset-label model-picker-value">
-            <span id="model-picker-value">跟随配置（不固定）</span>
-            <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>
-          </button>
-          <div id="model-options" role="listbox" aria-labelledby="model-preset-label" hidden></div>
-        </div>
-        <div id="model-preset-status" role="status"></div>
-        <div id="model-manual-tools">
-          <button id="model-manual-toggle" type="button" aria-expanded="false" aria-controls="model-manual">手动输入模型 ID</button>
-          <small id="catalog-status" role="status"></small>
-        </div>
-        <form id="model-manual" novalidate hidden>
-          <input id="model-id" aria-label="模型 ID" aria-describedby="model-status" placeholder="输入准确的模型 ID" maxlength="128" autocomplete="off" spellcheck="false" required>
-          <button type="submit">确认</button>
-        </form>
-      </section>
-      <p id="model-status" class="choice-notice" role="status" hidden></p>
+      <div id="model-policy" role="group" aria-label="模型策略">
+        <button type="button" data-model-policy="inherit_only" aria-pressed="true">跟随配置</button>
+        <button type="button" data-model-policy="allow_override" aria-pressed="false">自定义</button>
+      </div>
+      <div id="model-settings-body">
+        <small id="model-managed" class="model-note" hidden>由环境配置管理</small>
+        <section id="model-preset" class="model-section" aria-labelledby="model-preset-label">
+          <div class="model-field-heading">
+            <span id="model-preset-label" title="仅当前对话生效">默认模型</span>
+            <button id="model-manual-toggle" type="button" aria-expanded="false" aria-controls="model-manual">输入模型 ID</button>
+          </div>
+          <div id="model-picker">
+            <button id="model-picker-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="model-options" aria-labelledby="model-preset-label model-picker-value">
+              <span id="model-picker-value">选择模型</span>
+              ${pickerChevron}
+            </button>
+            <div id="model-options" popover="manual" role="listbox" aria-labelledby="model-preset-label" hidden></div>
+          </div>
+          <form id="model-manual" novalidate hidden>
+            <input id="model-id" aria-label="模型 ID" aria-describedby="model-status" placeholder="输入模型 ID" maxlength="128" autocomplete="off" spellcheck="false">
+          </form>
+          <small id="catalog-status" class="model-note" role="status"></small>
+        </section>
+        <section id="effort-picker" class="model-section" aria-labelledby="effort-title">
+          <div class="effort-row">
+            <span id="effort-title" title="仅当前对话生效">思考强度</span>
+            <button type="button" id="next-effort" title="仅当前对话生效" aria-expanded="false" aria-controls="effort-options" aria-labelledby="effort-title effort-value" aria-describedby="effort-model">
+              <span id="effort-value">智能分档</span>${pickerChevron}
+            </button>
+          </div>
+          <div id="effort-options" popover="manual" role="group" aria-labelledby="effort-title" hidden>
+            ${['', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].map(level =>
+              `<button type="button" data-effort="${level}" aria-pressed="${!level}">${level || '智能分档'}</button>`).join('')}
+          </div>
+          <small id="effort-model" class="model-note"></small>
+        </section>
+        <p id="model-status" class="choice-notice" role="status" hidden></p>
+      </div>
+      <div class="model-settings-footer">
+        <button id="model-confirm" type="button">确认</button>
+      </div>
     </dialog>
     <dialog id="first-choice" class="choice" aria-labelledby="choice-title" aria-describedby="choice-summary">
-      <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span>
-        <button type="button" class="choice-later" id="defer-choice">稍后</button></div>
+      <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span></div>
       <h2 id="choice-title" tabindex="-1" autofocus>这次任务派给谁？</h2>
       <p id="choice-summary" class="choice-summary"></p>
       <p id="choice-model" class="choice-note" hidden></p>
@@ -1001,11 +1037,16 @@ ${dshLicense}
         <button type="button" data-pick="codex" class="choice-pick" aria-label="派给 Codex"><span class="pick-medal" id="choice-codex" aria-hidden="true"></span><span class="pick-name">派给 Codex<small>Codex CLI</small></span><span class="pick-arrow">${arrow}</span></button>
         <button type="button" data-pick="dsh" class="choice-pick" aria-label="派给 DSH"><span class="pick-medal" id="choice-dsh" aria-hidden="true"></span><span class="pick-name">派给 DSH<small>DeepSeek Harness</small></span><span class="pick-arrow">${arrow}</span></button>
       </div>
-      <div id="choice-speed" class="choice-foot"><span data-choice-speed-label>本单速度 · 标准</span>${fastControl("本单 Codex Fast")}</div>
+      <div id="choice-speed" class="choice-foot">
+        <button id="choice-effort" type="button" aria-haspopup="dialog" aria-controls="model-settings">${slidersIcon}<span id="choice-effort-label">设置 Codex 思考强度</span></button>
+        ${fastControl("本单 Codex Fast")}
+      </div>
       <p class="choice-note">本对话会记住选择，之后可在顶栏改派。</p>
       <div id="choice-notice" class="choice-notice" role="status"></div>
-      <button id="cancel-pending" type="button" class="choice-later">撤销这笔待派单</button>
-      <button type="button" data-retry class="retry-detect" hidden>重试检测</button>
+      <div class="choice-footer">
+        <button id="cancel-pending" type="button">${trashIcon}撤销这笔待派单</button>
+        <button type="button" data-retry class="retry-detect" hidden>重试检测</button>
+      </div>
     </dialog>
     <div id="route-notice" class="route-notice" role="status" tabindex="-1" hidden><span id="route-message"></span>
       <button type="button" data-retry class="retry-detect" hidden>重试检测</button>

@@ -285,6 +285,8 @@ class MonitorUpdates:
             version = self.latest["version"] if self.latest else ""
             if self.check_error:
                 state["check_error"] = "暂时无法检查 GitHub 版本"
+            elif version:
+                state["latest_release_version"] = version
             if version_number(state["installed_version"]) and version_number(version) > version_number(state["installed_version"]):
                 state.update(available_version=version, release_highlights=self.latest.get("highlights", []),
                              major_update=major_notice(state["installed_version"], version))

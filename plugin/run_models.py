@@ -20,7 +20,7 @@ except ImportError:
             zstd = None
 
 
-EFFORT = re.compile(r"(?:-(?:tiered-)?|\s+\()(none|off|minimal|low|medium|high|xhigh|max|auto)\)?$", re.I)
+EFFORT = re.compile(r"(?:-(?:tiered-)?|\s+\()(none|off|minimal|low|medium|high|xhigh|max|ultra|auto)\)?$", re.I)
 
 # Built-in model catalog shipped by @deepseek-ai/dsh-llm-deepseek.
 DSH_MODEL_NAMES = {"deepseek-flash": "DeepSeek-V4.1-Flash", "deepseek-v4-pro": "DeepSeek-V4-Pro"}

@@ -63,6 +63,25 @@ class ContinueTests(unittest.TestCase):
         state = dashboard_server.build_state(limit=1, include_dispatch_id=did, conversation="chat")
         return {t["dispatch_id"]: t for s in state["sessions"] for t in s["turns"] if t.get("dispatch_id")}
 
+    def test_panel_effort_persists_for_codex_and_replays_original_request(self):
+        self.parent("c", "codex", "native-c")
+        self.parent("d", "dsh", "native-d")
+        routing.save_model_settings("chat", effort="ultra")
+        routing.continue_dispatch("chat", "d", "d2", "reply", effort="max")
+        self.assertEqual(self.job("d2")["effort"], "max")
+        self.assertEqual(routing.context_state("chat")["next_codex_effort"], "ultra")
+        routing.continue_dispatch("chat", "c", "c2", "reply", effort="max")
+        self.assertEqual(self.job("c2")["effort"], "ultra")
+        self.assertEqual(routing.context_state("chat")["next_codex_effort"], "ultra")
+        routing.save_model_settings("chat", effort="high")
+        replay = routing.continue_dispatch("chat", "c", "c2", "reply", effort="max")
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(routing.context_state("chat")["next_codex_effort"], "high")
+        with self.assertRaises(ValueError):
+            routing.continue_dispatch("chat", "c", "c2", "reply", effort="ultra")
+        routing.save_model_settings("chat", effort="")
+        self.assertIsNone(routing.context_state("chat")["next_codex_effort"])
+
     def test_original_executor_directory_mode_effort_and_receipt(self):
         for executor, other in (("codex", "dsh"), ("dsh", "codex")):
             with self.subTest(executor=executor):
@@ -126,7 +145,7 @@ class ContinueTests(unittest.TestCase):
             self.assertEqual(routing._dispatch_receipt(db, "chat", "first", replayed=True)["origin"], "agent")
         routing.continue_dispatch("chat", "first", "child", "reply", expected_parent_revision=old["revision"], origin="panel")
         with routing.connection() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
         self.assertEqual((self.job("first")["panel_notified"], self.job("child")["panel_notified"]), (1, 0))
 
     def test_concurrent_replay_and_lease_rollback(self):

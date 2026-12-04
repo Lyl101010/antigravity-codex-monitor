@@ -53,6 +53,7 @@ const first=job('first',baseline), t=first.turns[0];
 const state={sessions:[first],conversation_id:'chat',route_executor:'codex',codex_model_policy:'allow_override',
   configured_fast:true,history_version:3,executors:{codex:{available:true},dsh:{available:true}}};
 let held, cancelId, polls=0, failPoll=false, unchanged=false;
+const modelWrites=[];let failSave=false;
 const post=message=>frame.contentWindow.postMessage({jsonrpc:'2.0',...message},location.origin);
 const reply=(id,data)=>post({id,result:{content:[],structuredContent:data}});
 const push=()=>post({method:'ui/notifications/tool-result',params:{content:[],structuredContent:state}});
@@ -67,9 +68,18 @@ window.addEventListener('message',({source,data})=>{
     return reply(data.id,unchanged?{changed:false}:state);
   }
   if(name==='set_codex_dispatch_speed'){held=data.id;return;}
+  if(name==='save_codex_model_settings'){
+    const args=data.params.arguments;modelWrites.push(args);
+    if(failSave)return post({id:data.id,result:{isError:true,content:[],structuredContent:{error:'保存失败，请重试'}}});
+    if('policy' in args)state.codex_model_policy=args.policy;
+    if('model' in args)state.default_codex_model=args.model;
+    if('effort' in args)state.next_codex_effort=args.effort;
+    return reply(data.id,state);
+  }
+  if(['set_codex_model_policy','set_default_codex_model','set_next_codex_effort'].includes(name))modelWrites.push(name);
   if(name==='cancel_monitor_dispatch'){cancelId=data.id;return;}
-  if(name==='list_codex_models')return reply(data.id,{models:[{model:'one',displayName:'One',efforts:[]}]});
-  reply(data.id,{installed_version:'2.3.4'});
+  if(name==='list_codex_models')return reply(data.id,{models:[{model:'one',displayName:'One',configured:true,efforts:['medium','max','ultra']},{model:'two',efforts:['medium','max']}]});
+  reply(data.id,{installed_version:'2.3.5'});
 });
 function check(value,label){if(!value)throw Error(label);}
 async function until(fn,label){for(let i=0;i<180;i++){if(fn())return;await wait(20);}throw Error(label);}
@@ -77,6 +87,42 @@ async function run(){
   frame.src='panel.html';
   await until(()=>q('#chat-feed .round-pair'),'initial panel'); push();
   await until(()=>q('#model-settings-btn')&&!q('#model-settings-btn').hidden,'model picker');
+  state.codex_model_policy='inherit_only';
+  state.pending_choice={dispatch_id:'pending-settings',prompt:'查看当前项目'};push();
+  await until(()=>q('#first-choice').open,'first dispatch');
+  q('#choice-effort').click();
+  await until(()=>q('#model-settings').open && !q('#next-effort').disabled,'settings from first dispatch');
+  check(!q('#defer-choice'),'redundant defer button');
+  q('[data-model-policy="allow_override"]').click();q('#model-picker-btn').click();
+  const modelRows=[...doc().querySelectorAll('#model-options [role="option"]')];
+  check(q('#model-picker-value').textContent==='选择模型' &&
+    modelRows.map(option=>option.textContent).join(',')==='one,two' &&
+    modelRows.every(option=>option.textContent===option.dataset.model && frame.contentWindow.getComputedStyle(option).whiteSpace==='nowrap'),
+    'one model ID per row and no policy option');
+  check(!q('#model-settings .model-scope') && q('#route-fast .fast-word').textContent==='Fast' &&
+    q('#effort-title').textContent==='思考强度' && q('#model-preset-label').title==='仅当前对话生效' &&
+    q('#effort-title').title==='仅当前对话生效' && q('#next-effort').title===q('#effort-title').title,'scope shown on hover');
+  q('[data-model="one"]').click();
+  q('#next-effort').click();q('[data-effort="max"]').click();
+  push();await wait(50);
+  check(!modelWrites.length && q('#model-picker-value').textContent==='one' && q('#effort-value').textContent==='max'
+    && q('#model-entry-value').textContent==='跟随配置' && q('#model-entry-effort').textContent==='智能分档','edits must stay local across refresh');
+  failSave=true;q('#model-confirm').click();
+  await until(()=>q('#model-status').textContent.includes('保存失败'),'failed confirm');
+  check(q('#model-settings').open && state.codex_model_policy==='inherit_only','failed save should preserve draft');
+  failSave=false;
+  q('#model-confirm').click();
+  await until(()=>!q('#model-settings').open && q('#first-choice').open,'confirm returns to first dispatch');
+  check(q('#choice-effort').textContent.includes('max') && q('#choice-effort svg') && q('#cancel-pending svg'),'dispatch actions');
+  check(modelWrites.length===2 && modelWrites.every(a=>a.model==='one' && a.effort==='max' && a.policy==='allow_override'),'one combined write per confirm');
+  q('#choice-effort').click();await until(()=>!q('#next-effort').disabled,'reopen');
+  q('[data-model-policy="inherit_only"]').click();q('#next-effort').click();q('[data-effort=""]').click();
+  q('#model-settings .choice-later').click();
+  q('#choice-effort').click();await until(()=>!q('#next-effort').disabled,'reopen after close');
+  check(q('[data-model-policy="allow_override"]').getAttribute('aria-pressed')==='true' &&
+    q('#effort-value').textContent==='max','close discards edits');
+  q('#model-confirm').click();await wait(40);check(modelWrites.length===2,'unchanged confirm wrote settings');
+  state.pending_choice=null;push();await until(()=>!q('#first-choice').open,'clear pending fixture');
   t.pending_questions=[{question_id:'Q',attempt_id:'A',kind:'text_question',source:'text',reply_route:'live_steer',
     revision:1,questions:[{question:'选择哪个？',options:[{label:'甲'},{label:'乙'}]}]}];
   push();await until(()=>q('#thread-meta .question-badge'),'waiting badge');
@@ -90,12 +136,67 @@ async function run(){
     check(rect(q('.model-entry-label')).right<=rect(model).right+.5,'model text overflow at '+width);
     check(rect(q('#thread-meta .question-badge')).top>=rect(model).bottom-1,'badge overlap '+width);
   }
+  for(const width of [780,781,1280]){
+    frame.style.width=width+'px';await wait(40);
+    const glyph=q('#follow-btn .follow-glyph').getBoundingClientRect();
+    check(glyph.width>0 && glyph.left>=0 && glyph.right<=width,'follow icon missing at '+width);
+    check((q('#follow-btn .follow-label').getBoundingClientRect().width>0)===(width>780),'follow label at '+width);
+  }
   frame.style.width='960px';t.pending_questions=[];push();await wait(100);
   q('#model-settings-btn').click();
+  await until(()=>!q('#next-effort').disabled && !q('[data-effort="ultra"]').hidden,'ultra for configured model');
+  const effort=q('#next-effort'), modelPicker=q('#model-picker-btn');
+  const rect=el=>el.getBoundingClientRect();
+  check(q('[data-model-policy="allow_override"]').textContent==='自定义','custom policy label');
+  check(q('#check-update-btn').textContent==='检查更新' && q('#menu-check-update').textContent==='检查更新','update controls');
+  const geometry=()=>[rect(q('#model-settings')).top,rect(q('#model-settings')).height,rect(q('#model-policy')).top,
+    rect(modelPicker).top,rect(effort).top];
+  for(const width of [320,960]){
+    frame.style.width=width+'px';await wait(40);
+    const title=rect(q('#effort-title')), button=rect(effort), gap=button.left-title.right;
+    check(title.left===rect(modelPicker).left && gap>=8 && gap<=18 &&
+      Math.abs((title.top+title.bottom-button.top-button.bottom)/2)<1,'effort label beside control '+width);
+    const before=geometry(), steady=()=>geometry().every((value,i)=>Math.abs(value-before[i])<.5);
+    for(const policy of ['inherit_only','allow_override']){
+      const mode=q('[data-model-policy="'+policy+'"]');mode.click();
+      check(steady(),'layout shifted while saving mode '+width);
+      await until(()=>mode.getAttribute('aria-pressed')==='true' && mode.getAttribute('aria-disabled')==='false','saved mode');
+      check(steady(),'layout shifted after mode '+width);
+      if(policy==='inherit_only')check(modelPicker.disabled && q('#model-picker-value').textContent==='one','local default');
+    }
+    for(const [button,menu] of [[modelPicker,q('#model-options')],[effort,q('#effort-options')]]){
+      button.click();await wait(30);
+      const box=rect(menu), option=menu.querySelector('button:not([hidden])'), hit=rect(option);
+      check(steady()&&!menu.hidden && box.left>=0 && box.right<=width+.5,'open menu layout '+width);
+      check(option.contains(doc().elementFromPoint(hit.left+4,hit.top+hit.height/2)), 'menu is clickable '+width);
+      option.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+      check(steady() && menu.hidden && doc().activeElement===button,'close menu layout '+width);
+    }
+  }
+  effort.click();q('[data-effort="ultra"]').click();
+  check(q('#model-entry-effort').textContent==='max','toolbar must show confirmed effort');
+  q('#model-confirm').click();
+  await until(()=>q('#model-entry-effort').textContent==='ultra'&&!q('#model-settings').open,'save effort');
+  for(const width of [320,390,780,960]){
+    frame.style.width=width+'px';await wait(40);
+    const label=q('#model-entry-effort'),box=label.getBoundingClientRect(),parent=q('#model-settings-btn').getBoundingClientRect();
+    check(label.textContent==='ultra'&&box.width>0&&box.left>=parent.left&&box.right<=parent.right+.5&&box.right<=width,'toolbar effort at '+width);
+  }
+  q('#model-settings-btn').click();
+  await until(()=>!q('[data-effort="ultra"]').hidden,'reopened catalog');
+  effort.click();q('[data-effort=""]').click();
+  check(q('#effort-value').textContent==='智能分档' && q('#model-entry-effort').textContent==='ultra','preview clear effort');
+  state.default_codex_model='two';push();
+  await until(()=>!q('[data-effort="max"]').hidden&&q('[data-effort="ultra"]').hidden,'only supported levels');
   q('#model-manual-toggle').click();
-  q('#model-id').value='-invalid';q('#model-manual').requestSubmit();
+  q('#model-id').value='-invalid';q('#model-confirm').click();
   await until(()=>q('#model-status').textContent.includes('模型 ID'),'local validation');
-  q('#model-settings').close();await wait(50);
+  check(q('#model-settings').open,'invalid manual input closed dialog');
+  q('#model-id').value='manual/A';q('#model-id').dispatchEvent(new Event('input'));
+  const beforeConfirm=modelWrites.length;q('#model-manual').requestSubmit();await wait(30);
+  check(q('#model-settings').open && modelWrites.length===beforeConfirm,'typing a model must wait for Confirm');
+  q('#model-confirm').click();
+  await until(()=>!q('#model-settings').open && q('#model-entry-value').textContent==='manual/A','confirm saves typed model');
   check(!q('#route-notice').textContent.includes('模型 ID'),'error escaped dialog');
 
   q('#route-fast [data-fast]').click();await until(()=>held!=null,'setting request');
