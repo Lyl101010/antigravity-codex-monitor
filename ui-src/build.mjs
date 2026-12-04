@@ -461,6 +461,7 @@ html, body {
   cursor: pointer; transition: background .15s, color .15s;
 }
 .follow-toggle:hover { background: var(--surface-warm); color: var(--ink); }
+.follow-glyph { display: none; }
 .toggle-track {
   width: 24px; height: 14px; border-radius: 999px;
   background: var(--border); position: relative; transition: background .18s;
@@ -900,6 +901,9 @@ ${dshLicense}
         <span id="full-access-note" class="access-note" hidden>写任务完全访问</span>
         <span id="live-pill" class="live-pill offline" title="每 0.8 秒自动同步"><span class="live-dot"></span><span id="live-text">连接中</span></span>
         <button aria-label="自动跟随" id="follow-btn" class="follow-toggle is-on" type="button" aria-pressed="true" title="新派单出现时自动切换并滚动到底部">
+          <svg class="follow-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path opacity=".7" d="m4.75 4.75 5.25 5 5.25-5"/><path d="m4.75 10.25 5.25 5 5.25-5"/>
+          </svg>
           <span class="toggle-track"><span class="toggle-thumb"></span></span>
           <span><span class="follow-long">自动</span>跟随</span>
         </button>
