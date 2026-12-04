@@ -93,7 +93,14 @@ async function run(){
   q('#choice-effort').click();
   await until(()=>q('#model-settings').open && !q('#next-effort').disabled,'settings from first dispatch');
   check(!q('#defer-choice'),'redundant defer button');
-  q('[data-model-policy="allow_override"]').click();q('#model-picker-btn').click();q('[data-model="one"]').click();
+  q('[data-model-policy="allow_override"]').click();q('#model-picker-btn').click();
+  const modelRows=[...doc().querySelectorAll('#model-options [role="option"]')];
+  check(q('#model-picker-value').textContent==='选择模型' &&
+    modelRows.map(option=>option.textContent).join(',')==='one,two' &&
+    modelRows.every(option=>option.textContent===option.dataset.model && frame.contentWindow.getComputedStyle(option).whiteSpace==='nowrap'),
+    'one model ID per row and no policy option');
+  check(!q('#model-settings .model-scope') && q('#next-effort').title.includes('当前对话'),'scope shown on hover');
+  q('[data-model="one"]').click();
   q('#next-effort').click();q('[data-effort="max"]').click();
   push();await wait(50);
   check(!modelWrites.length && q('#model-picker-value').textContent==='one' && q('#effort-value').textContent==='max'
@@ -140,12 +147,13 @@ async function run(){
   const rect=el=>el.getBoundingClientRect();
   check(q('[data-model-policy="allow_override"]').textContent==='自定义','custom policy label');
   check(q('#check-update-btn').textContent==='检查更新' && q('#menu-check-update').textContent==='检查更新','update controls');
-  check(rect(q('#effort-title')).left===rect(modelPicker).left &&
-        Math.abs(rect(effort).right-rect(modelPicker).right)<1,'settings rows alignment');
   const geometry=()=>[rect(q('#model-settings')).top,rect(q('#model-settings')).height,rect(q('#model-policy')).top,
     rect(modelPicker).top,rect(effort).top];
   for(const width of [320,960]){
     frame.style.width=width+'px';await wait(40);
+    const title=rect(q('#effort-title')), button=rect(effort), gap=button.left-title.right;
+    check(title.left===rect(modelPicker).left && gap>=8 && gap<=18 &&
+      Math.abs((title.top+title.bottom-button.top-button.bottom)/2)<1,'effort label beside control '+width);
     const before=geometry(), steady=()=>geometry().every((value,i)=>Math.abs(value-before[i])<.5);
     for(const policy of ['inherit_only','allow_override']){
       const mode=q('[data-model-policy="'+policy+'"]');mode.click();

@@ -993,25 +993,25 @@ ${dshLicense}
         <small id="model-managed" class="model-note" hidden>由环境配置管理</small>
         <section id="model-preset" class="model-section" aria-labelledby="model-preset-label">
           <div class="model-field-heading">
-            <div><span id="model-preset-label">本机默认模型</span><small class="model-scope">所有对话</small></div>
+            <span id="model-preset-label" title="适用于所有对话">默认模型</span>
             <button id="model-manual-toggle" type="button" aria-expanded="false" aria-controls="model-manual">输入模型 ID</button>
           </div>
           <div id="model-picker">
             <button id="model-picker-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="model-options" aria-labelledby="model-preset-label model-picker-value">
-              <span id="model-picker-value">跟随配置（不固定）</span>
+              <span id="model-picker-value">选择模型</span>
               ${pickerChevron}
             </button>
             <div id="model-options" popover="manual" role="listbox" aria-labelledby="model-preset-label" hidden></div>
           </div>
           <form id="model-manual" novalidate hidden>
-            <input id="model-id" aria-label="模型 ID" aria-describedby="model-status" placeholder="输入准确的模型 ID" maxlength="128" autocomplete="off" spellcheck="false" required>
+            <input id="model-id" aria-label="模型 ID" aria-describedby="model-status" placeholder="输入模型 ID" maxlength="128" autocomplete="off" spellcheck="false">
           </form>
           <small id="catalog-status" class="model-note" role="status"></small>
         </section>
         <section id="effort-picker" class="model-section" aria-labelledby="effort-title">
           <div class="effort-row">
-            <div><span id="effort-title">下一单思考强度</span><small class="model-scope">仅当前对话</small></div>
-            <button type="button" id="next-effort" aria-expanded="false" aria-controls="effort-options" aria-labelledby="effort-title effort-value" aria-describedby="effort-model">
+            <span id="effort-title" title="仅对当前对话的下一单生效">下一单思考强度</span>
+            <button type="button" id="next-effort" title="仅对当前对话的下一单生效" aria-expanded="false" aria-controls="effort-options" aria-labelledby="effort-title effort-value" aria-describedby="effort-model">
               <span id="effort-value">智能分档</span>${pickerChevron}
             </button>
           </div>

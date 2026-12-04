@@ -2344,8 +2344,6 @@ function wireOverflowMenu(): void {
 }
 
 
-const inheritModelLabel = '跟随配置（不固定）';
-
 function modelOptions(): HTMLButtonElement[] {
   return Array.from(document.getElementById('model-options')!.querySelectorAll<HTMLButtonElement>('[role="option"]'));
 }
@@ -2355,7 +2353,7 @@ function positionModelMenu(trigger: HTMLElement, menu: HTMLElement): void {
   const { clientWidth, clientHeight } = document.documentElement;
   const width = Math.min(clientWidth - 16, menu.id === 'model-options' ? anchor.width : 228);
   menu.style.width = width + 'px';
-  menu.style.left = Math.max(8, Math.min(anchor.right - width, clientWidth - width - 8)) + 'px';
+  menu.style.left = Math.max(8, Math.min(anchor.left, clientWidth - width - 8)) + 'px';
   const below = clientHeight - anchor.bottom - 14;
   const above = anchor.top - 14;
   const up = below < Math.min(270, menu.scrollHeight + 2) && above > below;
@@ -2421,7 +2419,7 @@ function syncModelSettings(available: boolean): void {
   const dialog = document.getElementById('model-settings') as HTMLDialogElement;
   const enabled = state.codex_model_policy === 'allow_override';
   const saved = enabled ? state.default_codex_model || '' : '';
-  const label = saved || '跟随配置';
+  const label = saved || (enabled ? '自定义' : '跟随配置');
   const effortLabel = state.next_codex_effort || '智能分档';
   trigger.hidden = !available;
   trigger.classList.toggle('has-preset', !!saved);
@@ -2448,9 +2446,6 @@ function syncModelSettings(available: boolean): void {
     setModelListOpen(false);
     toggleManualModel(false);
   }
-  const picker = document.getElementById('model-picker-btn') as HTMLButtonElement;
-  picker.disabled = !custom || choiceBusy;
-  picker.setAttribute('aria-disabled', String(picker.disabled));
   syncModelSelection(edit.model);
   const status = document.getElementById('model-status')!;
   (document.getElementById('model-confirm') as HTMLButtonElement).disabled = choiceBusy;
@@ -2463,14 +2458,17 @@ function syncModelSettings(available: boolean): void {
   }
 }
 
-type CatalogModel = {model: string; displayName?: string; efforts?: string[]; configured?: boolean};
+type CatalogModel = {model: string; efforts?: string[]; configured?: boolean};
 let catalogModels: CatalogModel[] = [];
 function syncEffortOptions(): void {
   const {policy, model, effort, row, configured} = editedModelSettings();
   const enabled = policy === 'allow_override';
   const preset = enabled && model;
+  const picker = document.getElementById('model-picker-btn') as HTMLButtonElement;
+  picker.disabled = !enabled || choiceBusy || !catalogModels.length;
+  picker.setAttribute('aria-disabled', String(picker.disabled));
   document.getElementById('model-picker-value')!.textContent = preset
-    || (enabled ? inheritModelLabel : configured?.model || '跟随本机配置');
+    || (enabled ? '选择模型' : configured?.model || 'Codex 默认模型');
   const trigger = document.getElementById('next-effort') as HTMLButtonElement | null;
   if (!trigger) return;
   const requested = state.pending_choice?.requested_codex_model;
@@ -2499,14 +2497,8 @@ function appendModelOptions(models: CatalogModel[]): void {
     option.tabIndex = -1;
     option.setAttribute('role', 'option');
     option.dataset.model = row.model;
-    const name = document.createElement('span');
-    name.textContent = row.displayName || row.model;
-    option.append(name);
-    if (row.model && row.displayName && row.displayName !== row.model) {
-      const id = document.createElement('small');
-      id.textContent = row.model;
-      option.append(id);
-    }
+    option.textContent = row.model;
+    option.title = row.model;
     options.append(option);
   }
   syncModelSelection(editedModelSettings().model);
@@ -2517,6 +2509,7 @@ function toggleManualModel(open: boolean): void {
   if (open && form.hidden) {
     const input = document.getElementById('model-id') as HTMLInputElement;
     input.defaultValue = input.value = editedModelSettings().model;
+    input.placeholder = input.value ? '留空可清除默认模型' : '输入模型 ID';
     input.setAttribute('aria-invalid', 'false');
   }
   form.hidden = !open;
@@ -2532,10 +2525,10 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
   const conversation = state.conversation_id;
   const status = document.getElementById('catalog-status')!;
   catalogModels = [];
+  setModelListOpen(false);
   syncEffortOptions();
   document.getElementById('model-options')!.replaceChildren();
-  appendModelOptions([{model: '', displayName: inheritModelLabel}]);
-  status.textContent = '正在读取本机模型…';
+  status.textContent = '正在加载模型…';
   const current = () => dialog.open && request === catalogRequest && state.conversation_id === conversation;
   try {
     const cwd = state.pending_choice?.cwd || (conversation === hostConversation ? hostCatalogCwd : '');
@@ -2705,7 +2698,7 @@ function wireModelSettings(): void {
     if (choiceBusy) return;
     if (!manualForm.hidden && input.value !== input.defaultValue) {
       const model = input.value.replace(/^ +| +$/g, '');
-      if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) {
+      if (model && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) {
         modelError = '模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-';
         input.setAttribute('aria-invalid', 'true');
         input.focus();
