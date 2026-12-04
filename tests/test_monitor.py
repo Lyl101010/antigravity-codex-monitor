@@ -2450,7 +2450,7 @@ function session(session_id, project, turns) {
     assert.equal(toast.textContent, '正在检查 GitHub 正式版…');
     assert.equal(bar.hidden, true);
     await settleCheck({latest_release_version:'2.1.1'});
-    assert.equal(toast.textContent, '已是最新正式版 v2.1.1');
+    assert.equal(toast.textContent, '已经是最新版 v2.1.1');
     assert.equal(bar.hidden, true);
     assert.equal(timers.size, 1); // Checking again replaces the preceding toast's timeout.
     assert.equal(wide.disabled, false);
@@ -2462,7 +2462,10 @@ function session(session_id, project, turns) {
   assert.equal(toast.textContent, '');
   wide.onclick();
   await settleCheck({installed_version:'2.3.5', latest_release_version:'2.3.4'});
-  assert.equal(toast.textContent, '暂无可用更新');
+  assert.equal(toast.textContent, '已经是最新版 v2.3.5');
+  narrow.onclick();
+  await settleCheck({installed_version:'2.3.5'});
+  assert.equal(toast.textContent, '已经是最新版 v2.3.5');
 
   wide.onclick();
   await settleCheck({check_error: '暂时无法检查 GitHub 版本'});

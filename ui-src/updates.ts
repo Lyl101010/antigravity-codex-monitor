@@ -125,8 +125,7 @@ export function wireUpdates(call: Call) {
       if (manual) {
         if (next.check_error) showCheckToast(next.check_error);
         else if (next.available_version || next.reload_required) showCheckToast('');
-        else if (next.installed_version === next.latest_release_version) showCheckToast('已是最新正式版 v' + next.installed_version);
-        else showCheckToast('暂无可用更新');
+        else showCheckToast('已经是最新版 v' + next.installed_version);
       }
     } catch {
       if (manual && snapshot === revision) showCheckToast('检查失败，请稍后再试。刚完成升级时，请先重新加载 Monitor MCP。');
