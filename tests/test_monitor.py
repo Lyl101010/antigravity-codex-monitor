@@ -1926,7 +1926,8 @@ function fixture({ web = false, search = '', controls = false } = {}) {
   const picks = [], policyButtons = [];
   let focused;
   const element = () => ({
-    dataset:{}, attrs:{}, events:{}, children:[], classList:{toggle(){}},
+    dataset:{}, attrs:{}, style:{}, events:{}, children:[], classList:{toggle(){}},
+    getBoundingClientRect:()=>({top:230,bottom:269,width:340,right:530}),
     addEventListener(name,fn){this.events[name]=fn}, focus(){focused=this}, closest(){return null}, matches(){return false},
     setAttribute(name,value){this.attrs[name]=value}, getAttribute(name){return this.attrs[name]},
     replaceChildren(){this.children=[]}, append(child){this.children.push(child)},
@@ -1944,7 +1945,7 @@ function fixture({ web = false, search = '', controls = false } = {}) {
     for (const id of ['choice-model','model-settings-btn','model-entry-value','model-entry-effort','model-preset','model-managed',
                       'model-policy','model-status','model-id','model-picker','model-picker-btn',
                       'model-picker-value','model-manual','model-manual-toggle','catalog-status',
-                      'model-options','model-settings']) nodes[id] = element();
+                      'model-options','model-settings','model-settings-body']) nodes[id] = element();
     policyButtons.push(...['inherit_only','allow_override'].map(modelPolicy => Object.assign(element(), {dataset:{modelPolicy}})));
     Object.assign(nodes['model-settings'], {
       showModal(){this.open=true}, close(){this.open=false;this.events.close()},
@@ -2244,7 +2245,8 @@ function session(session_id, project, turns) {
   assert.equal(nodes['model-settings-btn'].hidden, false);
   nodes['model-settings-btn'].onclick();
   assert.equal(nodes['model-settings'].open, true);
-  assert.equal(nodes['model-preset'].hidden, true);
+  assert.equal(nodes['model-picker-btn'].disabled, true);
+  assert.equal(nodes['model-manual-toggle'].hidden, true);
   assert.equal(panel.requests.at(-1).args.name, 'list_codex_models');
   await reply({models:[{model:'vendor/A',displayName:'Example A'},{model:'vendor/B',displayName:'Example B'}]});
   const allow = panel.policyButtons[1];

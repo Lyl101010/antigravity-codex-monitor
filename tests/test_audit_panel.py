@@ -67,6 +67,7 @@ window.addEventListener('message',({source,data})=>{
     return reply(data.id,unchanged?{changed:false}:state);
   }
   if(name==='set_codex_dispatch_speed'){held=data.id;return;}
+  if(name==='set_codex_model_policy'){state.codex_model_policy=data.params.arguments.policy;return reply(data.id,state);}
   if(name==='set_next_codex_effort'){state.next_codex_effort=data.params.arguments.effort;return reply(data.id,state);}
   if(name==='cancel_monitor_dispatch'){cancelId=data.id;return;}
   if(name==='list_codex_models')return reply(data.id,{models:[{model:'one',displayName:'One',configured:true,efforts:['medium','max','ultra']},{model:'two',efforts:['medium','max']}]});
@@ -100,6 +101,27 @@ async function run(){
   check(q('#check-update-btn').textContent==='检查更新' && q('#menu-check-update').textContent==='检查更新','update controls');
   check(rect(q('#effort-title')).left===rect(modelPicker).left &&
         Math.abs(rect(effort).right-rect(modelPicker).right)<1,'settings rows alignment');
+  const geometry=()=>[rect(q('#model-settings')).top,rect(q('#model-settings')).height,rect(q('#model-policy')).top,
+    rect(modelPicker).top,rect(effort).top];
+  for(const width of [320,960]){
+    frame.style.width=width+'px';await wait(40);
+    const before=geometry(), steady=()=>geometry().every((value,i)=>Math.abs(value-before[i])<.5);
+    for(const policy of ['inherit_only','allow_override']){
+      const mode=q('[data-model-policy="'+policy+'"]');mode.click();
+      check(steady(),'layout shifted while saving mode '+width);
+      await until(()=>mode.getAttribute('aria-pressed')==='true' && mode.getAttribute('aria-disabled')==='false','saved mode');
+      check(steady(),'layout shifted after mode '+width);
+      if(policy==='inherit_only')check(modelPicker.disabled && q('#model-picker-value').textContent==='one','local default');
+    }
+    for(const [button,menu] of [[modelPicker,q('#model-options')],[effort,q('#effort-options')]]){
+      button.click();await wait(30);
+      const box=rect(menu), option=menu.querySelector('button:not([hidden])'), hit=rect(option);
+      check(steady()&&!menu.hidden && box.left>=0 && box.right<=width+.5,'open menu layout '+width);
+      check(option.contains(doc().elementFromPoint(hit.left+4,hit.top+hit.height/2)), 'menu is clickable '+width);
+      option.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+      check(steady() && menu.hidden && doc().activeElement===button,'close menu layout '+width);
+    }
+  }
   effort.click();q('[data-effort="ultra"]').click();
   await until(()=>q('#model-entry-effort').textContent==='ultra'&&effort.getAttribute('aria-disabled')==='false','save effort');
   q('#model-settings').close();await wait(40);

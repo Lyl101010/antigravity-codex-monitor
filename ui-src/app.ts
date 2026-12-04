@@ -2350,10 +2350,35 @@ function modelOptions(): HTMLButtonElement[] {
   return Array.from(document.getElementById('model-options')!.querySelectorAll<HTMLButtonElement>('[role="option"]'));
 }
 
+function positionModelMenu(trigger: HTMLElement, menu: HTMLElement): void {
+  const anchor = trigger.getBoundingClientRect();
+  const { clientWidth, clientHeight } = document.documentElement;
+  const width = Math.min(clientWidth - 16, menu.id === 'model-options' ? anchor.width : 228);
+  menu.style.width = width + 'px';
+  menu.style.left = Math.max(8, Math.min(anchor.right - width, clientWidth - width - 8)) + 'px';
+  const below = clientHeight - anchor.bottom - 14;
+  const above = anchor.top - 14;
+  const up = below < Math.min(270, menu.scrollHeight + 2) && above > below;
+  menu.style.maxHeight = Math.max(0, Math.min(270, up ? above : below)) + 'px';
+  menu.style.top = up ? 'auto' : anchor.bottom + 6 + 'px';
+  menu.style.bottom = up ? clientHeight - anchor.top + 6 + 'px' : 'auto';
+}
+
+function toggleModelMenu(trigger: HTMLElement, menu: HTMLElement, open: boolean): void {
+  trigger.setAttribute('aria-expanded', String(open));
+  if (open) {
+    menu.hidden = false;
+    menu.showPopover?.();
+    positionModelMenu(trigger, menu);
+  } else if (!menu.hidden) {
+    menu.hidePopover?.();
+    menu.hidden = true;
+  }
+}
+
 function setModelListOpen(open: boolean, focusIndex?: number): void {
   const trigger = document.getElementById('model-picker-btn')!;
-  document.getElementById('model-options')!.hidden = !open;
-  trigger.setAttribute('aria-expanded', String(open));
+  toggleModelMenu(trigger, document.getElementById('model-options')!, open);
   if (focusIndex !== undefined) modelOptions().at(focusIndex)?.focus();
 }
 
@@ -2385,14 +2410,14 @@ function syncModelSettings(available: boolean): void {
     button.setAttribute('aria-disabled', String(button.disabled || choiceBusy));
   }
   document.getElementById('model-managed')!.hidden = !state.model_policy_managed;
-  document.getElementById('model-preset')!.hidden = !enabled;
+  document.getElementById('model-manual-toggle')!.hidden = !enabled;
   if (!enabled) {
     setModelListOpen(false);
     toggleManualModel(false);
   }
-  const picker = document.getElementById('model-picker-btn')!;
-  picker.setAttribute('aria-disabled', String(choiceBusy));
-  document.getElementById('model-picker-value')!.textContent = saved || inheritModelLabel;
+  const picker = document.getElementById('model-picker-btn') as HTMLButtonElement;
+  picker.disabled = !enabled;
+  picker.setAttribute('aria-disabled', String(!enabled || choiceBusy));
   syncModelSelection(saved);
   const status = document.getElementById('model-status')!;
   status.textContent = choiceBusy ? '正在保存…' : modelError;
@@ -2407,11 +2432,16 @@ function syncModelSettings(available: boolean): void {
 type CatalogModel = {model: string; displayName?: string; efforts?: string[]; configured?: boolean};
 let catalogModels: CatalogModel[] = [];
 function syncEffortOptions(): void {
+  const enabled = state.codex_model_policy === 'allow_override';
+  const configured = catalogModels.find(item => item.configured);
+  const preset = enabled && state.default_codex_model;
+  document.getElementById('model-picker-value')!.textContent = preset
+    || (enabled ? inheritModelLabel : configured?.model || '跟随本机配置');
   const trigger = document.getElementById('next-effort') as HTMLButtonElement | null;
   if (!trigger) return;
-  const model = state.pending_choice?.requested_codex_model
-    || (state.codex_model_policy === 'allow_override' && state.default_codex_model);
-  const row = model ? catalogModels.find(item => item.model === model) : catalogModels.find(item => item.configured);
+  const requested = state.pending_choice?.requested_codex_model;
+  const model = requested || preset;
+  const row = model ? catalogModels.find(item => item.model === model) : configured;
   const saved = state.next_codex_effort || '';
   const options = document.getElementById('effort-options')!;
   let hasLevels = false;
@@ -2425,9 +2455,8 @@ function syncEffortOptions(): void {
   trigger.disabled = !hasLevels && !saved;
   trigger.setAttribute('aria-disabled', String(trigger.disabled || choiceBusy));
   document.getElementById('effort-value')!.textContent = saved || '智能分档';
-  const visibleModel = state.codex_model_policy === 'allow_override' && state.default_codex_model;
   const hint = document.getElementById('effort-model')!;
-  if (hasLevels && row) hint.textContent = row.model === visibleModel ? '' : '适用模型：' + row.model;
+  if (hasLevels) hint.textContent = requested && requested !== (preset || configured?.model) ? '本单指定模型：' + requested : '';
   else hint.textContent = '当前模型的可选档位暂不可用';
 }
 
@@ -2460,7 +2489,9 @@ function toggleManualModel(open: boolean): void {
     input.setAttribute('aria-invalid', 'false');
   }
   form.hidden = !open;
-  document.getElementById('model-manual-toggle')!.setAttribute('aria-expanded', String(open));
+  const toggle = document.getElementById('model-manual-toggle')!;
+  toggle.setAttribute('aria-expanded', String(open));
+  toggle.textContent = open ? '从列表选择' : '输入模型 ID';
 }
 
 let catalogRequest = 0;
@@ -2508,11 +2539,14 @@ function wireModelSettings(): void {
   const effortOptions = document.getElementById('effort-options');
   const setEffortOpen = (open: boolean) => {
     if (!effort || !effortOptions) return;
-    effortOptions.hidden = !open;
-    effort.setAttribute('aria-expanded', String(open));
+    toggleModelMenu(effort, effortOptions, open);
   };
   if (effort && effortOptions) {
-    effort.onclick = () => { if (!choiceBusy) setEffortOpen(effortOptions.hidden); };
+    effort.onclick = () => {
+      if (choiceBusy) return;
+      setEffortOpen(effortOptions.hidden);
+      if (!effortOptions.hidden) effortOptions.querySelector<HTMLElement>('[aria-pressed="true"]:not([hidden])')?.focus();
+    };
     effortOptions.onclick = event => {
       const option = (event.target as Element).closest<HTMLButtonElement>('button[data-effort]');
       if (!option || option.disabled || option.hidden || choiceBusy) return;
@@ -2531,10 +2565,21 @@ function wireModelSettings(): void {
         effort.focus();
       }
     };
-    dialog.addEventListener('click', event => {
-      if (!picker.contains(event.target as Node)) setEffortOpen(false);
-    });
+    const closeEffortOutside = (event: Event) => {
+      if (!effortOptions.hidden && !effort.contains(event.target as Node) && !effortOptions.contains(event.target as Node)) setEffortOpen(false);
+    };
+    document.addEventListener('pointerdown', closeEffortOutside);
+    dialog.addEventListener('focusin', closeEffortOutside);
   }
+  window.addEventListener('resize', () => {
+    if (!dialog.open) return;
+    if (!list.hidden) positionModelMenu(pickerButton, list);
+    if (effort && effortOptions && !effortOptions.hidden) positionModelMenu(effort, effortOptions);
+  });
+  document.getElementById('model-settings-body')!.addEventListener('scroll', () => {
+    setModelListOpen(false);
+    setEffortOpen(false);
+  });
   trigger.onclick = () => {
     if (trigger.hidden || !state.conversation_id) return;
     delete dialog.dataset.queried;
@@ -2551,6 +2596,7 @@ function wireModelSettings(): void {
     catalogRequest++;
     modelError = '';
     setModelListOpen(false);
+    setEffortOpen(false);
   });
   document.getElementById('model-policy')!.addEventListener('click', event => {
     const button = (event.target as Element).closest<HTMLButtonElement>('[data-model-policy]');

@@ -965,39 +965,41 @@ ${dshLicense}
         <button type="button" data-model-policy="inherit_only" aria-pressed="true">跟随配置</button>
         <button type="button" data-model-policy="allow_override" aria-pressed="false">自定义</button>
       </div>
-      <small id="model-managed" class="model-note" hidden>由环境配置管理</small>
-      <section id="model-preset" class="model-section" aria-labelledby="model-preset-label" hidden>
-        <div class="model-field-heading">
-          <div><span id="model-preset-label">默认模型</span><small class="model-scope">所有对话</small></div>
-          <button id="model-manual-toggle" type="button" aria-expanded="false" aria-controls="model-manual">输入模型 ID</button>
-        </div>
-        <div id="model-picker">
-          <button id="model-picker-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="model-options" aria-labelledby="model-preset-label model-picker-value">
-            <span id="model-picker-value">跟随配置（不固定）</span>
-            ${pickerChevron}
-          </button>
-          <div id="model-options" role="listbox" aria-labelledby="model-preset-label" hidden></div>
-        </div>
-        <small id="catalog-status" class="model-note" role="status"></small>
-        <form id="model-manual" novalidate hidden>
-          <input id="model-id" aria-label="模型 ID" aria-describedby="model-status" placeholder="输入准确的模型 ID" maxlength="128" autocomplete="off" spellcheck="false" required>
-          <button type="submit">确认</button>
-        </form>
-      </section>
-      <section id="effort-picker" class="model-section" aria-labelledby="effort-title">
-        <div class="effort-row">
-          <div><span id="effort-title">下一单思考强度</span><small class="model-scope">仅当前对话</small></div>
-          <button type="button" id="next-effort" aria-expanded="false" aria-controls="effort-options" aria-labelledby="effort-title effort-value" aria-describedby="effort-model">
-            <span id="effort-value">智能分档</span>${pickerChevron}
-          </button>
-        </div>
-        <div id="effort-options" role="group" aria-labelledby="effort-title" hidden>
-          ${['', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].map(level =>
-            `<button type="button" data-effort="${level}" aria-pressed="${!level}">${level || '智能分档'}</button>`).join('')}
-        </div>
-        <small id="effort-model" class="model-note"></small>
-      </section>
-      <p id="model-status" class="choice-notice" role="status" hidden></p>
+      <div id="model-settings-body">
+        <small id="model-managed" class="model-note" hidden>由环境配置管理</small>
+        <section id="model-preset" class="model-section" aria-labelledby="model-preset-label">
+          <div class="model-field-heading">
+            <div><span id="model-preset-label">本机默认模型</span><small class="model-scope">所有对话</small></div>
+            <button id="model-manual-toggle" type="button" aria-expanded="false" aria-controls="model-manual">输入模型 ID</button>
+          </div>
+          <div id="model-picker">
+            <button id="model-picker-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="model-options" aria-labelledby="model-preset-label model-picker-value">
+              <span id="model-picker-value">跟随配置（不固定）</span>
+              ${pickerChevron}
+            </button>
+            <div id="model-options" popover="manual" role="listbox" aria-labelledby="model-preset-label" hidden></div>
+          </div>
+          <form id="model-manual" novalidate hidden>
+            <input id="model-id" aria-label="模型 ID" aria-describedby="model-status" placeholder="输入准确的模型 ID" maxlength="128" autocomplete="off" spellcheck="false" required>
+            <button type="submit">确认</button>
+          </form>
+          <small id="catalog-status" class="model-note" role="status"></small>
+        </section>
+        <section id="effort-picker" class="model-section" aria-labelledby="effort-title">
+          <div class="effort-row">
+            <div><span id="effort-title">下一单思考强度</span><small class="model-scope">仅当前对话</small></div>
+            <button type="button" id="next-effort" aria-expanded="false" aria-controls="effort-options" aria-labelledby="effort-title effort-value" aria-describedby="effort-model">
+              <span id="effort-value">智能分档</span>${pickerChevron}
+            </button>
+          </div>
+          <div id="effort-options" popover="manual" role="group" aria-labelledby="effort-title" hidden>
+            ${['', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].map(level =>
+              `<button type="button" data-effort="${level}" aria-pressed="${!level}">${level || '智能分档'}</button>`).join('')}
+          </div>
+          <small id="effort-model" class="model-note"></small>
+        </section>
+        <p id="model-status" class="choice-notice" role="status" hidden></p>
+      </div>
     </dialog>
     <dialog id="first-choice" class="choice" aria-labelledby="choice-title" aria-describedby="choice-summary">
       <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span>
