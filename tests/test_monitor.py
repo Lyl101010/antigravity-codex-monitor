@@ -1463,6 +1463,9 @@ for line in sys.stdin:
         for parent in ('plugin','ui-src'):
             for file in (ROOT/parent).rglob('*'):
                 if file.is_file() and 'node_modules' not in file.parts and '__pycache__' not in file.parts:
+                    if file.suffix == '.woff2':
+                        self.assertEqual(file.read_bytes()[:4], b'wOF2', str(file))
+                        continue
                     text = file.read_text(encoding='utf-8')
                     for term in forbidden: self.assertNotIn(term.lower(),text.lower(),str(file))
         bash = shutil.which('bash')
@@ -2233,6 +2236,7 @@ function session(session_id, project, turns) {
     ui.picks.find(b => b.dataset.pick === 'codex').onclick();
     assert.equal(ui.requests.length, 1);
     assert.equal(ui.requests[0].args.arguments.codex_speed, expected);
+    assert.equal(ui.requests[0].args.arguments.conversation_speed, clicks ? expected : undefined);
     assert.equal(ui.requests[0].args.arguments.dispatch_id, 'first');
   }
   for (const configured of [true, false, null]) verifyFirstSpeed({configured, expected:'standard'});
@@ -2265,7 +2269,7 @@ function session(session_id, project, turns) {
   chooseModel(modelA);
   assert.equal(panel.requests.length, beforeEdits);
   assert.equal(nodes['model-picker-value'].textContent, 'vendor/A');
-  assert.equal(nodes['model-settings-btn'].title, 'Codex 模型：跟随配置，下一单思考强度：智能分档');
+  assert.equal(nodes['model-settings-btn'].title, '当前对话的 Codex 模型：跟随配置，思考强度：智能分档');
   picker.onclick();
   assert.equal(list.children.length, 2);
   assert.equal(modelA.attrs['aria-selected'], 'true');
@@ -2312,7 +2316,7 @@ function session(session_id, project, turns) {
   assert.equal(panel.requests.at(-1).args.arguments.model, 'manual/A');
   await reply({...unlocked,default_codex_model:'manual/A'});
   panel.read("applyIncoming({...state,codex_model_policy:'inherit_only'})");
-  assert.equal(nodes['model-settings-btn'].title, 'Codex 模型：跟随配置，下一单思考强度：智能分档');
+  assert.equal(nodes['model-settings-btn'].title, '当前对话的 Codex 模型：跟随配置，思考强度：智能分档');
   panel.read("applyIncoming({...state,codex_model_policy:'allow_override',route_executor:'dsh'})");
   assert.equal(nodes['model-settings'].open, false);
   assert.equal(nodes['model-settings-btn'].hidden, true);

@@ -891,7 +891,7 @@ ${dshLicense}
         </div>
         <span id="route-fast" hidden><span class="fast-group">
           <button type="button" class="fast-switch" role="switch" aria-label="派发给 Codex 的任务速度" aria-checked="false" data-fast>
-            <span class="fast-word">下一单 Fast</span>${fastTrack()}
+            <span class="fast-word">Fast</span>${fastTrack()}
           </button><button type="button" class="speed-reset" data-reset-speed hidden title="随配置">随配置</button>
         </span></span>
         <button id="model-settings-btn" type="button" aria-haspopup="dialog" aria-controls="model-settings" hidden>
@@ -993,7 +993,7 @@ ${dshLicense}
         <small id="model-managed" class="model-note" hidden>由环境配置管理</small>
         <section id="model-preset" class="model-section" aria-labelledby="model-preset-label">
           <div class="model-field-heading">
-            <span id="model-preset-label" title="所有对话生效">默认模型</span>
+            <span id="model-preset-label" title="仅当前对话生效">默认模型</span>
             <button id="model-manual-toggle" type="button" aria-expanded="false" aria-controls="model-manual">输入模型 ID</button>
           </div>
           <div id="model-picker">
@@ -1010,7 +1010,7 @@ ${dshLicense}
         </section>
         <section id="effort-picker" class="model-section" aria-labelledby="effort-title">
           <div class="effort-row">
-            <span id="effort-title" title="仅当前对话生效">下一单思考强度</span>
+            <span id="effort-title" title="仅当前对话生效">思考强度</span>
             <button type="button" id="next-effort" title="仅当前对话生效" aria-expanded="false" aria-controls="effort-options" aria-labelledby="effort-title effort-value" aria-describedby="effort-model">
               <span id="effort-value">智能分档</span>${pickerChevron}
             </button>

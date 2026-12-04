@@ -418,7 +418,7 @@ function sessionMeta(session: Session): string {
 function speedHint(speed: CodexSpeed, enabled: boolean): string {
   const value = enabled ? 'Fast' : '标准';
   const target = enabled ? '标准' : 'Fast';
-  const description = speed === 'inherit' ? `当前目录的 Codex 配置为 ${value}；下一单随实际工作目录读取配置` : `下一笔 Codex 任务已设为 ${value}`;
+  const description = speed === 'inherit' ? `跟随项目配置，当前为${value}` : `当前对话使用${value}速度`;
   return `${description}。点击后将设为 ${target}。`;
 }
 
@@ -991,12 +991,12 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     const toggle = document.getElementById('choice-fast') as HTMLButtonElement;
     toggle.disabled = !bound || choiceBusy || speedGroup.hidden;
     toggle.setAttribute('aria-checked', String(value));
-    toggle.title = value ? '本单使用 Fast。点击切换到标准速度。' : '本单使用标准速度。点击开启 Fast。';
+    toggle.title = value ? '本单使用 Fast。切换为标准速度后，当前对话会记住选择。' : '本单使用标准速度。开启 Fast 后，当前对话会记住选择。';
     toggle.setAttribute('aria-description', toggle.title);
   }
   const unknown = fast === 'inherit' && state.configured_fast == null;
   const enabled = fast === 'fast' || (fast === 'inherit' && state.configured_fast === true);
-  const speedDescription = fast === 'inherit' ? '随 Codex 配置' : '仅用于这笔 Codex 任务';
+  const speedDescription = fast === 'inherit' ? '随 Codex 配置' : '仅当前对话生效';
   document.querySelectorAll<HTMLButtonElement>('[data-fast]').forEach((btn) => {
     btn.disabled = !bound || choiceBusy || state.executors?.codex.available === false;
     btn.setAttribute('data-speed-unknown', String(unknown));
@@ -1010,7 +1010,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const toolbarFast = control.querySelector?.<HTMLButtonElement>('#route-fast [data-fast]');
   if (toolbarFast) {
     toolbarFast.dataset.source = fast;
-    toolbarFast.title = unknown ? '下一单跟随 Codex 配置，当前速度待确认。点击可指定 Fast。' : speedHint(fast, enabled);
+    toolbarFast.title = unknown ? '跟随项目配置，当前速度待确认。点击开启 Fast。' : speedHint(fast, enabled);
     toolbarFast.setAttribute('aria-label', toolbarFast.title);
   }
   const menuReset = document.getElementById('menu-reset') as HTMLButtonElement | null;
@@ -1076,6 +1076,7 @@ async function confirmDispatch(executor: Executor): Promise<void> {
   const id = pending.dispatch_id;
   if (confirmingDispatches.has(id) || dispatchedChoices.has(id) || choiceChecks.has(id)) return;
   const speed = executor === 'codex' ? {codex_speed: choiceFastEnabled(pending) ? 'fast' : 'standard'} : {};
+  const preference = choiceSpeedDraft?.dispatchId === id ? {conversation_speed: choiceSpeedDraft.fast ? 'fast' : 'standard'} : {};
   confirmingDispatches.set(id, executor);
   if (!hostConversation) viewedConversation = conversation;
   pinnedTarget = {dispatchId:id};
@@ -1085,7 +1086,7 @@ async function confirmDispatch(executor: Executor): Promise<void> {
   render();
   try {
     const response = await app.callServerTool({name:'confirm_monitor_dispatch', arguments:{
-      dispatch_id:id, executor, conversation_id:conversation, ...speed,
+      dispatch_id:id, executor, conversation_id:conversation, ...speed, ...preference,
       ...(conversation === hostConversation && hostCatalogCwd ? {cwd:hostCatalogCwd} : {}),
     }});
     const data = response.structuredContent;
@@ -2424,7 +2425,7 @@ function syncModelSettings(available: boolean): void {
   trigger.hidden = !available;
   trigger.classList.toggle('has-preset', !!saved);
   trigger.classList.toggle('has-effort', !!state.next_codex_effort);
-  trigger.title = `Codex 模型：${label}，下一单思考强度：${effortLabel}`;
+  trigger.title = `当前对话的 Codex 模型：${label}，思考强度：${effortLabel}`;
   trigger.setAttribute('aria-label', trigger.title);
   document.getElementById('model-entry-value')!.textContent = label;
   document.getElementById('model-entry-effort')!.textContent = effortLabel;

@@ -347,19 +347,19 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd=""):
 
 
 @mcp.tool(name="set_codex_model_policy", title="设置 Codex 模型策略", meta=APP_ONLY_META,
-          description="Set the persistent local Codex model override policy.")
+          description="Set the persistent Codex model override policy for this conversation.")
 def set_codex_model_policy(policy: str, conversation_id: str, cwd: str = "") -> CallToolResult:
-    return _route_result(lambda: routing.set_model_policy(policy), conversation_id, cwd=cwd)
+    return _route_result(lambda: routing.save_model_settings(conversation_id, policy=policy), conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="set_default_codex_model", title="设置本机默认 Codex 模型", meta=APP_ONLY_META,
-          description="Set or clear the persistent default Codex model for all local conversations.")
+@mcp.tool(name="set_default_codex_model", title="设置对话默认 Codex 模型", meta=APP_ONLY_META,
+          description="Set or clear the persistent default Codex model for this conversation.")
 def set_default_codex_model(model: str, conversation_id: str, cwd: str = "") -> CallToolResult:
-    return _route_result(lambda: routing.set_default_model(model), conversation_id, cwd=cwd)
+    return _route_result(lambda: routing.save_model_settings(conversation_id, model=model), conversation_id, cwd=cwd)
 
 
 @mcp.tool(name="save_codex_model_settings", title="确认 Codex 模型设置", meta=APP_ONLY_META,
-          description="Apply confirmed changes to policy, default model and next dispatch effort together.")
+          description="Save the confirmed policy, default model and reasoning effort together for this conversation.")
 def save_codex_model_settings(conversation_id: str, policy: str | None = None, model: str | None = None,
                               effort: str | None = None, cwd: str = "") -> CallToolResult:
     return _route_result(lambda: routing.save_model_settings(conversation_id, policy=policy, model=model, effort=effort),
@@ -378,14 +378,14 @@ async def list_codex_models(conversation_id: str, cwd: str = "") -> CallToolResu
                               structuredContent={"models": [], "error": message}, isError=True)
 
 
-@mcp.tool(name="set_next_codex_effort", title="设置下一单 Codex 推理档位", meta=APP_ONLY_META,
-          description="Override reasoning effort for the next Codex dispatch in this conversation. An empty string clears the choice.")
+@mcp.tool(name="set_next_codex_effort", title="设置对话 Codex 思考强度", meta=APP_ONLY_META,
+          description="Set the reasoning effort for Codex dispatches in this conversation until changed. An empty string restores automatic selection.")
 def set_next_codex_effort(effort: str, conversation_id: str, cwd: str = "") -> CallToolResult:
-    return _route_result(lambda: routing.set_next_effort(conversation_id, effort), conversation_id, cwd=cwd)
+    return _route_result(lambda: routing.save_model_settings(conversation_id, effort=effort), conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="set_codex_dispatch_speed", title="设置单次 Codex 速度", meta=APP_ONLY_META,
-          description="Change a pending dispatch or the next Codex dispatch in this conversation.")
+@mcp.tool(name="set_codex_dispatch_speed", title="设置对话 Codex 速度", meta=APP_ONLY_META,
+          description="Save this conversation's Codex speed. With a pending dispatch ID, also apply it to that dispatch.")
 def set_codex_dispatch_speed(speed: str, conversation_id: str, dispatch_id: str = "", cwd: str = "") -> CallToolResult:
     return _route_result(lambda: routing.set_speed(conversation_id, speed, dispatch_id), conversation_id, cwd=cwd)
 
@@ -399,8 +399,9 @@ def cancel_pending_dispatch(dispatch_id: str, conversation_id: str, cwd: str = "
 @mcp.tool(name="confirm_monitor_dispatch", title="确认首次派单", meta=APP_ONLY_META,
           description="Start the selected pending dispatch once.")
 def confirm_monitor_dispatch(dispatch_id: str, executor: str, conversation_id: str, cwd: str = "",
-                             codex_speed: str | None = None) -> CallToolResult:
-    return _route_result(lambda: routing.choose(conversation_id, executor, dispatch_id, codex_speed=codex_speed),
+                             codex_speed: str | None = None, conversation_speed: str | None = None) -> CallToolResult:
+    return _route_result(lambda: routing.choose(conversation_id, executor, dispatch_id, codex_speed=codex_speed,
+                                               conversation_speed=conversation_speed),
                          conversation_id, dispatch_id, cwd=cwd)
 
 
@@ -421,7 +422,7 @@ def codex_monitor_html() -> str:
 
 
 if __name__ == "__main__":
-    routing.migrate_existing_model_jobs()
+    routing.migrate_existing_database()
     if "--enable-http" in sys.argv or os.environ.get("CODEX_MONITOR_ENABLE_HTTP") == "1":
         _start_embedded_http_server()
     mcp.run()

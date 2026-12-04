@@ -99,7 +99,8 @@ async function run(){
     modelRows.map(option=>option.textContent).join(',')==='one,two' &&
     modelRows.every(option=>option.textContent===option.dataset.model && frame.contentWindow.getComputedStyle(option).whiteSpace==='nowrap'),
     'one model ID per row and no policy option');
-  check(!q('#model-settings .model-scope') && q('#model-preset-label').title==='所有对话生效' &&
+  check(!q('#model-settings .model-scope') && q('#route-fast .fast-word').textContent==='Fast' &&
+    q('#effort-title').textContent==='思考强度' && q('#model-preset-label').title==='仅当前对话生效' &&
     q('#effort-title').title==='仅当前对话生效' && q('#next-effort').title===q('#effort-title').title,'scope shown on hover');
   q('[data-model="one"]').click();
   q('#next-effort').click();q('[data-effort="max"]').click();
