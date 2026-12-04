@@ -167,16 +167,12 @@ class ContinueTests(unittest.TestCase):
         self.assertIsNone(self.job("blocked"))
         with routing.connection() as db:
             self.assertFalse(db.execute("SELECT 1 FROM resource_leases WHERE dispatch_id='blocked'").fetchone())
-        # Shared workspace can coexist with the live child. A writer on another session cannot.
+        # A different Codex session can edit the same plain folder while the child is reading.
         self.parent("other", sid="different")
         with routing.connection(True) as db:
             db.execute("UPDATE jobs SET mode='write' WHERE id='other'")
-        with self.assertRaises(routing.ResourceConflictError) as conflict:
-            routing.continue_dispatch("chat", "other", "writer", "reply")
-        self.assertEqual(conflict.exception.conflicts[0]["kind"], "workspace")
-        self.assertIsNone(self.job("writer"))
-        with routing.connection() as db:
-            self.assertFalse(db.execute("SELECT 1 FROM resource_leases WHERE dispatch_id='writer'").fetchone())
+        writer = routing.continue_dispatch("chat", "other", "writer", "reply")
+        self.assertEqual(writer["status"], "running")
 
     def test_invalid_stale_and_unstarted_parents(self):
         self.parent()

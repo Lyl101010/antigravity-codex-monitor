@@ -337,8 +337,17 @@ def claim_job_resources(db, job, plan=None, *, handing_off="", parallel_write=Fa
     if plan is None:
         plan = workspace.plan_working_directory(job, busy_worktrees=busy, parallel_write=parallel_write)
     path = plan.resource_path
-    conflicts = [dict(row) for row in leases if (access == "exclusive" or row["access_mode"] == "exclusive")
-                 and workspace.paths_overlap(path, row["path"])]
+    if job["executor"] == "codex" and job["mode"] == "write" and plan.plain_folder:
+        access = "in-place-write"
+    conflicts = []
+    for row in leases:
+        modes = (access, row["access_mode"])
+        # Independent Codex sessions may share a plain directory, including its subdirectories.
+        # A Git checkout, a legacy exclusive lease or a DSH writer keeps its original protection.
+        exclusive = "exclusive" in modes or ("in-place-write" in modes
+                    and (job["executor"] != "codex" or row["executor"] != "codex"))
+        if exclusive and workspace.paths_overlap(path, row["path"]):
+            conflicts.append(dict(row))
     if conflicts:
         raise ResourceConflictError(conflicts)
     key = "workspace:" + workspace.canonical_key(path)

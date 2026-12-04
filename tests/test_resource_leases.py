@@ -87,12 +87,35 @@ class ResourceLeaseTests(unittest.TestCase):
             self.finish("dsh-seed", {"session_id": "native"})
             self.assertEqual(self.submit("dsh-reader", mode="read-only", resume="native")["executor"], "dsh")
 
+    def test_codex_chats_write_distinct_files_in_one_plain_folder(self):
+        tasks = [("frontend", "chat-a"), ("backend", "chat-b")]
+        both_running = Barrier(2, timeout=15)
+        for module, chat in tasks:
+            (self.project / module).mkdir()
+            (self.project / module / "status.txt").write_text("BASE")
+            self.assertEqual(self.submit(module, conversation=chat)["status"], "running")
+        def write(job, trace, diagnostics):
+            directory = Path(job["cwd"])
+            self.assertEqual(directory, self.project)
+            module = job["id"]
+            (directory / module / "status.txt").write_text(module)
+            both_running.wait()
+            for other, _ in tasks:
+                self.assertEqual((directory / other / "status.txt").read_text(), other)
+            return "completed"
+        with patch.object(dispatch_worker, "run_codex", side_effect=write), ThreadPoolExecutor(2) as pool:
+            list(pool.map(dispatch_worker.main, [module for module, _ in tasks]))
+        for module, _ in tasks:
+            self.assertEqual(self.job(module)["status"], "completed", self.job(module)["trace"])
+            self.assertEqual((self.project / module / "status.txt").read_text(), module)
+
     def test_plain_workspace_overlap_and_disjoint_siblings(self):
         sub = self.project / "src"
         sub.mkdir()
         sibling = self.root / "Project2"
         sibling.mkdir()
-        self.submit("parent")
+        with patch.object(routing, "executable", side_effect=lambda name: name == "dsh"):
+            self.submit("parent", conversation="dsh-chat")
         for path in (self.project, sub):
             for mode in ("write", "read-only"):
                 conflict = self.denied("other", "parent", path=path, mode=mode, conversation="foreign")
@@ -101,7 +124,7 @@ class ResourceLeaseTests(unittest.TestCase):
         self.assertEqual(self.submit("sibling", sibling)["status"], "running")
         self.finish("parent")
         self.submit("nested", sub, "read-only")
-        self.denied("other", "nested", conversation="foreign")
+        self.assertEqual(self.submit("other", conversation="foreign")["status"], "running")
         self.assertEqual(self.submit("extra-reader", mode="read-only")["status"], "running")
 
     @unittest.skipUnless(os.name == "nt", "Win32 namespace and case aliases")
@@ -109,7 +132,8 @@ class ResourceLeaseTests(unittest.TestCase):
         self.submit("owner")
         alias = "\\\\?\\" + str(self.project).swapcase()
         self.assertEqual(workspace.canonical_key(alias), workspace.canonical_key(self.project))
-        self.denied("other", "owner", path=alias)
+        self.submit("other", path=alias)
+        self.assertEqual(self.leases("owner")[0]["resource_key"], self.leases("other")[0]["resource_key"])
 
     def test_directory_link_aliases_share_a_lease(self):
         link = self.root / "alias"
@@ -119,7 +143,8 @@ class ResourceLeaseTests(unittest.TestCase):
         else:
             link.symlink_to(self.project, target_is_directory=True)
         self.submit("owner", link)
-        self.denied("other", "owner")
+        self.submit("other")
+        self.assertEqual(self.leases("owner")[0]["resource_key"], self.leases("other")[0]["resource_key"])
 
     def test_git_checkout_lease_and_serial_read_of_uncommitted_result(self):
         subprocess.run(["git", "-C", str(self.project), "init", "-q"], check=True)
@@ -202,7 +227,7 @@ class ResourceLeaseTests(unittest.TestCase):
                 return self.submit(did)["dispatch_id"]
             except routing.ResourceConflictError as error:
                 return error.conflicts[0]["dispatch_id"]
-        with ThreadPoolExecutor(2) as pool:
+        with patch.object(routing, "executable", side_effect=lambda name: name == "dsh"), ThreadPoolExecutor(2) as pool:
             first, second = pool.map(compete, ("a", "b"))
         self.assertEqual(first, second)
         self.assertEqual(self.spawn.call_count, 1)

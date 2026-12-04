@@ -4,7 +4,7 @@
 
 The panel opens in Simplified Chinese the first time. Choose **⋯ → Language / 语言 → English** in the side pane, or **Language / 语言** beside the theme button in a wide window. Your choice is shared by all local chats and survives upgrades.
 
-[![Version](https://img.shields.io/badge/version-2.4.1-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.4.2-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -63,6 +63,8 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
   In the first-dispatch dialog, leave Fast off for standard speed or turn it on for that Codex task. For subsequent tasks, the toolbar offers Fast, standard, or the project's CLI-configured speed. A manual speed change applies to future Codex tasks and resumes in this conversation. Choose Follow configuration to return to the project setting.
 - **Parallel Codex edits from one Antigravity chat**
   Ask Codex to handle frontend and backend changes as two concurrent tasks in the same Git project. When the chat's worktree is occupied, a new write dispatch gets its own worktree from the source project. Use **Reply and continue** on a task to return to its files. Review the changes in each worktree before merging.
+- **Concurrent Codex edits in ordinary folders**
+  Select the same folder in one or more chats and give each Codex task its own files. For example, assign `frontend/` to one and `backend/` to another. Dispatch the second while the first is running. Both write directly to the folder and see each other's saved edits. Assign any given file to one writer at a time.
 - **Read-Only → Write Resumes & Safe Git Checkouts**  
   Start with a read-only inspection in a Git repo and continue seamlessly in an isolated writable worktree. The initial checkout carries over your **uncommitted edits/deletions/new files** as well as **initialized Git submodules** (Git 2.42+ required before a repo's first commit). If Git is missing or a submodule isn't ready, write tasks pause safely before launching so you can retry with the same dispatch ID once fixed; plain folders and read-only runs don't require Git, and no-project conversations share one scratch directory across both executors.
 - **Conversation-Scoped History, One-Click Cancel & Cleanup**  
