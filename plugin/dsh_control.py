@@ -13,6 +13,7 @@ import uuid
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+from monitor_language import localize
 import dispatch_log
 
 
@@ -36,7 +37,7 @@ def request_stop(token):
     path = dispatch_log.log_path()
     lease = dispatch_log.lease_path(path, run)
     if not lease or dispatch_log.active(path, run) is not True:
-        raise ValueError("这笔 DSH 任务已结束，请刷新面板")
+        raise ValueError(localize("这笔 DSH 任务已结束，请刷新面板"))
     # Open the owner's existing signal file. A late click cannot recreate it.
     with lease.with_suffix(".dsh-stop").open("r+b") as flag:
         flag.write(b"1")

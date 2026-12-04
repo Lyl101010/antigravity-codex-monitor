@@ -20,8 +20,10 @@ from urllib.parse import urlsplit
 import zipfile
 
 if __package__:
+    from .monitor_language import active_language, localize
     from . import dispatch_log
 else:
+    from monitor_language import active_language, localize
     import dispatch_log
 
 
@@ -56,7 +58,7 @@ def installed_version(root):
 def major_notice(old, new):
     previous, target = version_number(old), version_number(new)
     if previous and target and previous[0] == 1 and target[0] >= 2:
-        return {"from_version": old, "to_version": new, "message": MAJOR_MESSAGE}
+        return {"from_version": old, "to_version": new, "message": localize(MAJOR_MESSAGE), "message_key": MAJOR_MESSAGE}
     return None
 
 
@@ -76,7 +78,7 @@ class ReleaseRedirect(request.HTTPRedirectHandler):
         if dest.scheme != "https" or dest.netloc not in {
             "api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"
         }:
-            raise ValueError("GitHub 下载地址异常")
+            raise ValueError(localize("GitHub 下载地址异常"))
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -139,6 +141,23 @@ def release_highlights(body):
     return highlights or ([intro] if intro else [])
 
 
+def localized_highlights(body):
+    """New releases use two level-two language headings in both metadata transports."""
+    text = body if isinstance(body, str) else ""
+    headings = list(re.finditer(r"(?im)^##[ \t]+(English|简体中文|中文)[ \t]*\r?$", text))
+    if not headings:
+        legacy = release_highlights(text)
+        # Old releases may contain only one language. Link to the full notes in the other view.
+        return {"zh-CN": legacy, "en": [] if any(re.search(r"[\u3400-\u9fff]", s) for s in legacy) else legacy}
+    # Earlier bilingual releases put Chinese notes before their only "English" heading.
+    prefix = text[:headings[0].start()]
+    by_language = {"zh-CN": release_highlights(prefix) if headings[0][1].lower() == "english" else [], "en": []}
+    for index, heading in enumerate(headings):
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
+        by_language["en" if heading[1].lower() == "english" else "zh-CN"] = release_highlights(text[heading.end():end])
+    return by_language
+
+
 def latest_release():
     try:
         response = open_github(LATEST_API, "application/vnd.github+json")
@@ -150,13 +169,13 @@ def latest_release():
     with response:
         raw = response.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
-        raise ValueError("GitHub 版本信息过大")
+        raise ValueError(localize("GitHub 版本信息过大"))
     release = json.loads(raw)
     if not isinstance(release, dict) or release.get("draft") is not False or release.get("prerelease") is not False:
-        raise ValueError("GitHub 暂无可用的正式版")
+        raise ValueError(localize("GitHub 暂无可用的正式版"))
     tag = release.get("tag_name")
     if not isinstance(tag, str) or not tag.startswith("v") or not version_number(tag[1:]):
-        raise ValueError("GitHub 正式版的版本号无效")
+        raise ValueError(localize("GitHub 正式版的版本号无效"))
     asset_name = f"{NAME}-{tag}.zip"
     url = f"https://github.com/{REPO}/releases/download/{tag}/{asset_name}"
     for asset in release.get("assets") or []:
@@ -166,9 +185,10 @@ def latest_release():
         digest = asset.get("digest") or ""
         if (asset.get("browser_download_url") == url and type(size) is int and 0 < size <= MAX_ZIP
                 and isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)):
+            summaries = localized_highlights(release.get("body"))
             return {"version": tag[1:], "url": url, "size": size, "digest": digest[7:],
-                    "highlights": release_highlights(release.get("body"))}
-    raise ValueError("GitHub 正式版安装包尚未就绪，请稍后再试")
+                    "highlights": summaries["zh-CN"], "localized_highlights": summaries}
+    raise ValueError(localize("GitHub 正式版安装包尚未就绪，请稍后再试"))
 
 
 def fetch_package(release, destination):
@@ -178,11 +198,11 @@ def fetch_package(release, destination):
         while chunk := response.read(128 * 1024):
             actual += len(chunk)
             if actual > release["size"]:
-                raise ValueError("安装包大小与正式发布记录不一致")
+                raise ValueError(localize("安装包大小与正式发布记录不一致"))
             digest.update(chunk)
             target.write(chunk)
     if actual != release["size"] or digest.hexdigest() != release["digest"]:
-        raise ValueError("安装包校验失败，已停止更新")
+        raise ValueError(localize("安装包校验失败，已停止更新"))
 
 
 def extract_package(archive, dest, version):
@@ -191,7 +211,7 @@ def extract_package(archive, dest, version):
     with zipfile.ZipFile(archive) as bundle:
         infos = bundle.infolist()
         if len(infos) > 2048 or sum(i.file_size for i in infos) > MAX_UNPACKED:
-            raise ValueError("安装包超出大小限制")
+            raise ValueError(localize("安装包超出大小限制"))
         prefix = f"{NAME}-v{version}/" if f"{NAME}-v{version}/install.py" in bundle.namelist() else ""
         seen = set()
         for info in infos:
@@ -206,14 +226,14 @@ def extract_package(archive, dest, version):
                     or re.search(r'[\\:<>"|?*\x00-\x1f]', part) for part in parts)
                     or stat.S_IFMT(info.external_attr >> 16) not in {0, stat.S_IFREG}
                     or rel.casefold() in seen):
-                raise ValueError("安装包包含无效路径")
+                raise ValueError(localize("安装包包含无效路径"))
             seen.add(rel.casefold())
             path = dest.joinpath(*parts)
             path.parent.mkdir(parents=True, exist_ok=True)
             with bundle.open(info) as src, path.open("xb") as dst:
                 shutil.copyfileobj(src, dst)
     if not (dest / "install.py").is_file() or installed_version(dest / "plugin") != version:
-        raise ValueError("安装包中的插件名称或版本不匹配")
+        raise ValueError(localize("安装包中的插件名称或版本不匹配"))
 
 
 def running_dispatches(db, log):
@@ -248,11 +268,11 @@ def idle_dispatches(home):
             db.execute("BEGIN IMMEDIATE")
         except sqlite3.OperationalError as exc:
             if "locked" in str(exc).lower():
-                raise TasksRunning("有任务正在启动，请在任务结束后重试更新。") from exc
+                raise TasksRunning(localize("有任务正在启动，请在任务结束后重试更新。")) from exc
             raise
         with dispatch_log.locked(log.with_suffix(".json.os-lock")):
             if running_dispatches(db, log):
-                raise TasksRunning("有任务正在运行，请在任务结束后重试更新。")
+                raise TasksRunning(localize("有任务正在运行，请在任务结束后重试更新。"))
             yield
 
 
@@ -284,11 +304,12 @@ class MonitorUpdates:
                 self.checked_at = time.monotonic()
             version = self.latest["version"] if self.latest else ""
             if self.check_error:
-                state["check_error"] = "暂时无法检查 GitHub 版本"
+                state["check_error"] = localize("暂时无法检查 GitHub 版本")
             elif version:
                 state["latest_release_version"] = version
             if version_number(state["installed_version"]) and version_number(version) > version_number(state["installed_version"]):
                 state.update(available_version=version, release_highlights=self.latest.get("highlights", []),
+                             localized_highlights=self.latest.get("localized_highlights"),
                              major_update=major_notice(state["installed_version"], version))
         return state
 
@@ -301,17 +322,17 @@ class MonitorUpdates:
 
     def install(self, version):
         if not version_number(version):
-            raise ValueError("无效的更新版本")
+            raise ValueError(localize("无效的更新版本"))
         if not self.apply_lock.acquire(blocking=False):
-            raise ValueError("另一个面板正在更新，请稍后刷新")
+            raise ValueError(localize("另一个面板正在更新，请稍后刷新"))
         try:
             current = installed_version(self.root)
             if not version_number(current) or not (self.root / "mcp_config.json").is_file():
-                raise ValueError("请从已安装的 Monitor 面板更新")
+                raise ValueError(localize("请从已安装的 Monitor 面板更新"))
             if current == version:
                 return self.local_state()
             if version_number(version) <= version_number(current) or current != self.loaded_version:
-                raise ValueError("本机版本已变化，请重新加载 Monitor MCP")
+                raise ValueError(localize("本机版本已变化，请重新加载 Monitor MCP"))
             if active_jobs():
                 return {**self.local_state(), "waiting_for_tasks": True}
             release = latest_release()
@@ -319,7 +340,7 @@ class MonitorUpdates:
                 # The user approved exactly the version shown on the button.
                 with self.check_lock:
                     self.latest, self.check_error, self.checked_at = release, "", time.monotonic()
-                raise ValueError("GitHub 正式版已变化，请重新检查后选择新版")
+                raise ValueError(localize("GitHub 正式版已变化，请重新检查后选择新版"))
             with tempfile.TemporaryDirectory(prefix="ag-monitor-update-") as tmp:
                 work = Path(tmp)
                 fetch_package(release, work / "release.zip")
@@ -329,7 +350,7 @@ class MonitorUpdates:
                 if active_jobs():
                     return {**self.local_state(), "waiting_for_tasks": True}
                 cmd = [sys.executable, "-B", str(package / "install.py"), "install", "--force",
-                       "--target-dir", str(self.root), "--update-from", current, "--json"]
+                       "--target-dir", str(self.root), "--update-from", current, "--json", "--lang", active_language()]
                 result = subprocess.run(cmd, cwd=package, stdin=subprocess.DEVNULL, capture_output=True,
                                         encoding="utf-8", errors="replace", timeout=150, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
                 if result.returncode:
@@ -338,7 +359,7 @@ class MonitorUpdates:
                         if installed_version(self.root) == version:
                             return self.local_state()
                     lines = result.stderr.strip().splitlines()
-                    reason = "安装器未能完成更新"
+                    reason = localize("安装器未能完成更新")
                     if lines:
                         try:
                             failure = json.loads(lines[-1])
@@ -349,7 +370,7 @@ class MonitorUpdates:
                             pass
                     raise ValueError(str(reason)[:400])
             if installed_version(self.root) != version:
-                raise ValueError("更新后的版本验收失败")
+                raise ValueError(localize("更新后的版本验收失败"))
             return self.local_state()
         finally:
             self.apply_lock.release()
@@ -362,6 +383,6 @@ def update_result(action, *args):
     try:
         return action(*args)
     except subprocess.TimeoutExpired:
-        return {"error": "安装器响应超时，请核对本机版本后重试"}
+        return {"error": localize("安装器响应超时，请核对本机版本后重试")}
     except (ValueError, OSError, RuntimeError, http.client.HTTPException, zipfile.BadZipFile) as exc:
         return {"error": str(exc)[:400]}

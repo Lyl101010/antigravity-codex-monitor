@@ -1,4 +1,5 @@
 """Attempt-scoped DSH question files. Stdout is never a question or receipt channel."""
+from monitor_language import localize
 import json
 import os
 from pathlib import Path
@@ -58,7 +59,7 @@ class QuestionBridge:
                     del self.forms[qid]
                     continue
             if not req_exists:
-                routing.resolve_native_question(self.job["id"], attempt, qid, "DSH 已撤回提问")
+                routing.resolve_native_question(self.job["id"], attempt, qid, localize("DSH 已撤回提问"))
                 self.pending.pop(qid, None)
                 del self.forms[qid]
                 continue

@@ -120,11 +120,12 @@ class UpdateTests(unittest.TestCase):
     def test_rate_limited_api_uses_project_release_metadata(self):
         for code in (403, 429):
             error = HTTPError(updates.LATEST_API, code, "rate limited", {}, None)
-            body = io.BytesIO(json.dumps({**release_json("2.11.0"), "body": "- **显示更新摘要**：说明"}).encode())
+            body = io.BytesIO(json.dumps({**release_json("2.11.0"), "body": "## 简体中文\n- **显示更新摘要**：说明\n\n## English\n- Update summary"}).encode())
             with patch.object(updates, "open_github", side_effect=[error, body]) as opened:
                 release = updates.latest_release()
                 self.assertEqual(release["version"], "2.11.0")
                 self.assertEqual(release["highlights"], ["显示更新摘要"])
+                self.assertEqual(release["localized_highlights"]["en"], ["Update summary"])
                 self.assertEqual(opened.call_args.args[0], updates.LATEST_METADATA)
 
     def test_local_candidate_reports_published_version_separately(self):

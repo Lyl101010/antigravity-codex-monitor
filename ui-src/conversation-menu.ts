@@ -1,3 +1,4 @@
+import { tr } from './language';
 export type StopTarget = { dispatch_id: string; run_token: string; conversation_id: string; all_history: boolean };
 type Target = { title: string; session_id: string; dispatch_id: string; conversation_id: string; all_history: boolean; stop?: StopTarget };
 export type DeleteReply = { confirmation?: string; count?: number; native?: boolean; executor?: string; deleted?: boolean; dispatch_ids?: string[]; error?: string };
@@ -32,7 +33,7 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
   }
   function hideMenu(restore = false) {
     confirmingStop = false;
-    stopLabel.textContent = '中止本单';
+    stopLabel.textContent = tr("中止本单");
     menu!.hidden = true;
     const button = currentButton();
     button?.setAttribute('aria-expanded', 'false');
@@ -56,7 +57,7 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     const live = !!run && !!current && run.run_token === current.run_token && run.dispatch_id === current.dispatch_id
       && run.conversation_id === current.conversation_id && run.all_history === current.all_history;
     stop.disabled = !run || !live || stopping.has(run.run_token);
-    stop.title = live ? '' : '当前没有可终止的运行任务';
+    stop.title = live ? '' : tr("当前没有可终止的运行任务");
     placeMenu();
   }
   document.addEventListener('click', event => {
@@ -102,7 +103,7 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     const run = chosen.stop;
     if (!confirmingStop) {
       confirmingStop = true;
-      stopLabel.textContent = '确认中止本单';
+      stopLabel.textContent = tr("确认中止本单");
       placeMenu();
       return;
     }
@@ -127,7 +128,7 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     const chosen = target;
     hideMenu();
     title.textContent = chosen.title;
-    description.textContent = '正在核对这段对话的派发记录…';
+    description.textContent = tr("正在核对这段对话的派发记录…");
     error.hidden = true;
     revision = '';
     confirm.disabled = true;
@@ -136,11 +137,11 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     try {
       const plan = await request(chosen, '');
       if (!dialog!.open || target !== chosen) return;
-      if (!plan.confirmation) throw Error(plan.error || '无法读取这段对话的派发记录');
+      if (!plan.confirmation) throw Error(plan.error || tr("无法读取这段对话的派发记录"));
       revision = plan.confirmation;
-      const records = (plan.count ?? 1) > 1 ? plan.count + ' 条派发记录' : '对应的派发记录';
-      description.textContent = '将删除' + (plan.native ? '本机聊天文件及' : '') + records + '。'
-        + (plan.native && plan.executor === 'codex' ? '如有派生的子对话，也会一并删除。' : '');
+      const records = (plan.count ?? 1) > 1 ? plan.count + tr(" 条派发记录") : tr("对应的派发记录");
+      description.textContent = tr("将删除") + (plan.native ? tr("本机聊天文件及") : '') + records + tr('。')
+        + (plan.native && plan.executor === 'codex' ? tr("如有派生的子对话，也会一并删除。") : '');
       confirm.disabled = false;
     } catch (e) {
       if (!dialog!.open || target !== chosen) return;
@@ -161,11 +162,11 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     if (!target || !revision || deleting) return;
     deleting = true;
     confirm.disabled = cancel.disabled = true;
-    confirm.textContent = '正在删除…';
+    confirm.textContent = tr("正在删除…");
     error.hidden = true;
     try {
       const reply = await request(target, revision);
-      if (!reply.deleted) throw Error(reply.error || '删除未完成');
+      if (!reply.deleted) throw Error(reply.error || tr("删除未完成"));
       deleted(target, reply.dispatch_ids || []);
       dialog!.close();
     } catch (e) {
@@ -174,7 +175,7 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     } finally {
       deleting = false;
       cancel.disabled = confirm.disabled = false;
-      confirm.textContent = '永久删除';
+      confirm.textContent = tr("永久删除");
     }
   };
   return refresh;

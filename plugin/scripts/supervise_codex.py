@@ -13,6 +13,7 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from monitor_language import localize
 import dispatch_log as ledger
 from executables import codex_command
 from windows_job import protect_windows_children
@@ -99,12 +100,12 @@ def configure_exec_resume(cli_command, entry):
             # A CLI -c override alone does not replace the tier stored in an existing thread.
             result = await request(3, "thread/resume", {"threadId": sid, "serviceTier": tier})
             if result.get("thread", {}).get("id") != sid:
-                raise ValueError("Codex 返回的会话与续跑请求不符")
+                raise ValueError(localize("Codex 返回的会话与续跑请求不符"))
 
     try:
         asyncio.run(asyncio.wait_for(apply(), TIMEOUT))
     except asyncio.TimeoutError as exc:
-        raise ValueError("读取 Codex 续跑速度配置超时，请重试") from exc
+        raise ValueError(localize("读取 Codex 续跑速度配置超时，请重试")) from exc
 
 
 def launch_spec(args, prompt):

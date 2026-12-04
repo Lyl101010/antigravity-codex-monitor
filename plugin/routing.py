@@ -1,4 +1,5 @@
 """Durable per-conversation choices and dispatches shared by MCP and the worker."""
+from monitor_language import localize
 import json
 import os
 import pathlib
@@ -32,7 +33,7 @@ def database():
 
 def availability():
     return {key: ({"available": True} if executable(key) else
-                  {"available": False, "reason": f"{key} 未通过启动检测，请检查安装或自定义路径"})
+                  {"available": False, "reason": localize("{0} 未通过启动检测，请检查安装或自定义路径", key)})
             for key in EXECUTORS}
 
 
@@ -75,7 +76,7 @@ def connection(write=False):
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc).lower():
                     raise
-                raise ValueError("Monitor 正在更新或写入任务记录，请稍后用原派单编号重试。") from exc
+                raise ValueError(localize("Monitor 正在更新或写入任务记录，请稍后用原派单编号重试。")) from exc
             db.execute("CREATE TABLE IF NOT EXISTS routes (conversation TEXT PRIMARY KEY, executor TEXT NOT NULL)")
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY, conversation TEXT NOT NULL, prompt TEXT NOT NULL, cwd TEXT NOT NULL,
@@ -225,7 +226,7 @@ def is_identity(value):
 
 def identity(value):
     if not is_identity(value):
-        raise ValueError("缺少有效的对话或派单 ID")
+        raise ValueError(localize("缺少有效的对话或派单 ID"))
     return value
 
 
@@ -255,9 +256,8 @@ class ResourceConflictError(ValueError):
 
     def __init__(self, conflicts):
         self.conflicts = conflicts
-        details = "；".join(f"{'原生会话' if c['kind'] == 'session' else '工作目录'} "
-                            f"{c['path']} 由派单 {c['dispatch_id']} 占用" for c in conflicts)
-        super().__init__(f"资源冲突：{details}。请等待旧单结束，或先在面板中止旧单后重试。")
+        details = "；".join(localize("{0} {1} 由派单 {2} 占用", localize('原生会话') if c['kind'] == 'session' else localize('工作目录'), c['path'], c['dispatch_id']) for c in conflicts)
+        super().__init__(localize("资源冲突：{0}。请等待旧单结束，或先在面板中止旧单后重试。", details))
 
 
 def release_resources(db, dispatch_id, attempt_id):
@@ -286,7 +286,7 @@ def active_leases(db, kind, job_id, handing_off=""):
 
 def claim_session(db, job, session, handing_off=""):
     if db.execute("SELECT 1 FROM deleting_sessions WHERE executor=? AND native=?", (job["executor"], session)).fetchone():
-        raise ValueError("正在删除这段原生会话，请等待删除完成")
+        raise ValueError(localize("正在删除这段原生会话，请等待删除完成"))
     key = f"session:{job['executor']}:{session}"
     conflicts = [dict(row) for row in active_leases(db, "session", job["id"], handing_off) if row["resource_key"] == key]
     if conflicts:
@@ -373,7 +373,7 @@ def normalize_model(value):
     if isinstance(value, str):
         value = value.strip(" ")
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value):
-        raise ValueError("模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-")
+        raise ValueError(localize("模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-"))
     return value
 
 
@@ -388,9 +388,9 @@ def conversation_settings(db, conversation):
 
 def require_override(policy):
     if policy != "allow_override":
-        guide = (f"请将 {POLICY_ENV} 设为 allow_override 后重载 Monitor。" if POLICY_ENV in os.environ
-                 else "请在面板的 Codex 模型设置中开启「自定义」。")
-        raise ModelPolicyError("model_override_locked", "Codex 模型当前跟随配置。" + guide)
+        guide = (localize("请将 {0} 设为 allow_override 后重载 Monitor。", POLICY_ENV) if POLICY_ENV in os.environ
+                 else localize("请在面板的 Codex 模型设置中开启「自定义」。"))
+        raise ModelPolicyError("model_override_locked", localize("Codex 模型当前跟随配置。") + guide)
 
 
 def freeze_model(db, job, executor, retry, policy, panel_model):
@@ -399,7 +399,7 @@ def freeze_model(db, job, executor, retry, policy, panel_model):
         require_override(policy)
     if executor != "codex":
         if requested:
-            raise ModelPolicyError("model_requires_codex", "本单指定了 Codex 模型，请切换到 Codex 或移除模型参数。")
+            raise ModelPolicyError("model_requires_codex", localize("本单指定了 Codex 模型，请切换到 Codex 或移除模型参数。"))
         return
     if retry and job["codex_model_source"]:
         return
@@ -433,14 +433,14 @@ def check_resume(db, conversation, session, executor):
         owners.add("codex")
     if executor not in owners:
         expected = "、".join(sorted(owners))
-        raise ValueError(f"续接原会话需要 {expected}，请切回原执行器或新开任务" if expected
-                         else "当前对话找不到该原生会话，请核对会话编号或新开任务")
+        raise ValueError(localize("续接原会话需要 {0}，请切回原执行器或新开任务", expected) if expected
+                         else localize("当前对话找不到该原生会话，请核对会话编号或新开任务"))
 
 
 def start_job(db, job_id, executor, *, retry=False, handing_off=""):
     import updates
     if updates.monitor.local_state()["reload_required"]:
-        raise ValueError("Monitor 已更新，请重新加载 Monitor MCP 后用原派单编号重试。")
+        raise ValueError(localize("Monitor 已更新，请重新加载 Monitor MCP 后用原派单编号重试。"))
     job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
     policy, panel_model, effort, speed = conversation_settings(db, job["conversation"])
     freeze_model(db, job, executor, retry, policy, panel_model)
@@ -528,18 +528,18 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
     identity(parent_dispatch_id)
     identity(dispatch_id)
     if not isinstance(reply, str) or not reply.strip() or len(reply) > 1_000_000:
-        raise ValueError("请提供非空回复，最多 1,000,000 个字符")
+        raise ValueError(localize("请提供非空回复，最多 1,000,000 个字符"))
     if origin not in ("agent", "panel"):
-        raise ValueError("无效的续跑来源")
+        raise ValueError(localize("无效的续跑来源"))
     if effort is not None and effort not in EFFORTS:
-        raise ValueError("无效的推理档位")
+        raise ValueError(localize("无效的推理档位"))
     if codex_speed is not None and codex_speed not in CODEX_SPEEDS:
-        raise ValueError("无效的 Codex 速度")
+        raise ValueError(localize("无效的 Codex 速度"))
     codex_model = normalize_model(codex_model)
     parent = db.execute("SELECT * FROM jobs WHERE id=? AND conversation=?",
                         (parent_dispatch_id, conversation)).fetchone()
     if not parent:
-        raise ValueError("当前对话找不到该父派单")
+        raise ValueError(localize("当前对话找不到该父派单"))
     effort = effort or parent["effort"]
     spec = (conversation, parent_dispatch_id, reply, origin, effort, codex_speed, codex_model)
     old = db.execute("""SELECT conversation,parent_dispatch_id,prompt,origin,
@@ -547,24 +547,24 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
                         requested_codex_model FROM jobs WHERE id=?""", (dispatch_id,)).fetchone()
     if old:
         if tuple(old) != spec:
-            raise ValueError("该派单 ID 已用于其他请求，请使用新的 dispatch_id")
+            raise ValueError(localize("该派单 ID 已用于其他请求，请使用新的 dispatch_id"))
         return _dispatch_receipt(db, conversation, dispatch_id, replayed=True)
     waiting = from_question and parent["status"] == "running"
     if (not waiting and parent["status"] not in ("completed", "aborted", "failed")) or parent["started"] is None:
-        raise ValueError("父派单须已启动并结束，请等待完成或先中止")
+        raise ValueError(localize("父派单须已启动并结束，请等待完成或先中止"))
     executor = parent["executor"]
     trace = json.loads(parent["trace"])
     session = continuation_session(executor, trace, parent["native_session_id"])
     if not session:
-        raise ValueError("父派单缺少有效的执行器或原生会话 ID")
+        raise ValueError(localize("父派单缺少有效的执行器或原生会话 ID"))
     cwd = trace.get("workdir")
     if not cwd or not pathlib.Path(cwd).is_absolute() or not pathlib.Path(cwd).is_dir():
-        raise ValueError("找不到父派单的工作目录")
+        raise ValueError(localize("找不到父派单的工作目录"))
     if expected_parent_revision and expected_parent_revision != dispatch_status.summary(conversation, parent_dispatch_id, db=db)["revision"]:
-        raise ParentRevisionError("会话已更新，请刷新后重试")
+        raise ParentRevisionError(localize("会话已更新，请刷新后重试"))
     head = native_session_head(db, executor, session)
     if head["id"] != parent_dispatch_id and head["status"] != "running":
-        raise ValueError("原生会话已有更新的轮次，请刷新后从最新一轮续跑")
+        raise ValueError(localize("原生会话已有更新的轮次，请刷新后从最新一轮续跑"))
     # start_job claims the session and workspace before spawning. A running head
     # produces the same structured lease conflict as any other dispatch.
     stamp = now_ms()
@@ -585,7 +585,7 @@ def _touch_interaction(db, dispatch):
 def _question_job(db, conversation, dispatch, attempt):
     row = db.execute("SELECT * FROM jobs WHERE conversation=? AND id=?", (conversation, dispatch)).fetchone()
     if not row or (row["attempt_id"] or "") != attempt:
-        raise ValueError("找不到属于当前对话和执行轮次的派单")
+        raise ValueError(localize("找不到属于当前对话和执行轮次的派单"))
     return row
 
 
@@ -614,20 +614,20 @@ def _record_question(db, conversation, dispatch_id, question_id, *, attempt_id, 
     job = _question_job(db, identity(conversation), identity(dispatch_id), attempt_id)
     registered = job["native_session_id"] or json.loads(job["trace"]).get("session_id")
     if native_session_id and registered and native_session_id != registered:
-        raise ValueError("提问原生会话与派单不符")
+        raise ValueError(localize("提问原生会话与派单不符"))
     if job["status"] not in ("running", "completed", "aborted", "failed") or job["executor"] not in EXECUTORS:
-        raise ValueError("派单尚未启动")
+        raise ValueError(localize("派单尚未启动"))
     if not isinstance(source_event_key, str) or not source_event_key:
-        raise ValueError("缺少原生提问事件 ID")
+        raise ValueError(localize("缺少原生提问事件 ID"))
     if executor is not None and executor != job["executor"]:
-        raise ValueError("提问执行器与派单不符")
+        raise ValueError(localize("提问执行器与派单不符"))
     old = db.execute("SELECT * FROM questions WHERE dispatch_id=? AND attempt_id=? AND source_event_key=?",
                      (dispatch_id, attempt_id, source_event_key)).fetchone()
     if old:
         return _public_question(old)
     items = payload.get("questions") if isinstance(payload, dict) else payload
     if not isinstance(items, list) or not items or not all(isinstance(q, dict) for q in items):
-        raise ValueError("请提供完整的问题数组")
+        raise ValueError(localize("请提供完整的问题数组"))
     qid = identity(question_id) if question_id is not None else uuid.uuid4().hex
     stamp = now_ms()
     key = (conversation, dispatch_id, qid)
@@ -684,7 +684,7 @@ def interaction_snapshot(db, dispatch_id, attempt_id, version):
 def _get_reply(db, rid):
     row = db.execute(_REPLY_AND_QUESTION + " WHERE r.reply_id=?", (identity(rid),)).fetchone()
     if row is None:
-        raise ValueError("找不到该答题回执")
+        raise ValueError(localize("找不到该答题回执"))
     return row
 
 
@@ -701,7 +701,7 @@ def _continue_reply(db, reply):
             UNION SELECT j.id,j.parent_dispatch_id FROM jobs j JOIN chain c ON c.parent=j.id WHERE j.conversation=?)
             SELECT 1 FROM chain WHERE id=?""", (head["id"], job["conversation"], job["conversation"], parent)).fetchone()
         if not descendant:
-            raise ValueError("原生会话已由其他任务接续，无法转交这条回答")
+            raise ValueError(localize("原生会话已由其他任务接续，无法转交这条回答"))
         if head["status"] == "running":
             db.execute("INSERT OR REPLACE INTO queued_answers VALUES (?,?)", (reply["reply_id"], head["id"]))
             db.execute("UPDATE questions SET state='answering',revision=revision+1 WHERE dispatch_id=? AND question_id=?",
@@ -724,28 +724,28 @@ def submit_question_reply(conversation, dispatch_id, question_id, reply_id, answ
     key = (identity(conversation), identity(dispatch_id), identity(question_id))
     identity(reply_id)
     if origin not in ("agent", "panel") or not isinstance(answers, (dict, list)) or not answers:
-        raise ValueError("请提供答题来源和非空答案")
+        raise ValueError(localize("请提供答题来源和非空答案"))
     encoded = json.dumps(answers, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
     reap_interrupted()
     with connection(True) as db:
         question = db.execute("SELECT * FROM questions WHERE conversation_id=? AND dispatch_id=? AND question_id=?", key).fetchone()
         if not question or (attempt_id and question["attempt_id"] != attempt_id):
-            raise ValueError("当前对话或执行轮次找不到该问题")
+            raise ValueError(localize("当前对话或执行轮次找不到该问题"))
         old = db.execute(_REPLY_AND_QUESTION + " WHERE r.reply_id=?", (reply_id,)).fetchone()
         if old:
             if tuple(old[k] for k in ("conversation_id", "dispatch_id", "question_id")) != key or old["answers_json"] != encoded:
-                raise ValueError("reply_id 已用于不同的问题或答案")
+                raise ValueError(localize("reply_id 已用于不同的问题或答案"))
             return _reply_receipt(old)
         job = _question_job(db, conversation, dispatch_id, question["attempt_id"])
         if expected_question_revision is not None and expected_question_revision != question["revision"]:
-            raise ParentRevisionError("问题版本已更新，请刷新后重试")
+            raise ParentRevisionError(localize("问题版本已更新，请刷新后重试"))
         if question["state"] != "open":
-            raise ValueError("该问题已关闭或已提交")
+            raise ValueError(localize("该问题已关闭或已提交"))
         live = job["status"] == "running" and question["reply_route"] != "continue_session"
         if not live and question["kind"] == "approval":
-            raise ValueError("原生审批请求已失效")
+            raise ValueError(localize("原生审批请求已失效"))
         if job["status"] not in ("running", "completed", "aborted", "failed"):
-            raise ValueError("派单尚未启动")
+            raise ValueError(localize("派单尚未启动"))
         stamp = now_ms()
         items = _public_question(question)["questions"]
         if question["kind"] in ("user_input", "approval") and (all(item.get("id") for item in items) or question["source"] in ("codex_rpc", "dsh_question", "codex_approval")):
@@ -759,7 +759,7 @@ def submit_question_reply(conversation, dispatch_id, question_id, reply_id, answ
                     choices = values[item["id"]]
                     if ((not item.get("multiSelect") and len(choices) > 1)
                             or sum(v not in labels for v in choices) > 1):
-                        raise ValueError("答案超出了本题可选数量")
+                        raise ValueError(localize("答案超出了本题可选数量"))
         summary = "\n".join(str(item.get("question") or item.get("header") or "") for item in items)
         summary = f"{summary}\n用户回复：{encoded}"
         db.execute("""INSERT INTO question_replies (conversation_id,dispatch_id,question_id,reply_id,attempt_id,
@@ -816,7 +816,7 @@ def mark_reply_delivered(reply_id, *, delivery_note=""):
         if reply["state"] == "delivered":
             return _reply_receipt(reply)
         if reply["state"] != "claimed":
-            raise ValueError("该回答未被当前工作进程认领")
+            raise ValueError(localize("该回答未被当前工作进程认领"))
         stamp = now_ms()
         db.execute("""UPDATE question_replies SET state='delivered',delivered_ms=?,updated_ms=?,delivery_note=?
                       WHERE reply_id=?""", (stamp, stamp, delivery_note, reply_id))
@@ -835,7 +835,7 @@ def mark_reply_fallback_continue(reply_id):
         kind = db.execute("SELECT kind FROM questions WHERE dispatch_id=? AND question_id=?",
                           (reply["dispatch_id"], reply["question_id"])).fetchone()[0]
         if kind == "approval" or reply["state"] not in ("accepted", "claimed"):
-            raise ValueError("该回答无法续跑")
+            raise ValueError(localize("该回答无法续跑"))
         _continue_reply(db, reply)
         return _reply_receipt(_get_reply(db, reply_id))
 
@@ -874,7 +874,7 @@ def update_forwarded_answer(db, job, *, delivered=False):
     else:
         attempted = bool(json.loads(job["trace"]).get("sending_prompt"))
         state = "uncertain" if attempted else "failed"
-        reason = "续跑已结束，执行器未确认接收" if attempted else "续跑在转交答案前结束，可重新提交"
+        reason = localize("续跑已结束，执行器未确认接收") if attempted else localize("续跑在转交答案前结束，可重新提交")
         db.execute("UPDATE question_replies SET state=?,error_message=?,updated_ms=? WHERE reply_id=?",
                    (state, reason, stamp, forwarded["reply_id"]))
         if not attempted:
@@ -910,9 +910,9 @@ def finish_question_attempt(db, dispatch_id, attempt_id):
         AND r.state IN ('accepted','claimed') AND NOT EXISTS (SELECT 1 FROM queued_answers a WHERE a.reply_id=r.reply_id)""", (dispatch_id, attempt_id or "")).fetchall()
     for reply in replies:
         uncertain = reply["state"] == "claimed"
-        reason = "连接已关闭，送达情况未知" if uncertain else "原生审批请求已失效"
+        reason = localize("连接已关闭，送达情况未知") if uncertain else localize("原生审批请求已失效")
         if not uncertain and job["status"] == "aborted":
-            reason = "任务已中止，回答未送达"
+            reason = localize("任务已中止，回答未送达")
         elif not uncertain and reply["kind"] != "approval":
             db.execute("SAVEPOINT fallback")
             try:
@@ -963,17 +963,17 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
     identity(job_id)
     codex_model = normalize_model(codex_model)
     if codex_speed is not None and codex_speed not in CODEX_SPEEDS:
-        raise ValueError("无效的 Codex 速度")
+        raise ValueError(localize("无效的 Codex 速度"))
     if resume:
         identity(resume)
     if not prompt.strip() or len(prompt) > 1_000_000:
-        raise ValueError("请提供有效的任务内容")
+        raise ValueError(localize("请提供有效的任务内容"))
     if cwd and not pathlib.Path(cwd).is_absolute():
-        raise ValueError("工作目录须为绝对路径")
+        raise ValueError(localize("工作目录须为绝对路径"))
     if cwd and not pathlib.Path(cwd).is_dir():
-        raise ValueError("找不到任务工作目录")
+        raise ValueError(localize("找不到任务工作目录"))
     if mode not in ("write", "read-only") or effort not in EFFORTS:
-        raise ValueError("无效的任务模式或推理档位")
+        raise ValueError(localize("无效的任务模式或推理档位"))
     cwd = str(pathlib.Path(cwd).resolve()) if cwd else ""
     # Version probes can start external programs. They must not hold the job ledger's write lock.
     available = [key for key in EXECUTORS if executable(key)]
@@ -989,10 +989,10 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
             speed_changed = (input_speed[0] != codex_speed if input_speed is not None else
                              codex_speed is not None and old["requested_speed"] != codex_speed)
             if old["parent_dispatch_id"] or tuple(old[:len(spec)]) != spec or speed_changed:
-                raise ValueError("该派单 ID 已用于其他任务；提交新一轮时请生成新的 dispatch_id")
+                raise ValueError(localize("该派单 ID 已用于其他任务；提交新一轮时请生成新的 dispatch_id"))
             if old["status"] == "failed" and failed_before_launch(old["trace"]):
                 if old["executor"] not in available:
-                    raise ValueError(f"未找到 {old['executor']} 命令，请重试检测或改选执行器")
+                    raise ValueError(localize("未找到 {0} 命令，请重试检测或改选执行器", old['executor']))
                 start_job(db, job_id, old["executor"], retry=True)
                 return _dispatch_receipt(db, conversation, job_id, replayed=False)
             if old["status"] != "pending":
@@ -1004,9 +1004,9 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
             db.execute("INSERT INTO dispatch_inputs(id,speed) VALUES (?,?)", (job_id, codex_speed))
         route = saved_executor(db, conversation)
         if route in unhealthy:
-            raise ValueError(f"对话已选 {route}，该执行器暂时不可用，请重新检测或在面板切换执行器。")
+            raise ValueError(localize("对话已选 {0}，该执行器暂时不可用，请重新检测或在面板切换执行器。", route))
         if not available:
-            raise ValueError("未检测到 Codex 或 DSH，请安装并配置其中一个执行器后重试派单")
+            raise ValueError(localize("未检测到 Codex 或 DSH，请安装并配置其中一个执行器后重试派单"))
         if old and len(available) > 1:
             if codex_model:
                 require_override(conversation_settings(db, conversation)[0])
@@ -1060,18 +1060,18 @@ def cancel_pending(conversation, job_id):
         changed = db.execute("""UPDATE jobs SET status='aborted',updated=?,ended_ms=?
             WHERE conversation=? AND id=? AND status='pending'""", (stamp, stamp, conversation, job_id)).rowcount
         if not changed:
-            raise ValueError("当前对话已无这笔待派单，请刷新面板。")
+            raise ValueError(localize("当前对话已无这笔待派单，请刷新面板。"))
         return _dispatch_receipt(db, conversation, job_id, replayed=False)
 
 
 def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_speed=None):
     identity(conversation)
     if executor not in EXECUTORS:
-        raise ValueError("请选择 Codex 或 DSH")
+        raise ValueError(localize("请选择 Codex 或 DSH"))
     if codex_speed is not None and (not job_id or executor != "codex" or codex_speed not in CODEX_SPEEDS):
-        raise ValueError("请仅为这笔 Codex 派单选择随配置、标准或 Fast")
+        raise ValueError(localize("请仅为这笔 Codex 派单选择随配置、标准或 Fast"))
     if conversation_speed is not None and (not job_id or conversation_speed not in CODEX_SPEEDS):
-        raise ValueError("请选择随配置、标准或 Fast")
+        raise ValueError(localize("请选择随配置、标准或 Fast"))
     available = executable(executor)
     reap_interrupted()
     with launch_transaction(job_id) as db:
@@ -1079,17 +1079,17 @@ def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_
             job = db.execute("SELECT status,executor FROM jobs WHERE conversation=? AND id=?",
                              (conversation, identity(job_id))).fetchone()
             if not job:
-                raise ValueError("找不到该对话的待派任务")
+                raise ValueError(localize("找不到该对话的待派任务"))
             if job["status"] != "pending":
                 if job["executor"] != executor:
-                    raise ValueError("该任务已经派出")
+                    raise ValueError(localize("该任务已经派出"))
                 return _dispatch_receipt(db, conversation, job_id, replayed=True)
         elif db.execute("SELECT 1 FROM jobs WHERE conversation=? AND status='pending'", (conversation,)).fetchone():
-            raise ValueError("请在待派任务上选择执行器")
+            raise ValueError(localize("请在待派任务上选择执行器"))
         elif not has_dispatched(db, conversation):
-            raise ValueError("首次派单时，请在弹窗中选择执行器")
+            raise ValueError(localize("首次派单时，请在弹窗中选择执行器"))
         if not available:
-            raise ValueError(f"未找到 {executor} 命令，请安装后重试检测")
+            raise ValueError(localize("未找到 {0} 命令，请安装后重试检测", executor))
         if job_id:
             if codex_speed is not None:
                 db.execute("UPDATE jobs SET requested_speed=? WHERE id=?", (codex_speed, job_id))
@@ -1103,13 +1103,13 @@ def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_
 def set_speed(conversation, speed, job_id=""):
     identity(conversation)
     if speed not in CODEX_SPEEDS:
-        raise ValueError("请选择随配置、标准或 Fast")
+        raise ValueError(localize("请选择随配置、标准或 Fast"))
     with connection(True) as db:
         if job_id:
             updated = db.execute("UPDATE jobs SET requested_speed=? WHERE conversation=? AND id=? AND status='pending'",
                                  (speed, conversation, identity(job_id)))
             if not updated.rowcount:
-                raise ValueError("这笔任务已经派出或不属于当前对话")
+                raise ValueError(localize("这笔任务已经派出或不属于当前对话"))
         _write_speed(db, conversation, speed)
 
 
@@ -1124,16 +1124,16 @@ def save_model_settings(conversation, *, policy=None, model=None, effort=None):
         db.execute("INSERT OR IGNORE INTO conversation_settings(conversation) VALUES (?)", (conversation,))
         if policy is not None:
             if policy not in MODEL_POLICIES:
-                raise ValueError("无效的 Codex 模型策略")
+                raise ValueError(localize("无效的 Codex 模型策略"))
             if POLICY_ENV in os.environ:
-                raise ValueError("模型策略由环境配置管理")
+                raise ValueError(localize("模型策略由环境配置管理"))
             db.execute("UPDATE conversation_settings SET policy=? WHERE conversation=?", (policy, conversation))
         if model is not None:
             require_override(conversation_settings(db, conversation)[0])
             db.execute("UPDATE conversation_settings SET model=? WHERE conversation=?", (normalize_model(model), conversation))
         if effort is not None:
             if effort and effort not in EFFORTS:
-                raise ValueError("无效的推理档位")
+                raise ValueError(localize("无效的推理档位"))
             db.execute("UPDATE conversation_settings SET effort=? WHERE conversation=?", (effort or None, conversation))
 
 

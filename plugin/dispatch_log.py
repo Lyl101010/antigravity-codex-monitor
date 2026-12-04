@@ -13,8 +13,10 @@ import sys
 import tempfile
 import time
 if __package__:
+    from .monitor_language import localize
     from .codex_paths import codex_home
 else:
+    from monitor_language import localize
     from codex_paths import codex_home
 
 
@@ -134,7 +136,7 @@ def publish(path, entry, *, first=False):
                 if db.execute("PRAGMA user_version").fetchone()[0] >= 10 and db.execute(
                     "SELECT 1 FROM deleting_sessions WHERE executor='codex' AND native=?", (entry["session_id"],)
                 ).fetchone():
-                    raise ValueError("正在删除这段原生会话，请等待删除完成")
+                    raise ValueError(localize("正在删除这段原生会话，请等待删除完成"))
         rows = read(path)
         rows = [r for r in rows if isinstance(r, dict)]
         previous = next((r for r in rows if r.get("dispatch_id") == entry["dispatch_id"]), None)
@@ -142,7 +144,7 @@ def publish(path, entry, *, first=False):
             if not first:
                 return  # A late callback belongs to an earlier launch with the same public ID.
             if previous.get("status") == "running" and active(path, previous) is True:
-                raise ValueError("该派单编号仍在运行，请为新任务使用其他编号")
+                raise ValueError(localize("该派单编号仍在运行，请为新任务使用其他编号"))
         rows = [r for r in rows if r.get("dispatch_id") != entry["dispatch_id"]] + [entry]
         # Keep every live run and enough terminal history to fill the normal window.
         history = [i for i, r in enumerate(rows) if r.get("status") != "running"]
@@ -216,15 +218,15 @@ def request_stop(dispatch_id, expected_token="", path=None, *, attempt_id=None):
         if attempt_id and (not row or row.get("attempt_id") != attempt_id or row.get("status") != "running"):
             # The DB flag also covers the interval before this attempt publishes its lease.
             if expected_token:
-                raise ValueError("这笔任务已结束或已重新启动")
+                raise ValueError(localize("这笔任务已结束或已重新启动"))
             return
         if not row or row.get("status") != "running":
-            raise ValueError("这笔任务已结束或找不到记录")
+            raise ValueError(localize("这笔任务已结束或找不到记录"))
         if expected_token and row.get("run_token") != expected_token:
-            raise ValueError("这笔任务已经重新启动，请刷新后重试")
+            raise ValueError(localize("这笔任务已经重新启动，请刷新后重试"))
         lease = lease_path(path, row)
         if not lease or active(path, row) is not True:
-            raise ValueError("这笔任务当前没有可确认的本机启动器")
+            raise ValueError(localize("这笔任务当前没有可确认的本机启动器"))
         # The owner watches its own random token and terminates only its own child.
         lease.with_suffix(".cancel").touch()
 
@@ -237,14 +239,14 @@ def mark_legacy_ended(dispatch_id, path=None):
         rows = read(path)
         row = next((r for r in rows if isinstance(r, dict) and r.get("dispatch_id") == dispatch_id), None)
         if not row or row.get("status") != "running" or row.get("run_token"):
-            raise ValueError("仅支持手动归档仍显示运行中的旧版记录")
+            raise ValueError(localize("仅支持手动归档仍显示运行中的旧版记录"))
         with routing.connection() as db:
             job = db.execute("SELECT status,trace FROM jobs WHERE id=?", (dispatch_id,)).fetchone() if db else None
         if job and job["status"] == "running":
             trace = json.loads(job["trace"])
             pid = trace.get("worker") or trace.get("launch_pid")
             if not pid or routing.worker_alive(pid):
-                raise ValueError("派单后台仍在运行，请先确认任务已结束")
+                raise ValueError(localize("派单后台仍在运行，请先确认任务已结束"))
         row.update(status="aborted", ended_at=stamp(), end_reason="user_confirmed")
         write(path, rows)
 
@@ -258,9 +260,9 @@ if __name__ == "__main__":
     try:
         if args.cancel:
             request_stop(args.cancel)
-            print("已请求中止该任务")
+            print(localize("已请求中止该任务"))
         else:
             mark_legacy_ended(args.mark_ended)
-            print("这笔旧记录已标记为已中止")
+            print(localize("这笔旧记录已标记为已中止"))
     except (OSError, ValueError) as exc:
         parser.exit(1, str(exc) + "\n")

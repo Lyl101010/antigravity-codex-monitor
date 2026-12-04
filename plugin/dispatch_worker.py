@@ -1,4 +1,5 @@
 """Run one claimed dispatch outside the lifetime of its MCP panel."""
+from monitor_language import localize
 from contextlib import ExitStack, nullcontext
 import json
 import os
@@ -174,7 +175,7 @@ def project_event(trace, record, stamp, *, detect_final=True):
         if trace["events"] and trace["events"][-1].get("text") == trace["final_message"]:
             trace["events"].pop()
     elif kind == "error":
-        trace["events"].append(dict(kind="commentary", ts="", text=record.get("message") or "DSH 执行失败"))
+        trace["events"].append(dict(kind="commentary", ts="", text=record.get("message") or localize("DSH 执行失败")))
     elif kind != "status":
         return False
     # Opening a Session alone is not an execution step.
@@ -192,7 +193,7 @@ def publish_session(job, trace, session):
 def dsh_command(cwd, env):
     cli = routing.executable("dsh")
     if not cli:
-        raise ValueError("找不到 DSH 启动程序")
+        raise ValueError(localize("找不到 DSH 启动程序"))
     shim = Path(cli)
     if os.name == "nt" and shim.suffix.lower() in (".cmd", ".bat"):
         # Invoke the entry point of the bundled Windows shim without passing cwd through cmd.exe.
@@ -205,7 +206,7 @@ def dsh_command(cwd, env):
                 entry = archive / "dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js"
                 return [str(electron), "--expose-internals", str(entry)]
         if str(cwd).startswith("\\\\"):
-            raise ValueError("当前 DSH 批处理启动器无法在 UNC 工作目录运行，请使用原生可执行文件")
+            raise ValueError(localize("当前 DSH 批处理启动器无法在 UNC 工作目录运行，请使用原生可执行文件"))
     return [cli]
 
 
@@ -266,7 +267,7 @@ def run_dsh(job, trace, diagnostics, control=None):
                         continue
                     session = record.get("sessionId", "")
                     if not session or (job["resume"] and session != job["resume"]):
-                        raise ValueError("DSH 返回的原生会话与派单不符")
+                        raise ValueError(localize("DSH 返回的原生会话与派单不符"))
                     if trace.get("session_id") and trace["session_id"] != session:
                         continue
                     actual = record.get("cwd")
@@ -275,7 +276,7 @@ def run_dsh(job, trace, diagnostics, control=None):
                     except OSError:
                         correct = False
                     if not correct:
-                        raise ValueError(f"DSH 启动目录与派单不符：期望 {cwd}，实际 {actual}")
+                        raise ValueError(localize("DSH 启动目录与派单不符：期望 {0}，实际 {1}", cwd, actual))
                     publish_session(job, trace, session)
                     if job.get("conversation"):
                         try:
@@ -284,7 +285,7 @@ def run_dsh(job, trace, diagnostics, control=None):
                             dsh_groups.enqueue(trace["session_id"], cwd, title)
                             names.sync_title(cwd, title)
                         except OSError as error:
-                            trace["events"].append(dict(kind="commentary", ts="", text=f"DSH 工作区登记失败：{error}"))
+                            trace["events"].append(dict(kind="commentary", ts="", text=localize("DSH 工作区登记失败：{0}", error)))
                 elif record.get("type") == "final" and not current_assistant_message(trace, record):
                     continue
                 elif project_event(trace, record, routing.now_ms()):
@@ -339,7 +340,7 @@ def project_codex_command(trace, record, stamp):
 def run_codex(job, trace, diagnostics):
     cli = routing.executable("codex")
     if not cli:
-        raise ValueError("找不到 Codex 启动程序")
+        raise ValueError(localize("找不到 Codex 启动程序"))
     if os.environ.get("ANTIGRAVITY_MONITOR_CODEX_TRANSPORT") != "exec":
         import codex_app_server
         return codex_app_server.run(cli, job, trace, diagnostics, sys.modules[__name__])
@@ -405,7 +406,7 @@ def run_codex(job, trace, diagnostics):
             code = child.wait()
             if code:
                 trace["events"].append(dict(kind="commentary", ts="",
-                    text=error_message or f"Codex CLI 退出，状态码 {code}。"))
+                    text=error_message or localize("Codex CLI 退出，状态码 {0}。", code)))
     if code in (130, 137, 143, -1073741510, 3221225786) or code < 0:
         return "aborted"
     return "completed" if code == 0 else "failed"
@@ -431,7 +432,7 @@ def dsh_handoff(job, trace):
                 break
     history = "\n\n".join(reversed(recent))
     trace["handoff_from"] = job["resume"]
-    trace["events"].append(dict(kind="commentary", ts="", text="已在 Git 工作副本新开 DSH 会话，接续原会话的任务和回复。"))
+    trace["events"].append(dict(kind="commentary", ts="", text=localize("已在 Git 工作副本新开 DSH 会话，接续原会话的任务和回复。")))
     prompt = f"以下是原会话记录。本轮在当前 Git 工作副本内工作，历史项目路径对应副本中的同一位置。\n{history}\n\n本轮任务\n{job['prompt']}"
     return dict(job, resume="", prompt=prompt)
 
