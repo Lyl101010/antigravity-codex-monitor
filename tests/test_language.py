@@ -75,8 +75,15 @@ window.addEventListener('message',({source,data})=>{
   if(name)writes.push(name);
 });
 async function change(lang){
-  q('#more-btn').click();q('[data-target=language-btn]').click();
+  if(q('#language-btn').getBoundingClientRect().width)q('#language-btn').click();
+  else {q('#more-btn').click();q('[data-target=language-btn]').click();}
   check(q('#language-dialog').open,'language menu did not open');
+  const english=doc().documentElement.lang==='en';
+  check(q('#language-title').textContent===(english?'Language':'语言'),'language heading');
+  check(q('.language-close').getAttribute('aria-label')===(english?'Close':'关闭'),'close button label');
+  check(q('.language-options [aria-pressed=true]').dataset.language===doc().documentElement.lang,'selected language');
+  const dialog=q('#language-dialog');
+  check(dialog.scrollWidth<=dialog.clientWidth&&dialog.getBoundingClientRect().right<=frame.clientWidth,'language picker overflow');
   q('[data-language="'+lang+'"]').click();
   await until(()=>doc().documentElement.lang===lang&&!q('#language-dialog').open,'language switch');
 }
@@ -104,12 +111,15 @@ async function start(){
   await until(()=>q('#release-dialog').open,'release dialog');
   check(q('#release-notes').textContent==='English summary','wrong release notes');
   q('#release-later').click();
+  const reloaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
   frame.contentWindow.location.reload();
+  await reloaded;
   await until(()=>q('textarea[data-editor]')&&doc().documentElement.lang==='en','persist after reload');
   await change('zh-CN');
   check(q('#choice-title').textContent==='这次任务派给谁？','switch back');
   frame.style.width='1000px';
   await until(()=>q('#language-btn').getBoundingClientRect().width>0,'wide language entry');
+  await change('en');
   document.body.dataset.result='passed';
 }
 start().catch(e=>{document.body.dataset.result=e.message;});

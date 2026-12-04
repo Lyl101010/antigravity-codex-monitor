@@ -40,6 +40,7 @@ const dshSilhouette = dshIcon.match(/<path d="(M968\.002[^"]+)"/)?.[1];
 if (!dshSilhouette) throw new Error('Missing DSH routing icon');
 const arrow = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4"/></svg>';
 const pickerChevron = '<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>';
+const languageIcon = '<svg class="language-globe" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45" aria-hidden="true"><circle cx="10" cy="10" r="7.4"/><ellipse cx="10" cy="10" rx="3.3" ry="7.4"/><path d="M2.6 10h14.8"/></svg>';
 const slidersIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h3m4 0h7M3 14h7m4 0h3"/><circle cx="8" cy="6" r="2"/><circle cx="12" cy="14" r="2"/></svg>';
 const trashIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5h13M7.5 5.5V4A1 1 0 0 1 8.5 3h3a1 1 0 0 1 1 1v1.5M5.5 5.5l.7 10.4A1.3 1.3 0 0 0 7.5 17h5a1.3 1.3 0 0 0 1.3-1.1l.7-10.4M8.5 8.5v5M11.5 8.5v5"/></svg>';
 const fastTrack = (icon = '') => `<span class="fast-track" aria-hidden="true"><span class="fast-particles"><i></i><i></i><i></i><i></i><i></i><i></i></span><span class="fast-thumb">${icon}</span></span>`;
@@ -918,14 +919,14 @@ ${dshLicense}
               <button role="menuitem" id="menu-check-update" hidden>检查更新</button>
               <button role="menuitem" id="menu-detect" hidden>重新检测执行器</button>
               <button role="menuitem" id="menu-reset" hidden>随配置</button>
-              <button role="menuitem" data-target="language-btn">Language / 语言</button>
+              <button role="menuitem" data-target="language-btn" aria-haspopup="dialog" aria-controls="language-dialog">${languageIcon}Language / 语言</button>
               <button role="menuitem" data-target="theme-btn">切换浅色 / 深色主题</button>
               <button role="menuitem" data-target="refresh-btn">刷新</button>
             </span>
           </span>
           <span id="release-toast" role="status" aria-atomic="true"></span>
         </span>
-        <button id="language-btn" type="button" class="icon-btn" aria-haspopup="dialog" data-open-language>Language / 语言</button>
+        <button id="language-btn" type="button" class="language-pill" aria-haspopup="dialog" aria-controls="language-dialog" data-open-language>${languageIcon}Language / 语言</button>
         <button id="theme-btn" class="icon-btn" type="button" title="切换浅色 / 深色主题">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.2 12.1A6.5 6.5 0 0 1 7.9 3.8a6.5 6.5 0 1 0 8.3 8.3z"/></svg>
         </button>
@@ -979,8 +980,16 @@ ${dshLicense}
       <p data-stop-error role="alert" hidden></p>
     </div>
     <dialog id="language-dialog" class="choice" aria-labelledby="language-title">
-      <div class="choice-head"><h2 id="language-title">Language / 语言</h2><form method="dialog"><button class="choice-later">关闭</button></form></div>
-      <div class="language-options"><button type="button" data-language="zh-CN" lang="zh-CN">简体中文</button><button type="button" data-language="en" lang="en">English</button></div>
+      <div class="choice-head">
+        <h2 id="language-title">语言</h2>
+        <form method="dialog"><button type="submit" class="language-close" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg>
+        </button></form>
+      </div>
+      <div class="language-options">
+        <button type="button" data-language="zh-CN" lang="zh-CN">简体中文</button>
+        <button type="button" data-language="en" lang="en">English</button>
+      </div>
       <p id="language-error" role="alert"></p>
     </dialog>
     <dialog id="delete-dialog" aria-labelledby="delete-heading" aria-describedby="delete-title delete-detail">
@@ -1035,7 +1044,7 @@ ${dshLicense}
       </div>
     </dialog>
     <dialog id="first-choice" class="choice" aria-labelledby="choice-title" aria-describedby="choice-summary">
-      <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span><button type="button" class="choice-later" aria-haspopup="dialog" data-open-language>Language / 语言</button></div>
+      <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span><button type="button" class="language-pill" aria-haspopup="dialog" aria-controls="language-dialog" data-open-language>${languageIcon}Language / 语言</button></div>
       <h2 id="choice-title" tabindex="-1" autofocus>这次任务派给谁？</h2>
       <p id="choice-summary" class="choice-summary"></p>
       <p id="choice-model" class="choice-note" hidden></p>
