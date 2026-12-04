@@ -163,6 +163,7 @@ async def query(command, cwd, env=None, *, read_speed=False):
     async with native_requests(command, launch_dir, env) as request:
         if read_speed:
             return await project_tier(request, cwd) == "fast"
+        configured_model = (env or os.environ).get("ANTIGRAVITY_MONITOR_CODEX_MODEL", "").strip()
         cursor = None
         models = {}
         size = len('{"models": []}')
@@ -170,6 +171,14 @@ async def query(command, cwd, env=None, *, read_speed=False):
             result = await request(page + 2, "model/list", dict(cursor=cursor, limit=100, includeHidden=False))
             if not isinstance(result.get("data"), list):
                 raise ValueError("模型目录格式无效")
+            if page == 0 and result["data"] and not configured_model:
+                try:
+                    settings = await request(1000, "config/read", {"cwd": str(cwd), "includeLayers": False})
+                    config = settings.get("config")
+                    if isinstance(config, dict):
+                        configured_model = effective_setting(config, "model")
+                except (ValueError, OSError):
+                    pass  # Some CLI versions expose only the catalog default.
             for item in result["data"]:
                 if not isinstance(item, dict) or item.get("hidden"):
                     continue
@@ -186,6 +195,8 @@ async def query(command, cwd, env=None, *, read_speed=False):
                                and 0 < len(e["reasoningEffort"]) <= 64]
                     row = dict(model=model, displayName=display[:160] if isinstance(display, str) else model,
                                efforts=efforts)
+                    if model == configured_model or not configured_model and item.get("isDefault") is True:
+                        row["configured"] = True
                     size += len(json.dumps(row)) + (2 if models else 0)
                     if size > MAX_BYTES:
                         return list(models.values())

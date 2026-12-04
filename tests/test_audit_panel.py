@@ -67,9 +67,10 @@ window.addEventListener('message',({source,data})=>{
     return reply(data.id,unchanged?{changed:false}:state);
   }
   if(name==='set_codex_dispatch_speed'){held=data.id;return;}
+  if(name==='set_next_codex_effort'){state.next_codex_effort=data.params.arguments.effort;return reply(data.id,state);}
   if(name==='cancel_monitor_dispatch'){cancelId=data.id;return;}
-  if(name==='list_codex_models')return reply(data.id,{models:[{model:'one',displayName:'One',efforts:[]}]});
-  reply(data.id,{installed_version:'2.3.4'});
+  if(name==='list_codex_models')return reply(data.id,{models:[{model:'one',displayName:'One',configured:true,efforts:['medium','max','ultra']},{model:'two',efforts:['medium','max']}]});
+  reply(data.id,{installed_version:'2.3.5'});
 });
 function check(value,label){if(!value)throw Error(label);}
 async function until(fn,label){for(let i=0;i<180;i++){if(fn())return;await wait(20);}throw Error(label);}
@@ -92,6 +93,13 @@ async function run(){
   }
   frame.style.width='960px';t.pending_questions=[];push();await wait(100);
   q('#model-settings-btn').click();
+  await until(()=>q('#next-effort option[value="ultra"]'),'ultra for configured model');
+  q('#next-effort').value='ultra';q('#next-effort').dispatchEvent(new Event('change'));
+  await until(()=>state.next_codex_effort==='ultra'&&!q('#next-effort').disabled,'save effort');
+  q('#next-effort').value='';q('#next-effort').dispatchEvent(new Event('change'));
+  await until(()=>state.next_codex_effort===''&&!q('#next-effort').disabled,'clear effort');
+  state.default_codex_model='two';push();
+  await until(()=>q('#next-effort option[value="max"]')&&!q('#next-effort option[value="ultra"]'),'only supported levels');
   q('#model-manual-toggle').click();
   q('#model-id').value='-invalid';q('#model-manual').requestSubmit();
   await until(()=>q('#model-status').textContent.includes('模型 ID'),'local validation');

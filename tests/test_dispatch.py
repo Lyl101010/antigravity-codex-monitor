@@ -116,7 +116,7 @@ class DispatchTests(unittest.TestCase):
         default = dispatch_status.summary("A", "pages")
         self.assertEqual((default["final_message"], default["final_message_length"]), (text[:4000], len(text)))
         self.assertNotIn("has_more", default)
-        for offset, limit in ((0, 1), (1, 16000), (4000, 4000), (len(text), 1), (len(text) + 2, 4)):
+        for offset, limit in ((0, 4000), (0, 1), (1, 16000), (4000, 4000), (len(text), 1), (len(text) + 2, 4)):
             result = dispatch_status.summary("A", "pages", final_message_offset=offset, final_message_limit=limit)
             self.assertEqual(result["final_message"], text[offset:offset + limit])
             self.assertEqual(result["has_more"], offset + len(result["final_message"]) < len(text))
@@ -1139,7 +1139,7 @@ class DispatchTests(unittest.TestCase):
         self.assertIsNone(dispatch_status.summary("A", "job")["attempt_id"])
         routing.set_speed("A", "fast", "job")
         with routing.connection() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
         self.assertEqual(routing.context_state("A")["pending_choice"]["codex_speed"], "fast")
         routing.choose("A", "codex", "job")
         self.assertEqual(dashboard_server.build_state()["sessions"][0]["turns"][0]["codex_speed"], "fast")

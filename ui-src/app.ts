@@ -106,8 +106,9 @@ type DashboardState = {
   next_codex_speed?: CodexSpeed;
   codex_model_policy?: 'inherit_only' | 'allow_override';
   model_policy_managed?: boolean;
+  next_codex_effort?: string | null;
   default_codex_model?: string | null;
-  pending_choice?: { dispatch_id: string; prompt: string; mode?: string; requested_codex_model?: string | null; codex_speed?: CodexSpeed | null } | null;
+  pending_choice?: { dispatch_id: string; prompt: string; cwd?: string; mode?: string; requested_codex_model?: string | null; codex_speed?: CodexSpeed | null } | null;
   executors?: Availability;
   generated_at?: string;
   server_time_ms?: number;
@@ -122,7 +123,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.3.4' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.3.5' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -972,6 +973,12 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   control.classList.toggle('model-only', !showRoute && showModels);
   const showCodexSpeed = showRoute && route === 'codex';
   document.getElementById('route-fast')!.hidden = !showCodexSpeed;
+  const effortButton = document.getElementById('choice-effort') as HTMLButtonElement | null;
+  if (effortButton) {
+    effortButton.hidden = !showModels;
+    effortButton.disabled = choiceBusy;
+    effortButton.textContent = state.next_codex_effort ? 'Codex 推理档位 · ' + state.next_codex_effort : '设置 Codex 推理档位';
+  }
   if (document.getElementById('model-settings-btn')) {
     syncModelSettings(showModels);
   }
@@ -1112,7 +1119,7 @@ async function submitSetting(name: string, args: Record<string, string>): Promis
   const conversation = state.conversation_id;
   const epoch = ++stateEpoch;
   const request = ++settingRequest;
-  const modelSetting = name === 'set_codex_model_policy' || name === 'set_default_codex_model';
+  const modelSetting = name === 'set_codex_model_policy' || name === 'set_default_codex_model' || name === 'set_next_codex_effort';
   if (modelSetting) modelError = '';
   choiceBusy = true;
   choiceError = '';
@@ -2379,10 +2386,6 @@ function syncModelSettings(available: boolean): void {
   if (!enabled) {
     setModelListOpen(false);
     toggleManualModel(false);
-    if (dialog.dataset.queried) {
-      delete dialog.dataset.queried;
-      catalogRequest++;
-    }
   }
   const picker = document.getElementById('model-picker-btn')!;
   picker.setAttribute('aria-disabled', String(choiceBusy));
@@ -2393,13 +2396,40 @@ function syncModelSettings(available: boolean): void {
   const status = document.getElementById('model-status')!;
   status.textContent = choiceBusy ? '正在保存…' : modelError;
   status.hidden = !status.textContent;
-  if (enabled && !dialog.dataset.queried) {
+  syncEffortOptions();
+  if (!dialog.dataset.queried) {
     dialog.dataset.queried = '1';
     void loadModelOptions(dialog);
   }
 }
 
-type CatalogModel = {model: string; displayName?: string};
+type CatalogModel = {model: string; displayName?: string; efforts?: string[]; configured?: boolean};
+let catalogModels: CatalogModel[] = [];
+const dispatchEfforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+
+function syncEffortOptions(): void {
+  const select = document.getElementById('next-effort') as HTMLSelectElement | null;
+  if (!select) return;
+  const model = state.pending_choice?.requested_codex_model
+    || (state.codex_model_policy === 'allow_override' && state.default_codex_model);
+  const row = model ? catalogModels.find(item => item.model === model) : catalogModels.find(item => item.configured);
+  const levels = dispatchEfforts.filter(level => row?.efforts?.includes(level));
+  const saved = state.next_codex_effort || '';
+  const options = JSON.stringify([levels, saved]);
+  if (select.dataset.options !== options) {
+    select.replaceChildren(new Option('由派单决定', ''));
+    for (const level of levels) select.add(new Option(level, level));
+    if (saved && !levels.includes(saved)) {
+      const previous = new Option(saved + '（已设置）', saved);
+      previous.disabled = true;
+      select.add(previous);
+    }
+    select.dataset.options = options;
+  }
+  select.value = saved;
+  select.disabled = choiceBusy || (!levels.length && !saved);
+  document.getElementById('effort-model')!.textContent = levels.length ? row!.model : '当前模型的可选档位暂不可用';
+}
 
 function appendModelOptions(models: CatalogModel[]): void {
   const options = document.getElementById('model-options')!;
@@ -2439,24 +2469,28 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
   const request = ++catalogRequest;
   const conversation = state.conversation_id;
   const status = document.getElementById('catalog-status')!;
+  catalogModels = [];
+  syncEffortOptions();
   document.getElementById('model-options')!.replaceChildren();
   appendModelOptions([{model: '', displayName: inheritModelLabel}]);
   status.textContent = '正在读取本机模型…';
   const current = () => dialog.open && request === catalogRequest && state.conversation_id === conversation;
   try {
-    const cwd = conversation === hostConversation ? hostCatalogCwd : '';
+    const cwd = state.pending_choice?.cwd || (conversation === hostConversation ? hostCatalogCwd : '');
     const reply = await app.callServerTool({name: 'list_codex_models',
       arguments: {conversation_id: conversation, ...(cwd ? {cwd} : {})}});
     if (!current()) return;
     const models = reply.structuredContent?.models;
     const rows = Array.isArray(models) ? models.filter((row): row is CatalogModel => typeof row?.model === 'string' && !!row.model) : [];
     if (reply.isError || !rows.length) throw new Error();
+    catalogModels = rows;
+    syncEffortOptions();
     appendModelOptions(rows);
     status.textContent = '';
   } catch {
     if (!current()) return;
     status.textContent = '模型目录暂不可用';
-    toggleManualModel(true);
+    if (state.codex_model_policy === 'allow_override') toggleManualModel(true);
   }
 }
 
@@ -2468,6 +2502,10 @@ function wireModelSettings(): void {
   const pickerButton = document.getElementById('model-picker-btn')!;
   const list = document.getElementById('model-options')!;
   const input = document.getElementById('model-id') as HTMLInputElement;
+  const effortButton = document.getElementById('choice-effort');
+  if (effortButton) effortButton.onclick = () => trigger.click();
+  const effort = document.getElementById('next-effort') as HTMLSelectElement | null;
+  if (effort) effort.onchange = () => void submitSetting('set_next_codex_effort', {effort: effort.value});
   trigger.onclick = () => {
     if (trigger.hidden || !state.conversation_id) return;
     delete dialog.dataset.queried;

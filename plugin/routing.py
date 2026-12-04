@@ -18,6 +18,7 @@ import run_models
 
 ROOT = pathlib.Path(__file__).resolve().parent
 EXECUTORS = ("codex", "dsh")
+EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
 
 
@@ -149,6 +150,11 @@ def connection(write=False):
                 db.execute("""CREATE TABLE IF NOT EXISTS deleting_sessions (executor TEXT, native TEXT,
                     revision TEXT NOT NULL, PRIMARY KEY(executor,native))""")
                 db.execute("PRAGMA user_version=10")
+            if db.execute("PRAGMA user_version").fetchone()[0] < 11:
+                if "effort" not in {row["name"] for row in db.execute("PRAGMA table_info(dispatch_inputs)")}:
+                    db.execute("ALTER TABLE dispatch_inputs ADD COLUMN effort TEXT")
+                db.execute("CREATE TABLE IF NOT EXISTS next_codex_effort (conversation TEXT PRIMARY KEY, effort TEXT NOT NULL)")
+                db.execute("PRAGMA user_version=11")
             db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
         else:
             db.execute("BEGIN")
@@ -458,6 +464,13 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
         speed = requested or (queued[0] if queued else "inherit")
         db.execute("UPDATE jobs SET codex_speed=? WHERE id=?", (speed, job_id))
         db.execute("DELETE FROM next_codex_speed WHERE conversation=?", (conversation,))
+        selection = db.execute("SELECT effort FROM next_codex_effort WHERE conversation=?", (conversation,)).fetchone()
+        if selection:
+            # Keep the submitted effort for idempotent retries. The worker and history use the actual choice.
+            db.execute("""INSERT INTO dispatch_inputs(id,effort) VALUES (?,?)
+                          ON CONFLICT(id) DO UPDATE SET effort=excluded.effort""", (job_id, job["effort"]))
+            db.execute("UPDATE jobs SET effort=? WHERE id=?", (selection[0], job_id))
+            db.execute("DELETE FROM next_codex_effort WHERE conversation=?", (conversation,))
     if retry:
         db.execute("DELETE FROM job_events WHERE job_id=?", (job_id,))
         db.execute("UPDATE jobs SET native_session_id=NULL,native_rollout_path=NULL,native_turn_id=NULL,transport_kind=NULL WHERE id=?", (job_id,))
@@ -536,7 +549,7 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
         raise ValueError("请提供非空回复，最多 1,000,000 个字符")
     if origin not in ("agent", "panel"):
         raise ValueError("无效的续跑来源")
-    if effort is not None and effort not in ("low", "medium", "high", "xhigh"):
+    if effort is not None and effort not in EFFORTS:
         raise ValueError("无效的推理档位")
     if codex_speed is not None and codex_speed not in CODEX_SPEEDS:
         raise ValueError("无效的 Codex 速度")
@@ -547,7 +560,8 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
         raise ValueError("当前对话找不到该父派单")
     effort = effort or parent["effort"]
     spec = (conversation, parent_dispatch_id, reply, origin, effort, codex_speed, codex_model)
-    old = db.execute("""SELECT conversation,parent_dispatch_id,prompt,origin,effort,requested_speed,
+    old = db.execute("""SELECT conversation,parent_dispatch_id,prompt,origin,
+                        coalesce((SELECT effort FROM dispatch_inputs WHERE id=jobs.id),effort),requested_speed,
                         requested_codex_model FROM jobs WHERE id=?""", (dispatch_id,)).fetchone()
     if old:
         if tuple(old) != spec:
@@ -976,7 +990,7 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
         raise ValueError("工作目录须为绝对路径")
     if cwd and not pathlib.Path(cwd).is_dir():
         raise ValueError("找不到任务工作目录")
-    if mode not in ("write", "read-only") or effort not in ("low", "medium", "high", "xhigh"):
+    if mode not in ("write", "read-only") or effort not in EFFORTS:
         raise ValueError("无效的任务模式或推理档位")
     cwd = str(pathlib.Path(cwd).resolve()) if cwd else ""
     # Version probes can start external programs. They must not hold the job ledger's write lock.
@@ -985,7 +999,8 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
     reap_interrupted()
     with launch_transaction(job_id) as db:
         spec = (conversation, prompt, cwd, mode, effort, resume, codex_model)
-        old = db.execute("SELECT conversation,prompt,cwd,mode,effort,resume,requested_codex_model,status,executor,trace,parent_dispatch_id,requested_speed FROM jobs WHERE id=?",
+        old = db.execute("""SELECT conversation,prompt,cwd,mode,coalesce((SELECT effort FROM dispatch_inputs WHERE id=jobs.id),effort),
+                            resume,requested_codex_model,status,executor,trace,parent_dispatch_id,requested_speed FROM jobs WHERE id=?""",
                          (job_id,)).fetchone()
         if old:
             input_speed = db.execute("SELECT speed FROM dispatch_inputs WHERE id=?", (job_id,)).fetchone()
@@ -1113,6 +1128,17 @@ def set_speed(conversation, speed, job_id=""):
             db.execute("INSERT OR REPLACE INTO next_codex_speed VALUES (?,?)", (conversation, speed))
 
 
+def set_next_effort(conversation, effort):
+    identity(conversation)
+    if effort and effort not in EFFORTS:
+        raise ValueError("无效的推理档位")
+    with connection(True) as db:
+        if effort:
+            db.execute("INSERT OR REPLACE INTO next_codex_effort VALUES (?,?)", (conversation, effort))
+        else:
+            db.execute("DELETE FROM next_codex_effort WHERE conversation=?", (conversation,))
+
+
 def overview_conversation():
     """A reopened global pane first recovers a pending dispatch, then the last dispatched job."""
     with connection() as db:
@@ -1131,12 +1157,16 @@ def context_state(conversation):
     identity(conversation)
     route = pending = None
     next_speed = "inherit"
+    next_effort = None
     default_model = None
     with connection() as db:
         route = saved_executor(db, conversation)
         policy = model_policy(db)
         if db is not None:
             # A read-only open must also work before the first write migrates an older database.
+            if db.execute("PRAGMA user_version").fetchone()[0] >= 11:
+                choice = db.execute("SELECT effort FROM next_codex_effort WHERE conversation=?", (conversation,)).fetchone()
+                next_effort = choice[0] if choice else None
             speed_field = "NULL"
             if db.execute("PRAGMA user_version").fetchone()[0] >= 1:
                 queued = db.execute("SELECT speed FROM next_codex_speed WHERE conversation=?", (conversation,)).fetchone()
@@ -1151,7 +1181,7 @@ def context_state(conversation):
                  WHERE conversation=? AND status='pending' ORDER BY created,rowid LIMIT 1""", (conversation,)).fetchone()
     executors = availability()
     available = [key for key, info in executors.items() if info["available"]]
-    return {"conversation_id": conversation, "next_codex_speed": next_speed,
+    return {"conversation_id": conversation, "next_codex_speed": next_speed, "next_codex_effort": next_effort,
             "codex_model_policy": policy, "model_policy_managed": POLICY_ENV in os.environ,
             "default_codex_model": default_model, "route_executor": effective_executor(route, available),
             "pending_choice": dict(pending) if pending else None, "executors": executors}

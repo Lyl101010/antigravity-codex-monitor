@@ -988,6 +988,11 @@ ${dshLicense}
           <button type="submit">确认</button>
         </form>
       </section>
+      <section class="model-group">
+        <label class="model-group-heading" for="next-effort">下一单 Codex 推理档位 · 当前对话</label>
+        <select id="next-effort"><option value="">由派单决定</option></select>
+        <small id="effort-model"></small>
+      </section>
       <p id="model-status" class="choice-notice" role="status" hidden></p>
     </dialog>
     <dialog id="first-choice" class="choice" aria-labelledby="choice-title" aria-describedby="choice-summary">
@@ -1002,6 +1007,7 @@ ${dshLicense}
         <button type="button" data-pick="dsh" class="choice-pick" aria-label="派给 DSH"><span class="pick-medal" id="choice-dsh" aria-hidden="true"></span><span class="pick-name">派给 DSH<small>DeepSeek Harness</small></span><span class="pick-arrow">${arrow}</span></button>
       </div>
       <div id="choice-speed" class="choice-foot"><span data-choice-speed-label>本单速度 · 标准</span>${fastControl("本单 Codex Fast")}</div>
+      <button id="choice-effort" class="choice-later" type="button">设置 Codex 推理档位</button>
       <p class="choice-note">本对话会记住选择，之后可在顶栏改派。</p>
       <div id="choice-notice" class="choice-notice" role="status"></div>
       <button id="cancel-pending" type="button" class="choice-later">撤销这笔待派单</button>

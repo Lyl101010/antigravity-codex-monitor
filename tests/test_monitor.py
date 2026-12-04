@@ -806,7 +806,7 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(title, 'Poll Codex State')
                 self.assertTrue(description)
                 self.assertEqual(meta, {'ui': {'visibility': ['app']}})
-                for name in ("set_codex_model_policy", "set_default_codex_model", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"):
+                for name in ("set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"):
                     self.assertEqual(server.mcp.tools[name][2], {"ui": {"visibility": ["app"]}})
                 self.assertEqual(server.mcp.tools["continue_monitor_dispatch"][2], {"ui": {"visibility": ["model", "app"]}})
                 self.assertEqual(server.mcp.resources[app_uri], (
@@ -1273,7 +1273,7 @@ if sys.argv[1] != 'child':
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            panel_names = ["set_codex_model_policy", "set_default_codex_model", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"]
+            panel_names = ["set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"]
             tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
                      "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "continue_monitor_dispatch", "reply_to_monitor_question", "set_monitor_executor", "set_codex_dispatch_speed")]
@@ -1448,7 +1448,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.3.4')
+        self.assertEqual(manifest['version'],'2.3.5')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1676,9 +1676,9 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
         portable.write_text('#!/usr/bin/env bash\nexport TEST_EXIT=0\nexec "$TEST_PYTHON" "$TEST_STUB" "$@"\n',
                             encoding='utf-8', newline='\n')
         portable.chmod(0o755)
-        self.check_launcher(command+['--codex-path', portable.as_posix(), '--speed', 'fast', '--resume', 'test-session',
+        self.check_launcher(command+['--codex-path', portable.as_posix(), '--effort', 'ultra', '--speed', 'fast', '--resume', 'test-session',
                                      '--dispatch-id', '/explicit/bash'], result, dict(env, TEST_EXIT='91'),
-                            ['exec', *options, '-c', 'service_tier=fast', '-m', 'test-model', 'resume', 'test-session', '--json', '-'],
+                            ['exec', *options[:2], 'model_reasoning_effort="ultra"', '-c', 'service_tier=fast', '-m', 'test-model', 'resume', 'test-session', '--json', '-'],
                             dispatch_id='/explicit/bash')
         records = json.loads(self.dashboard.DISPATCH_LOG.read_text(encoding='utf-8'))
         self.assertEqual([d['dispatch_id'] for d in records], [generated, '/explicit/bash'])
@@ -1708,9 +1708,9 @@ sys.exit(int(os.environ.get("TEST_EXIT", "0")))
                             ['exec', '-C', str(target), *options, '--worktree', '-m', 'test-model', '--json', '-'])
         portable = self.path / 'outside PATH [codex].cmd'
         portable.write_text('@set "TEST_EXIT=0"\n@"%TEST_PYTHON%" "%TEST_STUB%" %*\n', encoding='utf-8')
-        self.check_launcher(command+['-CodexPath', str(portable), '-Speed', 'standard', '-ResumeSessionId', 'test-session',
+        self.check_launcher(command+['-CodexPath', str(portable), '-Effort', 'max', '-Speed', 'standard', '-ResumeSessionId', 'test-session',
                                      '-DispatchId', 'ps:explicit'], result, dict(env, TEST_EXIT='91'),
-                            ['exec', *options, '-c', 'service_tier=default', '-m', 'test-model', 'resume', 'test-session', '--json', '-'],
+                            ['exec', *options[:2], 'model_reasoning_effort="max"', '-c', 'service_tier=default', '-m', 'test-model', 'resume', 'test-session', '--json', '-'],
                             dispatch_id='ps:explicit')
         env.update(TEST_GIT_ROOT='', TEST_EXIT='9')
         self.check_launcher(command, result, env,
@@ -2245,14 +2245,14 @@ function session(session_id, project, turns) {
   nodes['model-settings-btn'].onclick();
   assert.equal(nodes['model-settings'].open, true);
   assert.equal(nodes['model-preset'].hidden, true);
+  assert.equal(panel.requests.at(-1).args.name, 'list_codex_models');
+  await reply({models:[{model:'vendor/A',displayName:'Example A'},{model:'vendor/B',displayName:'Example B'}]});
   const allow = panel.policyButtons[1];
   nodes['model-policy'].events.click({target:{closest:()=>allow}});
   assert.equal(panel.requests.at(-1).args.name, 'set_codex_model_policy');
   const unlocked = {...saved, route_executor:'codex', codex_model_policy:'allow_override'};
   await reply(unlocked);
   assert.equal(allow.attrs['aria-pressed'], 'true');
-  assert.equal(panel.requests.at(-1).args.name, 'list_codex_models');
-  await reply({models:[{model:'vendor/A',displayName:'Example A'},{model:'vendor/B',displayName:'Example B'}]});
   const picker = nodes['model-picker-btn'];
   const list = nodes['model-options'];
   const [inherit, modelA, modelB] = list.children;

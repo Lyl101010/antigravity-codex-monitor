@@ -110,6 +110,9 @@ respond(init, {})
 assert receive()["method"] == "initialized"
 for cursor in (None, "page-2"):
     req = receive()
+    if req["method"] == "config/read":
+        respond(req, {"config":{"model":"vendor/B"}})
+        req = receive()
     assert req["method"] == "model/list"
     assert req["params"]["cursor"] == cursor and req["params"]["includeHidden"] is False
     print(json.dumps({"method": "notice", "params": {}}), flush=True)
@@ -121,6 +124,7 @@ for cursor in (None, "page-2"):
             models = await asyncio.wait_for(model_catalog.query([sys.executable, str(script)], folder), 5)
             self.assertEqual([m["model"] for m in models], ["vendor/A", "vendor/B"])
             self.assertEqual(models[0]["efforts"], ["low"])
+            self.assertTrue(models[1]["configured"])
             script.write_text("print('invalid protocol', flush=True)", encoding="utf-8")
             with self.assertRaises((ValueError, OSError)):
                 await model_catalog.query([sys.executable, str(script)], folder)

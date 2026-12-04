@@ -460,7 +460,12 @@
 #model-options [aria-selected="true"]::after { content: '✓'; position: absolute; right: 9px; top: 6px; }
 #model-options small { display: block; color: var(--ink-2); font: 11px/1.4 var(--mono); }
 #model-manual-tools { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 9px; margin-top: 6px; }
-#catalog-status, #model-preset-status { color: var(--ink-2); font: 12px/1.5 var(--sans); overflow-wrap: anywhere; }
+#next-effort {
+  max-width: 100%; margin: 6px 8px 0 0; padding: 5px 8px;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--border-soft);
+  border-radius: 5px; font: inherit;
+}
+#effort-model, #catalog-status, #model-preset-status { color: var(--ink-2); font: 12px/1.5 var(--sans); overflow-wrap: anywhere; }
 #model-preset-status { margin-top: 6px; }
 #model-preset-status:empty, #catalog-status:empty { display: none; }
 #model-manual-toggle {

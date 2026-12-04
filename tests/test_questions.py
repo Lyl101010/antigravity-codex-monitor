@@ -103,7 +103,7 @@ class QuestionTests(unittest.TestCase):
         self.assertEqual(before, routing.database().read_bytes())
         self.ask()
         with routing.connection() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
             self.assertEqual(db.execute("SELECT interaction_revision FROM jobs").fetchone()[0], 1)
 
     def test_live_reply_projection_idempotency_and_delivery(self):

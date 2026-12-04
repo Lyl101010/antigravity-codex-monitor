@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![Version](https://img.shields.io/badge/version-2.3.4-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.3.5-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -49,7 +49,7 @@
 - **命令、代码、红绿 Diff 与用量一目了然**  
   随时展开正在跑的命令、PowerShell、代码/Markdown 读取与文件 Diff（自带语法高亮与红绿增删标记），还能核对派单方与执行方的真实模型、思考强度，以及输入/输出 Token 和缓存命中。日志较长时，面板会标出尚未显示的派单内容或答复。点击「查看完整」即可读到末尾。
 - **Codex 双模式选模：默认稳走配置，按需解锁自选（v2.2）**  
-  默认「**跟随配置**」：走 `ANTIGRAVITY_MONITOR_CODEX_MODEL` 或本机 CLI 默认模型，并由服务端拦住 AI 擅自换模型。在宽栏顶栏「**Codex 模型**」（窄侧栏在 Fast 开关右侧）切到「**允许按单指定**」后，可直接从本机 Codex 实时模型列表选一个跨对话持续生效的默认模型，也支持用户在对话或自定义规则里传 `codex_model` 临时覆盖当单（优先级：`单次参数 > 面板默认模型 > 环境变量 > CLI 默认`）。切换 DSH 保留选择，切回「跟随配置」暂停生效；**两种模式下，Antigravity 始终按任务智能分配 `effort`**。
+  默认「**跟随配置**」：走 `ANTIGRAVITY_MONITOR_CODEX_MODEL` 或本机 CLI 默认模型，并由服务端拦住 AI 擅自换模型。在宽栏顶栏「**Codex 模型**」（窄侧栏在 Fast 开关右侧）切到「**允许按单指定**」后，可直接从本机 Codex 实时模型列表选一个跨对话持续生效的默认模型，也支持用户在对话或自定义规则里传 `codex_model` 临时覆盖当单（优先级：`单次参数 > 面板默认模型 > 环境变量 > CLI 默认`）。切换 DSH 保留选择，切回「跟随配置」暂停生效；两种模式下，默认都由 Antigravity 按任务选择 `effort`。
 - **在任务卡里回答 Codex 或 DSH 的问题**
   执行中可以先写草稿。出现「等你回复」时，点击顶部提醒跳到对应问题，点选选项或填写自己的答案。提交后，「我的回复」按题保留实际发出的内容，执行器确认后会显示「已送达」。重新打开面板也能回看。任务结束后，点「回复并继续」可以在原执行器会话和工作目录开始下一轮。
 - **随插件启用的默认主动派单规则**
@@ -75,7 +75,12 @@
 | `low` | 批量重命名、格式化、固定样板 | 最快，最省额度 |
 | `medium`（默认） | 日常脚本、补单测、单模块修 Bug | 速度与一次通过率平衡 |
 | `high` | 多文件重构、疑难排错、训练/评测流水线 | 少走弯路、少返工 |
-| `xhigh` | 核心算法、安全鉴权、复杂并发 | 最高推理深度 |
+| `xhigh` | 核心算法、安全鉴权、复杂并发 | 深入推理 |
+| `max`、`ultra` | 需要更高推理强度的任务 | 可用档位取决于模型 |
+
+在面板的「Codex 模型」中可为当前对话的下一笔 Codex 派单选择推理档位。可选项来自本机模型目录，启动后恢复由派单决定。新建和续跑都可以直接传 `effort`。
+
+任务回复超过 4,000 字符时，回执保留摘要，并在 `final_message_file` 中给出同目录的全文文件名。手动查单也能用 `final_message_offset` 和 `final_message_limit` 分段读取。
 
 ---
 

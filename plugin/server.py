@@ -114,7 +114,7 @@ def _state_error(exc):
 @mcp.tool(
     name="open_codex_monitor",
     title="antigravity-codex-monitor",
-    description="Open or restore the current conversation monitor. Submit prompt and a fresh dispatch_id for each requested run, even for identical work after switching executor. Reuse an ID only to recover the same submission; check dispatch_receipt for its actual executor and status. Include cwd when available. A new conversation starts with the sole detected executor, or waits for a panel choice if both are detected. Choose effort for each dispatch or resume: low for mechanical work, medium for everyday tasks, high for difficult changes, xhigh for critical algorithms or concurrency. Optional codex_speed (fast, standard or inherit) applies to this Codex task only. Omit codex_model unless the user or their explicit routing rule supplies the exact Codex model ID and overrides are enabled. Never guess an ID from speed or cost. Pass the current Antigravity conversation_id on submission and route changes, including inside call_mcp_tool.Arguments. The hook also binds the host conversation when available. For pending or running receipts follow the codex-worker Skill: arm a host one-shot schedule whose Prompt starts with 'Monitor-Dispatch: <actual dispatch_id>'; the bundled hook delivers status to this conversation.",
+    description="Open or restore the current conversation monitor. Submit prompt and a fresh dispatch_id for each requested run, even for identical work after switching executor. Reuse an ID only to recover the same submission; check dispatch_receipt for its actual executor and status. Include cwd when available. A new conversation starts with the sole detected executor, or waits for a panel choice if both are detected. Choose effort for each dispatch or resume: low for mechanical work, medium for everyday tasks, high for difficult changes, xhigh for critical algorithms or concurrency. You may request max or ultra when the selected Codex model supports it. Optional codex_speed (fast, standard or inherit) applies to this Codex task only. Omit codex_model unless the user or their explicit routing rule supplies the exact Codex model ID and overrides are enabled. Never guess an ID from speed or cost. Pass the current Antigravity conversation_id on submission and route changes, including inside call_mcp_tool.Arguments. The hook also binds the host conversation when available. For pending or running receipts follow the codex-worker Skill: arm a host one-shot schedule whose Prompt starts with 'Monitor-Dispatch: <actual dispatch_id>'; the bundled hook delivers status to this conversation.",
     meta=PANE_META,
 )
 def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation_id: str = "", prompt: str = "",
@@ -175,8 +175,8 @@ def reply_to_monitor_question(dispatch_id: str, question_id: str, reply_id: str,
 @mcp.tool(name="get_dispatch_status", title="读取本单进度", meta={"ui": {"visibility": ["model", "app"]}},
           annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
           description="Read one dispatch in the current Antigravity conversation. Terminal replies default to a 4000-character summary; use final_message_offset and final_message_limit to read the full reply in segments. Use for a requested manual lookup. Scheduled follow-ups receive native plugin receipts.")
-def get_dispatch_status(dispatch_id: str, conversation_id: str = "", final_message_offset: int = 0,
-                        final_message_limit: int = 4000) -> CallToolResult:
+def get_dispatch_status(dispatch_id: str, conversation_id: str = "", final_message_offset: int | None = None,
+                        final_message_limit: int | None = None) -> CallToolResult:
     try:
         result = dispatch_status.summary(conversation_id, dispatch_id, final_message_offset=final_message_offset,
                                          final_message_limit=final_message_limit)
@@ -368,6 +368,12 @@ async def list_codex_models(conversation_id: str, cwd: str = "") -> CallToolResu
         message = "模型目录暂不可用，可跟随配置或手动输入模型 ID。"
         return CallToolResult(content=[TextContent(type="text", text=message)],
                               structuredContent={"models": [], "error": message}, isError=True)
+
+
+@mcp.tool(name="set_next_codex_effort", title="设置下一单 Codex 推理档位", meta=APP_ONLY_META,
+          description="Override reasoning effort for the next Codex dispatch in this conversation. An empty string clears the choice.")
+def set_next_codex_effort(effort: str, conversation_id: str, cwd: str = "") -> CallToolResult:
+    return _route_result(lambda: routing.set_next_effort(conversation_id, effort), conversation_id, cwd=cwd)
 
 
 @mcp.tool(name="set_codex_dispatch_speed", title="设置单次 Codex 速度", meta=APP_ONLY_META,
