@@ -127,6 +127,14 @@ class UpdateTests(unittest.TestCase):
                 self.assertEqual(release["highlights"], ["显示更新摘要"])
                 self.assertEqual(opened.call_args.args[0], updates.LATEST_METADATA)
 
+    def test_local_candidate_reports_published_version_separately(self):
+        (self.target / "plugin.json").write_text(json.dumps({"name": updates.NAME, "version": "2.3.5"}))
+        metadata = json.dumps(release_json("2.3.4")).encode()
+        with patch.object(updates, "open_github", return_value=io.BytesIO(metadata)):
+            state = updates.MonitorUpdates(self.target).check()
+        self.assertEqual((state["installed_version"], state["latest_release_version"]), ("2.3.5", "2.3.4"))
+        self.assertNotIn("available_version", state)
+
     def test_release_dialog_uses_latest_features_across_skipped_versions(self):
         body = ("概述\n## ✨ 这次更新了什么\n### 1. 使用 `Git` 子模块\n- 更长的说明\n"
                 "### 2. 续跑改进\n<details>其他版本变化</details>\n## 如何升级\n- 安装命令")

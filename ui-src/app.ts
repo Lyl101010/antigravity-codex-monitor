@@ -977,7 +977,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   if (effortButton) {
     effortButton.hidden = !showModels;
     effortButton.disabled = choiceBusy;
-    effortButton.textContent = state.next_codex_effort ? 'Codex 推理档位 · ' + state.next_codex_effort : '设置 Codex 推理档位';
+    effortButton.textContent = state.next_codex_effort ? 'Codex 思考强度 ' + state.next_codex_effort : '设置 Codex 思考强度';
   }
   if (document.getElementById('model-settings-btn')) {
     syncModelSettings(showModels);
@@ -1617,8 +1617,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     metaEl.setAttribute?.('data-executor', activeExecutor);
     const dirLabel = sess.direction === 'local_codex' ? '独立 Codex' : executorLabel(activeExecutor);
     const subBits = [
-      dirLabel,
-      `${activeTurn ? turnModel(activeTurn) : sess.model}${activeTurn?.effort ? ' · ' + activeTurn.effort : ''}`,
+      activeTurn ? turnModel(activeTurn) : sess.model,
+      activeTurn?.effort,
       `${sess.turns.length} 轮`,
     ];
     if (tok && typeof tok.total === 'number') subBits.push(usageSummary(tok));
@@ -1626,10 +1626,10 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     metaEl.innerHTML = `
       <div class="thread-title-group" title="${esc(sess.cwd)}">
         <div class="thread-title-row">
-          <span class="thread-name">${esc(sess.project)}</span>
+          <span class="thread-context-label">当前会话</span><span class="thread-name">${esc(sess.project)}</span>
           ${waitingBadge(sess) || (sess.status === 'running' ? '<span class="header-run-dot" title="执行中"></span>' : '')}
         </div>
-        <div class="thread-sub"><span class="who">${activeExecutor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}${esc(dirLabel)}</span><span class="info"> · ${esc(subBits.slice(1).join(' · '))}</span></div>
+        <div class="thread-sub"><span class="who">${activeExecutor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}${esc(dirLabel)}</span><span class="info">${subBits.filter(Boolean).map(bit => `<span>${esc(bit!)}</span>`).join('')}</span></div>
       </div>`;
   }
 
@@ -2369,11 +2369,14 @@ function syncModelSettings(available: boolean): void {
   const enabled = state.codex_model_policy === 'allow_override';
   const saved = enabled ? state.default_codex_model || '' : '';
   const label = saved || '跟随配置';
+  const effortLabel = state.next_codex_effort || '智能分档';
   trigger.hidden = !available;
   trigger.classList.toggle('has-preset', !!saved);
-  trigger.title = 'Codex 模型 · ' + label;
+  trigger.classList.toggle('has-effort', !!state.next_codex_effort);
+  trigger.title = `Codex 模型：${label}，下一单思考强度：${effortLabel}`;
   trigger.setAttribute('aria-label', trigger.title);
   document.getElementById('model-entry-value')!.textContent = label;
+  document.getElementById('model-entry-effort')!.textContent = effortLabel;
   if (!dialog.open) return;
   if (!available || dialog.dataset.conversation !== state.conversation_id) { dialog.close(); return; }
   for (const button of dialog.querySelectorAll<HTMLButtonElement>('[data-model-policy]')) {
@@ -2405,30 +2408,26 @@ function syncModelSettings(available: boolean): void {
 
 type CatalogModel = {model: string; displayName?: string; efforts?: string[]; configured?: boolean};
 let catalogModels: CatalogModel[] = [];
-const dispatchEfforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
-
 function syncEffortOptions(): void {
-  const select = document.getElementById('next-effort') as HTMLSelectElement | null;
-  if (!select) return;
+  const trigger = document.getElementById('next-effort') as HTMLButtonElement | null;
+  if (!trigger) return;
   const model = state.pending_choice?.requested_codex_model
     || (state.codex_model_policy === 'allow_override' && state.default_codex_model);
   const row = model ? catalogModels.find(item => item.model === model) : catalogModels.find(item => item.configured);
-  const levels = dispatchEfforts.filter(level => row?.efforts?.includes(level));
   const saved = state.next_codex_effort || '';
-  const options = JSON.stringify([levels, saved]);
-  if (select.dataset.options !== options) {
-    select.replaceChildren(new Option('由派单决定', ''));
-    for (const level of levels) select.add(new Option(level, level));
-    if (saved && !levels.includes(saved)) {
-      const previous = new Option(saved + '（已设置）', saved);
-      previous.disabled = true;
-      select.add(previous);
-    }
-    select.dataset.options = options;
+  const options = document.getElementById('effort-options')!;
+  let hasLevels = false;
+  for (const button of options.querySelectorAll<HTMLButtonElement>('[data-effort]')) {
+    const level = button.dataset.effort!;
+    button.hidden = !!level && !row?.efforts?.includes(level);
+    hasLevels ||= !!level && !button.hidden;
+    button.setAttribute('aria-pressed', String(level === saved));
+    button.disabled = choiceBusy;
   }
-  select.value = saved;
-  select.disabled = choiceBusy || (!levels.length && !saved);
-  document.getElementById('effort-model')!.textContent = levels.length ? row!.model : '当前模型的可选档位暂不可用';
+  trigger.disabled = !hasLevels && !saved;
+  trigger.setAttribute('aria-disabled', String(trigger.disabled || choiceBusy));
+  document.getElementById('effort-value')!.textContent = saved || '智能分档';
+  document.getElementById('effort-model')!.textContent = hasLevels ? row!.model : '当前模型的可选档位暂不可用';
 }
 
 function appendModelOptions(models: CatalogModel[]): void {
@@ -2504,12 +2503,42 @@ function wireModelSettings(): void {
   const input = document.getElementById('model-id') as HTMLInputElement;
   const effortButton = document.getElementById('choice-effort');
   if (effortButton) effortButton.onclick = () => trigger.click();
-  const effort = document.getElementById('next-effort') as HTMLSelectElement | null;
-  if (effort) effort.onchange = () => void submitSetting('set_next_codex_effort', {effort: effort.value});
+  const effort = document.getElementById('next-effort') as HTMLButtonElement | null;
+  const effortOptions = document.getElementById('effort-options');
+  const setEffortOpen = (open: boolean) => {
+    if (!effort || !effortOptions) return;
+    effortOptions.hidden = !open;
+    effort.setAttribute('aria-expanded', String(open));
+  };
+  if (effort && effortOptions) {
+    effort.onclick = () => { if (!choiceBusy) setEffortOpen(effortOptions.hidden); };
+    effortOptions.onclick = event => {
+      const option = (event.target as Element).closest<HTMLButtonElement>('button[data-effort]');
+      if (!option || option.disabled || option.hidden || choiceBusy) return;
+      setEffortOpen(false);
+      effort.focus();
+      if (option.dataset.effort !== (state.next_codex_effort || '')) {
+        void submitSetting('set_next_codex_effort', {effort: option.dataset.effort!});
+      }
+    };
+    const picker = document.getElementById('effort-picker')!;
+    picker.onkeydown = event => {
+      if (event.key === 'Escape' && !effortOptions.hidden) {
+        event.preventDefault();
+        event.stopPropagation();
+        setEffortOpen(false);
+        effort.focus();
+      }
+    };
+    dialog.addEventListener('click', event => {
+      if (!picker.contains(event.target as Node)) setEffortOpen(false);
+    });
+  }
   trigger.onclick = () => {
     if (trigger.hidden || !state.conversation_id) return;
     delete dialog.dataset.queried;
     dialog.dataset.conversation = state.conversation_id;
+    setEffortOpen(false);
     toggleManualModel(false);
     setModelListOpen(false);
     modelError = '';

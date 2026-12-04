@@ -93,13 +93,24 @@ async function run(){
   }
   frame.style.width='960px';t.pending_questions=[];push();await wait(100);
   q('#model-settings-btn').click();
-  await until(()=>q('#next-effort option[value="ultra"]'),'ultra for configured model');
-  q('#next-effort').value='ultra';q('#next-effort').dispatchEvent(new Event('change'));
-  await until(()=>state.next_codex_effort==='ultra'&&!q('#next-effort').disabled,'save effort');
-  q('#next-effort').value='';q('#next-effort').dispatchEvent(new Event('change'));
-  await until(()=>state.next_codex_effort===''&&!q('#next-effort').disabled,'clear effort');
+  await until(()=>!q('#next-effort').disabled && !q('[data-effort="ultra"]').hidden,'ultra for configured model');
+  const effort=q('#next-effort'), modelPicker=q('#model-picker-btn');
+  check(effort.getBoundingClientRect().left===modelPicker.getBoundingClientRect().left &&
+        effort.getBoundingClientRect().width===modelPicker.getBoundingClientRect().width,'picker alignment');
+  effort.click();q('[data-effort="ultra"]').click();
+  await until(()=>q('#model-entry-effort').textContent==='ultra'&&effort.getAttribute('aria-disabled')==='false','save effort');
+  q('#model-settings').close();await wait(40);
+  for(const width of [320,390,780,960]){
+    frame.style.width=width+'px';await wait(40);
+    const label=q('#model-entry-effort'),box=label.getBoundingClientRect(),parent=q('#model-settings-btn').getBoundingClientRect();
+    check(label.textContent==='ultra'&&box.width>0&&box.left>=parent.left&&box.right<=parent.right+.5&&box.right<=width,'toolbar effort at '+width);
+  }
+  q('#model-settings-btn').click();
+  await until(()=>!q('[data-effort="ultra"]').hidden,'reopened catalog');
+  effort.click();q('[data-effort=""]').click();
+  await until(()=>q('#model-entry-effort').textContent==='智能分档'&&effort.getAttribute('aria-disabled')==='false','clear effort');
   state.default_codex_model='two';push();
-  await until(()=>q('#next-effort option[value="max"]')&&!q('#next-effort option[value="ultra"]'),'only supported levels');
+  await until(()=>!q('[data-effort="max"]').hidden&&q('[data-effort="ultra"]').hidden,'only supported levels');
   q('#model-manual-toggle').click();
   q('#model-id').value='-invalid';q('#model-manual').requestSubmit();
   await until(()=>q('#model-status').textContent.includes('模型 ID'),'local validation');

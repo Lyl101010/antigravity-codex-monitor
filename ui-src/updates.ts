@@ -1,6 +1,7 @@
 type Notice = {from_version: string; to_version: string; message: string};
 export type UpdateState = {
   installed_version: string;
+  latest_release_version?: string;
   available_version?: string;
   release_highlights?: string[];
   reload_required?: boolean;
@@ -87,7 +88,14 @@ export function wireUpdates(call: Call) {
   let revision = 0;
 
   function draw(): void {
-    for (const control of checkButtons) control.disabled = checking || installing || !!waiting;
+    for (const control of checkButtons) {
+      control.disabled = checking || installing || !!waiting;
+      if (state.installed_version) {
+        control.title = 'Monitor 已安装 v' + state.installed_version + '，检查更新';
+        const version = control.querySelector?.('.monitor-version');
+        if (version) version.textContent = 'v' + state.installed_version;
+      }
+    }
     const notice = state.upgrade_notice;
     migration.hidden = !notice;
     if (notice) {
@@ -122,8 +130,13 @@ export function wireUpdates(call: Call) {
       if (dialog.open && !offerPending) dialog.close();
       showOffer();
       if (manual) {
-        const current = !next.available_version && !next.reload_required;
-        showCheckToast(next.check_error || (current ? '已是最新正式版 v' + next.installed_version : ''));
+        if (next.check_error) showCheckToast(next.check_error);
+        else if (next.available_version || next.reload_required) showCheckToast('');
+        else if (next.installed_version === next.latest_release_version) showCheckToast('已是最新正式版 v' + next.installed_version);
+        else {
+          const published = next.latest_release_version ? '，GitHub 正式版 v' + next.latest_release_version : '';
+          showCheckToast('本机已安装 v' + next.installed_version + published);
+        }
       }
     } catch {
       if (manual && snapshot === revision) showCheckToast('检查失败，请稍后再试。刚完成升级时，请先重新加载 Monitor MCP。');

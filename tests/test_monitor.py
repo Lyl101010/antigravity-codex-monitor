@@ -1941,7 +1941,7 @@ function fixture({ web = false, search = '', controls = false } = {}) {
     for (const key of ['codex','dsh']) {
       picks.push({dataset: {routePick:key}, setAttribute() {}}, {dataset:{pick:key}, setAttribute() {}});
     }
-    for (const id of ['choice-model','model-settings-btn','model-entry-value','model-preset','model-managed',
+    for (const id of ['choice-model','model-settings-btn','model-entry-value','model-entry-effort','model-preset','model-managed',
                       'model-policy','model-status','model-preset-status','model-id','model-picker','model-picker-btn',
                       'model-picker-value','model-manual','model-manual-toggle','catalog-status',
                       'model-options','model-settings']) nodes[id] = element();
@@ -2265,7 +2265,7 @@ function session(session_id, project, turns) {
   assert.equal(panel.requests.at(-1).args.arguments.model, 'vendor/A');
   await reply({...unlocked,default_codex_model:'vendor/A'});
   assert.equal(nodes['model-preset-status'].textContent, '当前默认：vendor/A（跨对话持续生效）');
-  assert.equal(nodes['model-settings-btn'].title, 'Codex 模型 · vendor/A');
+  assert.equal(nodes['model-settings-btn'].title, 'Codex 模型：vendor/A，下一单思考强度：智能分档');
   picker.onclick();
   assert.equal(list.children.length, 3);
   assert.equal(modelA.attrs['aria-selected'], 'true');
@@ -2306,7 +2306,7 @@ function session(session_id, project, turns) {
   assert.equal(panel.requests.at(-1).args.arguments.model, 'manual/A');
   await reply({...unlocked,default_codex_model:'manual/A'});
   panel.read("applyIncoming({...state,codex_model_policy:'inherit_only'})");
-  assert.equal(nodes['model-settings-btn'].title, 'Codex 模型 · 跟随配置');
+  assert.equal(nodes['model-settings-btn'].title, 'Codex 模型：跟随配置，下一单思考强度：智能分档');
   panel.read("applyIncoming({...state,codex_model_policy:'allow_override',route_executor:'dsh'})");
   assert.equal(nodes['model-settings'].open, false);
   assert.equal(nodes['model-settings-btn'].hidden, true);
@@ -2444,7 +2444,7 @@ function session(session_id, project, turns) {
     assert.equal(updates.requests.length, before + 1);
     assert.equal(toast.textContent, '正在检查 GitHub 正式版…');
     assert.equal(bar.hidden, true);
-    await settleCheck({});
+    await settleCheck({latest_release_version:'2.1.1'});
     assert.equal(toast.textContent, '已是最新正式版 v2.1.1');
     assert.equal(bar.hidden, true);
     assert.equal(timers.size, 1); // Checking again replaces the preceding toast's timeout.
@@ -2455,6 +2455,10 @@ function session(session_id, project, turns) {
   assert.equal(expiry.delay, 3000);
   expiry.run();
   assert.equal(toast.textContent, '');
+  wide.onclick();
+  await settleCheck({installed_version:'2.3.5', latest_release_version:'2.3.4'});
+  assert.equal(toast.textContent, '本机已安装 v2.3.5，GitHub 正式版 v2.3.4');
+  assert.match(narrow.title, /已安装 v2\.3\.5/);
 
   wide.onclick();
   await settleCheck({check_error: '暂时无法检查 GitHub 版本'});

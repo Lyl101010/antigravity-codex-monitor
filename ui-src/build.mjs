@@ -5,6 +5,7 @@ import esbuild from 'esbuild';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const outDir = path.resolve(here, '..', 'plugin', 'ui');
+const panelVersion = JSON.parse(fs.readFileSync(path.join(here, '..', 'plugin', 'plugin.json'), 'utf8')).version;
 fs.mkdirSync(outDir, { recursive: true });
 
 const built = await esbuild.build({
@@ -31,6 +32,7 @@ const bolt = '<svg viewBox="0 0 20 20" aria-hidden="true"><path fill="currentCol
 const dshSilhouette = dshIcon.match(/<path d="(M968\.002[^"]+)"/)?.[1];
 if (!dshSilhouette) throw new Error('Missing DSH routing icon');
 const arrow = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4"/></svg>';
+const pickerChevron = '<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>';
 const fastTrack = (icon = '') => `<span class="fast-track" aria-hidden="true"><span class="fast-particles"><i></i><i></i><i></i><i></i><i></i><i></i></span><span class="fast-thumb">${icon}</span></span>`;
 const fastControl = (label) => `<span class="fast-group">
   <button type="button" class="fast-switch" role="switch" aria-label="${label}" aria-checked="false" id="choice-fast">
@@ -477,7 +479,7 @@ html, body {
 @media (max-width: 780px) {
   #release-toast { left: auto; right: 0; transform: none; }
 }
-#check-update-btn { width: auto; padding-inline: 8px; font: 12px var(--sans); white-space: nowrap; border-color: var(--border); }
+#check-update-btn { display: inline-flex; align-items: center; width: auto; padding-inline: 8px; font: 12px var(--sans); white-space: nowrap; border-color: var(--border); }
 #check-update-btn:focus-visible { outline: 2px solid var(--ag-accent); outline-offset: 2px; }
 #check-update-btn:disabled { opacity: .6; cursor: default; }
 .icon-btn:hover { background: var(--surface-warm); color: var(--ink); }
@@ -874,6 +876,7 @@ ${dshLicense}
         <button id="model-settings-btn" type="button" aria-haspopup="dialog" aria-controls="model-settings" hidden>
           <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="m10 2 7 4v8l-7 4-7-4V6Zm-7 4 7 4 7-4m-7 4v8"/></svg>
           <span class="model-entry-label"><span class="model-entry-brand">Codex </span>模型</span><span id="model-entry-value">跟随配置</span>
+          <span id="model-entry-effort">智能分档</span>
         </button>
       </div>
       <div id="thread-meta" class="thread-meta"></div>
@@ -885,11 +888,11 @@ ${dshLicense}
           <span><span class="follow-long">自动</span>跟随</span>
         </button>
         <span class="update-anchor">
-          <button id="check-update-btn" class="icon-btn" type="button" hidden>检查更新</button>
+          <button id="check-update-btn" class="icon-btn" type="button" hidden>检查更新<span class="monitor-version">v${panelVersion}</span></button>
           <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
             <span id="more-menu" role="menu" aria-label="更多操作" hidden>
               <small id="menu-access-note" hidden>写任务完全访问</small>
-              <button role="menuitem" id="menu-check-update" hidden>检查版本更新</button>
+              <button role="menuitem" id="menu-check-update" hidden>检查版本更新<span class="monitor-version">v${panelVersion}</span></button>
               <button role="menuitem" id="menu-detect" hidden>重新检测执行器</button>
               <button role="menuitem" id="menu-reset" hidden>随配置</button>
               <button role="menuitem" data-target="theme-btn">切换浅色 / 深色主题</button>
@@ -961,8 +964,9 @@ ${dshLicense}
         <form method="dialog"><button class="choice-later">关闭</button></form></div>
       <section class="model-group" aria-labelledby="model-policy-label">
         <div class="model-group-heading">
-          <span id="model-policy-label">模型策略 <span class="model-scope">· 本机所有对话</span></span>
+          <span id="model-policy-label">模型策略</span>
           <span id="model-managed" class="model-badge" hidden>由环境配置管理</span>
+          <span class="model-scope">本机所有对话</span>
         </div>
         <div id="model-policy" role="group" aria-labelledby="model-policy-label">
           <button type="button" data-model-policy="inherit_only" aria-pressed="true">跟随配置</button>
@@ -970,11 +974,11 @@ ${dshLicense}
         </div>
       </section>
       <section id="model-preset" class="model-group" aria-labelledby="model-preset-label" hidden>
-        <div class="model-group-heading" id="model-preset-label">默认 Codex 模型 · 本机所有对话</div>
+        <div class="model-group-heading"><span id="model-preset-label">默认 Codex 模型</span><span class="model-scope">本机所有对话</span></div>
         <div id="model-picker">
           <button id="model-picker-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="model-options" aria-labelledby="model-preset-label model-picker-value">
             <span id="model-picker-value">跟随配置（不固定）</span>
-            <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>
+            ${pickerChevron}
           </button>
           <div id="model-options" role="listbox" aria-labelledby="model-preset-label" hidden></div>
         </div>
@@ -988,9 +992,17 @@ ${dshLicense}
           <button type="submit">确认</button>
         </form>
       </section>
-      <section class="model-group">
-        <label class="model-group-heading" for="next-effort">下一单 Codex 推理档位 · 当前对话</label>
-        <select id="next-effort"><option value="">由派单决定</option></select>
+      <section class="model-group" aria-labelledby="effort-title">
+        <div class="model-group-heading"><span id="effort-title">下一单思考强度</span><span class="model-scope">当前对话</span></div>
+        <div id="effort-picker">
+          <button type="button" id="next-effort" aria-expanded="false" aria-controls="effort-options" aria-labelledby="effort-title effort-value">
+            <span id="effort-value">智能分档</span>${pickerChevron}
+          </button>
+          <div id="effort-options" role="group" aria-labelledby="effort-title" hidden>
+            ${['', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].map(level =>
+              `<button type="button" data-effort="${level}" aria-pressed="${!level}">${level || '智能分档'}</button>`).join('')}
+          </div>
+        </div>
         <small id="effort-model"></small>
       </section>
       <p id="model-status" class="choice-notice" role="status" hidden></p>
