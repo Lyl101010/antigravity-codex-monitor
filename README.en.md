@@ -61,6 +61,8 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
 
 - **Per-Task Codex Fast Toggle**  
   In the first-dispatch dialog, leave Fast off for standard speed or turn it on for that Codex task. For subsequent tasks, the toolbar offers Fast, standard, or the project's CLI-configured speed. A manual speed change applies to future Codex tasks and resumes in this conversation. Choose Follow configuration to return to the project setting.
+- **Parallel Codex edits from one Antigravity chat**
+  Ask Codex to handle frontend and backend changes as two concurrent tasks in the same Git project. When the chat's worktree is occupied, a new write dispatch gets its own worktree from the source project. Use **Reply and continue** on a task to return to its files. Review the changes in each worktree before merging.
 - **Read-Only → Write Resumes & Safe Git Checkouts**  
   Start with a read-only inspection in a Git repo and continue seamlessly in an isolated writable worktree. The initial checkout carries over your **uncommitted edits/deletions/new files** as well as **initialized Git submodules** (Git 2.42+ required before a repo's first commit). If Git is missing or a submodule isn't ready, write tasks pause safely before launching so you can retry with the same dispatch ID once fixed; plain folders and read-only runs don't require Git, and no-project conversations share one scratch directory across both executors.
 - **Conversation-Scoped History, One-Click Cancel & Cleanup**  

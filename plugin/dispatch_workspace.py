@@ -110,6 +110,8 @@ def previous_directory(job, root, requested=None):
             aliases.add(workspace_path(row["cwd"]).resolve())
         if resume and trace.get("source_workdir"):
             aliases.add(workspace_path(trace["source_workdir"]).resolve())
+        if resume and trace.get("parallel_source"):
+            aliases.add(physical_path(trace["parallel_source"]))
         path = path or row["cwd"]
         if path:
             path = workspace_path(workspace_path(path).resolve())
@@ -118,6 +120,9 @@ def previous_directory(job, root, requested=None):
                 if trace.get("workspace_kind") == "worktree":
                     isolated = isolated or path
                 aliases.add(path)
+            elif (trace.get("parallel_source") and "mode" in job.keys() and job["mode"] == "write"
+                  and job["executor"] == "codex"):
+                return physical_path(trace["parallel_source"])
             elif path.is_dir() and path != root:
                 return path
     if resume and job["executor"] == "codex":
@@ -156,8 +161,8 @@ def existing_speed_directory(conversation, project, pending=None):
                    resume=pending.get("resume", ""), cwd=pending.get("cwd") or "", mode=pending["mode"])
         with routing.connection() as db:
             busy = [row[0] for row in db.execute("""SELECT resource_path FROM resource_leases
-                WHERE kind='workspace' AND access_mode='exclusive'""")] if db and db.execute("PRAGMA user_version").fetchone()[0] >= 7 else []
-        plan = plan_working_directory(job, busy_worktrees=busy)
+                WHERE kind='workspace' AND (access_mode='exclusive' OR ?='write')""", (job["mode"],))] if db and db.execute("PRAGMA user_version").fetchone()[0] >= 7 else []
+        plan = plan_working_directory(job, busy_worktrees=busy, parallel_write=True)
         return plan.directory if not plan.target or plan.directory.is_dir() else plan.repo / plan.relative
     if project == root:
         project = previous_directory({"id": "", "resume": "", "conversation": conversation, "executor": "codex"}, root) or scratch
@@ -500,6 +505,7 @@ class WorkspacePlan:
     managed: bool = False
     create: bool = False
     resume_source: Path | None = None
+    parallel_source: Path | None = None
 
     @property
     def resource_path(self):
@@ -514,7 +520,7 @@ class WorkspacePlan:
         return cls(**{key: Path(value) if isinstance(value, str) else value for key, value in record.items()})
 
 
-def plan_working_directory(job, resume_directory=None, *, busy_worktrees=()):
+def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), parallel_write=False):
     root = scratch_root()
     conversation = job["conversation"]
     cwd = physical_path(job["cwd"]) if job["cwd"] else None
@@ -567,6 +573,14 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=()):
                and not workspace_path(row["target_root"]).resolve().is_relative_to(repo) for row in launches):
             return WorkspacePlan(cwd, repo=repo, resume_source=native)
     target = checkout_path(root, conversation, repo)
+    parallel_source = None
+    if (parallel_write and writing and job["executor"] == "codex" and not job["resume"]
+            and (not managed or not job["cwd"] or physical_path(job["cwd"]) == root)
+            and any(paths_overlap(target, path) for path in busy_worktrees)):
+        # Fresh concurrent workers snapshot the source project, never another worker's live edits.
+        parallel_source = cwd
+        target = target.with_name(digest(target.name + "\0" + job["id"]))
+        managed = False
     if not writing and not managed and (not target.exists() or
             any(paths_overlap(target, path) for path in busy_worktrees)):
         return WorkspacePlan(cwd, resume_source=native)
@@ -574,7 +588,8 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=()):
     directory = physical_path(target / relative)
     if physical_path(target) != target or not directory.is_relative_to(target):
         raise ValueError(localize("任务路径超出会话工作树：{0}", target / relative))
-    return WorkspacePlan(directory, repo, target, relative, managed, resume_source=native)
+    return WorkspacePlan(directory, repo, target, relative, managed, resume_source=native,
+                         parallel_source=parallel_source)
 
 
 def working_directory(job, resume_directory=None, *, plan=None):
