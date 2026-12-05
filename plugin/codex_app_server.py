@@ -123,9 +123,9 @@ class Turn:
         self.send(dict(id=self.seq, method=method, params=params))
         return self.seq
 
-    def read(self):
+    def read(self, timeout=.08):
         try:
-            line = self.lines.get(timeout=.08)
+            line = self.lines.get(timeout=timeout)
         except queue.Empty:
             return {}
         if line is None:
@@ -245,7 +245,7 @@ class Turn:
         if self.dirty and (force or now >= self.next_flush):
             self.worker.save(self.job, self.trace)
             self.dirty = False
-            self.next_flush = now + .2
+            self.next_flush = now + .6
 
     def item_event(self, method, item):
         kind, key = item["type"], item["id"]
@@ -358,7 +358,8 @@ class Turn:
             usage = p["tokenUsage"]["last"]
             self.trace["tokens"] = dict(scope="request", input=usage["inputTokens"], cached=usage["cachedInputTokens"],
                 output=usage["outputTokens"], reasoning=usage["reasoningOutputTokens"], total=usage["totalTokens"])
-            self.worker.save(self.job, self.trace)
+            self.dirty = True
+            self.flush()
         elif method == "turn/completed":
             turn = p["turn"]
             self.end = {"completed": "completed", "interrupted": "aborted"}.get(turn["status"], "failed")
@@ -404,7 +405,7 @@ class Turn:
             now = time.monotonic()
             self.flush()
             if now >= self.next_poll:
-                self.next_poll = now + .12
+                self.next_poll = now + (.12 if self.active_questions else .5)
                 if not self.stop_deadline and self.cancelled():
                     self.stop_deadline = now + 2
                     self.call("turn/interrupt", dict(threadId=self.thread, turnId=self.turn))
@@ -417,7 +418,8 @@ class Turn:
             if self.finish_deadline and now >= self.finish_deadline:
                 break  # An unacknowledged steer stays uncertain.
             try:
-                msg = self.early.popleft() if self.early else self.read()
+                wake = min(self.next_poll, self.next_flush) if self.dirty else self.next_poll
+                msg = self.early.popleft() if self.early else self.read(max(0, wake - time.monotonic()))
             except EOFError:
                 if self.end:
                     break
@@ -482,7 +484,8 @@ def run(cli, job, trace, diagnostics, worker):
                     entry["supervisor_pid" if os.name == "nt" else "cli_pid"] = child.pid
                     turn = Turn(child, job, trace, entry, path, cancel, worker)
                     try:
-                        status = turn.execute()
+                        with routing.worker_database():
+                            status = turn.execute()
                     finally:
                         if turn.stop_deadline or cancel.exists():
                             status = "aborted"
