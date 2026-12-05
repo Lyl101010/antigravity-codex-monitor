@@ -806,7 +806,7 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(title, 'Poll Codex State')
                 self.assertTrue(description)
                 self.assertEqual(meta, {'ui': {'visibility': ['app']}})
-                for name in ("save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"):
+                for name in ("list_dsh_models", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"):
                     self.assertEqual(server.mcp.tools[name][2], {"ui": {"visibility": ["app"]}})
                 self.assertEqual(server.mcp.tools["continue_monitor_dispatch"][2], {"ui": {"visibility": ["model", "app"]}})
                 self.assertEqual(server.mcp.resources[app_uri], (
@@ -1273,7 +1273,7 @@ if sys.argv[1] != 'child':
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            panel_names = ["save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"]
+            panel_names = ["list_dsh_models", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"]
             tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
                      "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "continue_monitor_dispatch", "reply_to_monitor_question", "set_monitor_executor", "set_codex_dispatch_speed")]
@@ -1448,7 +1448,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.4.3')
+        self.assertEqual(manifest['version'],'2.4.4')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1947,7 +1947,7 @@ function fixture({ web = false, search = '', controls = false } = {}) {
     for (const key of ['codex','dsh']) {
       picks.push({dataset: {routePick:key}, setAttribute() {}}, {dataset:{pick:key}, setAttribute() {}});
     }
-    for (const id of ['choice-model','model-settings-btn','model-entry-value','model-entry-effort','model-preset','model-managed',
+    for (const id of ['model-title','model-entry-brand','choice-model','model-settings-btn','model-entry-value','model-entry-effort','model-preset','model-managed',
                       'model-policy','model-status','model-id','model-picker','model-picker-btn',
                       'model-picker-value','model-manual','model-manual-toggle','catalog-status',
                       'model-options','model-settings','model-settings-body','model-confirm']) nodes[id] = element();

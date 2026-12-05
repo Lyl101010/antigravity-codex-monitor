@@ -38,6 +38,21 @@ class DispatchTests(unittest.TestCase):
         routing.save_model_settings("A", policy="inherit_only", effort="")
         self.assertEqual(settings("A"), ("inherit_only", "local/A", None))
 
+    def test_dsh_picker_is_conversation_scoped_and_frozen_at_dispatch(self):
+        routing.save_model_settings("A", policy="allow_override", model="custom/A", effort="ultra")
+        routing.save_dsh_model_settings("A", policy="allow_override", model="deepseek-v4-pro", effort="off")
+        self.prepare("A", "first")
+        routing.choose("A", "dsh", "first")
+        routing.save_dsh_model_settings("A", policy="inherit_only", effort="")
+        self.prepare("A", "second")
+        with routing.connection() as db:
+            self.assertEqual([tuple(r) for r in db.execute("SELECT id,model,effort FROM dsh_launch_settings ORDER BY id")],
+                             [("first", "deepseek-v4-pro", "off"), ("second", None, None)])
+        ctx = routing.context_state("A")
+        self.assertEqual((ctx["default_codex_model"], ctx["next_codex_effort"]), ("custom/A", "ultra"))
+        self.assertEqual((ctx["dsh_model_policy"], ctx["next_dsh_effort"]), ("inherit_only", None))
+        self.assertIsNone(routing.context_state("B")["default_dsh_model"])
+
     def test_confirm_first_dispatch_and_remember_settings_for_this_conversation(self):
         def actual(job):
             with routing.connection() as db:
@@ -1199,7 +1214,7 @@ class DispatchTests(unittest.TestCase):
         self.assertIsNone(dispatch_status.summary("A", "job")["attempt_id"])
         routing.set_speed("A", "fast", "job")
         with routing.connection() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 13)
         self.assertEqual(routing.context_state("A")["pending_choice"]["codex_speed"], "fast")
         routing.choose("A", "codex", "job")
         self.assertEqual(dashboard_server.build_state()["sessions"][0]["turns"][0]["codex_speed"], "fast")

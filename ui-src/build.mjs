@@ -174,16 +174,16 @@ const css = `
 .choice button:disabled, .route-control button:disabled { opacity: .55; cursor: default; }
 .choice-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-top: 14px; color: var(--ink-2); font: 12px var(--sans); }
 .choice-foot .fast-group { margin-inline-start: auto; }
-#choice-effort, #cancel-pending { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-#choice-effort {
+:is(#choice-effort, #choice-dsh-settings), #cancel-pending { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+:is(#choice-effort, #choice-dsh-settings) {
   min-height: 34px; padding: 6px 11px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--clay) 23%, var(--border-soft));
   background: var(--clay-soft); color: color-mix(in srgb, var(--clay) 65%, var(--ink)); font: 600 13px/1.4 var(--sans);
 }
-#choice-effort:hover:enabled { border-color: var(--clay); }
-#choice-effort svg, #cancel-pending svg { width: 16px; height: 16px; flex: none; }
+:is(#choice-effort, #choice-dsh-settings):hover:enabled { border-color: var(--clay); }
+:is(#choice-effort, #choice-dsh-settings) svg, #cancel-pending svg { width: 16px; height: 16px; flex: none; }
 @media (max-width: 360px) {
   .choice-foot { column-gap: 6px; }
-  #choice-effort { padding-inline: 8px; font-size: 12px; }
+  :is(#choice-effort, #choice-dsh-settings) { padding-inline: 8px; font-size: 12px; }
 }
 .choice-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 14px; padding-top: 8px; border-top: 1px solid var(--border-soft); }
 #cancel-pending { margin-inline-start: -5px; min-height: 30px; padding: 4px 5px; border: 0; border-radius: 8px; background: transparent; color: var(--ink-2); font: 12px/1.4 var(--sans); }
@@ -891,7 +891,7 @@ ${dshLicense}
   <section id="chat-pane" class="chat-pane">
     <header class="chat-header">
       <div class="route-control" id="route-control" hidden>
-        <span class="route-label">下一个派发任务给</span><div class="route-options" role="group" aria-label="选择下一个派发任务的执行器">
+        <span class="route-label">下一个派发任务给</span><div class="route-options" id="route-options" role="group" aria-label="选择下一个派发任务的执行器">
           <button type="button" data-route-pick="codex" aria-pressed="false"><span id="route-codex-icon" aria-hidden="true"></span>Codex</button><button type="button" data-route-pick="dsh" aria-pressed="false" title="DeepSeek Harness"><svg class="route-dsh-icon" viewBox="100 140 900 790" aria-hidden="true"><path fill="currentColor" d="${dshSilhouette}"/></svg>DSH</button>
         </div>
         <span id="route-fast" hidden><span class="fast-group">
@@ -901,7 +901,7 @@ ${dshLicense}
         </span></span>
         <button id="model-settings-btn" type="button" aria-haspopup="dialog" aria-controls="model-settings" hidden>
           <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="m10 2 7 4v8l-7 4-7-4V6Zm-7 4 7 4 7-4m-7 4v8"/></svg>
-          <span class="model-entry-label"><span class="model-entry-brand">Codex </span>模型</span><span id="model-entry-value">跟随配置</span>
+          <span class="model-entry-label"><span class="model-entry-brand" id="model-entry-brand">Codex </span>模型</span><span id="model-entry-value">跟随配置</span>
           <span id="model-entry-effort">智能分档</span>
         </button>
       </div>
@@ -1059,6 +1059,7 @@ ${dshLicense}
       </div>
       <div id="choice-speed" class="choice-foot">
         <button id="choice-effort" type="button" aria-haspopup="dialog" aria-controls="model-settings">${slidersIcon}<span id="choice-effort-label">设置 Codex 思考强度</span></button>
+        <button id="choice-dsh-settings" type="button" data-executor="dsh" aria-haspopup="dialog" aria-controls="model-settings" hidden>${slidersIcon}设置 DSH 思考强度</button>
         ${fastControl("本单 Codex Fast")}
       </div>
       <p class="choice-note">本对话会记住选择，之后可在顶栏改派。</p>

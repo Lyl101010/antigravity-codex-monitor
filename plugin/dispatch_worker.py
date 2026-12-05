@@ -213,6 +213,8 @@ def dsh_command(cwd, env):
 def run_dsh(job, trace, diagnostics, control=None):
     cwd = dispatch_workspace.workspace_path(job["cwd"])
     env = {**routing.codex_environment(), "ANTIGRAVITY_MONITOR_DSH_EFFORT": job["effort"]}
+    env["ANTIGRAVITY_MONITOR_DSH_MODEL_OVERRIDE"] = job.get("dsh_model") or ""
+    env["ANTIGRAVITY_MONITOR_DSH_EFFORT_OVERRIDE"] = job.get("dsh_effort") or ""
     sandbox = routing.dispatch_sandbox(job["mode"])
     args = [*dsh_command(cwd, env), "headless"]
     if os.environ.get("ANTIGRAVITY_MONITOR_DSH_STORED_AUTH") == "1":
@@ -443,7 +445,8 @@ class Cancelled(Exception):
 
 def main(job_id, attempt=None):
     with routing.connection(True) as db:
-        job = db.execute("SELECT * FROM jobs WHERE id=? AND status='running'", (job_id,)).fetchone()
+        job = db.execute("""SELECT jobs.*,d.model AS dsh_model,d.effort AS dsh_effort FROM jobs
+            LEFT JOIN dsh_launch_settings d USING(id) WHERE jobs.id=? AND status='running'""", (job_id,)).fetchone()
         launch_pids = {os.getpid()}
         if os.name == "nt" and sys.prefix != sys.base_prefix:
             # The Windows venv redirector can be the process returned by Popen.

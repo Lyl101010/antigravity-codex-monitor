@@ -1,0 +1,6 @@
+- id: headless-runner
+  disabled: true
+- insert:
+    - id: monitor-model-catalog
+      name: ./scripts/dsh-catalog.mjs
+      inject: [llm, agentDefaultModel]

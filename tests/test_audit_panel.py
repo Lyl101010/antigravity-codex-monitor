@@ -37,6 +37,10 @@ class BrowserAudit(unittest.TestCase):
     def test_audit_scenarios_in_packaged_panel(self):
         self.assertEqual(exercise_panel(Path(__file__).resolve().parents[1]/"plugin/ui/app.html"), "passed")
 
+    def test_dsh_model_picker_and_route_slider(self):
+        panel = Path(__file__).resolve().parents[1]/"plugin/ui/app.html"
+        self.assertEqual(exercise_panel(panel, PAGE.split("async function run(){", 1)[0] + DSH_PAGE), "passed")
+
     def test_rename_paths_and_diff_at_both_panel_widths(self):
         panel = Path(__file__).resolve().parents[1]/"plugin/ui/app.html"
         self.assertEqual(exercise_panel(panel, PAGE.split("async function run(){", 1)[0] + RENAME_PAGE), "passed")
@@ -83,6 +87,7 @@ window.addEventListener('message',({source,data})=>{
   if(['set_codex_model_policy','set_default_codex_model','set_next_codex_effort'].includes(name))modelWrites.push(name);
   if(name==='cancel_monitor_dispatch'){cancelId=data.id;return;}
   if(name==='list_codex_models')return reply(data.id,{models:[{model:'one',displayName:'One',configured:true,efforts:['medium','max','ultra']},{model:'two',efforts:['medium','max']}]});
+  if(['set_monitor_executor','list_dsh_models','save_dsh_model_settings'].includes(name))return;
   reply(data.id,{installed_version:'2.3.5'});
 });
 function check(value,label){if(!value)throw Error(label);}
@@ -293,3 +298,50 @@ async function run(){
 }
 run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
 </script>"""
+
+DSH_PAGE = r'''
+Object.assign(state,{dsh_model_policy:'inherit_only',default_codex_model:'one',next_codex_effort:'medium'});
+let chosen;
+window.addEventListener('message', ({source,data})=>{
+  if(source!==frame.contentWindow||data.id==null)return;
+  const args=data.params?.arguments;
+  if(data.params?.name==='set_monitor_executor'){
+    state.route_executor=args.executor;
+    setTimeout(()=>reply(data.id,state),100);
+  }
+  if(data.params?.name==='list_dsh_models')reply(data.id,{models:['flash','pro'].map((model,i)=>
+    ({model,configured:!i,efforts:['off','low','high','max']}))});
+  if(data.params?.name==='save_dsh_model_settings'){
+    chosen=args; Object.assign(state,{dsh_model_policy:args.policy,default_dsh_model:args.model,next_dsh_effort:args.effort});
+    reply(data.id,state);
+  }
+});
+async function run(){
+  frame.src='panel.html'; await until(()=>q('#model-settings-btn')&&!q('#model-settings-btn').hidden,'toolbar');
+  const rail=q('#route-options'), css=()=>frame.contentWindow.getComputedStyle(rail,'::before');
+  q('[data-route-pick="dsh"]').click();
+  await until(()=>rail.dataset.slide==='dsh','immediate slider response');
+  await until(()=>q('#model-entry-brand').textContent.trim()==='DSH','route saved');
+  const view=frame.contentWindow;
+  await until(()=>new view.DOMMatrixReadOnly(css().transform==='none'?'':css().transform).m41>0,'thumb reaches DSH');
+  if(view.matchMedia('(prefers-reduced-motion: reduce)').matches){
+    check(css().transitionDuration.split(',').every(value=>parseFloat(value)===0),'reduced-motion switch');
+  }else{
+    check(css().transitionProperty.includes('transform') && parseFloat(css().transitionDuration)>0,'animated switch');
+  }
+  q('#model-settings-btn').click();await until(()=>q('[data-model="pro"]'),'DSH catalog');
+  check(q('#model-title').textContent==='DSH 模型','dialog brand');
+  q('[data-model-policy="allow_override"]').click();
+  q('#model-picker-btn').click();q('[data-model="pro"]').click();
+  q('#next-effort').click();q('[data-effort="off"]').click();q('#model-confirm').click();
+  await until(()=>!q('#model-settings').open,'saved');
+  check(chosen.model==='pro'&&chosen.effort==='off'&&q('#model-entry-value').textContent==='pro','DSH save');
+  q('[data-route-pick="codex"]').click();
+  await until(()=>q('#model-entry-brand').textContent.trim()==='Codex','Codex switch');
+  check(q('#model-entry-value').textContent==='one'&&q('#model-entry-effort').textContent==='medium','independent settings');
+  state.pending_choice={dispatch_id:'pending',prompt:'Test'};push();
+  await until(()=>q('#first-choice').open,'first dispatch');
+  q('#choice-dsh-settings').click();await until(()=>q('#model-title').textContent==='DSH 模型','first choice DSH');
+}
+run().then(()=>document.body.dataset.result='passed').catch(e=>document.body.dataset.result=String(e));
+</script>'''

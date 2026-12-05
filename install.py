@@ -398,7 +398,7 @@ def verify(args):
         tools = request(2,'tools/list',{})
         listed = {tool['name']: tool for tool in tools['tools']}
         names = set(listed)
-        panel_tools = {'save_codex_model_settings', 'set_codex_model_policy', 'set_default_codex_model', 'set_next_codex_effort', 'list_codex_models',
+        panel_tools = {'list_dsh_models', 'save_dsh_model_settings', 'save_codex_model_settings', 'set_codex_model_policy', 'set_default_codex_model', 'set_next_codex_effort', 'list_codex_models',
                        'cancel_pending_dispatch', 'get_monitor_text'}
         required = {'open_codex_monitor', 'get_codex_state', 'get_dispatch_status', 'get_monitor_events', 'cancel_monitor_dispatch', 'delete_monitor_chat',
                     'confirm_monitor_dispatch', 'continue_monitor_dispatch', 'reply_to_monitor_question', 'set_monitor_executor', 'set_codex_dispatch_speed',

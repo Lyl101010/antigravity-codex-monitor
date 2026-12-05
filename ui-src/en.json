@@ -1,4 +1,8 @@
 {
+  "当前对话的 {0} 模型：{1}，思考强度：{2}": "{0} model for this chat: {1}, reasoning effort: {2}",
+  "{0} 默认模型": "{0} default model",
+  "{0} 模型": "{0} model",
+  "设置 DSH 思考强度": "Set DSH reasoning effort",
   "Monitor 更新服务暂时不可用": "Monitor updates are temporarily unavailable",
   "请重新加载 Monitor MCP 后再试": "Reload Monitor MCP and try again",
   "命令失败": "Command failed",

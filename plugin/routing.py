@@ -169,6 +169,12 @@ def connection(write=False):
                     LEFT JOIN next_codex_speed s USING(conversation)
                     WHERE p.id IS NOT NULL OR e.effort IS NOT NULL OR s.speed IS NOT NULL""")
                 db.execute("PRAGMA user_version=12")
+            if db.execute("PRAGMA user_version").fetchone()[0] < 13:
+                db.execute("""CREATE TABLE IF NOT EXISTS dsh_settings (conversation TEXT PRIMARY KEY,
+                    policy TEXT NOT NULL DEFAULT 'inherit_only', model TEXT, effort TEXT)""")
+                db.execute("""CREATE TABLE IF NOT EXISTS dsh_launch_settings (id TEXT PRIMARY KEY REFERENCES jobs(id)
+                    ON DELETE CASCADE, model TEXT, effort TEXT)""")
+                db.execute("PRAGMA user_version=13")
             db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
         else:
             db.execute("BEGIN")
@@ -235,7 +241,7 @@ def migrate_existing_database():
     if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
         return
     with connection() as db:
-        needs_migration = db is not None and db.execute("PRAGMA user_version").fetchone()[0] < 12
+        needs_migration = db is not None and db.execute("PRAGMA user_version").fetchone()[0] < 13
     if needs_migration:
         with connection(write=True):
             pass
@@ -455,6 +461,10 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
     freeze_model(db, job, executor, retry, policy, panel_model)
     if not job["parent_dispatch_id"]:
         check_resume(db, job["conversation"], job["resume"], executor)
+    if executor == "dsh" and not retry:
+        db.execute("""INSERT INTO dsh_launch_settings(id,model,effort)
+            SELECT ?, CASE WHEN policy='allow_override' THEN model END, effort
+            FROM dsh_settings WHERE conversation=?""", (job_id, job["conversation"]))
     if executor == "codex" and not retry:
         db.execute("UPDATE jobs SET codex_speed=? WHERE id=?", (job["requested_speed"] or speed, job_id))
         if effort:
@@ -1151,6 +1161,22 @@ def save_model_settings(conversation, *, policy=None, model=None, effort=None):
             db.execute("UPDATE conversation_settings SET effort=? WHERE conversation=?", (effort or None, conversation))
 
 
+def save_dsh_model_settings(conversation, *, policy=None, model=None, effort=None):
+    identity(conversation)
+    with connection(True) as db:
+        db.execute("INSERT OR IGNORE INTO dsh_settings(conversation) VALUES (?)", (conversation,))
+        if policy is not None:
+            if policy not in MODEL_POLICIES:
+                raise ValueError(localize("无效的 DSH 模型策略"))
+            db.execute("UPDATE dsh_settings SET policy=? WHERE conversation=?", (policy, conversation))
+        if model is not None:
+            db.execute("UPDATE dsh_settings SET model=? WHERE conversation=?", (normalize_model(model), conversation))
+        if effort is not None:
+            if effort and not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", effort):
+                raise ValueError(localize("无效的推理档位"))
+            db.execute("UPDATE dsh_settings SET effort=? WHERE conversation=?", (effort or None, conversation))
+
+
 def overview_conversation():
     """A reopened global pane first recovers a pending dispatch, then the last dispatched job."""
     with connection() as db:
@@ -1172,6 +1198,9 @@ def context_state(conversation):
         route = saved_executor(db, conversation)
         version = db.execute("PRAGMA user_version").fetchone()[0] if db is not None else 0
         policy, default_model, next_effort, next_speed = conversation_settings(db if version >= 12 else None, conversation)
+        dsh = db.execute("SELECT policy,model,effort FROM dsh_settings WHERE conversation=?",
+                         (conversation,)).fetchone() if version >= 13 else None
+        dsh_policy, dsh_model, dsh_effort = dsh or ("inherit_only", None, None)
         if db is not None:
             # A read-only open must also work before the first write migrates an older database.
             if version == 11:
@@ -1200,6 +1229,7 @@ def context_state(conversation):
     executors = availability()
     available = [key for key, info in executors.items() if info["available"]]
     return {"conversation_id": conversation, "next_codex_speed": next_speed, "next_codex_effort": next_effort,
+            "dsh_model_policy": dsh_policy, "default_dsh_model": dsh_model, "next_dsh_effort": dsh_effort,
             "codex_model_policy": policy, "model_policy_managed": POLICY_ENV in os.environ,
             "default_codex_model": default_model, "route_executor": effective_executor(route, available),
             "pending_choice": dict(pending) if pending else None, "executors": executors}
