@@ -273,6 +273,7 @@
   "删除": "Delete",
   "写入": "Write",
   "修改": "Edit",
+  "重命名": "Renamed",
   "已失败": "Failed",
   "允许本次操作": "Allow this action",
   "拒绝本次操作": "Decline this action",

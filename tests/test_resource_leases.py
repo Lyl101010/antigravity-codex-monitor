@@ -109,6 +109,29 @@ class ResourceLeaseTests(unittest.TestCase):
             self.assertEqual(self.job(module)["status"], "completed", self.job(module)["trace"])
             self.assertEqual((self.project / module / "status.txt").read_text(), module)
 
+    def test_new_chat_can_write_when_scratch_is_inside_git(self):
+        subprocess.run(["git", "-C", str(self.project), "init", "-q"], check=True)
+
+        def write(job, trace, diagnostics):
+            (Path(job["cwd"]) / "result").write_text("done")
+            return "completed"
+
+        for name, scratch, access in (("nested", self.project / "scratch", "exclusive"),
+                                      ("plain", self.root / "scratch", "in-place-write")):
+            with self.subTest(name=name), patch.dict(os.environ, ANTIGRAVITY_SCRATCH_DIR=str(scratch)):
+                receipt = self.submit(name, path="", conversation=name)
+                self.assertEqual(receipt["status"], "running")
+                lease, = self.leases(name)
+                directory = scratch / "conversations" / ("chat-" + workspace.digest(name))
+                self.assertEqual(Path(lease["resource_path"]), directory)
+                self.assertEqual(lease["access_mode"], access)
+                self.assertFalse(directory.exists())
+                with patch.object(dispatch_worker, "run_codex", side_effect=write) as cli:
+                    dispatch_worker.main(name, self.job(name)["attempt_id"])
+                    cli.assert_called_once()
+                self.assertEqual(self.job(name)["status"], "completed")
+                self.assertEqual((directory / "result").read_text(), "done")
+
     def test_plain_workspace_overlap_and_disjoint_siblings(self):
         sub = self.project / "src"
         sub.mkdir()

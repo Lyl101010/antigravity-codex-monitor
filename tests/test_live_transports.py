@@ -105,8 +105,12 @@ class LiveTransports(unittest.TestCase):
         self.assertEqual(trace["final_message"], "OK")
         self.assertEqual(trace["tokens"]["total"], 6)
         with routing.connection() as db:
-            events = routing.job_trace(db, job)["events"]
+            saved = routing.job_trace(db, job)
+        events = saved["events"]
         self.assertEqual([e["kind"] for e in events], ["command", "file_change", "commentary"])
+        renamed = dict(path="old.txt", kind="rename", move_path="new.txt")
+        self.assertEqual(events[1]["changes"][1], dict(renamed, diff="-before\n+after"))
+        self.assertEqual(saved["files"], [dict(path="x", kind="add"), renamed])
         self.assertEqual((events[0]["output"], events[0]["phase"], events[1]["changes"][0]["diff"]),
                          ("output", "returned", "+hello"))
 

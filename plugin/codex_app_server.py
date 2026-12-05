@@ -260,8 +260,14 @@ class Turn:
             self.worker.project_codex_command(self.trace, dict(type=method.replace("/", "."), item=legacy), stamp)
         elif kind == "fileChange":
             committed = done and item.get("status") == "completed"
-            changes = [{"path": c["path"], "kind": c["kind"]["type"], "diff": c["diff"]}
-                       for c in item.get("changes", [])] if committed else []
+            changes = []
+            if committed:
+                for change in item.get("changes", []):
+                    kind = change["kind"]
+                    event = dict(path=change["path"], kind=kind["type"], diff=change["diff"])
+                    if kind["type"] == "update" and kind.get("move_path"):
+                        event.update(kind="rename", move_path=kind["move_path"])
+                    changes.append(event)
             self.update_event(key, stamp, kind="file_change", changes=changes,
                               phase=("returned" if committed else "error") if done else "waiting")
         else:
