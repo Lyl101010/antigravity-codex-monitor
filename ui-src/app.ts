@@ -107,6 +107,9 @@ type DashboardState = {
   catalog_cwd?: string;
   next_codex_speed?: CodexSpeed;
   codex_model_policy?: 'inherit_only' | 'allow_override';
+  dsh_model_policy?: 'inherit_only' | 'allow_override';
+  default_dsh_model?: string | null;
+  next_dsh_effort?: string | null;
   model_policy_managed?: boolean;
   next_codex_effort?: string | null;
   default_codex_model?: string | null;
@@ -125,7 +128,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.4.3' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.4.4' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -187,6 +190,7 @@ let wideListHtml: string | null = null;
 let userToggledGroups = new Map<string, boolean>();
 let settingRequest = 0;
 let choiceBusy = false;
+let switchingRoute: {conversation: string; executor: Executor} | undefined;
 let modelError = '';
 const stopFeedback = new Map<string, {pending: boolean; message: string}>();
 let choiceError = '';
@@ -963,6 +967,9 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const effective = saved && (!state.executors || available.includes(saved)) ? saved
     : available.length === 1 ? available[0] : null;
   const route = bound ? effective : null;
+  const rail = document.getElementById('route-options');
+  if (rail) rail.dataset.slide = switchingRoute && switchingRoute.conversation === state.conversation_id
+    ? switchingRoute.executor : route || '';
   const requested = pending?.requested_codex_model;
   const note = document.getElementById('choice-model');
   if (note) {
@@ -977,17 +984,23 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     medal.innerHTML = route === 'dsh' ? DSH_SVG : OPENAI_SVG;
   }
   const showRoute = bound && !!route && !pending;
-  const showModels = bound && available.includes('codex') && route !== 'dsh' && !!state.codex_model_policy;
+  toolbarModelExecutor = route || 'codex';
+  const showModels = bound && available.includes(toolbarModelExecutor) && !!settingsFor(toolbarModelExecutor).policy;
   control.hidden = !showRoute && !showModels;
   control.classList.toggle('model-only', !showRoute && showModels);
   const showCodexSpeed = showRoute && route === 'codex';
   document.getElementById('route-fast')!.hidden = !showCodexSpeed;
   const effortButton = document.getElementById('choice-effort') as HTMLButtonElement | null;
   if (effortButton) {
-    effortButton.hidden = !showModels;
+    effortButton.hidden = !bound || !available.includes('codex') || !state.codex_model_policy;
     effortButton.disabled = choiceBusy;
     document.getElementById('choice-effort-label')!.textContent = state.next_codex_effort
       ? tr("Codex 思考强度 ") + state.next_codex_effort : tr("设置 Codex 思考强度");
+  }
+  const dshChoice = document.getElementById('choice-dsh-settings') as HTMLButtonElement | null;
+  if (dshChoice) {
+    dshChoice.hidden = !bound || !available.includes('dsh') || !state.dsh_model_policy || !!requested;
+    dshChoice.disabled = choiceBusy;
   }
   if (document.getElementById('model-settings-btn')) {
     syncModelSettings(showModels);
@@ -995,7 +1008,9 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const fast = pending?.codex_speed || state.next_codex_speed || 'inherit';
   const speedGroup = document.getElementById('choice-speed');
   if (speedGroup && pending) {
-    speedGroup.hidden = state.executors?.codex.available === false;
+    speedGroup.hidden = !available.length;
+    const fastGroup = speedGroup.querySelector?.<HTMLElement>('.fast-group');
+    if (fastGroup) fastGroup.hidden = !available.includes('codex');
     const value = choiceFastEnabled(pending);
     const toggle = document.getElementById('choice-fast') as HTMLButtonElement;
     toggle.disabled = !bound || choiceBusy || speedGroup.hidden;
@@ -1048,7 +1063,10 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     const info = state.executors?.[key];
     btn.disabled = !bound || choiceBusy || !!(btn.dataset.pick && (sendingTo || verifying))
       || info?.available === false || !!(btn.dataset.pick === 'dsh' && requested);
-    if (btn.dataset.routePick) btn.setAttribute('aria-pressed', String(route === key));
+    if (btn.dataset.routePick) {
+      btn.setAttribute('aria-pressed', String(route === key));
+      btn.dataset.unavailable = String(info?.available === false);
+    }
     const destination = btn.dataset.routePick ? tr("下一个派发任务给 ") + executorLabel(key) : executorLabel(key);
     btn.title = info?.available === false ? info.reason || tr("不可用") : destination;
     if (btn.dataset.routePick) btn.setAttribute('aria-label', destination);
@@ -1128,7 +1146,8 @@ async function submitSetting(name: string, args: Record<string, string>): Promis
   const conversation = state.conversation_id;
   const epoch = ++stateEpoch;
   const request = ++settingRequest;
-  const modelSetting = name === 'save_codex_model_settings';
+  const modelSetting = name === 'save_codex_model_settings' || name === 'save_dsh_model_settings';
+  if (name === 'set_monitor_executor') switchingRoute = {conversation, executor: args.executor as Executor};
   if (modelSetting) modelError = '';
   choiceBusy = true;
   choiceError = '';
@@ -1152,6 +1171,7 @@ async function submitSetting(name: string, args: Record<string, string>): Promis
     return false;
   } finally {
     if (request === settingRequest) {
+      switchingRoute = undefined;
       choiceBusy = false;
       if (epoch !== stateEpoch) lastFingerprint = '';
       render();
@@ -2475,28 +2495,39 @@ function syncModelSelection(saved: string): void {
 
 type ModelEdits = {policy?: NonNullable<DashboardState['codex_model_policy']>; model?: string; effort?: string};
 let modelDraft: ModelEdits = {};
+let toolbarModelExecutor: Executor = 'codex';
+let dialogModelExecutor: Executor = 'codex';
+
+function settingsFor(executor: Executor) {
+  if (executor === 'dsh') return {policy: state.dsh_model_policy, model: state.default_dsh_model,
+    effort: state.next_dsh_effort, managed: false, requested: null};
+  return {policy: state.codex_model_policy, model: state.default_codex_model, effort: state.next_codex_effort,
+    managed: !!state.model_policy_managed, requested: state.pending_choice?.requested_codex_model};
+}
 
 function editedModelSettings() {
-  const policy = state.model_policy_managed ? state.codex_model_policy : modelDraft.policy ?? state.codex_model_policy;
+  const saved = settingsFor(dialogModelExecutor);
+  const policy = saved.managed ? saved.policy : modelDraft.policy ?? saved.policy;
   const input = document.getElementById('model-id') as HTMLInputElement;
   const typing = policy === 'allow_override' && !document.getElementById('model-manual')!.hidden
     && input.value !== input.defaultValue;
-  const model = typing ? input.value.trim() : modelDraft.model ?? state.default_codex_model ?? '';
+  const model = typing ? input.value.trim() : modelDraft.model ?? saved.model ?? '';
   const configured = catalogModels.find(item => item.configured);
-  const requested = state.pending_choice?.requested_codex_model;
+  const requested = saved.requested;
   const effective = requested || (policy === 'allow_override' && model);
   const row = effective ? catalogModels.find(item => item.model === effective) : configured;
-  let effort = modelDraft.effort ?? state.next_codex_effort ?? '';
-  if ((policy !== state.codex_model_policy || policy === 'allow_override' && model !== (state.default_codex_model || ''))
+  let effort = modelDraft.effort ?? saved.effort ?? '';
+  if ((policy !== saved.policy || policy === 'allow_override' && model !== (saved.model || ''))
       && row?.efforts?.length && !row.efforts.includes(effort)) effort = '';
   return {policy, model, effort, row, configured};
 }
 
 function editModelSettings(changes: ModelEdits): void {
+  const saved = settingsFor(dialogModelExecutor);
   Object.assign(modelDraft, changes);
-  if (modelDraft.policy === state.codex_model_policy) delete modelDraft.policy;
-  if (modelDraft.model === (state.default_codex_model || '')) delete modelDraft.model;
-  if (modelDraft.effort === (state.next_codex_effort || '')) delete modelDraft.effort;
+  if (modelDraft.policy === saved.policy) delete modelDraft.policy;
+  if (modelDraft.model === (saved.model || '')) delete modelDraft.model;
+  if (modelDraft.effort === (saved.effort || '')) delete modelDraft.effort;
   modelError = '';
   syncModelSettings(true);
 }
@@ -2504,27 +2535,35 @@ function editModelSettings(changes: ModelEdits): void {
 function syncModelSettings(available: boolean): void {
   const trigger = document.getElementById('model-settings-btn') as HTMLButtonElement;
   const dialog = document.getElementById('model-settings') as HTMLDialogElement;
-  const enabled = state.codex_model_policy === 'allow_override';
-  const saved = enabled ? state.default_codex_model || '' : '';
-  const label = saved || (enabled ? tr("自定义") : tr("跟随配置"));
-  const effortLabel = state.next_codex_effort || tr("智能分档");
+  const toolbar = settingsFor(toolbarModelExecutor);
+  const enabled = toolbar.policy === 'allow_override';
+  const preset = enabled ? toolbar.model || '' : '';
+  const label = preset || (enabled ? tr("自定义") : tr("跟随配置"));
+  const effortLabel = toolbar.effort || tr("智能分档");
   trigger.hidden = !available;
-  trigger.classList.toggle('has-preset', !!saved);
-  trigger.classList.toggle('has-effort', !!state.next_codex_effort);
-  trigger.title = tr("当前对话的 Codex 模型：{0}，思考强度：{1}", label, effortLabel);
+  trigger.classList.toggle('has-preset', !!preset);
+  trigger.classList.toggle('follows-config', toolbar.policy === 'inherit_only');
+  trigger.classList.toggle('has-effort', !!toolbar.effort);
+  trigger.title = tr("当前对话的 {0} 模型：{1}，思考强度：{2}", executorLabel(toolbarModelExecutor), label, effortLabel);
   trigger.setAttribute('aria-label', trigger.title);
+  document.getElementById('model-entry-brand')!.textContent = executorLabel(toolbarModelExecutor) + ' ';
   document.getElementById('model-entry-value')!.textContent = label;
   document.getElementById('model-entry-effort')!.textContent = effortLabel;
   if (!dialog.open) return;
-  if (!available || dialog.dataset.conversation !== state.conversation_id) { dialog.close(); return; }
+  const fromChoice = dialog.dataset.pending;
+  const valid = fromChoice ? fromChoice === state.pending_choice?.dispatch_id && state.executors?.[dialogModelExecutor].available
+    : available && dialogModelExecutor === toolbarModelExecutor;
+  if (!valid || dialog.dataset.conversation !== state.conversation_id) { dialog.close(); return; }
+  const saved = settingsFor(dialogModelExecutor);
   const edit = editedModelSettings();
+  document.getElementById('model-title')!.textContent = tr("{0} 模型", executorLabel(dialogModelExecutor));
   const custom = edit.policy === 'allow_override';
   for (const button of dialog.querySelectorAll<HTMLButtonElement>('[data-model-policy]')) {
     button.setAttribute('aria-pressed', String(button.dataset.modelPolicy === edit.policy));
-    button.disabled = !!state.model_policy_managed || choiceBusy;
+    button.disabled = !!saved.managed || choiceBusy;
     button.setAttribute('aria-disabled', String(button.disabled || choiceBusy));
   }
-  document.getElementById('model-managed')!.hidden = !state.model_policy_managed;
+  document.getElementById('model-managed')!.hidden = !saved.managed;
   const manualToggle = document.getElementById('model-manual-toggle') as HTMLButtonElement;
   manualToggle.hidden = !custom;
   manualToggle.disabled = choiceBusy;
@@ -2555,10 +2594,10 @@ function syncEffortOptions(): void {
   picker.disabled = !enabled || choiceBusy || !catalogModels.length;
   picker.setAttribute('aria-disabled', String(picker.disabled));
   document.getElementById('model-picker-value')!.textContent = preset
-    || (enabled ? tr("选择模型") : configured?.model || tr("Codex 默认模型"));
+    || (enabled ? tr("选择模型") : configured?.model || tr("{0} 默认模型", executorLabel(dialogModelExecutor)));
   const trigger = document.getElementById('next-effort') as HTMLButtonElement | null;
   if (!trigger) return;
-  const requested = state.pending_choice?.requested_codex_model;
+  const requested = settingsFor(dialogModelExecutor).requested;
   const options = document.getElementById('effort-options')!;
   let hasLevels = false;
   for (const button of options.querySelectorAll<HTMLButtonElement>('[data-effort]')) {
@@ -2619,12 +2658,25 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
   const current = () => dialog.open && request === catalogRequest && state.conversation_id === conversation;
   try {
     const cwd = state.pending_choice?.cwd || (conversation === hostConversation ? hostCatalogCwd : '');
-    const reply = await app.callServerTool({name: 'list_codex_models',
+    const reply = await app.callServerTool({name: dialogModelExecutor === 'dsh' ? 'list_dsh_models' : 'list_codex_models',
       arguments: {conversation_id: conversation, ...(cwd ? {cwd} : {})}});
     if (!current()) return;
     const models = (reply.structuredContent as {models?: unknown} | undefined)?.models;
     const rows = Array.isArray(models) ? models.filter((row): row is CatalogModel => typeof row?.model === 'string' && !!row.model) : [];
     if (reply.isError || !rows.length) throw new Error();
+    if (dialogModelExecutor === 'dsh') {
+      const levels = document.getElementById('effort-options')!;
+      for (const level of new Set(rows.flatMap(row => row.efforts || []))) {
+        if (Array.from(levels.querySelectorAll<HTMLElement>('[data-effort]')).some(b => b.dataset.effort === level)) continue;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.effort = level;
+        button.dataset.nativeEffort = '';
+        button.textContent = level;
+        if (level === 'off') levels.querySelector('[data-effort=""]')!.after(button);
+        else levels.append(button);
+      }
+    }
     catalogModels = rows;
     syncEffortOptions();
     appendModelOptions(rows);
@@ -2645,7 +2697,7 @@ function wireModelSettings(): void {
   const list = document.getElementById('model-options')!;
   const input = document.getElementById('model-id') as HTMLInputElement;
   const effortButton = document.getElementById('choice-effort');
-  if (effortButton) effortButton.onclick = () => trigger.click();
+
   const effort = document.getElementById('next-effort') as HTMLButtonElement | null;
   const effortOptions = document.getElementById('effort-options');
   const setEffortOpen = (open: boolean) => {
@@ -2695,8 +2747,14 @@ function wireModelSettings(): void {
   };
   window.addEventListener('resize', alignMenus);
   settingsBody.addEventListener('scroll', alignMenus);
-  trigger.onclick = () => {
-    if (trigger.hidden || choiceBusy || !state.conversation_id) return;
+  const openSettings = (executor: Executor, pending = '') => {
+    if (choiceBusy || !state.conversation_id) return;
+    dialogModelExecutor = executor;
+    dialog.dataset.executor = executor;
+    dialog.dataset.pending = pending;
+    catalogModels = [];
+    const levels = document.getElementById('effort-options');
+    levels?.querySelectorAll('[data-native-effort]').forEach(button => button.remove());
     modelDraft = {};
     delete dialog.dataset.queried;
     dialog.dataset.conversation = state.conversation_id;
@@ -2707,6 +2765,10 @@ function wireModelSettings(): void {
     dialog.showModal();
     syncModelSettings(true);
   };
+  trigger.onclick = () => { if (!trigger.hidden) openSettings(toolbarModelExecutor); };
+  if (effortButton) effortButton.onclick = () => openSettings('codex', state.pending_choice?.dispatch_id);
+  const dshChoice = document.getElementById('choice-dsh-settings');
+  if (dshChoice) dshChoice.onclick = () => openSettings('dsh', state.pending_choice?.dispatch_id);
   dialog.addEventListener('close', () => {
     if (dialog.open) return;
     catalogRequest++;
@@ -2796,12 +2858,14 @@ function wireModelSettings(): void {
     }
     input.setAttribute('aria-invalid', 'false');
     const {policy, model, effort} = editedModelSettings();
+    const saved = settingsFor(dialogModelExecutor);
     const changes: Record<string, string> = {};
-    if (policy && policy !== state.codex_model_policy) changes.policy = policy;
-    if (policy === 'allow_override' && model !== (state.default_codex_model || '')) changes.model = model;
-    if (effort !== (state.next_codex_effort || '')) changes.effort = effort;
+    if (policy && policy !== saved.policy) changes.policy = policy;
+    if (policy === 'allow_override' && model !== (saved.model || '')) changes.model = model;
+    if (effort !== (saved.effort || '')) changes.effort = effort;
     const draft = modelDraft;
-    if (!Object.keys(changes).length || await submitSetting('save_codex_model_settings', changes)) {
+    const tool = dialogModelExecutor === 'dsh' ? 'save_dsh_model_settings' : 'save_codex_model_settings';
+    if (!Object.keys(changes).length || await submitSetting(tool, changes)) {
       if (dialog.open && draft === modelDraft) dialog.close();
     }
   };

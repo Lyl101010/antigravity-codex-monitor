@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -376,6 +377,26 @@ def save_codex_model_settings(conversation_id: str, policy: str | None = None, m
                               effort: str | None = None, cwd: str = "") -> CallToolResult:
     return _route_result(lambda: routing.save_model_settings(conversation_id, policy=policy, model=model, effort=effort),
                          conversation_id, cwd=cwd)
+
+
+@mcp.tool(name="save_dsh_model_settings", title="确认 DSH 模型设置 / Confirm DSH model settings", meta=APP_ONLY_META,
+          description="Save this conversation's DSH model policy, default model and reasoning effort.")
+def save_dsh_model_settings(conversation_id: str, policy: str | None = None, model: str | None = None,
+                            effort: str | None = None, cwd: str = "") -> CallToolResult:
+    return _route_result(lambda: routing.save_dsh_model_settings(conversation_id, policy=policy, model=model, effort=effort),
+                         conversation_id, cwd=cwd)
+
+
+@mcp.tool(name="list_dsh_models", title="读取 DSH 模型目录 / Read DSH model catalog", meta=APP_ONLY_META,
+          description="Read models and reasoning efforts from the local DSH headless provider.")
+async def list_dsh_models(conversation_id: str, cwd: str = "") -> CallToolResult:
+    try:
+        models = await asyncio.to_thread(model_catalog.dsh_models, conversation_id, cwd)
+        return CallToolResult(content=[], structuredContent={"models": models})
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        message = localize("模型目录暂不可用")
+        return CallToolResult(content=[TextContent(type="text", text=message)],
+                              structuredContent={"models": [], "error": message}, isError=True)
 
 
 @mcp.tool(name="list_codex_models", title="读取 Codex 模型目录 / Read Codex model catalog", meta=APP_ONLY_META,

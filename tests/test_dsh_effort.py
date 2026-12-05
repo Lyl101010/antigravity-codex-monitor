@@ -83,6 +83,14 @@ class DshEffortTests(unittest.TestCase):
                             if session:
                                 self.assertEqual(trace["session_id"], session)
                             session = trace["session_id"]
+                    for selected, level in [("deepseek-v4-pro", "max"), ("deepseek-flash", "off")]:
+                        with self.subTest(model=selected, level=level), tempfile.TemporaryFile() as diagnostics:
+                            trace = {"events": []}
+                            peer.efforts.clear()
+                            override = dict(job, resume=session, dsh_model=selected, dsh_effort=level)
+                            self.assertEqual(dispatch_worker.run_dsh(override, trace, diagnostics), "completed")
+                            self.assertEqual(trace["session_id"], session)
+                            self.assertIn((selected, None if level == "off" else level), peer.efforts)
                     # The sidebar needs both the Workspace membership and a nonblank SessionSummary.
                     profile = dsh_groups.home() / "profiles/desktop"
                     profile.mkdir(parents=True)

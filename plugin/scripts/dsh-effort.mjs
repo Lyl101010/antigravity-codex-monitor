@@ -15,11 +15,16 @@ export function apply(ctx) {
     if (agent.session.header.origin === 'subagent') return;
     const selection = agent.model.current();
     if (!selection) return;
-    const model = await ctx.llm.resolveModelInfo(selection.provider, selection.model, signal);
+    const modelId = process.env.ANTIGRAVITY_MONITOR_DSH_MODEL_OVERRIDE || selection.model;
+    const model = await ctx.llm.resolveModelInfo(selection.provider, modelId, signal);
     const supported = model.reasoning?.efforts.map(effort => effort.id) || [];
-    const effort = requested.find(tier => supported.includes(tier)) || model.reasoning?.defaultEffort;
-    if (effort && effort !== selection.reasoningEffort) {
-      agent.model.select({ ...selection, reasoningEffort: effort });
+    const override = process.env.ANTIGRAVITY_MONITOR_DSH_EFFORT_OVERRIDE;
+    if (override && !supported.includes(override)) {
+      throw new Error(`DSH model ${modelId} does not support reasoning effort ${override}`);
+    }
+    const effort = override || requested.find(tier => supported.includes(tier)) || model.reasoning?.defaultEffort;
+    if (modelId !== selection.model || (effort && effort !== selection.reasoningEffort)) {
+      agent.model.select({provider: selection.provider, model: modelId, ...(effort ? {reasoningEffort: effort} : {})});
     }
   });
 }

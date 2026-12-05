@@ -1,4 +1,6 @@
 {
+  "无效的 DSH 模型策略": "Invalid DSH model policy",
+  "模型目录暂不可用": "Model catalog temporarily unavailable",
   "插件目录与执行器数据目录重叠，请将插件安装在独立目录。": "The plugin and executor data directories overlap. Choose a separate plugin directory.",
   "旧版插件文件清单无效": "Invalid file inventory in the previous installation.",
   "插件文件与需要保留的目录重叠：{0}。请先迁移该目录。": "Plugin files overlap a directory that must be preserved: {0}. Move that directory first.",

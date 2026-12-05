@@ -4,7 +4,7 @@
 
 面板首次打开时默认使用简体中文。在窄侧栏点 **⋯ → Language / 语言**，宽面板点主题按钮旁的 **Language / 语言**，即可切换英文。语言选择对本机各对话生效，升级后保留。
 
-[![Version](https://img.shields.io/badge/version-2.4.3-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.4.4-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -52,6 +52,8 @@
   随时展开正在跑的命令、PowerShell、代码/Markdown 读取与文件 Diff（自带语法高亮与红绿增删标记），还能核对派单方与执行方的真实模型、思考强度，以及输入/输出 Token 和缓存命中。日志较长时，面板会标出尚未显示的派单内容或答复。点击「查看完整」即可读到末尾。
 - **Codex 双模式选模：默认稳走配置，按需解锁自选（v2.2）**  
   默认「**跟随配置**」：走 `ANTIGRAVITY_MONITOR_CODEX_MODEL` 或本机 CLI 默认模型，并由服务端拦住 AI 擅自换模型。在宽栏顶栏「**Codex 模型**」切到「**自定义**」后，可直接从本机 Codex 实时模型列表为当前对话选择默认模型，也支持用户在对话或自定义规则里传 `codex_model` 临时覆盖当单（优先级：`单次参数 > 面板默认模型 > 环境变量 > CLI 默认`）。切换 DSH 保留选择，切回「跟随配置」暂停生效；两种模式下，默认都由 Antigravity 按任务选择 `effort`。点击「确认」后，面板会记住当前对话的模型和思考强度，后续派单和续跑沿用所选设置。新对话默认使用「跟随配置」和「智能分档」。关闭窗口会放弃本次改动。
+
+  首次派单时也可以打开 DSH 设置。之后点击顶栏蓝色的「DSH 模型」，即可从本机 DeepSeek Harness 的模型目录选择模型和思考强度。确认后，DSH 新派单和续跑使用该对话的选择，Codex 单独记住自己的设置。
 - **在任务卡里回答 Codex 或 DSH 的问题**
   执行中可以先写草稿。出现「等你回复」时，点击顶部提醒跳到对应问题，点选选项或填写自己的答案。提交后，「我的回复」按题保留实际发出的内容，执行器确认后会显示「已送达」。重新打开面板也能回看。任务结束后，点「回复并继续」可以在原执行器会话和工作目录开始下一轮。
 - **随插件启用的默认主动派单规则**
