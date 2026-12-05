@@ -4,7 +4,7 @@
 
 面板首次打开时默认使用简体中文。在窄侧栏点 **⋯ → Language / 语言**，宽面板点主题按钮旁的 **Language / 语言**，即可切换英文。语言选择对本机各对话生效，升级后保留。
 
-[![Version](https://img.shields.io/badge/version-2.4.2-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.4.3-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)

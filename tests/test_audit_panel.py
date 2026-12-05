@@ -37,6 +37,10 @@ class BrowserAudit(unittest.TestCase):
     def test_audit_scenarios_in_packaged_panel(self):
         self.assertEqual(exercise_panel(Path(__file__).resolve().parents[1]/"plugin/ui/app.html"), "passed")
 
+    def test_rename_paths_and_diff_at_both_panel_widths(self):
+        panel = Path(__file__).resolve().parents[1]/"plugin/ui/app.html"
+        self.assertEqual(exercise_panel(panel, PAGE.split("async function run(){", 1)[0] + RENAME_PAGE), "passed")
+
 
 PAGE = r'''<!doctype html><meta charset="utf-8"><body data-result="loading">
 <iframe style="width:360px;height:640px;border:0"></iframe><script>
@@ -250,3 +254,42 @@ async function run(){
 }
 run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
 </script>'''
+
+
+RENAME_PAGE = r"""const oldPath = '/repo/archive/' + 'source-'.repeat(8) + 'old.txt';
+const newPath = '/repo/current/' + 'target-'.repeat(8) + 'new.txt';
+const rename = {path:oldPath, move_path:newPath, kind:'rename', diff:'@@ -1 +1 @@\n-before\n+after'};
+const update = {path:oldPath, kind:'update', diff:'-original\n+before'};
+t.events = [{kind:'file_change', ts:'', changes:[update, rename]}];
+t.files = [update, rename];
+t.status = first.status = 'completed';
+async function run(){
+  frame.src='panel.html';
+  await until(()=>q('.file-name[data-move]') && q('.touched-chip[data-move]'), 'renamed file');
+  q('.trace-drawer > summary').click();
+  const expected = oldPath.slice(6) + ' → ' + newPath.slice(6);
+  for (const [locale, badge] of [['zh-CN','重命名'],['en','Renamed']]) {
+    state.language = locale;
+    q('#refresh-btn').click();
+    await until(()=>doc().documentElement.lang===locale, 'language '+locale);
+    for (const width of [320,960]) {
+      frame.style.width=width+'px';
+      await wait(40);
+      const names=q('.file-name[data-move]'), step=names.closest('details');
+      const chip=q('.touched-chip[data-move]');
+      check(step.querySelector('.file-kind').textContent===badge, 'rename badge');
+      check(names.textContent===expected && chip.lastElementChild.textContent===expected, 'both paths');
+      check(doc().querySelectorAll('.touched-chip').length===2, 'earlier update preserved');
+      for (const el of [names,chip]) {
+        check(el.getBoundingClientRect().right<=width && el.scrollWidth<=el.clientWidth+1, 'path overflows '+locale+' '+width);
+      }
+      const diff=step.querySelector('.diff-view');
+      step.querySelector('summary').click();
+      check(step.open && diff.getBoundingClientRect().height>0 && diff.textContent.includes('-before') &&
+        diff.textContent.includes('+after'), 'diff is visible');
+      step.querySelector('summary').click();
+    }
+  }
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>"""

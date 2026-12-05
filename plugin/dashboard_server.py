@@ -591,6 +591,9 @@ def parse_rollout(path_str, *, summary_only=False):
                         cpath = clean_path(fpath)
                         kind = meta.get("type", "edit") if isinstance(meta, dict) else "edit"
                         diff = ""
+                        move_path = clean_path(meta["move_path"]) if isinstance(meta, dict) and meta.get("move_path") else ""
+                        if move_path:
+                            kind = "rename"
                         if isinstance(meta, dict):
                             if meta.get("unified_diff"):
                                 diff = str(meta["unified_diff"])
@@ -602,11 +605,14 @@ def parse_rollout(path_str, *, summary_only=False):
                                     diff += f"\n... (+{len(raw_lines) - 180} more lines)"
                         if len(diff) > 10000:
                             diff = diff[:10000] + "\n... (truncated)"
-                        f_entry = {"path": cpath, "kind": kind, "diff": diff}
-                        file_items.append(f_entry)
-                        existing = next((x for x in tr["files"] if path_key(x["path"]) == path_key(cpath)), None)
+                        file = {"path": cpath, "kind": kind}
+                        if move_path:
+                            file["move_path"] = move_path
+                        file_items.append(dict(file, diff=diff))
+                        existing = next((x for x in tr["files"] if path_key(x["path"]) == path_key(cpath)
+                                         and path_key(x.get("move_path", "")) == path_key(move_path)), None)
                         if existing is None:
-                            tr["files"].append({"path": cpath, "kind": kind})
+                            tr["files"].append(file)
                         elif kind == "delete":
                             existing["kind"] = "delete"
                         elif existing["kind"] != "add":

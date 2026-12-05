@@ -622,6 +622,7 @@ html, body {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 details[data-call][open] .cmd-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+.file-name[data-move] { white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 480px) {
   details[data-call][open] summary { flex-wrap: wrap; }
   details[data-call][open] .cmd-preview { flex: 1 1 75%; }
@@ -762,6 +763,9 @@ div.trace-summary { cursor: default; }
   background: var(--surface-subtle); border: 1px solid var(--border);
   color: var(--ink-2); font-family: var(--sans); font-size: 11px;
 }
+.touched-chip[data-move] { max-width: 100%; }
+.touched-chip[data-move] > :last-child { min-width: 0; overflow-wrap: anywhere; }
+.touched-chip[data-move] .chip-mark { flex-shrink: 0; }
 .chip-mark { font-weight: 700; padding: 0 3px; border-radius: 4px; }
 
 .live-whisper {

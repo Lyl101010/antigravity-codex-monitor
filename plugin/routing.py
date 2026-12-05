@@ -1263,7 +1263,7 @@ def job_trace(db, row):
         events = [json.loads(r[0]) for r in db.execute(
             "SELECT event FROM job_events WHERE job_id=? ORDER BY seq", (row["id"],))]
         trace["events"] = events
-        trace["files"] = [{k: change[k] for k in ("path", "kind")} for event in events
+        trace["files"] = [{k: change[k] for k in ("path", "kind", "move_path") if k in change} for event in events
                           if event["kind"] == "file_change" for change in event["changes"]]
     return trace
 

@@ -73,7 +73,8 @@ def main():
         emit("item/commandExecution/outputDelta", itemId="command", delta="output")
         emit("item/completed", item=dict(id="command", type="commandExecution", exitCode=0))
         emit("item/completed", item=dict(id="file", type="fileChange", status="completed",
-             changes=[dict(path="x", kind=dict(type="add"), diff="+hello")]))
+             changes=[dict(path="x", kind=dict(type="add"), diff="+hello"),
+                      dict(path="old.txt", kind=dict(type="update", move_path="new.txt"), diff="-before\n+after")]))
         emit("thread/tokenUsage/updated", tokenUsage=dict(last=dict(totalTokens=6, inputTokens=3,
              cachedInputTokens=1, outputTokens=3, reasoningOutputTokens=0)))
         emit("item/completed", item=message("note", question, phase="commentary"))

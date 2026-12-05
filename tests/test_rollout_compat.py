@@ -178,8 +178,13 @@ class RolloutCompatibilityTests(unittest.TestCase):
             rows.append(("event_msg", {"type": "item_completed", "turn_id": "turn", "item": item}))
         rows.append(("event_msg", {"type": "patch_apply_end", "success": False,
                                    "changes": {"legacy": {"type": "add", "content": "unapplied"}}}))
+        rows.append(("event_msg", {"type": "patch_apply_end", "success": True,
+                                   "changes": {"old.txt": {"type": "update", "move_path": "new.txt",
+                                                           "unified_diff": "-before\n+after"}}}))
         turn, = dashboard.parse_rollout(self.rollout(rows))
-        self.assertEqual(turn["files"], [{"path": "completed", "kind": "delete"}])
+        renamed = dict(path="old.txt", kind="rename", move_path="new.txt")
+        self.assertEqual(turn["files"], [{"path": "completed", "kind": "delete"}, renamed])
         changes = [e for e in turn["events"] if e["kind"] == "file_change"]
-        self.assertEqual(len(changes), 1)
+        self.assertEqual(len(changes), 2)
         self.assertEqual(changes[0]["changes"][0]["diff"], "-a\n-b")
+        self.assertEqual(changes[1]["changes"], [dict(renamed, diff="-before\n+after")])

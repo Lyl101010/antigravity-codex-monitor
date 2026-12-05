@@ -10,8 +10,8 @@ import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from '
 type Executor = 'codex' | 'dsh';
 type CodexSpeed = 'inherit' | 'standard' | 'fast';
 type Availability = Record<Executor, { available: boolean; reason?: string }>;
-type FileSummary = { path: string; kind: string };
-type DiffChange = { path: string; kind: string; diff: string };
+type FileSummary = { path: string; kind: string; move_path?: string };
+type DiffChange = FileSummary & { diff: string };
 type TurnEvent =
   | { kind: 'commentary'; ts: string; text: string }
   | { kind: 'command'; call_id?: string; tool?: string; is_shell?: boolean; phase?: 'waiting' | 'returned' | 'error' | 'interrupted'; started_ms?: number; ts: string; cmd: string; exit_code: number | null; duration_s: number | null; output: string }
@@ -125,7 +125,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.4.2' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.4.3' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -323,8 +323,14 @@ const fileKinds = new Map([
   ['add', {label:'新建', mark:'+', css:'k-add'}],
   ['delete', {label:'删除', mark:'−', css:'k-del'}],
   ['write', {label:'写入', mark:'写入', css:'k-write'}],
+  ['rename', {label:'重命名', mark:'重命名', css:'k-upd'}],
 ]);
 const updatedFile = {label:'修改', mark:'~', css:'k-upd'};
+
+function filePathLabel(file: FileSummary, cwd: string): string {
+  const source = relPath(file.path, cwd);
+  return file.move_path ? source + ' → ' + relPath(file.move_path, cwd) : source;
+}
 
 function latestTaskActivity(s: Session): {text: string; waiting?: boolean} {
   const t = s.turns.at(-1);
@@ -347,7 +353,7 @@ function latestTaskActivity(s: Session): {text: string; waiting?: boolean} {
     if (ev.kind === 'file_change' && ev.changes.length) {
       const file = ev.changes[0];
       const action = tr((fileKinds.get(file.kind) || updatedFile).label);
-      return {text: action + tr("文件：") + relPath(file.path, s.cwd) + (ev.changes.length > 1 ? tr(" 等 ") + ev.changes.length + tr(" 个文件") : '')};
+      return {text: action + tr("文件：") + filePathLabel(file, s.cwd) + (ev.changes.length > 1 ? tr(" 等 ") + ev.changes.length + tr(" 个文件") : '')};
     }
     if (ev.kind === 'commentary') {
       const text = cleanActivityLine(ev.text);
@@ -1754,7 +1760,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       // Deduplicate touched files client-side as well (preserve 'add' over subsequent 'update')
       const dedupFiles: FileSummary[] = [];
       for (const f of t.files || []) {
-        const prev = dedupFiles.find((x) => x.path === f.path);
+        const prev = dedupFiles.find((x) => x.path === f.path && x.move_path === f.move_path);
         if (!prev) dedupFiles.push({ ...f });
         else if (f.kind === 'delete') prev.kind = 'delete';
         else if (prev.kind !== 'add') prev.kind = f.kind;
@@ -1843,10 +1849,10 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
                     <details class="step-box" data-key="${esc(cKey)}" ${expandedKeys.has(cKey) ? 'open' : ''}>
                       <summary>
                         <span class="file-kind ${type.css}">${tr(type.label)}</span>
-                        <span class="file-name">${esc(relPath(ch.path, sess.cwd))}</span>
-                        <span class="diff-hint">${ch.diff ? tr("查看变更 ▾") : ch.kind === 'write' ? tr("查看记录 ▾") : tr("文件已更新")}</span>
+                        <span class="file-name" ${ch.move_path ? 'data-move' : ''}>${esc(filePathLabel(ch, sess.cwd))}</span>
+                        <span class="diff-hint">${ch.diff ? tr("查看变更 ▾") : (ch.kind === 'write' || ch.move_path) ? tr("查看记录 ▾") : tr("文件已更新")}</span>
                       </summary>
-                      ${ch.diff ? `<pre class="diff-view"><code>${diffRows(ch.diff, ch.path)}</code></pre>` : `<div class="diff-view">${missingDiff}</div>`}
+                      ${ch.diff ? `<pre class="diff-view"><code>${diffRows(ch.diff, ch.move_path || ch.path)}</code></pre>` : `<div class="diff-view">${missingDiff}</div>`}
                     </details>
                   </div>`;
               })
@@ -1862,7 +1868,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               ${dedupFiles
                 .map((f) => {
                   const type = fileKinds.get(f.kind) || updatedFile;
-                  return `<span class="touched-chip"><span class="chip-mark ${type.css}">${tr(type.mark)}</span><span>${esc(relPath(f.path, sess.cwd))}</span></span>`;
+                  return `<span class="touched-chip" ${f.move_path ? 'data-move' : ''}><span class="chip-mark ${type.css}">${tr(type.mark)}</span><span>${esc(filePathLabel(f, sess.cwd))}</span></span>`;
                 })
                 .join('')}
             </div>`
@@ -2017,11 +2023,13 @@ function isDashboardState(value: unknown): value is DashboardState {
     && (session.dispatch_ids === undefined || (Array.isArray(session.dispatch_ids) && session.dispatch_ids.every((id) => typeof id === 'string')))
     && session.turns.every((turn) => turn && (turn.executor === undefined || validExecutor(turn.executor)) && typeof turn.turn_id === 'string' && typeof turn.status === 'string'
       && typeof turn.prompt === 'string' && typeof turn.final_message === 'string'
-      && Array.isArray(turn.files) && turn.files.every((file) => file && typeof file.path === 'string')
+      && Array.isArray(turn.files) && turn.files.every((file) =>
+        file && typeof file.path === 'string' && (file.move_path === undefined || typeof file.move_path === 'string'))
       && Array.isArray(turn.events) && turn.events.every((event) => event && typeof event.kind === 'string'
         && (event.kind !== 'commentary' || typeof event.text === 'string')
         && (event.kind !== 'file_change' || (Array.isArray(event.changes) && event.changes.every((change) =>
-          change && typeof change.path === 'string' && typeof change.diff === 'string'))))));
+          change && typeof change.path === 'string' && typeof change.diff === 'string'
+          && (change.move_path === undefined || typeof change.move_path === 'string')))))));
 }
 
 function applyIncoming(next: DashboardState, preserveSelection = false): void {

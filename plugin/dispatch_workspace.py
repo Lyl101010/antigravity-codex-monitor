@@ -544,9 +544,13 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), par
     elif cwd is None or cwd == root:
         cwd = previous_directory(job, root)
         if cwd is None:
-            cwd = root / "conversations" / ("chat-" + digest(conversation))
-            plain = job["mode"] == "write" and (not cwd.exists() or git_root(cwd, writing=True) is None)
-            return WorkspacePlan(physical_path(cwd), create=True, plain_folder=plain)
+            cwd = physical_path(root / "conversations" / ("chat-" + digest(conversation)))
+            plain = False
+            if job["mode"] == "write":
+                # A new conversation inherits the Git context of its closest existing directory.
+                probe = next((path for path in (cwd, *cwd.parents) if path.is_dir()), cwd)
+                plain = git_root(probe, writing=True) is None
+            return WorkspacePlan(cwd, create=True, plain_folder=plain)
     reuse = scratch_session(cwd, root)
     writing = job["mode"] == "write"
     parent = root / "worktrees"
