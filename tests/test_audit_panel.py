@@ -322,8 +322,13 @@ async function run(){
   q('[data-route-pick="dsh"]').click();
   await until(()=>rail.dataset.slide==='dsh','immediate slider response');
   await until(()=>q('#model-entry-brand').textContent.trim()==='DSH','route saved');
-  await wait(400);
-  check(css().transform!=='none' && css().transitionProperty.includes('transform'),'sliding thumb');
+  const view=frame.contentWindow;
+  await until(()=>new view.DOMMatrixReadOnly(css().transform==='none'?'':css().transform).m41>0,'thumb reaches DSH');
+  if(view.matchMedia('(prefers-reduced-motion: reduce)').matches){
+    check(css().transitionDuration.split(',').every(value=>parseFloat(value)===0),'reduced-motion switch');
+  }else{
+    check(css().transitionProperty.includes('transform') && parseFloat(css().transitionDuration)>0,'animated switch');
+  }
   q('#model-settings-btn').click();await until(()=>q('[data-model="pro"]'),'DSH catalog');
   check(q('#model-title').textContent==='DSH 模型','dialog brand');
   q('[data-model-policy="allow_override"]').click();
