@@ -1,4 +1,4 @@
-from monitor_language import localize, preferred_language, save_language
+from monitor_language import active_language, localize, preferred_language, save_language
 import conversation_delete
 import routing
 import updates
@@ -25,6 +25,7 @@ import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from functools import cache, lru_cache
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -154,6 +155,13 @@ def open_rollout(path):
 
 
 def read_session_header(path):
+    stamp = run_models.signature(path)
+    if stamp is not None:
+        return _session_header(path, stamp)
+
+
+@lru_cache(maxsize=512)
+def _session_header(path, stamp):
     try:
         with open_rollout(path) as f:
             line = f.readline()
@@ -224,7 +232,7 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
                     FROM threads
                 """
                 db_limit = limit + db_lookahead if limit >= 0 else -1
-                rows = con.execute(query + " WHERE source = 'exec' ORDER BY updated_at DESC LIMIT ?", (db_limit + 1 if db_limit >= 0 else -1,)).fetchall()
+                rows = [] if not scan_sessions and not limit and not db_lookahead else con.execute(query + " WHERE source = 'exec' ORDER BY updated_at DESC LIMIT ?", (db_limit + 1 if db_limit >= 0 else -1,)).fetchall()
                 if db_limit >= 0 and len(rows) > db_limit:
                     omitted_ms = to_epoch_ms(rows.pop()[4])
                     # SQLite's updated_at is stored in whole seconds.
@@ -279,12 +287,17 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
     def discovered_files():
         for sid, registered_path in owned.items():
             path = existing_rollout(pathlib.Path(registered_path)) if registered_path else None
-            if path is None and sid not in by_sid:
+            if (path is None or not path.is_file()) and sid not in by_sid:
                 path = find_unindexed_rollout(SESSIONS_DIR, sid, int(time.monotonic() // 30), owned=True)
             if path:
                 hdr = read_session_header(path)
                 if hdr and hdr["session_id"] == sid:
                     yield path
+        if not scan_sessions:
+            for sid in sorted(include_session_ids - by_sid.keys() - owned.keys()):
+                match = find_unindexed_rollout(SESSIONS_DIR, sid, int(time.monotonic() // 30))
+                if match:
+                    yield match
         for directory in day_dirs:
             yield from rollout_files(directory)
         if focus_session_id and focus_session_id not in by_sid and state_db.is_file() and limit >= 0:
@@ -388,7 +401,42 @@ def rollout_lines(path, summary_only):
         return
 
 
+# Cache compact immutable JSON. Panel assembly annotates/mutates turns, so each
+# caller needs its own copy. Bound both the bytes and the number of small keys.
+_rollout_cache = OrderedDict()
+_rollout_cache_size = 0
+_rollout_cache_lock = threading.Lock()
+
+
 def parse_rollout(path_str, *, summary_only=False):
+    global _rollout_cache_size
+    path = existing_rollout(pathlib.Path(path_str))
+    stamp = run_models.signature(path)
+    if stamp is None:
+        return []
+    key = (path, summary_only, active_language())
+    with _rollout_cache_lock:
+        cached = _rollout_cache.get(key)
+        if cached and cached[0] == stamp:
+            _rollout_cache.move_to_end(key)
+        else:
+            cached = None
+    if cached:
+        return json.loads(cached[1])
+    turns = _parse_rollout(path, summary_only=summary_only)
+    if turns and run_models.signature(path) == stamp:
+        encoded = json.dumps(turns, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        if len(encoded) <= 2 * 1024 * 1024:
+            with _rollout_cache_lock:
+                previous = _rollout_cache.pop(key, None)
+                _rollout_cache_size += len(encoded) - (len(previous[1]) if previous else 0)
+                _rollout_cache[key] = (stamp, encoded)
+                while len(_rollout_cache) > 128 or _rollout_cache_size > 12 * 1024 * 1024:
+                    _rollout_cache_size -= len(_rollout_cache.popitem(last=False)[1][1])
+    return turns
+
+
+def _parse_rollout(path_str, *, summary_only=False):
     p = existing_rollout(pathlib.Path(path_str))
     if not p.is_file():
         return []
@@ -765,7 +813,7 @@ def dispatch_session_ids(dispatches, session_id, dispatch_id):
 
 
 def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conversation="", query="", selection=None):
-    routing.reap_interrupted()
+    routing.reap_interrupted(conversation)
     recover_launchers()
     query = query.strip().casefold()[:240]
     dispatch_stat = _dispatch_log_stat()
@@ -804,9 +852,10 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         threads, latest_omitted_ms = selection[0], selection[3]
     else:
         native_limit = -1 if query else limit
-        if conversation and not any(not item.session for item in legacy):
+        scoped = bool(conversation) and not any(not item.session for item in legacy)
+        if scoped:
             native_limit = 0
-        threads, latest_omitted_ms = _collect_exec_threads(native_limit, target_sids, db_lookahead=1,
+        threads, latest_omitted_ms = _collect_exec_threads(native_limit, target_sids, scan_sessions=not scoped, db_lookahead=0 if scoped else 1,
                                                           focus_session_id=include_session_id, owned=owned_rollouts(recent))
 
     sessions = []
@@ -857,7 +906,11 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         target_sids = dispatch_session_ids(dispatches, include_session_id, include_dispatch_id)
         missing_sids = (target_sids | published_sids) - by_sid.keys()
         if missing_sids:
-            added_threads = collect_exec_threads(limit=0, include_session_ids=missing_sids)
+            if conversation:
+                missing_sids.intersection_update(d["session_id"] for d in dispatches
+                                                 if d.get("dispatch_id") in own_ids and d.get("session_id"))
+            added_threads = collect_exec_threads(limit=0, include_session_ids=missing_sids, scan_sessions=not conversation,
+                                                 owned=owned_rollouts(recent) if conversation else None)
             add_rollout_sessions(added_threads)
             threads.extend(added_threads)
 
@@ -1174,6 +1227,52 @@ def add_conversation_tasks(state, conversation, limit, session_id="", dispatch_i
     rows.extend(row for row in scoped["sessions"] if row["session_id"] not in history)
     state["pending_questions"] = list({(n["dispatch_id"], n["question_id"]): n for n in
         [*state.get("pending_questions", []), *scoped["pending_questions"]]}.values())
+
+
+@lru_cache(maxsize=4)
+def _launcher_snapshot(path, stamp):
+    # Fingerprinting only reads these records. State assembly uses its own copy.
+    return dispatch_workspace.load_codex_dispatches(path) if stamp else []
+
+
+def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
+    # A foreign rollout or a write to the shared Monitor WAL is not a change to
+    # this conversation. Keep global discovery for old records with no identity.
+    routing.reap_interrupted(conversation)
+    legacy = legacy_dispatch.conversation_launches(conversation)
+    if any(not item.session for item in legacy):
+        return compute_fingerprint(session_id, dispatch_id)
+    with routing.connection() as db:
+        if db is not None and db.execute("PRAGMA user_version").fetchone()[0] < 9:
+            return compute_fingerprint(session_id, dispatch_id)
+        rows = db.execute("""SELECT id,executor,status,updated,attempt_id,cancel_requested,interaction_revision,
+            native_rollout_path,coalesce(native_session_id,json_extract(trace,'$.session_id'),resume),native_turn_id
+            FROM jobs WHERE conversation=? ORDER BY id""", (conversation,)).fetchall() if db else []
+    ids = {r[0] for r in rows} | {item.dispatch for item in legacy}
+    sessions = {r[8] for r in rows if r[1] == "codex" and r[8]} | {item.session for item in legacy}
+    ledger = _launcher_snapshot(DISPATCH_LOG, _dispatch_log_stat())
+    sessions.update(r["session_id"] for r in ledger if r.get("dispatch_id") in ids and r.get("session_id"))
+    launches = [r for r in ledger if r.get("dispatch_id") in ids or r.get("session_id") in sessions]
+    summaries = workspace_names.summary_db()
+    paths = {summaries, summaries.with_name(summaries.name + "-wal"),
+             workspace_names.dsh_groups.home() / "storages/workspace.json",
+             *run_models.transcript_paths(conversation)}
+    registered = set()
+    for row in rows:
+        if row[1] == "codex" and row[7]:
+            path = existing_rollout(pathlib.Path(row[7]))
+            paths.add(path)
+            if path.is_file():
+                registered.add(row[8])
+        elif row[1] == "dsh" and (row[2] == "running" or row[3] > routing.now_ms() - 30_000):
+            paths.update(run_models.dsh_paths(row[8]))
+    missing = sessions - registered
+    if missing:
+        owned = {r[8]: None for r in rows if r[1] == "codex" and r[8] in missing}
+        threads = collect_exec_threads(0, missing, scan_sessions=False, owned=owned)
+        paths.update(pathlib.Path(th["rollout_path"]) for th in threads if th["rollout_path"])
+    return (int(time.time() // 60), [tuple(row) for row in rows], launches,
+            [(str(path), run_models.signature(path)) for path in sorted(paths)])
 
 
 def compute_fingerprint(include_session_id="", include_dispatch_id=""):

@@ -9,7 +9,8 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from executables import executable as discover_executable, ready_executable as executable
 from codex_paths import codex_home, codex_environment
 from dispatch_log import lease_path, worker_alive
@@ -21,6 +22,7 @@ ROOT = pathlib.Path(__file__).resolve().parent
 EXECUTORS = ("codex", "dsh")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
+SCHEMA_VERSION = 13
 
 
 def now_ms():
@@ -46,21 +48,46 @@ def dispatch_sandbox(mode):
     return sandbox
 
 
+_worker_db = ContextVar("monitor_worker_db", default=None)
+
+
+@contextmanager
+def worker_database():
+    # The submitting process already migrated the job DB. Keep a connection
+    # across hot operations, never a transaction across pipe waits or callbacks.
+    path = database()
+    with closing(sqlite3.connect(path, timeout=12)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        ready = (db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION and
+                 db.execute("PRAGMA journal_mode").fetchone()[0] == "wal")
+        token = _worker_db.set((path, db) if ready else None)
+        try:
+            yield
+        finally:
+            _worker_db.reset(token)
+
+
 @contextmanager
 def connection(write=False):
     path = database()
-    if not write and not path.is_file():
+    shared = _worker_db.get()
+    reuse = shared is not None and shared[0] == path and not shared[1].in_transaction
+    if not reuse and not write and not path.is_file():
         yield None
         return
-    if write:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=12)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys=ON")
+    if reuse:
+        db = shared[1]
+    else:
+        if write:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(path, timeout=12)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
     try:
         if write:
             try:
-                if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                if not reuse and db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
                     # Concurrent first opens can both see DELETE. SQLite may report
                     # BUSY immediately when upgrading a read lock for this pragma.
                     deadline = time.monotonic() + 12
@@ -77,114 +104,125 @@ def connection(write=False):
                 if "locked" not in str(exc).lower():
                     raise
                 raise ValueError(localize("Monitor 正在更新或写入任务记录，请稍后用原派单编号重试。")) from exc
-            db.execute("CREATE TABLE IF NOT EXISTS routes (conversation TEXT PRIMARY KEY, executor TEXT NOT NULL)")
-            db.execute("""CREATE TABLE IF NOT EXISTS jobs (
-                id TEXT PRIMARY KEY, conversation TEXT NOT NULL, prompt TEXT NOT NULL, cwd TEXT NOT NULL,
-                mode TEXT NOT NULL, effort TEXT NOT NULL, resume TEXT NOT NULL, executor TEXT, status TEXT NOT NULL,
-                created INTEGER NOT NULL, started INTEGER, updated INTEGER NOT NULL, trace TEXT NOT NULL DEFAULT '{}')""")
-            if db.execute("PRAGMA user_version").fetchone()[0] < 1:
-                db.execute("ALTER TABLE jobs ADD COLUMN codex_speed TEXT NOT NULL DEFAULT 'inherit'")
-                db.execute("ALTER TABLE jobs ADD COLUMN requested_speed TEXT")
-                db.execute("CREATE TABLE next_codex_speed (conversation TEXT PRIMARY KEY, speed TEXT NOT NULL)")
-                db.execute("PRAGMA user_version=1")
-            if db.execute("PRAGMA user_version").fetchone()[0] < 2:
-                db.execute("""CREATE TABLE IF NOT EXISTS job_events (
-                    job_id TEXT NOT NULL, seq INTEGER NOT NULL, event TEXT NOT NULL, PRIMARY KEY(job_id,seq))""")
-                db.execute("PRAGMA user_version=2")
-            if db.execute("PRAGMA user_version").fetchone()[0] < 3:
-                for column in ("requested_codex_model", "launch_codex_model", "codex_model_source"):
-                    db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
-                db.execute("CREATE TABLE model_policy (id INTEGER PRIMARY KEY CHECK(id=1), policy TEXT NOT NULL)")
-                db.execute("CREATE TABLE next_codex_model (conversation TEXT PRIMARY KEY, model TEXT NOT NULL)")
-                db.execute("PRAGMA user_version=3")
-            if db.execute("PRAGMA user_version").fetchone()[0] < 4:
-                # One-shot choices were never machine-wide defaults.
-                db.execute("ALTER TABLE model_policy ADD COLUMN model TEXT")
-                db.execute("DROP TABLE next_codex_model")
-                db.execute("PRAGMA user_version=4")
-            if db.execute("PRAGMA user_version").fetchone()[0] < 5:
-                # Other Monitor versions can write this database without calling freeze_model.
-                for name, operation in (("insert", "INSERT"), ("update", "UPDATE OF requested_codex_model, launch_codex_model, executor, status")):
-                    db.execute(f"""CREATE TRIGGER jobs_model_{name} BEFORE {operation} ON jobs
-                        WHEN NEW.requested_codex_model <> '' AND
-                          (NEW.executor = 'dsh' OR (NEW.status = 'running' AND NEW.launch_codex_model IS NULL))
-                        BEGIN SELECT RAISE(ABORT, 'invalid explicit Codex model dispatch'); END""")
-                db.execute("PRAGMA user_version=5")
-            if db.execute("PRAGMA user_version").fetchone()[0] < 6:
-                columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
-                for name, kind in (("attempt_id", "TEXT"), ("ended_ms", "INTEGER"),
-                                   ("cancel_requested", "INTEGER NOT NULL DEFAULT 0")):
-                    if name not in columns:
-                        db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
-                db.execute("UPDATE jobs SET ended_ms=updated WHERE status IN ('completed','aborted','failed') AND ended_ms IS NULL")
-                db.execute("PRAGMA user_version=6")
-            if db.execute("PRAGMA user_version").fetchone()[0] < 7:
-                db.execute("""CREATE TABLE IF NOT EXISTS resource_leases (
-                    resource_key TEXT NOT NULL, dispatch_id TEXT NOT NULL, attempt_id TEXT,
-                    conversation TEXT NOT NULL, kind TEXT NOT NULL, access_mode TEXT NOT NULL,
-                    resource_path TEXT NOT NULL, acquired INTEGER NOT NULL,
-                    PRIMARY KEY(resource_key,dispatch_id))""")
-                db.execute("CREATE INDEX IF NOT EXISTS lease_owner ON resource_leases(dispatch_id,attempt_id)")
-                db.execute("CREATE INDEX IF NOT EXISTS running_jobs ON jobs(id) WHERE status='running'")
-                db.execute("PRAGMA user_version=7")
-            if db.execute("PRAGMA user_version").fetchone()[0] < 8:
-                columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
-                for name, kind in (("parent_dispatch_id", "TEXT"), ("origin", "TEXT NOT NULL DEFAULT 'agent'"),
-                                   ("panel_notified", "INTEGER NOT NULL DEFAULT 1")):
-                    if name not in columns:
-                        db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
-                db.execute("""CREATE INDEX IF NOT EXISTS panel_notifications ON jobs(conversation)
-                              WHERE origin='panel' AND panel_notified=0""")
-                db.execute("CREATE INDEX IF NOT EXISTS jobs_native ON jobs(executor,json_extract(trace,'$.session_id'))")
-                db.execute("CREATE INDEX IF NOT EXISTS jobs_resume ON jobs(executor,resume)")
-                db.execute("PRAGMA user_version=8")
-            if db.execute("PRAGMA user_version").fetchone()[0] < 9:
-                migrate_questions(db)
-            if db.execute("PRAGMA user_version").fetchone()[0] < 10:
-                db.execute("""CREATE TABLE IF NOT EXISTS dispatch_inputs (id TEXT PRIMARY KEY REFERENCES jobs(id)
-                    ON DELETE CASCADE, speed TEXT)""")
-                db.execute("""CREATE TABLE IF NOT EXISTS queued_answers (reply_id TEXT PRIMARY KEY REFERENCES
-                    question_replies(reply_id) ON DELETE CASCADE, wait_for TEXT NOT NULL)""")
-                db.execute("CREATE INDEX IF NOT EXISTS queued_waiter ON queued_answers(wait_for)")
-                db.execute("CREATE INDEX IF NOT EXISTS open_questions ON questions(conversation_id,dispatch_id) WHERE state=\'open\'")
-                db.execute("CREATE INDEX IF NOT EXISTS forwarded_answers ON question_replies(child_dispatch_id) WHERE state=\'continued\'")
-                db.execute("""CREATE TABLE IF NOT EXISTS deleting_sessions (executor TEXT, native TEXT,
-                    revision TEXT NOT NULL, PRIMARY KEY(executor,native))""")
-                db.execute("PRAGMA user_version=10")
-            if db.execute("PRAGMA user_version").fetchone()[0] < 11:
-                if "effort" not in {row["name"] for row in db.execute("PRAGMA table_info(dispatch_inputs)")}:
-                    db.execute("ALTER TABLE dispatch_inputs ADD COLUMN effort TEXT")
-                db.execute("CREATE TABLE IF NOT EXISTS next_codex_effort (conversation TEXT PRIMARY KEY, effort TEXT NOT NULL)")
-                db.execute("PRAGMA user_version=11")
-            if db.execute("PRAGMA user_version").fetchone()[0] < 12:
-                db.execute("""CREATE TABLE IF NOT EXISTS conversation_settings (
-                    conversation TEXT PRIMARY KEY, policy TEXT NOT NULL DEFAULT 'inherit_only',
-                    model TEXT, effort TEXT, speed TEXT NOT NULL DEFAULT 'inherit')""")
-                # Snapshot the former shared default for existing chats only. New chats start clean.
-                db.execute("""INSERT OR IGNORE INTO conversation_settings(conversation,policy,model,effort,speed)
-                    SELECT c.conversation,coalesce(p.policy,'inherit_only'),p.model,e.effort,coalesce(s.speed,'inherit')
-                    FROM (SELECT conversation FROM jobs UNION SELECT conversation FROM routes
-                          UNION SELECT conversation FROM next_codex_effort UNION SELECT conversation FROM next_codex_speed) c
-                    LEFT JOIN model_policy p ON p.id=1 LEFT JOIN next_codex_effort e USING(conversation)
-                    LEFT JOIN next_codex_speed s USING(conversation)
-                    WHERE p.id IS NOT NULL OR e.effort IS NOT NULL OR s.speed IS NOT NULL""")
-                db.execute("PRAGMA user_version=12")
-            if db.execute("PRAGMA user_version").fetchone()[0] < 13:
-                db.execute("""CREATE TABLE IF NOT EXISTS dsh_settings (conversation TEXT PRIMARY KEY,
-                    policy TEXT NOT NULL DEFAULT 'inherit_only', model TEXT, effort TEXT)""")
-                db.execute("""CREATE TABLE IF NOT EXISTS dsh_launch_settings (id TEXT PRIMARY KEY REFERENCES jobs(id)
-                    ON DELETE CASCADE, model TEXT, effort TEXT)""")
-                db.execute("PRAGMA user_version=13")
-            db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
+            if not reuse:
+                _ensure_schema(db)
         else:
             db.execute("BEGIN")
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone():
+            if not reuse and not db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone():
                 yield None
                 return
         yield db
         db.commit()
     finally:
-        db.close()
+        if reuse:
+            if db.in_transaction:
+                db.rollback()
+        else:
+            db.close()
+
+
+def _ensure_schema(db):
+    if db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION:
+        return
+    db.execute("CREATE TABLE IF NOT EXISTS routes (conversation TEXT PRIMARY KEY, executor TEXT NOT NULL)")
+    db.execute("""CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY, conversation TEXT NOT NULL, prompt TEXT NOT NULL, cwd TEXT NOT NULL,
+        mode TEXT NOT NULL, effort TEXT NOT NULL, resume TEXT NOT NULL, executor TEXT, status TEXT NOT NULL,
+        created INTEGER NOT NULL, started INTEGER, updated INTEGER NOT NULL, trace TEXT NOT NULL DEFAULT '{}')""")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 1:
+        db.execute("ALTER TABLE jobs ADD COLUMN codex_speed TEXT NOT NULL DEFAULT 'inherit'")
+        db.execute("ALTER TABLE jobs ADD COLUMN requested_speed TEXT")
+        db.execute("CREATE TABLE next_codex_speed (conversation TEXT PRIMARY KEY, speed TEXT NOT NULL)")
+        db.execute("PRAGMA user_version=1")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 2:
+        db.execute("""CREATE TABLE IF NOT EXISTS job_events (
+            job_id TEXT NOT NULL, seq INTEGER NOT NULL, event TEXT NOT NULL, PRIMARY KEY(job_id,seq))""")
+        db.execute("PRAGMA user_version=2")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 3:
+        for column in ("requested_codex_model", "launch_codex_model", "codex_model_source"):
+            db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
+        db.execute("CREATE TABLE model_policy (id INTEGER PRIMARY KEY CHECK(id=1), policy TEXT NOT NULL)")
+        db.execute("CREATE TABLE next_codex_model (conversation TEXT PRIMARY KEY, model TEXT NOT NULL)")
+        db.execute("PRAGMA user_version=3")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 4:
+        # One-shot choices were never machine-wide defaults.
+        db.execute("ALTER TABLE model_policy ADD COLUMN model TEXT")
+        db.execute("DROP TABLE next_codex_model")
+        db.execute("PRAGMA user_version=4")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 5:
+        # Other Monitor versions can write this database without calling freeze_model.
+        for name, operation in (("insert", "INSERT"), ("update", "UPDATE OF requested_codex_model, launch_codex_model, executor, status")):
+            db.execute(f"""CREATE TRIGGER jobs_model_{name} BEFORE {operation} ON jobs
+                WHEN NEW.requested_codex_model <> '' AND
+                  (NEW.executor = 'dsh' OR (NEW.status = 'running' AND NEW.launch_codex_model IS NULL))
+                BEGIN SELECT RAISE(ABORT, 'invalid explicit Codex model dispatch'); END""")
+        db.execute("PRAGMA user_version=5")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 6:
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+        for name, kind in (("attempt_id", "TEXT"), ("ended_ms", "INTEGER"),
+                           ("cancel_requested", "INTEGER NOT NULL DEFAULT 0")):
+            if name not in columns:
+                db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
+        db.execute("UPDATE jobs SET ended_ms=updated WHERE status IN ('completed','aborted','failed') AND ended_ms IS NULL")
+        db.execute("PRAGMA user_version=6")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 7:
+        db.execute("""CREATE TABLE IF NOT EXISTS resource_leases (
+            resource_key TEXT NOT NULL, dispatch_id TEXT NOT NULL, attempt_id TEXT,
+            conversation TEXT NOT NULL, kind TEXT NOT NULL, access_mode TEXT NOT NULL,
+            resource_path TEXT NOT NULL, acquired INTEGER NOT NULL,
+            PRIMARY KEY(resource_key,dispatch_id))""")
+        db.execute("CREATE INDEX IF NOT EXISTS lease_owner ON resource_leases(dispatch_id,attempt_id)")
+        db.execute("CREATE INDEX IF NOT EXISTS running_jobs ON jobs(id) WHERE status='running'")
+        db.execute("PRAGMA user_version=7")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 8:
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+        for name, kind in (("parent_dispatch_id", "TEXT"), ("origin", "TEXT NOT NULL DEFAULT 'agent'"),
+                           ("panel_notified", "INTEGER NOT NULL DEFAULT 1")):
+            if name not in columns:
+                db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
+        db.execute("""CREATE INDEX IF NOT EXISTS panel_notifications ON jobs(conversation)
+                      WHERE origin='panel' AND panel_notified=0""")
+        db.execute("CREATE INDEX IF NOT EXISTS jobs_native ON jobs(executor,json_extract(trace,'$.session_id'))")
+        db.execute("CREATE INDEX IF NOT EXISTS jobs_resume ON jobs(executor,resume)")
+        db.execute("PRAGMA user_version=8")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 9:
+        migrate_questions(db)
+    if db.execute("PRAGMA user_version").fetchone()[0] < 10:
+        db.execute("""CREATE TABLE IF NOT EXISTS dispatch_inputs (id TEXT PRIMARY KEY REFERENCES jobs(id)
+            ON DELETE CASCADE, speed TEXT)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS queued_answers (reply_id TEXT PRIMARY KEY REFERENCES
+            question_replies(reply_id) ON DELETE CASCADE, wait_for TEXT NOT NULL)""")
+        db.execute("CREATE INDEX IF NOT EXISTS queued_waiter ON queued_answers(wait_for)")
+        db.execute("CREATE INDEX IF NOT EXISTS open_questions ON questions(conversation_id,dispatch_id) WHERE state=\'open\'")
+        db.execute("CREATE INDEX IF NOT EXISTS forwarded_answers ON question_replies(child_dispatch_id) WHERE state=\'continued\'")
+        db.execute("""CREATE TABLE IF NOT EXISTS deleting_sessions (executor TEXT, native TEXT,
+            revision TEXT NOT NULL, PRIMARY KEY(executor,native))""")
+        db.execute("PRAGMA user_version=10")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 11:
+        if "effort" not in {row["name"] for row in db.execute("PRAGMA table_info(dispatch_inputs)")}:
+            db.execute("ALTER TABLE dispatch_inputs ADD COLUMN effort TEXT")
+        db.execute("CREATE TABLE IF NOT EXISTS next_codex_effort (conversation TEXT PRIMARY KEY, effort TEXT NOT NULL)")
+        db.execute("PRAGMA user_version=11")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 12:
+        db.execute("""CREATE TABLE IF NOT EXISTS conversation_settings (
+            conversation TEXT PRIMARY KEY, policy TEXT NOT NULL DEFAULT 'inherit_only',
+            model TEXT, effort TEXT, speed TEXT NOT NULL DEFAULT 'inherit')""")
+        # Snapshot the former shared default for existing chats only. New chats start clean.
+        db.execute("""INSERT OR IGNORE INTO conversation_settings(conversation,policy,model,effort,speed)
+            SELECT c.conversation,coalesce(p.policy,'inherit_only'),p.model,e.effort,coalesce(s.speed,'inherit')
+            FROM (SELECT conversation FROM jobs UNION SELECT conversation FROM routes
+                  UNION SELECT conversation FROM next_codex_effort UNION SELECT conversation FROM next_codex_speed) c
+            LEFT JOIN model_policy p ON p.id=1 LEFT JOIN next_codex_effort e USING(conversation)
+            LEFT JOIN next_codex_speed s USING(conversation)
+            WHERE p.id IS NOT NULL OR e.effort IS NOT NULL OR s.speed IS NOT NULL""")
+        db.execute("PRAGMA user_version=12")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 13:
+        db.execute("""CREATE TABLE IF NOT EXISTS dsh_settings (conversation TEXT PRIMARY KEY,
+            policy TEXT NOT NULL DEFAULT 'inherit_only', model TEXT, effort TEXT)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS dsh_launch_settings (id TEXT PRIMARY KEY REFERENCES jobs(id)
+            ON DELETE CASCADE, model TEXT, effort TEXT)""")
+        db.execute("PRAGMA user_version=13")
+    db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
 
 
 def migrate_questions(db):
@@ -801,12 +839,20 @@ def submit_question_reply(conversation, dispatch_id, question_id, reply_id, answ
 
 
 def claim_pending_reply(dispatch_id, attempt_id, question_id=None):
-    with connection(True) as db:
-        row = db.execute("""SELECT r.* FROM question_replies r JOIN jobs j ON j.id=r.dispatch_id
+    query = """SELECT r.* FROM question_replies r JOIN jobs j ON j.id=r.dispatch_id
             WHERE r.dispatch_id=? AND r.attempt_id=? AND r.attempt_id=coalesce(j.attempt_id,'') AND j.status='running'
             AND r.state='accepted' AND NOT EXISTS (SELECT 1 FROM queued_answers a WHERE a.reply_id=r.reply_id)
-            AND (? IS NULL OR question_id=?) ORDER BY r.created_ms,r.rowid LIMIT 1""",
-            (dispatch_id, attempt_id, question_id, question_id)).fetchone()
+            AND (? IS NULL OR question_id=?) ORDER BY r.created_ms,r.rowid LIMIT 1"""
+    args = (dispatch_id, attempt_id, question_id, question_id)
+    with connection() as db:
+        if db is None:
+            return None
+        # Older installations may not have queued_answers until the write-side migration.
+        if db.execute("PRAGMA user_version").fetchone()[0] >= 10 and db.execute(query, args).fetchone() is None:
+            return None
+    # Recheck under the write lock: concurrent consumers must never claim twice.
+    with connection(True) as db:
+        row = db.execute(query, args).fetchone()
         if row is None:
             return None
         db.execute("UPDATE question_replies SET state='claimed',updated_ms=? WHERE reply_id=?", (now_ms(), row["reply_id"]))
@@ -1235,7 +1281,7 @@ def context_state(conversation):
             "pending_choice": dict(pending) if pending else None, "executors": executors}
 
 
-def reap_interrupted():
+def reap_interrupted(conversation=""):
     if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
         return
     # A closed panel does not affect its worker. Recover terminal state after a host crash.
@@ -1243,8 +1289,12 @@ def reap_interrupted():
         if db is None:
             return
         attempt = "attempt_id" if db.execute("PRAGMA user_version").fetchone()[0] >= 6 else "NULL"
-        active = db.execute(f"SELECT id,trace,{attempt} AS attempt_id FROM jobs WHERE status='running' AND updated<?",
-                            (now_ms()-15000,)).fetchall()
+        where = "status='running' AND updated<?"
+        args = [now_ms()-15000]
+        if conversation:
+            where += " AND conversation=?"
+            args.append(conversation)
+        active = db.execute(f"SELECT id,trace,{attempt} AS attempt_id FROM jobs WHERE {where}", args).fetchall()
     for row in active:
         trace = json.loads(row["trace"])
         pid = trace.get("worker") or trace.get("launch_pid")

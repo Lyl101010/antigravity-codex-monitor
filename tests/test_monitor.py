@@ -875,6 +875,36 @@ class MonitorTests(unittest.TestCase):
             db.execute("UPDATE jobs SET prompt='different' WHERE id='B'")
         self.assertEqual(turns()["A"]["model"], "native-B")
 
+    def test_scoped_poll_ignores_foreign_rollout_and_reuses_parsed_history(self):
+        server = self.load_server()
+        dashboard = self.dashboard
+        stamp = "2026-11-26T10:00:00Z"
+        ts = dashboard.to_epoch_ms(stamp)
+        with server.routing.connection(True) as db:
+            for sid, cid in (("one","A"), ("two","A"), ("foreign","B")):
+                path = self.write_rollout(sid, (stamp, "turn_context", {"turn_id":sid}))
+                db.execute("""INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,executor,status,
+                    created,started,updated,native_session_id,native_rollout_path,native_turn_id)
+                    VALUES (?,?,'inspect','','read-only','low','','codex','completed',?,?,?,?,?,?)""",
+                           (sid,cid,ts,ts,ts,sid,str(path),sid))
+        def poll(fp=""):
+            result = server.get_codex_state(conversation_id="A", last_fingerprint=fp)
+            self.assertFalse(result.isError if hasattr(result, "isError") else False)
+            return result.structuredContent
+        with patch.object(dashboard, "rollout_files", side_effect=AssertionError("global scan")), \
+                patch.object(dashboard, "_parse_rollout", wraps=dashboard._parse_rollout) as parse:
+            first = poll()
+            self.assertEqual({Path(call.args[0]).stem for call in parse.call_args_list}, {"rollout-one","rollout-two"})
+            self.write_rollout("foreign", (stamp, "event_msg", {"type":"task_complete","last_agent_message":"foreign"}))
+            self.assertFalse(poll(first["fingerprint"])["changed"])
+            self.write_rollout("one", (stamp, "turn_context", {"turn_id":"one"}),
+                (stamp, "event_msg", {"type":"task_complete","turn_id":"one","last_agent_message":"new answer"}))
+            updated = poll(first["fingerprint"])
+            self.assertTrue(updated["changed"])
+            self.assertIn("new answer", str(updated["sessions"]))
+            self.assertEqual(parse.call_count, 3)
+            self.assertEqual(Path(parse.call_args.args[0]).stem, "rollout-one")
+
     def test_scoped_history_filters_native_turns_before_return_and_labels_independent_runs(self):
         server = self.load_server()
         stamps = ["2026-11-26T10:00:00Z", "2026-11-26T10:01:00Z"]
@@ -1448,7 +1478,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.4.4')
+        self.assertEqual(manifest['version'],'2.4.5')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)

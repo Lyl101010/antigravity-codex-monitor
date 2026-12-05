@@ -71,9 +71,10 @@ def _panel_context(conversation, cwd=""):
     return context
 
 
-def _fingerprint(limit, session_id, dispatch_id, context=None):
+def _fingerprint(limit, session_id, dispatch_id, context=None, conversation=""):
     args = (session_id, dispatch_id) if session_id or dispatch_id else ()
-    files = dashboard_server_loader.compute_fingerprint(*args)
+    files = (dashboard_server_loader.conversation_fingerprint(conversation, *args) if conversation
+             else dashboard_server_loader.compute_fingerprint(*args))
     return hashlib.sha256(json.dumps([limit, session_id, dispatch_id, files, context]).encode("ascii")).hexdigest()
 
 
@@ -95,7 +96,7 @@ def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, se
         dashboard_server_loader.add_conversation_tasks(state, deck_conversation, max(0, min(limit, 200)), session_id, dispatch_id)
     state.update(context or {})
     state["write_sandbox"] = routing.dispatch_sandbox("write")
-    state.update(fingerprint=fingerprint or _fingerprint(limit, session_id, dispatch_id, context), changed=True)
+    state.update(fingerprint=fingerprint or _fingerprint(limit, session_id, dispatch_id, context, conversation), changed=True)
     if opened_at_ms is not None:
         state["opened_at_ms"] = opened_at_ms
         if session_id:
@@ -211,7 +212,7 @@ def get_codex_state(last_fingerprint: str = "", limit: int | None = None, sessio
         if query:
             context["history_query"] = query
         deck = cid if include_conversation_tasks and (all_history or query) else ""
-        fp = _fingerprint(limit, session_id, dispatch_id, [context, deck] if deck else context)
+        fp = _fingerprint(limit, session_id, dispatch_id, [context, deck] if deck else context, scope)
         if fp == last_fingerprint:
             payload = {"language": preferred_language(), "changed": False, "fingerprint": fp, "server_time_ms": int(time.time() * 1000)}
             if _payload_size(payload) > MAX_PAYLOAD_BYTES:

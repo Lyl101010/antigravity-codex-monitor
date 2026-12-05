@@ -40,6 +40,14 @@ class AuditedDispatches(unittest.TestCase):
         job = self.job(did)
         dispatch_worker.save(job, {**json.loads(job["trace"]), **trace}, status)
 
+    def test_reply_poll_migrates_an_old_database_before_using_queued_answers(self):
+        with routing.connection(True) as db:
+            db.execute("DROP TABLE queued_answers")
+            db.execute("PRAGMA user_version=9")
+        self.assertIsNone(routing.claim_pending_reply("unknown", "attempt"))
+        with routing.connection() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], routing.SCHEMA_VERSION)
+
     def test_two_forms_queue_one_continuation_at_a_time(self):
         self.active()
         self.ask(qid="one")
@@ -164,7 +172,7 @@ class StorageTests(unittest.TestCase):
         with patch.object(codex_app_server.time, "monotonic", return_value=10) as clock:
             turn.item_event("item/started", item)
             for i in range(400):
-                clock.return_value = 10 + i * .001
+                clock.return_value = 10 + i * .002  # 800 ms spans one intermediate flush.
                 turn.handle(dict(method="item/agentMessage/delta", params=dict(
                     threadId="session", turnId="turn", itemId="answer", delta="x")))
             writes_before_completion = worker.save.call_count
