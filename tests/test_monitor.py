@@ -806,7 +806,7 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(title, 'Poll Codex State')
                 self.assertTrue(description)
                 self.assertEqual(meta, {'ui': {'visibility': ['app']}})
-                for name in ("list_dsh_models", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"):
+                for name in ("save_new_chat_models", "list_dsh_models", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"):
                     self.assertEqual(server.mcp.tools[name][2], {"ui": {"visibility": ["app"]}})
                 self.assertEqual(server.mcp.tools["continue_monitor_dispatch"][2], {"ui": {"visibility": ["model", "app"]}})
                 self.assertEqual(server.mcp.resources[app_uri], (
@@ -828,6 +828,18 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(result["followup_artifact"], server.receipt_filename(did))
             child, = [t for s in result["sessions"] for t in s["turns"] if t.get("dispatch_id") == did]
             self.assertEqual((child["parent_dispatch_id"], child["origin"], child["can_continue"]), ("parent", "agent", False))
+
+    def test_unbound_panel_opens_polls_and_saves_without_a_job(self):
+        server = self.load_server()
+        opened = server.open_codex_monitor().structuredContent
+        self.assertTrue(opened["new_chat_defaults"])
+        self.assertEqual(opened["sessions"], [])
+        saved = server.save_new_chat_models("codex", policy="allow_override", model="local/test")
+        self.assertEqual(saved.structuredContent["default_codex_model"], "local/test")
+        self.assertTrue(server.get_codex_state(all_history=True).structuredContent["new_chat_defaults"])
+        self.assertEqual(server.open_codex_monitor().structuredContent["default_codex_model"], "local/test")
+        self.assertEqual(server.open_codex_monitor(conversation_id="new").structuredContent["default_codex_model"], "local/test")
+        self.assertEqual(server.routing.overview_conversation(), "")
 
     def test_open_panel_supplies_selected_project_to_first_model_lookup(self):
         import asyncio
@@ -1303,7 +1315,7 @@ if sys.argv[1] != 'child':
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            panel_names = ["list_dsh_models", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"]
+            panel_names = ["save_new_chat_models", "list_dsh_models", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"]
             tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
                      "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "continue_monitor_dispatch", "reply_to_monitor_question", "set_monitor_executor", "set_codex_dispatch_speed")]
@@ -1478,7 +1490,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.4.5')
+        self.assertEqual(manifest['version'],'2.4.6')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)

@@ -62,7 +62,7 @@ mcp = _MCPServer("antigravity-codex-monitor")
 
 def _panel_context(conversation, cwd=""):
     context = routing.context_state(conversation)
-    if context:
+    if conversation and context:
         if cwd:
             context["catalog_cwd"] = cwd
         if context["executors"]["codex"]["available"] and (context["pending_choice"] or context["route_executor"] != "dsh"):
@@ -386,6 +386,19 @@ def save_dsh_model_settings(conversation_id: str, policy: str | None = None, mod
                             effort: str | None = None, cwd: str = "") -> CallToolResult:
     return _route_result(lambda: routing.save_dsh_model_settings(conversation_id, policy=policy, model=model, effort=effort),
                          conversation_id, cwd=cwd)
+
+
+@mcp.tool(name="save_new_chat_models", title="新对话默认模型 / New chat model defaults", meta=APP_ONLY_META,
+          description="Save this executor's model settings for future conversations from the unbound panel.")
+def save_new_chat_models(executor: str, policy: str | None = None, model: str | None = None,
+                                 effort: str | None = None) -> CallToolResult:
+    try:
+        routing.save_new_chat_models(executor, policy=policy, model=model, effort=effort)
+        state = _panel_context("")
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))],
+                              structuredContent={"error": str(exc)}, isError=True)
+    return CallToolResult(content=[], structuredContent=state)
 
 
 @mcp.tool(name="list_dsh_models", title="读取 DSH 模型目录 / Read DSH model catalog", meta=APP_ONLY_META,

@@ -38,6 +38,16 @@ class ConversationDeletionTests(unittest.TestCase):
     def call(self, did, token="", scope="owner"):
         return deletion.result(dispatch_id=did, session_id=did, conversation_id=scope, confirmation=token)
 
+    def test_reopen_after_deleting_last_job_can_choose_new_chat_defaults(self):
+        routing.save_new_chat_models("codex", policy="allow_override", model="local/before")
+        self.job("only", "session-only")
+        with patch.object(deletion, "delete_dsh"):
+            self.assertTrue(self.call("only", self.call("only")["confirmation"])["deleted"])
+        self.assertEqual(routing.overview_conversation(), "")
+        self.assertEqual(routing.context_state("")["default_codex_model"], "local/before")
+        routing.save_new_chat_models("codex", model="local/after")
+        self.assertEqual(routing.context_state("next")["default_codex_model"], "local/after")
+
     def test_codex_deletion_uses_expanded_profile(self):
         from io import StringIO
         home = self.root / ".codex"

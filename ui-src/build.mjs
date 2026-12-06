@@ -794,6 +794,9 @@ div.trace-summary { cursor: default; }
 .empty-chat { text-align: center; padding: 64px 20px; color: var(--ink-2); }
 .empty-emblem { font-size: 26px; color: var(--clay); margin-bottom: 10px; }
 .empty-title { font-family: var(--sans); font-size: 16px; color: var(--ink); font-weight: 600; }
+#empty-model-actions:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 12px; font: 13px var(--sans); color: var(--ink-2); }
+#empty-model-actions button { min-height: 30px; padding: 3px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--ink); font: inherit; cursor: pointer; }
+#empty-model-actions button:hover { border-color: currentColor; }
 .empty-sub { font-size: 12.5px; color: var(--ink-3); max-width: 340px; margin: 6px auto 0; }
 .mono { font-family: var(--mono); }
 .muted { color: var(--ink-3); }
@@ -940,6 +943,11 @@ ${dshLicense}
       </div>
     </header>
 
+    <div id="empty-model-actions" role="group" aria-labelledby="empty-model-label" hidden>
+      <span id="empty-model-label">新对话的默认模型</span>
+      <button type="button" data-empty-model="codex" aria-haspopup="dialog" aria-controls="model-settings" hidden>Codex 模型</button>
+      <button type="button" data-empty-model="dsh" aria-haspopup="dialog" aria-controls="model-settings" hidden>DSH 模型</button>
+    </div>
     <nav id="question-notices" aria-label="待回复提问" aria-live="polite" hidden></nav>
     <div class="compact-switcher">
       <details id="task-picker" class="task-picker">
