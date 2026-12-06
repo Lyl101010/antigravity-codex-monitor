@@ -24,6 +24,26 @@ import run_models
 
 
 class DispatchTests(unittest.TestCase):
+    def test_first_dispatch_snapshots_both_new_chat_model_presets(self):
+        routing.save_new_chat_models("codex", policy="allow_override", model="local/one", effort="high")
+        routing.save_new_chat_models("dsh", policy="allow_override", model="deepseek-flash", effort="off")
+        self.assertEqual(routing.context_state("fresh")["default_codex_model"], "local/one")
+        self.prepare("choice", "pending")
+        routing.save_new_chat_models("dsh", model="deepseek-v4-pro")
+        routing.choose("choice", "dsh", "pending")
+        with patch.object(routing, "executable", side_effect=lambda key: key if key == "codex" else None):
+            self.prepare("automatic", "single")
+        with routing.connection() as db:
+            self.assertEqual(tuple(db.execute("SELECT model,effort FROM dsh_launch_settings WHERE id='pending'").fetchone()),
+                             ("deepseek-flash", "off"))
+            self.assertEqual(tuple(db.execute("SELECT launch_codex_model,effort FROM jobs WHERE id='single'").fetchone()),
+                             ("local/one", "high"))
+        routing.save_model_settings("automatic", model="local/override")
+        routing.save_new_chat_models("codex", model="local/two")
+        self.assertEqual(routing.context_state("choice")["default_codex_model"], "local/one")
+        self.assertEqual(routing.context_state("automatic")["default_codex_model"], "local/override")
+        self.assertEqual(routing.context_state("fresh")["default_codex_model"], "local/two")
+
     def test_confirm_model_settings_is_atomic_and_only_updates_requested_fields(self):
         def settings(chat):
             ctx = routing.context_state(chat)
@@ -1214,7 +1234,7 @@ class DispatchTests(unittest.TestCase):
         self.assertIsNone(dispatch_status.summary("A", "job")["attempt_id"])
         routing.set_speed("A", "fast", "job")
         with routing.connection() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 13)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], routing.SCHEMA_VERSION)
         self.assertEqual(routing.context_state("A")["pending_choice"]["codex_speed"], "fast")
         routing.choose("A", "codex", "job")
         self.assertEqual(dashboard_server.build_state()["sessions"][0]["turns"][0]["codex_speed"], "fast")

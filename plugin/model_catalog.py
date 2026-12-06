@@ -28,12 +28,15 @@ MAX_CONCURRENT = 4
 
 
 def project_directory(conversation, cwd=""):
-    routing.identity(conversation)
+    if conversation:
+        routing.identity(conversation)
     if cwd:
         project = Path(cwd)
         if not project.is_absolute() or not project.is_dir():
             raise ValueError(localize("找不到面板所选的项目目录"))
         return project.resolve()
+    if not conversation:
+        return None
     with routing.connection() as db:
         if db is not None:
             rows = db.execute("""SELECT cwd,json_extract(trace,'$.workdir') FROM jobs WHERE conversation=?

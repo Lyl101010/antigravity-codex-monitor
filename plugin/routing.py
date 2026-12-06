@@ -22,7 +22,7 @@ ROOT = pathlib.Path(__file__).resolve().parent
 EXECUTORS = ("codex", "dsh")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 
 def now_ms():
@@ -222,6 +222,15 @@ def _ensure_schema(db):
         db.execute("""CREATE TABLE IF NOT EXISTS dsh_launch_settings (id TEXT PRIMARY KEY REFERENCES jobs(id)
             ON DELETE CASCADE, model TEXT, effort TEXT)""")
         db.execute("PRAGMA user_version=13")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 14:
+        db.execute("""CREATE TABLE IF NOT EXISTS new_chat_model_settings (
+            executor TEXT PRIMARY KEY, policy TEXT NOT NULL DEFAULT 'inherit_only', model TEXT, effort TEXT)""")
+        # Preserve the previous implicit defaults for chats already known to the ledger.
+        for table in ("conversation_settings", "dsh_settings"):
+            db.execute(f"""INSERT OR IGNORE INTO {table}(conversation)
+                SELECT conversation FROM jobs UNION SELECT conversation FROM routes
+                UNION SELECT conversation FROM conversation_settings UNION SELECT conversation FROM dsh_settings""")
+        db.execute("PRAGMA user_version=14")
     db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
 
 
@@ -279,7 +288,7 @@ def migrate_existing_database():
     if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
         return
     with connection() as db:
-        needs_migration = db is not None and db.execute("PRAGMA user_version").fetchone()[0] < 13
+        needs_migration = db is not None and db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION
     if needs_migration:
         with connection(write=True):
             pass
@@ -428,6 +437,14 @@ def normalize_model(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value):
         raise ValueError(localize("模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-"))
     return value
+
+
+def snapshot_model_settings(db, conversation):
+    # A chat keeps both executor presets from its first dispatch or settings edit.
+    for executor, table in (("codex", "conversation_settings"), ("dsh", "dsh_settings")):
+        db.execute(f"""INSERT OR IGNORE INTO {table}(conversation,policy,model,effort)
+            SELECT ?,coalesce(p.policy,'inherit_only'),p.model,p.effort FROM (SELECT 1)
+            LEFT JOIN new_chat_model_settings p ON p.executor=?""", (conversation, executor))
 
 
 def conversation_settings(db, conversation):
@@ -1068,6 +1085,7 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
             if old["status"] != "pending":
                 return _dispatch_receipt(db, conversation, job_id, replayed=True)
         else:
+            snapshot_model_settings(db, conversation)
             stamp = now_ms()
             db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,requested_codex_model,status,created,updated,requested_speed)
                           VALUES (?,?,?,?,?,?,?,?,'pending',?,?,?)""", (job_id, *spec, stamp, stamp, codex_speed))
@@ -1184,43 +1202,50 @@ def set_speed(conversation, speed, job_id=""):
 
 
 def _write_speed(db, conversation, speed):
-    db.execute("""INSERT INTO conversation_settings(conversation,speed) VALUES (?,?)
-                  ON CONFLICT(conversation) DO UPDATE SET speed=excluded.speed""", (conversation, speed))
+    snapshot_model_settings(db, conversation)
+    db.execute("UPDATE conversation_settings SET speed=? WHERE conversation=?", (speed, conversation))
 
 
 def save_model_settings(conversation, *, policy=None, model=None, effort=None):
-    identity(conversation)
-    with connection(True) as db:
-        db.execute("INSERT OR IGNORE INTO conversation_settings(conversation) VALUES (?)", (conversation,))
-        if policy is not None:
-            if policy not in MODEL_POLICIES:
-                raise ValueError(localize("无效的 Codex 模型策略"))
-            if POLICY_ENV in os.environ:
-                raise ValueError(localize("模型策略由环境配置管理"))
-            db.execute("UPDATE conversation_settings SET policy=? WHERE conversation=?", (policy, conversation))
-        if model is not None:
-            require_override(conversation_settings(db, conversation)[0])
-            db.execute("UPDATE conversation_settings SET model=? WHERE conversation=?", (normalize_model(model), conversation))
-        if effort is not None:
-            if effort and effort not in EFFORTS:
-                raise ValueError(localize("无效的推理档位"))
-            db.execute("UPDATE conversation_settings SET effort=? WHERE conversation=?", (effort or None, conversation))
+    _save_model_settings("codex", identity(conversation), policy, model, effort)
 
 
 def save_dsh_model_settings(conversation, *, policy=None, model=None, effort=None):
-    identity(conversation)
+    _save_model_settings("dsh", identity(conversation), policy, model, effort)
+
+
+def save_new_chat_models(executor, *, policy=None, model=None, effort=None):
+    if executor not in EXECUTORS:
+        raise ValueError(localize("请选择 Codex 或 DSH"))
+    _save_model_settings(executor, None, policy, model, effort)
+
+
+def _save_model_settings(executor, conversation, policy, model, effort):
+    codex = executor == "codex"
     with connection(True) as db:
-        db.execute("INSERT OR IGNORE INTO dsh_settings(conversation) VALUES (?)", (conversation,))
+        if conversation is None:
+            table, key, value = "new_chat_model_settings", "executor", executor
+            db.execute("INSERT OR IGNORE INTO new_chat_model_settings(executor) VALUES (?)", (executor,))
+        else:
+            snapshot_model_settings(db, conversation)
+            table = "conversation_settings" if codex else "dsh_settings"
+            key, value = "conversation", conversation
         if policy is not None:
             if policy not in MODEL_POLICIES:
-                raise ValueError(localize("无效的 DSH 模型策略"))
-            db.execute("UPDATE dsh_settings SET policy=? WHERE conversation=?", (policy, conversation))
+                raise ValueError(localize("无效的 Codex 模型策略" if codex else "无效的 DSH 模型策略"))
+            if codex and POLICY_ENV in os.environ:
+                raise ValueError(localize("模型策略由环境配置管理"))
+            db.execute(f"UPDATE {table} SET policy=? WHERE {key}=?", (policy, value))
         if model is not None:
-            db.execute("UPDATE dsh_settings SET model=? WHERE conversation=?", (normalize_model(model), conversation))
+            if codex:
+                saved = db.execute(f"SELECT policy FROM {table} WHERE {key}=?", (value,)).fetchone()[0]
+                require_override(os.environ.get(POLICY_ENV, saved))
+            db.execute(f"UPDATE {table} SET model=? WHERE {key}=?", (normalize_model(model), value))
         if effort is not None:
-            if effort and not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", effort):
+            valid = effort in EFFORTS if codex else re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", effort)
+            if effort and not valid:
                 raise ValueError(localize("无效的推理档位"))
-            db.execute("UPDATE dsh_settings SET effort=? WHERE conversation=?", (effort or None, conversation))
+            db.execute(f"UPDATE {table} SET effort=? WHERE {key}=?", (effort or None, value))
 
 
 def overview_conversation():
@@ -1236,18 +1261,30 @@ def overview_conversation():
 
 
 def context_state(conversation):
-    if not conversation:
-        return {}
-    identity(conversation)
+    if conversation:
+        identity(conversation)
     route = pending = None
     with connection() as db:
-        route = saved_executor(db, conversation)
+        route = saved_executor(db, conversation) if conversation else None
         version = db.execute("PRAGMA user_version").fetchone()[0] if db is not None else 0
         policy, default_model, next_effort, next_speed = conversation_settings(db if version >= 12 else None, conversation)
         dsh = db.execute("SELECT policy,model,effort FROM dsh_settings WHERE conversation=?",
                          (conversation,)).fetchone() if version >= 13 else None
         dsh_policy, dsh_model, dsh_effort = dsh or ("inherit_only", None, None)
-        if db is not None:
+        if version >= 14:
+            # No settings row yet: preview exactly what the first dispatch will snapshot.
+            presets = db.execute("""SELECT executor,policy,model,effort FROM new_chat_model_settings
+                WHERE (executor='codex' AND NOT EXISTS (SELECT 1 FROM conversation_settings WHERE conversation=?))
+                   OR (executor='dsh' AND NOT EXISTS (SELECT 1 FROM dsh_settings WHERE conversation=?))""",
+                                 (conversation, conversation))
+            for executor, preset_policy, model, effort in presets:
+                if executor == "codex":
+                    if POLICY_ENV not in os.environ:
+                        policy = preset_policy
+                    default_model, next_effort = model, effort
+                else:
+                    dsh_policy, dsh_model, dsh_effort = preset_policy, model, effort
+        if conversation and db is not None:
             # A read-only open must also work before the first write migrates an older database.
             if version == 11:
                 choice = db.execute("SELECT effort FROM next_codex_effort WHERE conversation=?", (conversation,)).fetchone()
@@ -1274,7 +1311,8 @@ def context_state(conversation):
                  WHERE conversation=? AND status='pending' ORDER BY created,rowid LIMIT 1""", (conversation,)).fetchone()
     executors = availability()
     available = [key for key, info in executors.items() if info["available"]]
-    return {"conversation_id": conversation, "next_codex_speed": next_speed, "next_codex_effort": next_effort,
+    scope = {"conversation_id": conversation} if conversation else {"new_chat_defaults": True}
+    return {**scope, "next_codex_speed": next_speed, "next_codex_effort": next_effort,
             "dsh_model_policy": dsh_policy, "default_dsh_model": dsh_model, "next_dsh_effort": dsh_effort,
             "codex_model_policy": policy, "model_policy_managed": POLICY_ENV in os.environ,
             "default_codex_model": default_model, "route_executor": effective_executor(route, available),

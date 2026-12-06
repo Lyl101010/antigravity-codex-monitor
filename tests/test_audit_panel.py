@@ -37,6 +37,10 @@ class BrowserAudit(unittest.TestCase):
     def test_audit_scenarios_in_packaged_panel(self):
         self.assertEqual(exercise_panel(Path(__file__).resolve().parents[1]/"plugin/ui/app.html"), "passed")
 
+    def test_choose_model_before_first_dispatch(self):
+        panel = Path(__file__).resolve().parents[1]/"plugin/ui/app.html"
+        self.assertEqual(exercise_panel(panel, PAGE.split("async function run(){", 1)[0] + EMPTY_PANEL), "passed")
+
     def test_dsh_model_picker_and_route_slider(self):
         panel = Path(__file__).resolve().parents[1]/"plugin/ui/app.html"
         self.assertEqual(exercise_panel(panel, PAGE.split("async function run(){", 1)[0] + DSH_PAGE), "passed")
@@ -76,6 +80,14 @@ window.addEventListener('message',({source,data})=>{
     return reply(data.id,unchanged?{changed:false}:state);
   }
   if(name==='set_codex_dispatch_speed'){held=data.id;return;}
+  if(name==='save_new_chat_models'){
+    const args=data.params.arguments, key=args.executor;
+    modelWrites.push(args);
+    if('policy' in args)state[key+'_model_policy']=args.policy;
+    if('model' in args)state['default_'+key+'_model']=args.model;
+    const {sessions,...settings}=state;
+    return reply(data.id,settings);
+  }
   if(name==='save_codex_model_settings'){
     const args=data.params.arguments;modelWrites.push(args);
     if(failSave)return post({id:data.id,result:{isError:true,content:[],structuredContent:{error:'保存失败，请重试'}}});
@@ -298,6 +310,41 @@ async function run(){
 }
 run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
 </script>"""
+
+EMPTY_PANEL = r'''
+Object.assign(state,{sessions:[],new_chat_defaults:true,codex_model_policy:'inherit_only',dsh_model_policy:'inherit_only'});
+delete state.conversation_id; delete state.route_executor;
+window.addEventListener('message',({source,data})=>{
+  if(source===frame.contentWindow && data.params?.name==='list_dsh_models')
+    reply(data.id,{models:[{model:'flash',configured:true},{model:'pro'}]});
+});
+async function run(){
+  frame.src='panel.html';
+  await until(()=>q('[data-empty-model]') && !q('#empty-model-actions').hidden,'empty panel');
+  for(const [lang,width,executor,model] of [['zh-CN',320,'codex','one'],['en',320,'dsh','pro'],
+                                            ['zh-CN',1100,'dsh','flash'],['en',1100,'codex','two']]){
+    frame.style.width=width+'px';
+    state.language=lang; q('#refresh-btn').click();
+    await until(()=>doc().documentElement.lang===lang,'language '+lang);
+    const btn=q('[data-empty-model='+executor+']'), box=btn.getBoundingClientRect();
+    check(box.width>0 && box.right<=width && doc().elementFromPoint(box.x+5,box.y+5)===btn,'clickable '+width);
+    check(q('#empty-model-label').textContent===(lang==='en'?'Default model for new chats':'新对话的默认模型'),'scope');
+    btn.click(); await until(()=>q('[data-model="'+model+'"]'),'catalog '+executor);
+    q('[data-model-policy="allow_override"]').click(); q('#model-picker-btn').click();
+    q('[data-model="'+model+'"]').click(); q('#model-confirm').click();
+    await until(()=>!q('#model-settings').open,'saved');
+    const write=modelWrites.at(-1);
+    check(write.executor===executor && write.model===model && !('conversation_id' in write),'scoped save');
+  }
+  state.executors.codex.available=false; push();
+  await until(()=>q('[data-empty-model=codex]').hidden,'DSH only');
+  q('[data-empty-model=dsh]').click(); await until(()=>q('#model-settings').open,'reopen');
+  delete state.new_chat_defaults; state.conversation_id='bound'; push();
+  await until(()=>!q('#model-settings').open,'scope changed');
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>'''
+
 
 DSH_PAGE = r'''
 Object.assign(state,{dsh_model_policy:'inherit_only',default_codex_model:'one',next_codex_effort:'medium'});

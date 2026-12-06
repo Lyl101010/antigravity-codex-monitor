@@ -95,6 +95,7 @@ type Session = {
   turns: Turn[];
 };
 type DashboardState = {
+  new_chat_defaults?: boolean;
   language?: Language;
   pending_questions?: QuestionNotice[];
   history_version?: number;
@@ -985,7 +986,17 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   }
   const showRoute = bound && !!route && !pending;
   toolbarModelExecutor = route || 'codex';
-  const showModels = bound && available.includes(toolbarModelExecutor) && !!settingsFor(toolbarModelExecutor).policy;
+  const modelActions = document.getElementById('empty-model-actions');
+  const emptyExecutors = emptyModelExecutors();
+  if (modelActions) {
+    modelActions.hidden = !emptyExecutors.length;
+    modelActions.querySelector('span')!.textContent = state.new_chat_defaults ? tr("新对话的默认模型") : tr("当前对话的模型");
+    for (const button of modelActions.querySelectorAll<HTMLButtonElement>('[data-empty-model]')) {
+      button.hidden = !emptyExecutors.includes(button.dataset.emptyModel as Executor);
+    }
+  }
+  const showModels = bound && (!modelActions || modelActions.hidden)
+    && available.includes(toolbarModelExecutor) && !!settingsFor(toolbarModelExecutor).policy;
   control.hidden = !showRoute && !showModels;
   control.classList.toggle('model-only', !showRoute && showModels);
   const showCodexSpeed = showRoute && route === 'codex';
@@ -1142,11 +1153,12 @@ async function confirmDispatch(executor: Executor): Promise<void> {
 }
 
 async function submitSetting(name: string, args: Record<string, string>): Promise<boolean> {
-  if (!app || choiceBusy || !state.conversation_id) return false;
+  const defaults = name === 'save_new_chat_models';
+  if (!app || choiceBusy || (defaults ? !state.new_chat_defaults : !state.conversation_id)) return false;
   const conversation = state.conversation_id;
   const epoch = ++stateEpoch;
   const request = ++settingRequest;
-  const modelSetting = name === 'save_codex_model_settings' || name === 'save_dsh_model_settings';
+  const modelSetting = defaults || name === 'save_codex_model_settings' || name === 'save_dsh_model_settings';
   if (name === 'set_monitor_executor') switchingRoute = {conversation, executor: args.executor as Executor};
   if (modelSetting) modelError = '';
   choiceBusy = true;
@@ -1154,13 +1166,15 @@ async function submitSetting(name: string, args: Record<string, string>): Promis
   render();
   try {
     const res = await app.callServerTool({
-      name, arguments: { ...args, conversation_id: conversation, ...(conversation === hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}) },
+      name, arguments: defaults ? args : { ...args, conversation_id: conversation, ...(conversation === hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}) },
     });
     if (request !== settingRequest || conversation !== state.conversation_id) return false;
-    if (res.isError || !isDashboardState(res.structuredContent)) {
+    const data = defaults && res.structuredContent?.new_chat_defaults === true
+      ? {...state, ...res.structuredContent} : res.structuredContent;
+    if (res.isError || !isDashboardState(data)) {
       throw new Error(String((res.structuredContent as {error?: string} | undefined)?.error || tr("保存失败，请重试")));
     }
-    if (epoch === stateEpoch) applyIncoming(res.structuredContent);
+    if (epoch === stateEpoch) applyIncoming(data);
     return true;
   } catch (error) {
     if (epoch === stateEpoch || modelSetting && request === settingRequest && conversation === state.conversation_id) {
@@ -2498,6 +2512,13 @@ let modelDraft: ModelEdits = {};
 let toolbarModelExecutor: Executor = 'codex';
 let dialogModelExecutor: Executor = 'codex';
 
+function emptyModelExecutors(): Executor[] {
+  if (!app || state.pending_choice) return [];
+  if (!state.new_chat_defaults && (!state.conversation_id || state.sessions?.length || state.route_executor
+      || state.conversation_id !== (hostConversation || viewedConversation || state.conversation_id))) return [];
+  return (['codex', 'dsh'] as const).filter(key => state.executors?.[key].available && settingsFor(key).policy);
+}
+
 function settingsFor(executor: Executor) {
   if (executor === 'dsh') return {policy: state.dsh_model_policy, model: state.default_dsh_model,
     effort: state.next_dsh_effort, managed: false, requested: null};
@@ -2552,11 +2573,17 @@ function syncModelSettings(available: boolean): void {
   if (!dialog.open) return;
   const fromChoice = dialog.dataset.pending;
   const valid = fromChoice ? fromChoice === state.pending_choice?.dispatch_id && state.executors?.[dialogModelExecutor].available
+    : dialog.dataset.empty === 'true' ? emptyModelExecutors().includes(dialogModelExecutor)
     : available && dialogModelExecutor === toolbarModelExecutor;
-  if (!valid || dialog.dataset.conversation !== state.conversation_id) { dialog.close(); return; }
+  if (!valid || dialog.dataset.conversation !== (state.conversation_id || '')) { dialog.close(); return; }
   const saved = settingsFor(dialogModelExecutor);
   const edit = editedModelSettings();
-  document.getElementById('model-title')!.textContent = tr("{0} 模型", executorLabel(dialogModelExecutor));
+  document.getElementById('model-title')!.textContent = state.new_chat_defaults
+    ? tr("新对话的 {0} 默认模型", executorLabel(dialogModelExecutor)) : tr("{0} 模型", executorLabel(dialogModelExecutor));
+  for (const id of ['model-preset-label', 'effort-title', 'next-effort']) {
+    const field = document.getElementById(id);
+    if (field) field.title = state.new_chat_defaults ? tr("新对话的默认模型") : tr("仅当前对话生效");
+  }
   const custom = edit.policy === 'allow_override';
   for (const button of dialog.querySelectorAll<HTMLButtonElement>('[data-model-policy]')) {
     button.setAttribute('aria-pressed', String(button.dataset.modelPolicy === edit.policy));
@@ -2659,7 +2686,7 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
   try {
     const cwd = state.pending_choice?.cwd || (conversation === hostConversation ? hostCatalogCwd : '');
     const reply = await app.callServerTool({name: dialogModelExecutor === 'dsh' ? 'list_dsh_models' : 'list_codex_models',
-      arguments: {conversation_id: conversation, ...(cwd ? {cwd} : {})}});
+      arguments: {conversation_id: conversation || '', ...(cwd ? {cwd} : {})}});
     if (!current()) return;
     const models = (reply.structuredContent as {models?: unknown} | undefined)?.models;
     const rows = Array.isArray(models) ? models.filter((row): row is CatalogModel => typeof row?.model === 'string' && !!row.model) : [];
@@ -2747,8 +2774,9 @@ function wireModelSettings(): void {
   };
   window.addEventListener('resize', alignMenus);
   settingsBody.addEventListener('scroll', alignMenus);
-  const openSettings = (executor: Executor, pending = '') => {
-    if (choiceBusy || !state.conversation_id) return;
+  const openSettings = (executor: Executor, pending = '', empty = false) => {
+    if (choiceBusy || (empty ? !emptyModelExecutors().includes(executor) : !state.conversation_id)) return;
+    dialog.dataset.empty = String(empty);
     dialogModelExecutor = executor;
     dialog.dataset.executor = executor;
     dialog.dataset.pending = pending;
@@ -2757,7 +2785,7 @@ function wireModelSettings(): void {
     levels?.querySelectorAll('[data-native-effort]').forEach(button => button.remove());
     modelDraft = {};
     delete dialog.dataset.queried;
-    dialog.dataset.conversation = state.conversation_id;
+    dialog.dataset.conversation = state.conversation_id || '';
     setEffortOpen(false);
     toggleManualModel(false);
     setModelListOpen(false);
@@ -2765,6 +2793,10 @@ function wireModelSettings(): void {
     dialog.showModal();
     syncModelSettings(true);
   };
+  document.getElementById('empty-model-actions')?.addEventListener('click', event => {
+    const executor = (event.target as Element).closest<HTMLElement>('[data-empty-model]')?.dataset.emptyModel;
+    if (executor === 'codex' || executor === 'dsh') openSettings(executor, '', true);
+  });
   trigger.onclick = () => { if (!trigger.hidden) openSettings(toolbarModelExecutor); };
   if (effortButton) effortButton.onclick = () => openSettings('codex', state.pending_choice?.dispatch_id);
   const dshChoice = document.getElementById('choice-dsh-settings');
@@ -2864,8 +2896,10 @@ function wireModelSettings(): void {
     if (policy === 'allow_override' && model !== (saved.model || '')) changes.model = model;
     if (effort !== (saved.effort || '')) changes.effort = effort;
     const draft = modelDraft;
-    const tool = dialogModelExecutor === 'dsh' ? 'save_dsh_model_settings' : 'save_codex_model_settings';
-    if (!Object.keys(changes).length || await submitSetting(tool, changes)) {
+    const tool = state.new_chat_defaults ? 'save_new_chat_models'
+      : dialogModelExecutor === 'dsh' ? 'save_dsh_model_settings' : 'save_codex_model_settings';
+    const args = state.new_chat_defaults ? {...changes, executor: dialogModelExecutor} : changes;
+    if (!Object.keys(changes).length || await submitSetting(tool, args)) {
       if (dialog.open && draft === modelDraft) dialog.close();
     }
   };
