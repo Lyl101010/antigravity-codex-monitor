@@ -26,8 +26,8 @@ class LiveTransports(unittest.TestCase):
     parent = continuation.ContinueTests.parent
     job = continuation.ContinueTests.job
 
-    def create(self, case, executor):
-        self.parent("test", executor, "native", "running", resume="native")
+    def create(self, case, executor, *, resume="native"):
+        self.parent("test", executor, resume, "running", resume=resume)
         with routing.connection(True) as db:
             db.execute("UPDATE jobs SET cwd=?,attempt_id='attempt',prompt=?,codex_speed='inherit' WHERE id='test'",
                        (str(self.cwd), case))
@@ -41,8 +41,8 @@ class LiveTransports(unittest.TestCase):
         with routing.connection() as db:
             return {r["reply_id"]: r["state"] for r in db.execute("SELECT * FROM question_replies")}
 
-    def run_peer(self, case, executor, respond=None):
-        job = self.create(case, executor)
+    def run_peer(self, case, executor, respond=None, *, resume="native"):
+        job = self.create(case, executor, resume=resume)
         trace = dict(workdir=str(self.cwd), events=worker.EventJournal(), worker=os.getpid())
         def launch():
             with tempfile.TemporaryFile() as diagnostics:
@@ -63,7 +63,7 @@ class LiveTransports(unittest.TestCase):
                 concurrent.futures.ThreadPoolExecutor(1) as pool:
             task = pool.submit(launch)
             try:
-                deadline = time.monotonic() + 15
+                deadline = time.monotonic() + (45 if case == "series" else 15)
                 while not task.done() and time.monotonic() < deadline:
                     for q in self.questions():
                         if respond and q["state"] == "open":
@@ -113,6 +113,15 @@ class LiveTransports(unittest.TestCase):
         self.assertEqual(saved["files"], [dict(path="x", kind="add"), renamed])
         self.assertEqual((events[0]["output"], events[0]["phase"], events[1]["changes"][0]["diff"]),
                          ("output", "returned", "+hello"))
+
+    def test_fresh_dispatch_answers_twenty_one_questions(self):
+        def respond(q):
+            self.submit(q, "reply-" + q["rpc_id"], {"go": ["yes"]})
+
+        status, trace = self.run_peer("series", "codex", respond, resume="")
+        self.assertEqual(status, "completed")
+        self.assertEqual(trace["final_message"], "21 answers received")
+        self.assertEqual(self.replies(), {f"reply-{n}": "delivered" for n in range(1, 22)})
 
     def test_steer_ack(self):
         _, trace = self.run_peer("steer", "codex", lambda q: self.submit(q, "r", ["choice"]))
