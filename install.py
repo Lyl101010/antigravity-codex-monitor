@@ -311,6 +311,10 @@ def install_locked(args, target, config=None, *, protected=()):
         if policy.is_file() and not policy.is_symlink():
             shutil.copy2(policy, staged / policy.name)
         (staged/'mcp_config.json').write_text(json.dumps(config, indent=2)+'\n',encoding='utf-8')
+        sidecar_path = staged/'sidecars/followup/sidecar.json'
+        sidecar = json.loads(sidecar_path.read_text(encoding='utf-8'))
+        sidecar['command'] = py['path']
+        sidecar_path.write_text(json.dumps(sidecar, indent=2)+'\n', encoding='utf-8')
         hooks_path = staged/'hooks.json'
         hooks = json.loads(hooks_path.read_text(encoding='utf-8'))
         commands = [(hooks['monitor-conversation']['PreToolUse'][0]['hooks'][0], 'scripts/conversation.py'),

@@ -118,7 +118,7 @@ def _state_error(exc):
 @mcp.tool(
     name="open_codex_monitor",
     title="antigravity-codex-monitor",
-    description="Open or restore the current conversation monitor. Submit prompt and a fresh dispatch_id for each requested run, even for identical work after switching executor. Reuse an ID only to recover the same submission; check dispatch_receipt for its actual executor and status. Include cwd when available. A new conversation starts with the sole detected executor, or waits for a panel choice if both are detected. Choose effort for each dispatch or resume: low for mechanical work, medium for everyday tasks, high for difficult changes, xhigh for critical algorithms or concurrency. You may request max or ultra when the selected Codex model supports it. Optional codex_speed (fast, standard or inherit) applies to this Codex task only. Omit codex_model unless the user or their explicit routing rule supplies the exact Codex model ID and overrides are enabled. Never guess an ID from speed or cost. Pass the current Antigravity conversation_id on submission and route changes, including inside call_mcp_tool.Arguments. The hook also binds the host conversation when available. Set followup_mode to event or timer on a new dispatch when requested; omission uses the installation setting. Follow the receipt's followup_mode and the codex-worker skill. For event mode start the returned followup_command once in this conversation. Timer mode uses a host one-shot schedule.",
+    description="Open or restore the current conversation monitor. Submit prompt and a fresh dispatch_id for each requested run, even for identical work after switching executor. Reuse an ID only to recover the same submission; check dispatch_receipt for its actual executor and status. Include cwd when available. A new conversation starts with the sole detected executor, or waits for a panel choice if both are detected. Choose effort for each dispatch or resume: low for mechanical work, medium for everyday tasks, high for difficult changes, xhigh for critical algorithms or concurrency. You may request max or ultra when the selected Codex model supports it. Optional codex_speed (fast, standard or inherit) applies to this Codex task only. Omit codex_model unless the user or their explicit routing rule supplies the exact Codex model ID and overrides are enabled. Never guess an ID from speed or cost. Pass the current Antigravity conversation_id on submission and route changes, including inside call_mcp_tool.Arguments. The hook also binds the host conversation when available. Set followup_mode to event or timer on a new dispatch when requested; omission uses the installation setting. Follow the receipt's followup_mode and the codex-worker skill. To switch an existing dispatch, supply its ID and followup_mode without a prompt. Event mode delivers via the enabled Monitor sidecar without scheduling or rearming. Timer mode uses a host one-shot schedule.",
     meta=PANE_META,
 )
 def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation_id: str = "", prompt: str = "",
@@ -129,7 +129,14 @@ def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation
         return _state_error(ValueError("followup_mode must be timer or event"))
     if prompt:
         return _route_result(lambda: routing.prepare(conversation_id, dispatch_id, prompt, cwd, mode,
-                                                     effort, resume_session_id, codex_speed, codex_model), conversation_id, cwd=cwd, followup_mode=followup_mode)
+                                                     effort, resume_session_id, codex_speed, codex_model), conversation_id, cwd=cwd,
+                                                     followup_mode=followup_mode or ("event" if event_followup.enabled() else "timer"))
+    if followup_mode:
+        try:
+            state = event_followup.switch(conversation_id, dispatch_id, followup_mode)
+            return CallToolResult(content=[TextContent(type="text", text=json.dumps(state))], structuredContent=state)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            return _state_error(exc)
     try:
         context = _panel_context(conversation_id, cwd)
         state = _compact_state(session_id=session_id, dispatch_id=dispatch_id, opened_at_ms=int(time.time() * 1000),
@@ -338,14 +345,15 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", foll
             context["dispatch_receipt"] = receipt
             with routing.connection() as db:
                 inherited = bool(event_followup.watched(db, receipt["dispatch_id"]))
-            want_event = inherited or (followup_mode == "event" if followup_mode else event_followup.enabled())
+            want_event = inherited or followup_mode == "event"
             if receipt["status"] in ("pending", "running") or receipt.get("parent_dispatch_id") or want_event:
                 context["followup_artifact"] = receipt_filename(receipt["dispatch_id"])
                 context["followup_mode"] = "timer"
-                if want_event and event_followup.host_state(conversation_id)[0]:
-                    listening = event_followup.register(conversation_id, receipt["dispatch_id"])
-                    context.update(followup_mode="event", followup_listening=listening,
-                                   followup_command=event_followup.command(conversation_id))
+                if inherited or (want_event and event_followup.host_state(conversation_id)[0]
+                                 and event_followup.register(conversation_id, receipt["dispatch_id"])):
+                    context["followup_mode"] = "event"
+                elif want_event:
+                    context["followup_fallback"] = "Monitor event sidecar or App conversation status unavailable."
         target = receipt["dispatch_id"] if receipt else focus_dispatch_id
         state = _compact_state(context=context, dispatch_id=target, conversation=conversation_id,
                                opened_at_ms=routing.now_ms() if focus_dispatch_id else None)
@@ -361,10 +369,10 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", foll
     if receipt:
         message = _dispatch_message(receipt, state["route_executor"])
         if state.get("followup_mode") == "event":
-            message += (" Event follow-up already armed." if state["followup_listening"] else
-                        " Start this conversation's event listener with run_command (WaitMsBeforeAsync=100, "
-                        "IsDaemon=false), then end this turn: " + state["followup_command"])
+            message += " Monitor sidecar will notify this conversation. No timer or listener command is needed."
         elif "followup_artifact" in state:
+            if state.get("followup_fallback"):
+                message += " " + state["followup_fallback"]
             message += localize(" 定时跟进时读取本对话的回执文件 ") + state["followup_artifact"] + "。"
     elif state["pending_choice"]:
         message = localize("等待选择执行器")

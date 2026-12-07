@@ -192,7 +192,7 @@ def deliver(event, emit=None):
                     if job[0] == conversation:
                         import event_followup
                         if event_followup.watched(db, dispatch):
-                            db.execute("DELETE FROM event_watches WHERE dispatch=?", (dispatch,))
+                            return {}  # A late timer registration cannot override the selected event mode.
                         register_directory(db, conversation, artifacts)
                     watches.mkdir(mode=0o700, exist_ok=True)
                     with locked(watches / ".lock"):
@@ -333,7 +333,13 @@ def read_watches(artifacts, watches, conversation, target):
     markers = list(watches.glob("*.json"))
     response = {}
     import dispatch_status
-    if target and (watches / (key(target) + ".json")) not in markers:
+    import event_followup
+    with routing.connection() as db:
+        event_dispatches = ({row[0] for row in db.execute("SELECT dispatch FROM event_watches WHERE owner=?",
+                                                         (conversation,))}
+                            if db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE name='event_watches'").fetchone()
+                            else set())
+    if target and target not in event_dispatches and (watches / (key(target) + ".json")) not in markers:
         result = artifacts / receipt_filename(target)
         try:
             prior = json.loads(result.read_bytes())
@@ -357,6 +363,9 @@ def read_watches(artifacts, watches, conversation, target):
             watch = json.loads(marker.read_text(encoding="utf-8"))
             dispatch = watch["id"]
             if not IDENTITY.fullmatch(dispatch) or marker.stem != key(dispatch):
+                continue
+            if dispatch in event_dispatches:
+                marker.unlink(missing_ok=True)
                 continue
             result = artifacts / receipt_filename(dispatch)
             addressed = dispatch == target

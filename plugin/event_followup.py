@@ -1,13 +1,13 @@
 """Wake the owning Antigravity conversation on a committed Monitor transition."""
-import argparse
 from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
+import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -28,23 +28,20 @@ def enabled():
 
 
 def host_state(conversation):
-    """The App and CLI have separate host stores. Fail closed on missing/ambiguous state."""
-    results = []
-    for brain in run_models.brain_roots():
-        directory = brain / conversation
-        source = brain.parent / "conversation_summaries.db"
-        if (directory.name != conversation or directory.resolve() != brain.resolve() / conversation
-                or not directory.is_dir() or not source.is_file()):
-            continue
-        try:
-            with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=.5)) as db:
-                row = db.execute("SELECT status FROM conversation_summaries WHERE conversation_id=?",
-                                 (conversation,)).fetchone()
-        except sqlite3.Error:
-            continue
-        if row:
-            results.append((row[0], directory))
-    return results[0] if len(results) == 1 else (None, None)
+    """agentapi addresses App chats. CLI conversations use timer follow-up."""
+    brain = run_models.brain_roots()[0]
+    directory = brain / conversation
+    source = brain.parent / "conversation_summaries.db"
+    if (directory.name != conversation or directory.resolve() != brain.resolve() / conversation
+            or not directory.is_dir() or not source.is_file()):
+        return None, None
+    try:
+        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=.5)) as db:
+            row = db.execute("SELECT status FROM conversation_summaries WHERE conversation_id=?",
+                             (conversation,)).fetchone()
+    except sqlite3.Error:
+        return None, None
+    return (row[0], directory) if row else (None, None)
 
 
 def install_schema(db):
@@ -54,6 +51,11 @@ def install_schema(db):
     db.execute("CREATE INDEX IF NOT EXISTS event_owner ON event_watches(owner,dirty)")
     db.execute("""CREATE TABLE IF NOT EXISTS event_listeners (
         owner TEXT PRIMARY KEY, port INTEGER NOT NULL, pid INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS event_outbox (
+        id TEXT PRIMARY KEY, dispatch TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        prompt TEXT NOT NULL, attempted_ms INTEGER NOT NULL DEFAULT 0)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS event_confirmations (
+        id TEXT PRIMARY KEY, dispatch TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE)""")
     db.execute("""CREATE TRIGGER IF NOT EXISTS event_job_change AFTER UPDATE OF status,interaction_revision ON jobs
         WHEN NEW.status!=OLD.status OR NEW.interaction_revision!=OLD.interaction_revision
         BEGIN UPDATE event_watches SET dirty=1 WHERE dispatch=NEW.id; END""")
@@ -65,30 +67,45 @@ def install_schema(db):
 def register(conversation, dispatch):
     with routing.connection(True) as db:
         install_schema(db)
+        listener = db.execute("SELECT pid FROM event_listeners WHERE owner='*'").fetchone()
+        if not listener or not routing.worker_alive(listener[0]):
+            return False
         # Include a fast panel continuation created between dispatch submission and registration.
         db.execute("""WITH RECURSIVE chain(id) AS (
             SELECT id FROM jobs WHERE conversation=? AND id=?
             UNION SELECT j.id FROM jobs j JOIN chain c ON j.parent_dispatch_id=c.id WHERE j.conversation=?)
             INSERT OR IGNORE INTO event_watches(dispatch,owner) SELECT id,? FROM chain""",
                    (conversation, dispatch, conversation, conversation))
-        row = db.execute("SELECT pid FROM event_listeners WHERE owner=?", (conversation,)).fetchone()
-    return bool(row and routing.worker_alive(row[0]))
+
+        return watched(db, dispatch)
+
+
+def switch(conversation, dispatch, mode):
+    routing.identity(conversation)
+    routing.identity(dispatch)
+    with routing.connection(True) as db:
+        if not db.execute("SELECT 1 FROM jobs WHERE id=? AND conversation=?", (dispatch, conversation)).fetchone():
+            raise ValueError("Dispatch not found in this conversation.")
+        if mode == "timer" and watched(db, dispatch):
+            install_schema(db)
+            db.execute("DELETE FROM event_outbox WHERE dispatch=? AND attempted_ms=0", (dispatch,))
+            db.execute("DELETE FROM event_watches WHERE dispatch=? AND owner=?", (dispatch, conversation))
+    result = dict(dispatch_id=dispatch, followup_mode="timer", followup_artifact=followup_hook.receipt_filename(dispatch))
+    if mode == "event":
+        if host_state(conversation)[0] and register(conversation, dispatch):
+            result["followup_mode"] = "event"
+        else:
+            result["followup_fallback"] = "Monitor event sidecar or App conversation status unavailable."
+    return result
 
 
 def pending_ports(db):
     """Collect endpoints under the writer lock, then signal only after a successful commit."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='event_listeners'").fetchone():
         return ()
-    rows = db.execute("""SELECT owner,port,pid FROM event_listeners l WHERE
-        EXISTS (SELECT 1 FROM event_watches w WHERE w.owner=l.owner AND dirty=1)
-        OR NOT EXISTS (SELECT 1 FROM event_watches w WHERE w.owner=l.owner)""").fetchall()
-    ports = []
-    for owner, port, pid in rows:
-        if routing.worker_alive(pid):
-            ports.append(port)
-        else:
-            db.execute("DELETE FROM event_listeners WHERE owner=? AND pid=?", (owner, pid))
-    return ports
+    row = db.execute("""SELECT port FROM event_listeners WHERE owner='*'
+        AND EXISTS (SELECT 1 FROM event_watches WHERE dirty=1)""").fetchone()
+    return (row[0],) if row else ()
 
 
 def signal(ports):
@@ -102,28 +119,8 @@ def signal(ports):
             pass
 
 
-def fallback(conversation):
-    tasks = []
-    with routing.connection() as db:
-        if db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE name='event_watches'").fetchone():
-            for row in db.execute("""SELECT dispatch FROM event_watches JOIN jobs ON id=dispatch
-                    WHERE owner=? AND (dirty=1 OR status IN ('pending','running'))""", (conversation,)):
-                tasks.append(dict(dispatch_id=row[0], receipt=followup_hook.receipt_filename(row[0])))
-    return {"followup": "timer_fallback", "reason": "host status unavailable", "dispatches": tasks}
-
-
-def command(conversation):
-    args = [sys.executable, str(Path(__file__).resolve()), conversation, "--home", str(routing.database().parent)]
-    if os.environ.get("DSH_HOME"):
-        args.extend(("--dsh-home", os.environ["DSH_HOME"]))
-    if os.name == "nt":
-        return "& " + " ".join("'" + part.replace("'", "''") + "'" for part in args)
-    return shlex.join(args)
-
-
-def candidates(db, conversation, *, consume=False, artifacts=None):
+def stage(db, conversation, artifacts):
     import dispatch_status
-    events = []
     rows = db.execute("SELECT dispatch,delivered FROM event_watches WHERE owner=? AND dirty=1 ORDER BY rowid",
                       (conversation,)).fetchall()
     for dispatch, previous in rows:
@@ -143,101 +140,143 @@ def candidates(db, conversation, *, consume=False, artifacts=None):
             if old_attempt == receipt["attempt_id"] and old_status == status and isinstance(old_questions, dict):
                 changed = any(old_questions.get(qid) != rev for qid, rev in question_versions.items())
         if actionable and changed:
-            events.append(dict(dispatch_id=dispatch, state=status, receipt=followup_hook.receipt_filename(dispatch)))
-            if consume:
-                followup_hook.save_receipt(artifacts, dispatch, receipt, db=db)
-                followup_hook.register_directory(db, conversation, artifacts)
-                db.execute("UPDATE jobs SET panel_notified=1 WHERE id=? AND origin='panel' AND panel_notified=0", (dispatch,))
-                for qid in questions:
-                    db.execute("""UPDATE question_notifications SET state='notified',channel='event',notified_ms=?
-                        WHERE conversation_id=? AND dispatch_id=? AND question_id=? AND state='pending'""",
-                               (routing.now_ms(), conversation, dispatch, qid))
-        if consume:
-            db.execute("UPDATE event_watches SET dirty=0,delivered=? WHERE dispatch=?",
-                       (token if actionable else previous, dispatch))
-    return events
+            event_id = hashlib.sha256(json.dumps([conversation, dispatch, token]).encode()).hexdigest()
+            filename = followup_hook.receipt_filename(dispatch)
+            # Only fixed text and validated identifiers reach the host command wrapper.
+            prompt = (f"Monitor event {event_id}. Dispatch {dispatch} is {status}. "
+                      f"Read {filename} in this conversation's artifacts. "
+                      "Match the dispatch ID. Show any open question and wait for the user. "
+                      "Otherwise verify and report the result once. Monitor handles the next event.")
+            db.execute("""INSERT OR IGNORE INTO event_outbox(id,dispatch,prompt) SELECT ?,?,?
+                          WHERE NOT EXISTS (SELECT 1 FROM event_confirmations WHERE id=?)""",
+                       (event_id, dispatch, prompt, event_id))
+            followup_hook.save_receipt(artifacts, dispatch, receipt, db=db)
+            followup_hook.register_directory(db, conversation, artifacts)
+            db.execute("UPDATE jobs SET panel_notified=1 WHERE id=? AND origin='panel' AND panel_notified=0", (dispatch,))
+            for qid in questions:
+                db.execute("""UPDATE question_notifications SET state='notified',channel='event',notified_ms=?
+                    WHERE conversation_id=? AND dispatch_id=? AND question_id=? AND state='pending'""",
+                           (routing.now_ms(), conversation, dispatch, qid))
+        db.execute("UPDATE event_watches SET dirty=0,delivered=? WHERE dispatch=?",
+                   (token if actionable else previous, dispatch))
 
 
-def receive(conversation, sock):
-    # Keep the listener registered across the initial snapshot and idle check.
-    # A writer committing in either gap leaves a durable dirty row and a datagram.
-    while True:
-        with routing.connection() as db:
-            if not db.execute("SELECT 1 FROM event_watches WHERE owner=? LIMIT 1", (conversation,)).fetchone():
-                return {"followup": "stopped"}
-            dirty = db.execute("SELECT 1 FROM event_watches WHERE owner=? AND dirty=1 LIMIT 1",
-                               (conversation,)).fetchone()
-            ready = candidates(db, conversation) if dirty else []
-        idle_since = None
-        while ready:
-            status, artifacts = host_state(conversation)
-            if not status:
-                return fallback(conversation)
-            if status == "CASCADE_RUN_STATUS_IDLE":
-                if idle_since is None:
-                    idle_since = time.monotonic()
-                if time.monotonic() - idle_since >= .75:
-                    with routing.connection(True) as db:
-                        if host_state(conversation)[0] == "CASCADE_RUN_STATUS_IDLE":
-                            notices = candidates(db, conversation, consume=True, artifacts=artifacts)
-                            if notices:
-                                result = dict(followup="event", events=notices)
-                                # Flush before committing acknowledgement, as in the native hook.
-                                print(json.dumps(result), flush=True)
-                                return None
-                            break
-            else:
-                idle_since = None
-            time.sleep(.15)
-        if dirty:
-            with routing.connection(True) as db:
-                # Recheck under lock before clearing rows that have no actionable change.
-                if candidates(db, conversation):
-                    continue
-                db.execute("UPDATE event_watches SET dirty=0 WHERE owner=? AND dirty=1", (conversation,))
-        try:
-            sock.recv(1)
-        except socket.timeout:
-            # Recover a worker lost before its final write as well as a lost post-commit signal.
-            routing.reap_interrupted(conversation)
-
-
-def wait(conversation):
-    routing.identity(conversation)
-    if not host_state(conversation)[0]:
-        return fallback(conversation)
-    key = hashlib.sha256(conversation.encode()).hexdigest()[:32]
-    with locked(routing.database().parent / (".monitor-event-" + key + ".lock"), wait=False):
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            sock.settimeout(60)
-            with routing.connection(True) as db:
-                db.execute("INSERT OR REPLACE INTO event_listeners VALUES (?,?,?)",
-                           (conversation, sock.getsockname()[1], os.getpid()))
+def accepted(events_dir, owner, prompt):
+    """Reconcile a possibly interrupted send against this sidecar's host-owned journal."""
+    expected = {"recipientId": owner, "content": prompt}
+    try:
+        files = list(events_dir.iterdir())
+    except FileNotFoundError:
+        return False
+    unreadable = None
+    for path in files:
+        if path.suffix == ".json":
             try:
-                return receive(conversation, sock)
-            finally:
-                with routing.connection(True) as db:
-                    db.execute("DELETE FROM event_listeners WHERE owner=? AND pid=?", (conversation, os.getpid()))
+                entry = json.loads(path.read_bytes())
+                if not entry.get("error") and entry.get("payload", {}).get("sendMessage") == expected:
+                    return True
+            except (OSError, ValueError) as exc:
+                unreadable = exc
+    if unreadable:
+        raise unreadable
+    return False
+
+
+def acknowledge(event_id):
+    with routing.connection(True) as db:
+        db.execute("""INSERT OR IGNORE INTO event_confirmations SELECT id,dispatch FROM event_outbox
+                      WHERE id=?""", (event_id,))
+        db.execute("DELETE FROM event_outbox WHERE id=?", (event_id,))
+
+
+def deliver_one(owner, agentapi, events_dir):
+    with routing.connection() as db:
+        row = db.execute("""SELECT o.* FROM event_outbox o JOIN event_watches w USING(dispatch)
+                            WHERE w.owner=? ORDER BY o.rowid LIMIT 1""", (owner,)).fetchone()
+    if row is None:
+        return
+    event_id, prompt, attempted = row["id"], row["prompt"], row["attempted_ms"]
+    if attempted:
+        if accepted(events_dir, owner, prompt):
+            acknowledge(event_id)
+            return
+        # An orphaned agentapi process may still finish after its parent exits.
+        if routing.now_ms() - attempted < 90000:
+            return
+    if host_state(owner)[0] != "CASCADE_RUN_STATUS_IDLE":
+        return
+    with routing.connection(True) as db:
+        if not db.execute("""UPDATE event_outbox SET attempted_ms=? WHERE id=? AND EXISTS
+                          (SELECT 1 FROM event_watches WHERE dispatch=event_outbox.dispatch AND owner=?)""",
+                          (routing.now_ms(), event_id, owner)).rowcount:
+            return
+    response = subprocess.run([agentapi, "send-message", owner, prompt], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=60)
+    if response.returncode:
+        raise RuntimeError(f"agentapi exited {response.returncode} for event {event_id}")
+    delivered = json.loads(response.stdout).get("response", {}).get("sendMessage")
+    if delivered != {"recipientId": owner, "content": prompt}:
+        raise ValueError(f"Unconfirmed agentapi response for event {event_id}")
+    acknowledge(event_id)
+
+
+def process_owner(owner, idle_since, agentapi, events_dir):
+    with routing.connection() as db:
+        pending = db.execute("""SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch)
+                                WHERE owner=? LIMIT 1""", (owner,)).fetchone()
+    status, artifacts = host_state(owner)
+    if status != "CASCADE_RUN_STATUS_IDLE":
+        idle_since.pop(owner, None)
+        return
+    now = time.monotonic()
+    if now - idle_since.setdefault(owner, now) < .75:
+        return
+    if not pending:
+        with routing.connection(True) as db:
+            stage(db, owner, artifacts)
+    deliver_one(owner, agentapi, events_dir)
+    idle_since.pop(owner, None)
+
+
+def serve(agentapi, events_dir):
+    idle_since = {}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        with routing.connection(True) as db:
+            install_schema(db)
+            db.execute("INSERT OR REPLACE INTO event_listeners VALUES ('*',?,?)",
+                       (sock.getsockname()[1], os.getpid()))
+        recover_at = time.monotonic()
+        try:
+            while True:
+                if time.monotonic() >= recover_at:
+                    routing.reap_interrupted()
+                    recover_at = time.monotonic() + 60
+                with routing.connection() as db:
+                    owners = [r[0] for r in db.execute("""SELECT owner FROM event_watches WHERE dirty=1
+                        UNION SELECT owner FROM event_outbox JOIN event_watches USING(dispatch)""")]
+                for owner in owners:
+                    try:
+                        process_owner(owner, idle_since, agentapi, events_dir)
+                    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                        print(f"Monitor delivery pending for {owner}: {exc}", file=sys.stderr, flush=True)
+                sock.settimeout(.35 if owners else 60)
+                try:
+                    sock.recv(1024)
+                except socket.timeout:
+                    pass
+        finally:
+            with routing.connection(True) as db:
+                db.execute("DELETE FROM event_listeners WHERE owner='*' AND pid=?", (os.getpid(),))
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("conversation")
-    parser.add_argument("--home", required=True)
-    parser.add_argument("--dsh-home")
-    args = parser.parse_args()
-    os.environ["CODEX_HOME"] = args.home
-    if args.dsh_home:
-        os.environ["DSH_HOME"] = args.dsh_home
-    try:
-        outcome = wait(args.conversation)
-    except OSError as exc:
-        import errno
-        outcome = ({"followup": "already_listening"} if exc.errno in (errno.EACCES, errno.EAGAIN)
-                   else {"followup": "timer_fallback", "reason": str(exc)})
-    except (ValueError, sqlite3.Error) as exc:
-        outcome = {"followup": "timer_fallback", "reason": str(exc)}
-    if outcome:
-        print(json.dumps(outcome), flush=True)
-
+    followup_hook.use_server_home()
+    data_dir = Path(os.environ["ANTIGRAVITY_EXECUTABLE_DATA_DIR"])
+    agentapi = shutil.which("agentapi")
+    if not data_dir.is_absolute() or not agentapi:
+        sys.exit("Monitor event follow-up must run as an Antigravity App sidecar.")
+    directory = routing.database().parent
+    directory.mkdir(parents=True, exist_ok=True)
+    with locked(directory / ".monitor-event-sidecar.lock", wait=False):
+        serve(agentapi, data_dir.parent / "events")
