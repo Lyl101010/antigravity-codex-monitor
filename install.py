@@ -289,6 +289,8 @@ def install_locked(args, target, config=None, *, protected=()):
                 if path.is_relative_to(target) and path != target:
                     protected.add(target / path.relative_to(target).parts[0])
     monitor.update(command=py['path'], args=launch_args)
+    if getattr(args, 'followup_mode', None):
+        monitor.setdefault('env', {})['ANTIGRAVITY_MONITOR_FOLLOWUP_MODE'] = args.followup_mode
     service_env = monitor_env(monitor, target)
     desktop_home = dsh_home(service_env, cwd=target, resolve=False)
     change = dsh_groups.desktop_change(target, data_home=desktop_home) if target == DEFAULT_TARGET.resolve() else None
@@ -506,6 +508,8 @@ def main(argv=None):
     common.add_argument('--lang', choices=('zh-CN', 'en'), default='zh-CN', help='安装提示语言 / Installer language')
     common.add_argument('--json', action='store_true')
     common.add_argument('--panel-only', action='store_true', help='Verify just the MCP tools and panel (no executors required)')
+    common.add_argument('--followup-mode', choices=('timer', 'event'),
+                        help='Automatic follow-up for new dispatches (default: timer)')
     common.add_argument('--force', action='store_true')
     common.add_argument('--update-from', help='Apply a panel update only to this installed version and verify before committing')
     parser = argparse.ArgumentParser(parents=[common])

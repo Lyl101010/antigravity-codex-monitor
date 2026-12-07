@@ -190,6 +190,9 @@ def deliver(event, emit=None):
                 job = db.execute("SELECT conversation FROM jobs WHERE id=?", (dispatch,)).fetchone()
                 if job:  # A late timer cannot recreate artifacts after deletion.
                     if job[0] == conversation:
+                        import event_followup
+                        if event_followup.watched(db, dispatch):
+                            db.execute("DELETE FROM event_watches WHERE dispatch=?", (dispatch,))
                         register_directory(db, conversation, artifacts)
                     watches.mkdir(mode=0o700, exist_ok=True)
                     with locked(watches / ".lock"):
@@ -233,12 +236,15 @@ def question_notifications(conversation, artifacts, transaction=None):
                 not db.execute("SELECT 1 " + pending + " LIMIT 1", (conversation,)).fetchone()):
             return []
     import dispatch_status
+    import event_followup
     steps = []
     with (nullcontext(transaction) if transaction is not None else routing.connection(True)) as db:
         rows = db.execute("SELECT q.dispatch_id,q.question_id,q.executor " + pending +
                           " ORDER BY n.created_ms,n.rowid", (conversation,)).fetchall()
         dispatches = set()
         for dispatch, qid, executor in rows:
+            if event_followup.watched(db, dispatch):
+                continue
             if executor not in routing.EXECUTORS or not all(routing.is_identity(v) for v in (dispatch, qid)):
                 continue
             db.execute("""UPDATE question_notifications SET state='notified',channel='pre_invocation',notified_ms=?
@@ -268,6 +274,9 @@ def panel_notifications(conversation, artifacts, transaction=None):
     with (nullcontext(transaction) if transaction is not None else routing.connection(True)) as db:
         for dispatch, parent in db.execute("SELECT id,parent_dispatch_id " + pending + " ORDER BY rowid",
                                            (conversation,)).fetchall():
+            import event_followup
+            if event_followup.watched(db, dispatch):
+                continue
             if not (parent and IDENTITY.fullmatch(parent) and IDENTITY.fullmatch(dispatch)):
                 continue
             receipt = dispatch_status.summary(conversation, dispatch, db=db)

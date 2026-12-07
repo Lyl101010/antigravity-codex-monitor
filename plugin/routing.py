@@ -112,7 +112,13 @@ def connection(write=False):
                 yield None
                 return
         yield db
+        ports = ()
+        if write and db.total_changes:
+            import event_followup
+            ports = event_followup.pending_ports(db)
         db.commit()
+        if ports:
+            event_followup.signal(ports)
     finally:
         if reuse:
             if db.in_transaction:
