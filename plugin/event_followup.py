@@ -66,36 +66,41 @@ def install_schema(db):
 
 def register(conversation, dispatch):
     with routing.connection(True) as db:
-        install_schema(db)
-        listener = db.execute("SELECT pid FROM event_listeners WHERE owner='*'").fetchone()
-        if not listener or not routing.worker_alive(listener[0]):
-            return False
-        # Include a fast panel continuation created between dispatch submission and registration.
-        db.execute("""WITH RECURSIVE chain(id) AS (
-            SELECT id FROM jobs WHERE conversation=? AND id=?
-            UNION SELECT j.id FROM jobs j JOIN chain c ON j.parent_dispatch_id=c.id WHERE j.conversation=?)
-            INSERT OR IGNORE INTO event_watches(dispatch,owner) SELECT id,? FROM chain""",
-                   (conversation, dispatch, conversation, conversation))
+        return register_in_transaction(db, conversation, dispatch)
 
-        return watched(db, dispatch)
+
+def register_in_transaction(db, conversation, dispatch):
+    install_schema(db)
+    listener = db.execute("SELECT pid FROM event_listeners WHERE owner='*'").fetchone()
+    if not listener or not routing.worker_alive(listener[0]):
+        return False
+    # Include a fast panel continuation created between dispatch submission and registration.
+    db.execute("""WITH RECURSIVE chain(id) AS (
+        SELECT id FROM jobs WHERE conversation=? AND id=?
+        UNION SELECT j.id FROM jobs j JOIN chain c ON j.parent_dispatch_id=c.id WHERE j.conversation=?)
+        INSERT OR IGNORE INTO event_watches(dispatch,owner) SELECT id,? FROM chain""",
+               (conversation, dispatch, conversation, conversation))
+
+    return db.execute("SELECT 1 FROM event_watches WHERE dispatch=? AND owner=?", (dispatch, conversation)).fetchone() is not None
 
 
 def switch(conversation, dispatch, mode):
     routing.identity(conversation)
     routing.identity(dispatch)
+    result = dict(dispatch_id=dispatch, followup_mode="timer", followup_artifact=followup_hook.receipt_filename(dispatch))
     with routing.connection(True) as db:
         if not db.execute("SELECT 1 FROM jobs WHERE id=? AND conversation=?", (dispatch, conversation)).fetchone():
             raise ValueError("Dispatch not found in this conversation.")
-        if mode == "timer" and watched(db, dispatch):
+        if mode == "event":
+            if host_state(conversation)[0] and register_in_transaction(db, conversation, dispatch):
+                result["followup_mode"] = "event"
+                return result
+            result["followup_fallback"] = "Monitor event sidecar or App conversation status unavailable."
+        # Both an explicit timer selection and a fallback must let the timer hook take ownership.
+        if watched(db, dispatch):
             install_schema(db)
             db.execute("DELETE FROM event_outbox WHERE dispatch=? AND attempted_ms=0", (dispatch,))
             db.execute("DELETE FROM event_watches WHERE dispatch=? AND owner=?", (dispatch, conversation))
-    result = dict(dispatch_id=dispatch, followup_mode="timer", followup_artifact=followup_hook.receipt_filename(dispatch))
-    if mode == "event":
-        if host_state(conversation)[0] and register(conversation, dispatch):
-            result["followup_mode"] = "event"
-        else:
-            result["followup_fallback"] = "Monitor event sidecar or App conversation status unavailable."
     return result
 
 
