@@ -794,6 +794,17 @@ div.trace-summary { cursor: default; }
 .empty-chat { text-align: center; padding: 64px 20px; color: var(--ink-2); }
 .empty-emblem { font-size: 26px; color: var(--clay); margin-bottom: 10px; }
 .empty-title { font-family: var(--sans); font-size: 16px; color: var(--ink); font-weight: 600; }
+.dispatch-followup { width: fit-content; }
+.dispatch-followup:has(#followup-current:empty) { display: none; }
+.followup-caption { display: inline-flex; align-items: center; min-height: 34px; color: var(--ink-2); font: 600 12px/1.45 var(--sans); }
+#followup-help { display: inline-grid; place-items: center; align-self: flex-start; width: 24px; height: 24px; padding: 0; border: none; border-radius: 50%; background: transparent; color: var(--ink-2); cursor: help; }
+#followup-help svg { display: block; width: 12px; height: 12px; }
+@media (pointer: coarse) { #followup-help { width: 44px; height: 44px; justify-items: start; padding-inline-start: 5px; } }
+#followup-help:hover, #followup-help[aria-expanded="true"] { color: var(--ink); }
+#followup-help:focus-visible { outline: 2px solid var(--ag-accent); outline-offset: -2px; }
+#followup-tip { position: fixed; inset: auto; width: max-content; max-width: min(36ch, calc(100vw - 24px)); max-height: calc(100vh - 16px); overflow: auto; box-sizing: border-box; margin: 0; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--ink-2); box-shadow: 0 4px 16px rgb(0 0 0 / .12); font: 12px/1.6 var(--sans); }
+.followup-method { color: var(--ink-2); font: 11px/1.5 var(--sans); }
+#choice-followup:not(:empty) { margin: -10px 0 16px; color: var(--ink-2); font: 12px/1.5 var(--sans); }
 #empty-model-actions:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 12px; font: 13px var(--sans); color: var(--ink-2); }
 #empty-model-actions button { min-height: 30px; padding: 3px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--ink); font: inherit; cursor: pointer; }
 #empty-model-actions button:hover { border-color: currentColor; }
@@ -909,6 +920,10 @@ ${dshLicense}
         </button>
       </div>
       <div id="thread-meta" class="thread-meta"></div>
+      <div class="dispatch-followup" id="dispatch-followup">
+        <div class="followup-caption"><span id="followup-current"></span><button type="button" id="followup-help" aria-label="跟进方式说明" aria-describedby="followup-tip" aria-controls="followup-tip" aria-expanded="false"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6.6"/><path d="M6.15 6.1a1.86 1.86 0 0 1 3.7.3c0 1.35-1.85 1.55-1.85 3"/><circle cx="8" cy="11.3" r=".75" fill="currentColor" stroke="none"/></svg></button></div>
+        <p id="followup-tip" role="tooltip" popover="manual" hidden>派单时优先使用事件通知，任务有结果或需要你回答时，会通知原对话。事件通知不可用时，改用定时跟进。</p>
+      </div>
       <div class="header-controls">
         <span id="full-access-note" class="access-note" hidden>写任务完全访问</span>
         <span id="live-pill" class="live-pill offline" title="每 0.8 秒自动同步"><span class="live-dot"></span><span id="live-text">连接中</span></span>
@@ -1059,6 +1074,7 @@ ${dshLicense}
       <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span><button type="button" class="language-pill" aria-haspopup="dialog" aria-controls="language-dialog" data-open-language>${languageIcon}Language / 语言</button></div>
       <h2 id="choice-title" tabindex="-1" autofocus>这次任务派给谁？</h2>
       <p id="choice-summary" class="choice-summary"></p>
+      <div id="choice-followup"></div>
       <p id="choice-model" class="choice-note" hidden></p>
       <p id="choice-worktree" class="choice-note" hidden>Git 项目首次派写会带上所选目录的本地改动，后续使用同一份工作副本。</p>
       <div class="choice-actions">

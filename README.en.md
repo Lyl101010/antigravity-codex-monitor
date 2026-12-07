@@ -4,7 +4,7 @@
 
 The panel opens in Simplified Chinese the first time. Choose **⋯ → Language / 语言 → English** in the side pane, or **Language / 语言** beside the theme button in a wide window. Your choice is shared by all local chats and survives upgrades.
 
-[![Version](https://img.shields.io/badge/version-2.4.6-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
+[![Version](https://img.shields.io/badge/version-2.5.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -59,7 +59,9 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
 - **Built-in proactive delegation rules**
   Enabling the plugin automatically loads collaboration rules in new conversations: Antigravity focuses on architecture planning, independent verification, and user-facing summaries, and **proactively dispatches** feature coding, refactoring, scripting, test authoring, batch work, visualizations, and read-only reviews to the active executor (Codex or DSH) without needing repeated reminders. Antigravity still handles 1–3 line micro-edits and quick lookups directly, and strictly honors explicit requests to edit directly, plan only, or pause. Copy `examples/codex-delegation-rule.md` into `~/.gemini/config/rules/` to customize the split further.
 - **Automatic dispatch follow-up**
-  With Antigravity's built-in scheduler and the plugin's follow-up hook enabled, choosing an executor is enough. Each wake delivers a scoped receipt to the original conversation. It reads the terminal result from its own artifacts, verifies the deliverable and reports back. Automatic follow-up needs no separate status-tool approval. Each dispatch has at most 20 checks. Wake-ups use normal host model usage. The panel remains available if the hook is disabled.
+  The top of the panel shows **Event notification** or **Timer follow-up** for the selected dispatch. Each round also shows its own method. By default, Monitor prefers event notifications. When installing or upgrading in the standard Antigravity App plugin directory, the installer enables Monitor’s own followup sidecar. The App starts it automatically. New installs and upgrades use the same `monitor` connection name. An App chat left open during a v2.4.6 upgrade can submit its next dispatch immediately. The plugin registers event delivery even while the original MCP process handles that call. The first dispatch waits up to 30 seconds for the sidecar. Results, failures, stops and questions arrive in the original chat once it is idle. Delivery continues after switching chats or closing the panel, and child dispatches inherit follow-up. Waiting uses no model checks and has no 20-check cap. Processing a notification uses normal host model usage. [Sidecar configuration](https://antigravity.google/docs/sidecars/#user-configuration-configjson)
+
+  If the sidecar or App conversation state is unavailable at dispatch time, Monitor selects timer follow-up. This requires Antigravity’s scheduler and the plugin’s follow-up hook. Each dispatch has at most 20 timer checks, and each wake uses normal host model usage. Upgrades preserve a user-selected timer mode or a sidecar explicitly turned off. Use `--followup-mode timer` to always use timers or `--followup-mode auto` to restore automatic selection.
 
 - **Per-Task Codex Fast Toggle**  
   In the first-dispatch dialog, leave Fast off for standard speed or turn it on for that Codex task. For subsequent tasks, the toolbar offers Fast, standard, or the project's CLI-configured speed. A manual speed change applies to future Codex tasks and resumes in this conversation. Choose Follow configuration to return to the project setting.
@@ -97,7 +99,7 @@ Pick the case that matches your setup:
 - **Case A: `dsh headless` already works via system environment variables or global CLI config** (not only in a `.gitignore`'d project `.env` file)  
   No extra setup needed—install the plugin and start dispatching.
 - **Case B: Your API key is only saved inside DSH Desktop**  
-  Stored desktop credentials are opt-in. After installing, open `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`, add `"ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"` under `mcpServers.monitor.env` (create `env` if missing), and restart Monitor MCP:
+  Stored desktop credentials are opt-in. After installing, open `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`, add `"ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"` under `env` in the `mcpServers` entry that launches `${PLUGIN_ROOT}/server.py` (create `env` if missing), and restart Monitor MCP:
   ```json
   "monitor": {
     "...": "...",
@@ -107,7 +109,7 @@ Pick the case that matches your setup:
   }
   ```
   > **Prefer not to edit JSON by hand?** Paste into Antigravity:  
-  > `Please add "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1" to mcpServers.monitor.env in ~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json (keeping all existing fields) and let me know when done.`
+  > `Please add "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1" to the env of the MCP service that launches server.py in ~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json (keeping all existing fields) and let me know when done.`
   
   DSH reads the key through its own credential service—you never put API keys into this plugin, and future upgrades preserve this setting.
 - **Case C: DSH is not detected after install (portable / custom path)**  
@@ -181,7 +183,7 @@ Then [restart Monitor MCP](#restart-monitor-mcp-in-antigravity) to load the new 
 <details>
 <summary><strong>🛠️ Environment variables, portable CLI paths & manual cancel/archive commands</strong></summary>
 
-Add any of these under `mcpServers.monitor.env` in `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`, then restart Monitor MCP:
+Add any of these under `env` in the MCP entry that launches `server.py` in `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`, then restart Monitor MCP:
 
 | Variable | Purpose | Default |
 | :--- | :--- | :--- |

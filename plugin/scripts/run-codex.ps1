@@ -110,7 +110,9 @@ $python = $env:ANTIGRAVITY_MONITOR_PYTHON
 if (-not $python) {
     $mcpConfig = Join-Path (Split-Path $PSScriptRoot) 'mcp_config.json'
     if (Test-Path -LiteralPath $mcpConfig) {
-        $python = ([IO.File]::ReadAllText($mcpConfig) | ConvertFrom-Json).mcpServers.monitor.command
+        $servers = ([IO.File]::ReadAllText($mcpConfig) | ConvertFrom-Json).mcpServers
+        $entry = $servers.PSObject.Properties | Where-Object { $_.Value.args -contains '${PLUGIN_ROOT}/server.py' -and $_.Value.args -contains ("--monitor-connection=" + $_.Name) } | Select-Object -First 1
+        $python = if ($entry) { $entry.Value.command } else { $servers.monitor.command }
     }
     if (-not $python) { $python = (Get-Command python -ErrorAction Stop).Source }
 }

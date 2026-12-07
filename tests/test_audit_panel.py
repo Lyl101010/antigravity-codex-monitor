@@ -370,6 +370,11 @@ async function run(){
   await until(()=>rail.dataset.slide==='dsh','immediate slider response');
   await until(()=>q('#model-entry-brand').textContent.trim()==='DSH','route saved');
   const view=frame.contentWindow;
+  // Headless virtual timers can advance while the compositor clock stays at zero.
+  void css().transform;
+  for(const transition of rail.getAnimations({subtree:true})){
+    if(transition.transitionProperty==='transform')transition.finish();
+  }
   await until(()=>new view.DOMMatrixReadOnly(css().transform==='none'?'':css().transform).m41>0,'thumb reaches DSH');
   if(view.matchMedia('(prefers-reduced-motion: reduce)').matches){
     check(css().transitionDuration.split(',').every(value=>parseFloat(value)===0),'reduced-motion switch');

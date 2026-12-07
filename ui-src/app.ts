@@ -18,6 +18,8 @@ type TurnEvent =
   | { kind: 'file_change'; ts: string; changes: DiffChange[] };
 type TokenStats = { input?: number; cached?: number; output?: number; reasoning?: number; total: number; scope?: 'request' | 'session' | 'turn' };
 type TextField = 'prompt' | 'final_message';
+type FollowupMode = 'event' | 'timer';
+
 type QuestionAddress = {conversation_id: string; dispatch_id: string; question_id: string};
 type QuestionNotice = QuestionAddress & {session_id: string; executor: Executor; task_title: string; source?: string; header?: string; question?: string};
 type SubmittedAnswer = {question: string; values: string[]};
@@ -47,6 +49,7 @@ type Turn = {
   codex_speed?: CodexSpeed;
   service_tier?: string;
   dispatch_id?: string;
+  followup_mode?: FollowupMode;
   parent_dispatch_id?: string | null;
   origin?: 'agent' | 'panel';
   can_continue?: boolean;
@@ -114,7 +117,7 @@ type DashboardState = {
   model_policy_managed?: boolean;
   next_codex_effort?: string | null;
   default_codex_model?: string | null;
-  pending_choice?: { dispatch_id: string; prompt: string; cwd?: string; mode?: string; requested_codex_model?: string | null; codex_speed?: CodexSpeed | null } | null;
+  pending_choice?: { dispatch_id: string; prompt: string; followup_mode?: FollowupMode; cwd?: string; mode?: string; requested_codex_model?: string | null; codex_speed?: CodexSpeed | null } | null;
   executors?: Availability;
   generated_at?: string;
   server_time_ms?: number;
@@ -129,7 +132,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.4.6' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.5.0' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -196,6 +199,8 @@ let modelError = '';
 const stopFeedback = new Map<string, {pending: boolean; message: string}>();
 let choiceError = '';
 let hostConversation = '';
+let upgradeConversation = '';
+let upgradeMethods = new Map<string, FollowupMode>();
 let hostCatalogCwd = '';
 let viewedConversation: string | null = null;
 let deferredDispatch = '';
@@ -246,6 +251,12 @@ function executorLabel(executor?: Executor): string {
 
 let lastSessionTurnKey = '';
 let lastRenderedSid: string | null = null;
+function followupLabel(mode?: FollowupMode): string {
+  if (mode === 'event') return tr("事件通知");
+  if (mode === 'timer') return tr("定时跟进");
+  return '';
+}
+
 let lastRoundMarkup: string[] = [];
 let feedUpdateDeferred = false;
 const taskScrollPositions = new Map<string, number>();
@@ -1067,6 +1078,8 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const show = waiting && !sendingTo && !verifying && deferredDispatch !== pending!.dispatch_id;
   reopen.hidden = !waiting || show || !!sendingTo || verifying;
   document.getElementById('choice-summary')!.textContent = pending?.prompt || '';
+  const choiceFollowup = document.getElementById('choice-followup');
+  if (choiceFollowup) choiceFollowup.textContent = pending?.followup_mode ? tr("本单跟进 · {0}", followupLabel(pending.followup_mode)) : '';
   const workspaceHint = document.getElementById('choice-worktree');
   if (workspaceHint) workspaceHint.hidden = pending?.mode !== 'write';
   document.querySelectorAll<HTMLButtonElement>('[data-route-pick], [data-pick]').forEach((btn) => {
@@ -1644,7 +1657,9 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const now = displayTime();
   renderMultiTaskDeck(cohort, retainedMeters, now);
 
+  const currentFollowup = document.getElementById('followup-current');
   if (!sess) {
+    if (currentFollowup) currentFollowup.textContent = followupLabel(state.pending_choice?.followup_mode);
     for (const key of turnMeters.keys()) if (!retainedMeters.has(key)) turnMeters.delete(key);
     lastRenderedSid = null;
     lastRoundMarkup = [];
@@ -1665,6 +1680,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const latest = sess.turns[sess.turns.length - 1];
   const dispatchId = pinnedTarget?.dispatchId;
   const activeTurn = focusedTurn || (pinned === sess ? findPinnedTurn(sess, dispatchId) : undefined) || latest;
+  if (currentFollowup) currentFollowup.textContent = followupLabel(activeTurn?.followup_mode);
   const activeExecutor = activeTurn?.executor || sess.executor || 'codex';
   syncRouteUi(activeExecutor, activeTurn?.status || sess.status, cohort.length >= 2);
   const tok = activeTurn?.tokens;
@@ -1747,18 +1763,20 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       const pKey = `${tKey}:fullprompt`;
       const promptOpen = expandedKeys.has(pKey);
 
+      const method = followupLabel(t.followup_mode);
+      const followupTag = method ? `<span class="followup-method">${esc(method)}</span>` : '';
       const dispatchSpeaker = dispatcherOnLeft
         ? `<div class="speaker-line">
              <span class="avatar ${dispatcherAvatarCls}" title="${dispatcherName}">${dispatcherAvatar}</span>
              <span class="speaker-name">${dispatcherName}</span>
              ${dispatcherLabel}
              <span class="round-tag">${tr("第 {0} 轮{1}", idx + 1, standalone ? tr("本机任务") : tr("派单"))}</span>
-             <span class="speaker-time">${esc(fmtClock(t.started_fmt))}</span>
+             ${followupTag}<span class="speaker-time">${esc(fmtClock(t.started_fmt))}</span>
            </div>`
         : `<div class="speaker-line right">
              ${dispatcherLabel}
              <span class="speaker-time">${esc(fmtClock(t.started_fmt))}</span>
-             <span class="round-tag">${tr("第 {0} 轮{1}", idx + 1, standalone ? tr("本机任务") : tr("派单"))}</span>
+             ${followupTag}<span class="round-tag">${tr("第 {0} 轮{1}", idx + 1, standalone ? tr("本机任务") : tr("派单"))}</span>
              <span class="speaker-name">${dispatcherName}</span>
              <span class="avatar ${dispatcherAvatarCls}" title="${dispatcherName}">${dispatcherAvatar}</span>
            </div>`;
@@ -2067,6 +2085,19 @@ function isDashboardState(value: unknown): value is DashboardState {
 }
 
 function applyIncoming(next: DashboardState, preserveSelection = false): void {
+  if (upgradeConversation && next.conversation_id === upgradeConversation) {
+    const pending = next.pending_choice;
+    if (pending && !pending.followup_mode) pending.followup_mode = upgradeMethods.get(pending.dispatch_id);
+    for (const session of next.sessions ?? []) {
+      for (const turn of session.turns) {
+        if (!turn.followup_mode && turn.dispatch_id) {
+          turn.followup_mode = upgradeMethods.get(turn.dispatch_id)
+            ?? (turn.parent_dispatch_id ? upgradeMethods.get(turn.parent_dispatch_id) : undefined);
+          if (turn.followup_mode) upgradeMethods.set(turn.dispatch_id, turn.followup_mode);
+        }
+      }
+    }
+  }
   const pendingId = next.pending_choice?.dispatch_id;
   if (pendingId && next.sessions?.some(s => matchesDispatch(s, pendingId))) {
     dispatchedChoices.add(pendingId);
@@ -3060,7 +3091,47 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
   }
 }
 
+function wireFollowupHint(): void {
+  const bar = document.getElementById('dispatch-followup');
+  const button = document.getElementById('followup-help');
+  const tip = document.getElementById('followup-tip');
+  if (!bar || !button || !tip) return;
+  let pinned = false;
+  const position = () => {
+    if (tip.hidden) return;
+    const anchor = button.parentElement!.getBoundingClientRect();
+    const left = Math.min(anchor.left, window.innerWidth - tip.offsetWidth - 8);
+    const below = anchor.bottom - 3;
+    const top = below + tip.offsetHeight <= window.innerHeight - 8 ? below : anchor.top - tip.offsetHeight;
+    tip.style.left = Math.max(8, left) + 'px';
+    tip.style.top = Math.max(8, top) + 'px';
+  };
+  window.addEventListener('resize', position);
+  const show = (visible: boolean) => {
+    if (visible) {
+      tip.hidden = false;
+      tip.showPopover();
+      position();
+    } else {
+      tip.hidePopover();
+      tip.hidden = true;
+    }
+    button.setAttribute('aria-expanded', String(visible));
+    if (!visible) pinned = false;
+  };
+  button.addEventListener('pointerenter', event => { if (event.pointerType !== 'touch') show(true); });
+  button.addEventListener('focus', () => show(true));
+  button.addEventListener('blur', () => show(false));
+  button.addEventListener('click', () => { pinned = !pinned; show(pinned); });
+  bar.addEventListener('pointerleave', () => {
+    if (!pinned && !button.matches(':focus-visible')) show(false);
+  });
+  document.addEventListener('pointerdown', event => { if (!tip.hidden && !bar.contains(event.target as Node)) show(false); });
+  document.addEventListener('keydown', event => { if (event.key === 'Escape' && !tip.hidden) show(false); });
+}
+
 function wireControls(): void {
+  wireFollowupHint();
   const feed = document.getElementById('chat-feed');
   document.addEventListener?.('selectionchange', () => {
     const selection = window.getSelection?.();
@@ -3361,7 +3432,14 @@ function bindHost(host: App): void {
     bindHost(app);
   };
   host.onteardown = () => { releasePanel?.cancelWaiting(); return {}; };
-  host.ontoolinput = () => {
+  host.ontoolinput = input => {
+    const args = input.arguments;
+    const methods = args?.monitor_upgrade_followup;
+    if (typeof args?.conversation_id === 'string' && methods && typeof methods === 'object') {
+      upgradeConversation = args.conversation_id;
+      upgradeMethods = new Map(Object.entries(methods).filter((entry): entry is [string, FollowupMode] =>
+        entry[1] === 'event' || entry[1] === 'timer'));
+    }
     setLiveBadge(true, "同步中");
   };
   host.ontoolresult = (result) => {

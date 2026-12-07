@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from codex_paths import codex_home, dsh_home, monitor_env
+from codex_paths import codex_home, dsh_home, monitor_env, monitor_connection
 from dispatch_log import locked, retry_sharing
 import routing
 import run_models
@@ -163,7 +163,8 @@ def use_server_home():
     # Expand artifact paths in the host profile, and worker data in the MCP profile.
     config = ROOT / "mcp_config.json"
     if config.is_file():
-        entry = json.loads(config.read_text(encoding="utf-8-sig"))["mcpServers"]["monitor"]
+        settings = json.loads(config.read_text(encoding="utf-8-sig"))
+        entry = settings["mcpServers"][monitor_connection(settings)]
         env = monitor_env(entry, ROOT)
         os.environ["CODEX_HOME"] = str(codex_home(env, cwd=ROOT))
         os.environ["DSH_HOME"] = str(dsh_home(env, cwd=ROOT))
@@ -182,6 +183,16 @@ def deliver(event, emit=None):
     watches = artifacts / ".monitor-followup"
     phase = event.get("hookEventName")
     safe_watches = watches.resolve() == artifacts / watches.name
+    if phase == "PreToolUse":
+        dispatch = timer_dispatch(event)
+        if dispatch:
+            use_server_home()
+            import event_followup
+            with routing.connection() as db:
+                if event_followup.watched(db, dispatch) and db.execute(
+                    "SELECT 1 FROM event_watches WHERE dispatch=? AND owner=?", (dispatch, conversation)).fetchone():
+                    return {"decision": "deny", "reason": "Monitor is already delivering events for this dispatch."}
+        return {"decision": "allow"}
     if phase == "PostToolUse" and safe_watches:
         dispatch = timer_dispatch(event)
         if dispatch:
@@ -190,6 +201,9 @@ def deliver(event, emit=None):
                 job = db.execute("SELECT conversation FROM jobs WHERE id=?", (dispatch,)).fetchone()
                 if job:  # A late timer cannot recreate artifacts after deletion.
                     if job[0] == conversation:
+                        import event_followup
+                        if event_followup.watched(db, dispatch):
+                            return {}  # A late timer registration cannot override the selected event mode.
                         register_directory(db, conversation, artifacts)
                     watches.mkdir(mode=0o700, exist_ok=True)
                     with locked(watches / ".lock"):
@@ -208,6 +222,10 @@ def deliver(event, emit=None):
         remember_existing_directory(conversation, artifacts)
         with locked(watches / ".lock"):
             response = read_watches(artifacts, watches, conversation, prompt_dispatch(event.get("lastUserInput")))
+    import event_followup
+    notices = event_followup.upgrade_notices(conversation)
+    if notices:
+        response.setdefault("injectSteps", []).extend(notices)
     with routing.connection() as db:
         version = db.execute("PRAGMA user_version").fetchone()[0] if db else 0
         pending = ((version >= 8 and db.execute("SELECT 1 FROM jobs WHERE conversation=? AND origin='panel' AND panel_notified=0 LIMIT 1", (conversation,)).fetchone())
@@ -233,12 +251,15 @@ def question_notifications(conversation, artifacts, transaction=None):
                 not db.execute("SELECT 1 " + pending + " LIMIT 1", (conversation,)).fetchone()):
             return []
     import dispatch_status
+    import event_followup
     steps = []
     with (nullcontext(transaction) if transaction is not None else routing.connection(True)) as db:
         rows = db.execute("SELECT q.dispatch_id,q.question_id,q.executor " + pending +
                           " ORDER BY n.created_ms,n.rowid", (conversation,)).fetchall()
         dispatches = set()
         for dispatch, qid, executor in rows:
+            if event_followup.watched(db, dispatch):
+                continue
             if executor not in routing.EXECUTORS or not all(routing.is_identity(v) for v in (dispatch, qid)):
                 continue
             db.execute("""UPDATE question_notifications SET state='notified',channel='pre_invocation',notified_ms=?
@@ -257,6 +278,7 @@ def question_notifications(conversation, artifacts, transaction=None):
 
 
 def panel_notifications(conversation, artifacts, transaction=None):
+    import event_followup
     pending = "FROM jobs WHERE conversation=? AND origin='panel' AND panel_notified=0"
     with routing.connection() as db:
         if (db is None or db.execute("PRAGMA user_version").fetchone()[0] < 8
@@ -268,6 +290,8 @@ def panel_notifications(conversation, artifacts, transaction=None):
     with (nullcontext(transaction) if transaction is not None else routing.connection(True)) as db:
         for dispatch, parent in db.execute("SELECT id,parent_dispatch_id " + pending + " ORDER BY rowid",
                                            (conversation,)).fetchall():
+            if event_followup.watched(db, dispatch):
+                continue
             if not (parent and IDENTITY.fullmatch(parent) and IDENTITY.fullmatch(dispatch)):
                 continue
             receipt = dispatch_status.summary(conversation, dispatch, db=db)
@@ -324,7 +348,13 @@ def read_watches(artifacts, watches, conversation, target):
     markers = list(watches.glob("*.json"))
     response = {}
     import dispatch_status
-    if target and (watches / (key(target) + ".json")) not in markers:
+    import event_followup
+    with routing.connection() as db:
+        event_dispatches = ({row[0] for row in db.execute("SELECT dispatch FROM event_watches WHERE owner=?",
+                                                         (conversation,))}
+                            if db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE name='event_watches'").fetchone()
+                            else set())
+    if target and target not in event_dispatches and (watches / (key(target) + ".json")) not in markers:
         result = artifacts / receipt_filename(target)
         try:
             prior = json.loads(result.read_bytes())
@@ -348,6 +378,9 @@ def read_watches(artifacts, watches, conversation, target):
             watch = json.loads(marker.read_text(encoding="utf-8"))
             dispatch = watch["id"]
             if not IDENTITY.fullmatch(dispatch) or marker.stem != key(dispatch):
+                continue
+            if dispatch in event_dispatches:
+                marker.unlink(missing_ok=True)
                 continue
             result = artifacts / receipt_filename(dispatch)
             addressed = dispatch == target

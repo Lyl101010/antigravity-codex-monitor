@@ -41,10 +41,28 @@ def main():
     sys.stdout.buffer.write(b"startup diagnostic: " + bytes([255, 10]))
     sys.stdout.buffer.flush()
     init = read()
-    assert init["method"] == "initialize" and init["params"]["capabilities"] == {"experimentalApi": False}
+    assert init["method"] == "initialize"
+    fresh = init["params"]["capabilities"]["experimentalApi"]
+    assert isinstance(fresh, bool)
     respond(init, {})
     assert read()["method"] == "initialized"
     thread = read()
+    if fresh:
+        # New dispatches look up their desktop project before opening a thread.
+        assert thread["method"] == "project/list"
+        respond(thread, {"data": [{"id": "demo", "roots": [{"path": str(Path.cwd())}]}]})
+        thread = read()
+        assert thread["method"] == "thread/start" and thread["params"]["projectId"] == "demo"
+        respond(thread, {"thread": {"id": "native", "projectId": "demo", "turns": []}})
+        start = read()
+        assert start["method"] == "turn/start" and start["params"]["input"][0]["text"] == "series"
+        respond(start, {"turn": {"id": "turn-1"}})
+        for n in range(1, 22):
+            request(n, "item/tool/requestUserInput", questions=[dict(id="go", question=f"Continue {n}?")])
+            assert read() == {"id": n, "result": {"answers": {"go": {"answers": ["yes"]}}}}
+            emit("serverRequest/resolved", requestId=n)
+        completed(items=[message("final", "21 answers received")])
+        return
     if thread["method"] == "config/read":
         respond(thread, {"config": {"model": "fixture-default"}})
         thread = read()

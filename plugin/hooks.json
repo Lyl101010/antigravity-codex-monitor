@@ -14,6 +14,12 @@
     ]
   },
   "monitor-followup": {
+    "PreToolUse": [
+      {
+        "matcher": "^schedule$",
+        "hooks": [{"type": "command", "command": "python ./followup_hook.py", "timeout": 5}]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "^schedule$",

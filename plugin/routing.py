@@ -112,7 +112,13 @@ def connection(write=False):
                 yield None
                 return
         yield db
+        ports = ()
+        if write and db.total_changes:
+            import event_followup
+            ports = event_followup.pending_ports(db)
         db.commit()
+        if ports:
+            event_followup.signal(ports)
     finally:
         if reuse:
             if db.in_transaction:
@@ -651,6 +657,10 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
         requested_codex_model,id,cwd,mode,resume,status,created,updated,panel_notified)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)""",
         (*spec, dispatch_id, cwd, parent["mode"], session, stamp, stamp, int(origin == "agent")))
+    # The insert trigger inherits the parent's event watch. A new child also needs a live receiver.
+    import event_followup
+    if event_followup.watched(db, dispatch_id) and not event_followup.available(db, conversation):
+        db.execute("DELETE FROM event_watches WHERE dispatch=?", (dispatch_id,))
     # Reserve the exact resources and launch once. If the finishing parent still owns the
     # connection, the child waits for its terminal commit before opening the native session.
     start_job(db, dispatch_id, executor, handing_off=parent_dispatch_id if waiting else "")
@@ -1045,7 +1055,8 @@ def failed_before_launch(raw_trace):
     return message.startswith("Command '['git', '-C', ") and "'worktree', 'add', '--detach'" in message
 
 
-def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", resume="", codex_speed=None, codex_model=None):
+def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", resume="", codex_speed=None, codex_model=None, *, followup_mode=""):
+    import event_followup
     identity(conversation)
     identity(job_id)
     codex_model = normalize_model(codex_model)
@@ -1066,7 +1077,11 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
     available = [key for key in EXECUTORS if executable(key)]
     unhealthy = {key for key in EXECUTORS if key not in available and discover_executable(key)}
     reap_interrupted()
+    event_followup.wait_for_start(conversation, job_id, followup_mode)
     with launch_transaction(job_id) as db:
+        if event_followup.legacy_table(db):
+            # The current server makes its own decision below, including explicit timers.
+            db.execute("DELETE FROM event_upgrade_calls WHERE owner=? AND dispatch=? AND submitted=0", (conversation, job_id))
         spec = (conversation, prompt, cwd, mode, effort, resume, codex_model)
         old = db.execute("""SELECT conversation,prompt,cwd,mode,coalesce((SELECT effort FROM dispatch_inputs WHERE id=jobs.id),effort),
                             resume,requested_codex_model,status,executor,trace,parent_dispatch_id,requested_speed FROM jobs WHERE id=?""",
@@ -1090,6 +1105,8 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
             db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,requested_codex_model,status,created,updated,requested_speed)
                           VALUES (?,?,?,?,?,?,?,?,'pending',?,?,?)""", (job_id, *spec, stamp, stamp, codex_speed))
             db.execute("INSERT INTO dispatch_inputs(id,speed) VALUES (?,?)", (job_id, codex_speed))
+            if event_followup.requested_mode(followup_mode) in ("auto", "event"):
+                event_followup.register_in_transaction(db, conversation, job_id)
         route = saved_executor(db, conversation)
         if route in unhealthy:
             raise ValueError(localize("对话已选 {0}，该执行器暂时不可用，请重新检测或在面板切换执行器。", route))
@@ -1307,7 +1324,7 @@ def context_state(conversation):
                         default_model = previous[1]
                         if POLICY_ENV not in os.environ:
                             policy = previous[0]
-            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, {speed_field} AS codex_speed FROM jobs
+            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, {speed_field} AS codex_speed, {followup_mode_column(db)} FROM jobs
                  WHERE conversation=? AND status='pending' ORDER BY created,rowid LIMIT 1""", (conversation,)).fetchone()
     executors = availability()
     available = [key for key, info in executors.items() if info["available"]]
@@ -1462,6 +1479,12 @@ def finish_turn(turn, ended_ms, format_time, *, ended_at=None):
         turn["duration_s"] = max(0, turn["duration_s"])
 
 
+def followup_mode_column(db):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='event_watches'").fetchone():
+        return "CASE WHEN EXISTS (SELECT 1 FROM event_watches WHERE dispatch=jobs.id) THEN 'event' ELSE 'timer' END AS followup_mode"
+    return "'timer' AS followup_mode"
+
+
 def merge_sessions(sessions, limit, requested, repo_identity, format_time, conversation="", *, summary_only=False,
                    resolve_continuations=True):
     import dispatch_status
@@ -1488,6 +1511,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
             if version >= 9:
                 columns += ",native_session_id"
             columns += "," + lineage_columns(version)
+        columns += "," + followup_mode_column(db)
         rows = {r["id"]: r for r in db.execute(f"""SELECT {columns} FROM jobs WHERE {where}
                 ORDER BY (status='running') DESC, CASE WHEN status='running' THEN started ELSE updated END DESC, rowid DESC LIMIT ?""", (*params, limit))}
         for did in lookup - rows.keys():
@@ -1500,7 +1524,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
         for did, row in rows.items():
             native = row["native_session_id"] if version >= 9 else None
             sid = continuation_session(row["executor"], traces[did], native)
-            fields = dict(parent_dispatch_id=row["parent_dispatch_id"] if "parent_dispatch_id" in row.keys() else None,
+            fields = dict(followup_mode=row["followup_mode"], parent_dispatch_id=row["parent_dispatch_id"] if "parent_dispatch_id" in row.keys() else None,
                           origin=row["origin"] if "origin" in row.keys() else "agent", can_continue=False,
                           native_session_id=sid)
             fields.update(interaction_snapshot(db, did, row["attempt_id"] if version >= 6 else "", version))
