@@ -104,6 +104,16 @@ class EventFollowupTests(unittest.TestCase):
             db.execute("UPDATE jobs SET status='completed' WHERE id='first'")
         self.delivered(self.launch(), "first", "completed")
 
+    def test_replay_registers_existing_child_and_fallback_names_outstanding_dispatches(self):
+        self.add_job("parent")
+        self.add_job("early-child", parent="parent")
+        events.register(self.owner, "parent")
+        events.register(self.owner, "parent")
+        self.host.unlink()
+        result = events.wait(self.owner)
+        self.assertEqual(result["followup"], "timer_fallback")
+        self.assertEqual({r["dispatch_id"] for r in result["dispatches"]}, {"first", "parent", "early-child"})
+
     def test_timer_fallback_and_foreign_host(self):
         self.assertEqual(events.host_state("case-b"), (None, None))
         self.assertEqual(events.wait("case-b")["followup"], "timer_fallback")

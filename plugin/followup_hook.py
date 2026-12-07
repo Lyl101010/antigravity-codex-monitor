@@ -263,6 +263,7 @@ def question_notifications(conversation, artifacts, transaction=None):
 
 
 def panel_notifications(conversation, artifacts, transaction=None):
+    import event_followup
     pending = "FROM jobs WHERE conversation=? AND origin='panel' AND panel_notified=0"
     with routing.connection() as db:
         if (db is None or db.execute("PRAGMA user_version").fetchone()[0] < 8
@@ -274,7 +275,6 @@ def panel_notifications(conversation, artifacts, transaction=None):
     with (nullcontext(transaction) if transaction is not None else routing.connection(True)) as db:
         for dispatch, parent in db.execute("SELECT id,parent_dispatch_id " + pending + " ORDER BY rowid",
                                            (conversation,)).fetchall():
-            import event_followup
             if event_followup.watched(db, dispatch):
                 continue
             if not (parent and IDENTITY.fullmatch(parent) and IDENTITY.fullmatch(dispatch)):

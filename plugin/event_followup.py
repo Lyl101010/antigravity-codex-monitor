@@ -18,8 +18,9 @@ import run_models
 
 
 def watched(db, dispatch):
-    return (db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE name='event_watches'").fetchone()
-            and db.execute("SELECT 1 FROM event_watches WHERE dispatch=?", (dispatch,)).fetchone())
+    if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='event_watches'").fetchone():
+        return False
+    return db.execute("SELECT 1 FROM event_watches WHERE dispatch=?", (dispatch,)).fetchone() is not None
 
 
 def enabled():
@@ -32,7 +33,8 @@ def host_state(conversation):
     for brain in run_models.brain_roots():
         directory = brain / conversation
         source = brain.parent / "conversation_summaries.db"
-        if directory.resolve() != brain.resolve() / conversation or not directory.is_dir() or not source.is_file():
+        if (directory.name != conversation or directory.resolve() != brain.resolve() / conversation
+                or not directory.is_dir() or not source.is_file()):
             continue
         try:
             with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=.5)) as db:
@@ -63,8 +65,12 @@ def install_schema(db):
 def register(conversation, dispatch):
     with routing.connection(True) as db:
         install_schema(db)
-        db.execute("""INSERT OR IGNORE INTO event_watches(dispatch,owner)
-                    SELECT id,conversation FROM jobs WHERE conversation=? AND id=?""", (conversation, dispatch))
+        # Include a fast panel continuation created between dispatch submission and registration.
+        db.execute("""WITH RECURSIVE chain(id) AS (
+            SELECT id FROM jobs WHERE conversation=? AND id=?
+            UNION SELECT j.id FROM jobs j JOIN chain c ON j.parent_dispatch_id=c.id WHERE j.conversation=?)
+            INSERT OR IGNORE INTO event_watches(dispatch,owner) SELECT id,? FROM chain""",
+                   (conversation, dispatch, conversation, conversation))
         row = db.execute("SELECT pid FROM event_listeners WHERE owner=?", (conversation,)).fetchone()
     return bool(row and routing.worker_alive(row[0]))
 
@@ -73,9 +79,16 @@ def pending_ports(db):
     """Collect endpoints under the writer lock, then signal only after a successful commit."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='event_listeners'").fetchone():
         return ()
-    return [r[0] for r in db.execute("""SELECT port FROM event_listeners l WHERE
+    rows = db.execute("""SELECT owner,port,pid FROM event_listeners l WHERE
         EXISTS (SELECT 1 FROM event_watches w WHERE w.owner=l.owner AND dirty=1)
-        OR NOT EXISTS (SELECT 1 FROM event_watches w WHERE w.owner=l.owner)""")]
+        OR NOT EXISTS (SELECT 1 FROM event_watches w WHERE w.owner=l.owner)""").fetchall()
+    ports = []
+    for owner, port, pid in rows:
+        if routing.worker_alive(pid):
+            ports.append(port)
+        else:
+            db.execute("DELETE FROM event_listeners WHERE owner=? AND pid=?", (owner, pid))
+    return ports
 
 
 def signal(ports):
@@ -87,6 +100,16 @@ def signal(ports):
         except OSError:
             # Rows are durable. A missed datagram is recovered by the local receiver.
             pass
+
+
+def fallback(conversation):
+    tasks = []
+    with routing.connection() as db:
+        if db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE name='event_watches'").fetchone():
+            for row in db.execute("""SELECT dispatch FROM event_watches JOIN jobs ON id=dispatch
+                    WHERE owner=? AND (dirty=1 OR status IN ('pending','running'))""", (conversation,)):
+                tasks.append(dict(dispatch_id=row[0], receipt=followup_hook.receipt_filename(row[0])))
+    return {"followup": "timer_fallback", "reason": "host status unavailable", "dispatches": tasks}
 
 
 def command(conversation):
@@ -112,8 +135,14 @@ def candidates(db, conversation, *, consume=False, artifacts=None):
                 "SELECT 1 FROM jobs WHERE parent_dispatch_id=? AND conversation=? LIMIT 1",
                 (dispatch, conversation)).fetchone() and previous:
             actionable = False
-        token = json.dumps([receipt["attempt_id"], status, questions])
-        if actionable and token != previous:
+        question_versions = {q["question_id"]: q["revision"] for q in receipt["pending_questions"]}
+        token = json.dumps([receipt["attempt_id"], status, question_versions], sort_keys=True)
+        changed = token != previous
+        if questions and previous:
+            old_attempt, old_status, old_questions = json.loads(previous)
+            if old_attempt == receipt["attempt_id"] and old_status == status and isinstance(old_questions, dict):
+                changed = any(old_questions.get(qid) != rev for qid, rev in question_versions.items())
+        if actionable and changed:
             events.append(dict(dispatch_id=dispatch, state=status, receipt=followup_hook.receipt_filename(dispatch)))
             if consume:
                 followup_hook.save_receipt(artifacts, dispatch, receipt, db=db)
@@ -132,16 +161,18 @@ def candidates(db, conversation, *, consume=False, artifacts=None):
 def receive(conversation, sock):
     # Keep the listener registered across the initial snapshot and idle check.
     # A writer committing in either gap leaves a durable dirty row and a datagram.
-    idle_since = None
     while True:
         with routing.connection() as db:
             if not db.execute("SELECT 1 FROM event_watches WHERE owner=? LIMIT 1", (conversation,)).fetchone():
                 return {"followup": "stopped"}
-            ready = candidates(db, conversation)
-        if ready:
+            dirty = db.execute("SELECT 1 FROM event_watches WHERE owner=? AND dirty=1 LIMIT 1",
+                               (conversation,)).fetchone()
+            ready = candidates(db, conversation) if dirty else []
+        idle_since = None
+        while ready:
             status, artifacts = host_state(conversation)
             if not status:
-                return {"followup": "timer_fallback", "reason": "host status unavailable"}
+                return fallback(conversation)
             if status == "CASCADE_RUN_STATUS_IDLE":
                 if idle_since is None:
                     idle_since = time.monotonic()
@@ -154,16 +185,16 @@ def receive(conversation, sock):
                                 # Flush before committing acknowledgement, as in the native hook.
                                 print(json.dumps(result), flush=True)
                                 return None
+                            break
             else:
                 idle_since = None
             time.sleep(.15)
-            continue
-        idle_since = None
-        with routing.connection(True) as db:
-            # Recheck under lock before clearing rows that have no actionable change.
-            if candidates(db, conversation):
-                continue
-            db.execute("UPDATE event_watches SET dirty=0 WHERE owner=? AND dirty=1", (conversation,))
+        if dirty:
+            with routing.connection(True) as db:
+                # Recheck under lock before clearing rows that have no actionable change.
+                if candidates(db, conversation):
+                    continue
+                db.execute("UPDATE event_watches SET dirty=0 WHERE owner=? AND dirty=1", (conversation,))
         try:
             sock.recv(1)
         except socket.timeout:
@@ -173,7 +204,7 @@ def receive(conversation, sock):
 def wait(conversation):
     routing.identity(conversation)
     if not host_state(conversation)[0]:
-        return {"followup": "timer_fallback", "reason": "host status unavailable"}
+        return fallback(conversation)
     key = hashlib.sha256(conversation.encode()).hexdigest()[:32]
     with locked(routing.database().parent / (".monitor-event-" + key + ".lock"), wait=False):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
