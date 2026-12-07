@@ -178,8 +178,8 @@ print(json.dumps({'response':payload}))
     def test_mode_switch_and_unavailable_sidecar(self):
         import server
         def switch(mode):
-            return server.open_codex_monitor(conversation_id=self.owner, dispatch_id="first",
-                                             followup_mode=mode).structuredContent
+            result = server.open_codex_monitor(conversation_id=self.owner, dispatch_id="first", followup_mode=mode)
+            return result.model_dump(by_alias=True)["structuredContent"]
         self.assertEqual(switch("event")["followup_mode"], "timer")
         self.launch()
         self.assertEqual(switch("event")["followup_mode"], "event")
