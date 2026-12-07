@@ -198,7 +198,8 @@ def receive(conversation, sock):
         try:
             sock.recv(1)
         except socket.timeout:
-            pass  # Local recovery after a writer crash between commit and send.
+            # Recover a worker lost before its final write as well as a lost post-commit signal.
+            routing.reap_interrupted(conversation)
 
 
 def wait(conversation):

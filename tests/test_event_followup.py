@@ -1,14 +1,16 @@
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin"))
 import event_followup as events
@@ -113,6 +115,17 @@ class EventFollowupTests(unittest.TestCase):
         result = events.wait(self.owner)
         self.assertEqual(result["followup"], "timer_fallback")
         self.assertEqual({r["dispatch_id"] for r in result["dispatches"]}, {"first", "parent", "early-child"})
+
+    def test_closed_panel_recovers_worker_lost_before_terminal_write(self):
+        with routing.connection(True) as db:
+            db.execute("""UPDATE jobs SET status='running',trace='{"launch_pid":12345}',updated=1 WHERE id='first'""")
+        sock = Mock()
+        sock.recv.side_effect = socket.timeout()
+        output = io.StringIO()
+        with patch.object(routing, "worker_alive", return_value=False), redirect_stdout(output):
+            events.receive(self.owner, sock)
+        self.assertEqual(json.loads(output.getvalue())["events"][0]["state"], "aborted")
+        sock.recv.assert_called_once()
 
     def test_timer_fallback_and_foreign_host(self):
         self.assertEqual(events.host_state("case-b"), (None, None))
