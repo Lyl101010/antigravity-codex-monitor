@@ -205,8 +205,9 @@ print(json.dumps({'response':payload}))
         def submit(dispatch, **options):
             result = server.open_codex_monitor(conversation_id=self.owner, prompt="check", dispatch_id=dispatch,
                                                cwd=str(self.root), **options)
-            self.assertFalse(result.isError, result.content)
-            return result.structuredContent
+            response = result.model_dump(by_alias=True)
+            self.assertFalse(response["isError"], response["content"])
+            return response["structuredContent"]
 
         os.environ.pop("ANTIGRAVITY_MONITOR_FOLLOWUP_MODE", None)
         routing.cancel_pending(self.owner, "first")
@@ -230,7 +231,8 @@ print(json.dumps({'response':payload}))
             db.execute("DELETE FROM event_listeners")
             db.execute("UPDATE jobs SET executor='codex', status='completed', started=1, trace=? WHERE id='ready'",
                        (json.dumps({"session_id":"native-ready","workdir":str(self.root)}),))
-        panel = server.open_codex_monitor(conversation_id=self.owner, dispatch_id="ready").structuredContent
+        result = server.open_codex_monitor(conversation_id=self.owner, dispatch_id="ready")
+        panel = result.model_dump(by_alias=True)["structuredContent"]
         turn, = [t for session in panel["sessions"] for t in session["turns"] if t.get("dispatch_id") == "ready"]
         self.assertEqual(turn["followup_mode"], "event")
         with patch.object(routing, "start_job"):
