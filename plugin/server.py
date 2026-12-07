@@ -118,19 +118,19 @@ def _state_error(exc):
 @mcp.tool(
     name="open_codex_monitor",
     title="antigravity-codex-monitor",
-    description="Open or restore the current conversation monitor. Submit prompt and a fresh dispatch_id for each requested run, even for identical work after switching executor. Reuse an ID only to recover the same submission; check dispatch_receipt for its actual executor and status. Include cwd when available. A new conversation starts with the sole detected executor, or waits for a panel choice if both are detected. Choose effort for each dispatch or resume: low for mechanical work, medium for everyday tasks, high for difficult changes, xhigh for critical algorithms or concurrency. You may request max or ultra when the selected Codex model supports it. Optional codex_speed (fast, standard or inherit) applies to this Codex task only. Omit codex_model unless the user or their explicit routing rule supplies the exact Codex model ID and overrides are enabled. Never guess an ID from speed or cost. Pass the current Antigravity conversation_id on submission and route changes, including inside call_mcp_tool.Arguments. The hook also binds the host conversation when available. Set followup_mode to event or timer on a new dispatch when requested; omission uses the installation setting. Follow the receipt's followup_mode and the codex-worker skill. To switch an existing dispatch, supply its ID and followup_mode without a prompt. Event mode delivers via the enabled Monitor sidecar without scheduling or rearming. Timer mode uses a host one-shot schedule.",
+    description="Open or restore the current conversation monitor. Submit prompt and a fresh dispatch_id for each requested run, even for identical work after switching executor. Reuse an ID only to recover the same submission; check dispatch_receipt for its actual executor and status. Include cwd when available. A new conversation starts with the sole detected executor, or waits for a panel choice if both are detected. Choose effort for each dispatch or resume: low for mechanical work, medium for everyday tasks, high for difficult changes, xhigh for critical algorithms or concurrency. You may request max or ultra when the selected Codex model supports it. Optional codex_speed (fast, standard or inherit) applies to this Codex task only. Omit codex_model unless the user or their explicit routing rule supplies the exact Codex model ID and overrides are enabled. Never guess an ID from speed or cost. Pass the current Antigravity conversation_id on submission and route changes, including inside call_mcp_tool.Arguments. The hook also binds the host conversation when available. Omit followup_mode for automatic follow-up: use event delivery when available and a timer otherwise, unless the installation explicitly selects timer. Follow the receipt's followup_mode and the codex-worker skill. To switch an existing dispatch, supply its ID and followup_mode without a prompt. Event mode delivers via the enabled Monitor sidecar without scheduling or rearming. Timer mode uses a host one-shot schedule.",
     meta=PANE_META,
 )
 def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation_id: str = "", prompt: str = "",
                        cwd: str = "", mode: str = "write", effort: str = "medium",
                        resume_session_id: str = "", codex_speed: str | None = None,
                        codex_model: str | None = None, followup_mode: str = "") -> CallToolResult:
-    if followup_mode not in ("", "timer", "event"):
-        return _state_error(ValueError("followup_mode must be timer or event"))
+    if followup_mode not in ("", "auto", "timer", "event"):
+        return _state_error(ValueError("followup_mode must be auto, timer or event"))
     if prompt:
         return _route_result(lambda: routing.prepare(conversation_id, dispatch_id, prompt, cwd, mode,
-                                                     effort, resume_session_id, codex_speed, codex_model), conversation_id, cwd=cwd,
-                                                     followup_mode=followup_mode or ("event" if event_followup.enabled() else "timer"))
+                                                     effort, resume_session_id, codex_speed, codex_model, followup_mode=followup_mode),
+                             conversation_id, cwd=cwd, followup_mode=event_followup.requested_mode(followup_mode))
     if followup_mode:
         try:
             state = event_followup.switch(conversation_id, dispatch_id, followup_mode)
@@ -344,15 +344,11 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", foll
         if receipt:
             context["dispatch_receipt"] = receipt
             with routing.connection() as db:
-                inherited = bool(event_followup.watched(db, receipt["dispatch_id"]))
-            want_event = inherited or followup_mode == "event"
-            if receipt["status"] in ("pending", "running") or receipt.get("parent_dispatch_id") or want_event:
+                watched = event_followup.watched(db, receipt["dispatch_id"])
+            if receipt["status"] in ("pending", "running") or receipt.get("parent_dispatch_id") or followup_mode or watched:
                 context["followup_artifact"] = receipt_filename(receipt["dispatch_id"])
-                context["followup_mode"] = "timer"
-                if inherited or (want_event and event_followup.host_state(conversation_id)[0]
-                                 and event_followup.register(conversation_id, receipt["dispatch_id"])):
-                    context["followup_mode"] = "event"
-                elif want_event:
+                context["followup_mode"] = "event" if watched else "timer"
+                if not watched and followup_mode in ("auto", "event") and not receipt.get("replayed"):
                     context["followup_fallback"] = "Monitor event sidecar or App conversation status unavailable."
         target = receipt["dispatch_id"] if receipt else focus_dispatch_id
         state = _compact_state(context=context, dispatch_id=target, conversation=conversation_id,

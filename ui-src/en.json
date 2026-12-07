@@ -1,4 +1,9 @@
 {
+  "跟进方式说明": "About this follow-up method",
+  "事件通知": "Event notification",
+  "定时跟进": "Timer follow-up",
+  "本单跟进 · {0}": "Follow-up · {0}",
+  "派单时优先使用事件通知，任务有结果或需要你回答时，会通知原对话。事件通知不可用时，改用定时跟进。": "When available, event notifications bring results and questions back to the original chat. Otherwise, this dispatch uses a timer.",
   "当前对话的 {0} 模型：{1}，思考强度：{2}": "{0} model for this chat: {1}, reasoning effort: {2}",
   "{0} 默认模型": "{0} default model",
   "{0} 模型": "{0} model",
@@ -307,6 +312,7 @@
   "共执行 {0} 条命令": "Ran {0} commands",
   "涉及 {0} 个文件": "Changed {0} files",
   "共 {0} 笔": "{0} tasks",
+  "已安装 v{0}。此面板仍连接升级前的服务。": "Installed v{0}. This panel is still connected to the previous server process.",
   "已安装 v{0}。重新加载 Monitor MCP 或重启 Antigravity 后生效。": "Installed v{0}. Reload Monitor MCP or restart Antigravity to finish.",
   "任务还在运行。完成后将更新到 v{0}，等待期间请保持面板打开。": "Tasks are running. Keep this panel open to update to v{0} when they finish."
 }

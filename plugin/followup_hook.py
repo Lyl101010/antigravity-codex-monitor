@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from codex_paths import codex_home, dsh_home, monitor_env
+from codex_paths import codex_home, dsh_home, monitor_env, monitor_connection
 from dispatch_log import locked, retry_sharing
 import routing
 import run_models
@@ -163,7 +163,8 @@ def use_server_home():
     # Expand artifact paths in the host profile, and worker data in the MCP profile.
     config = ROOT / "mcp_config.json"
     if config.is_file():
-        entry = json.loads(config.read_text(encoding="utf-8-sig"))["mcpServers"]["monitor"]
+        settings = json.loads(config.read_text(encoding="utf-8-sig"))
+        entry = settings["mcpServers"][monitor_connection(settings)]
         env = monitor_env(entry, ROOT)
         os.environ["CODEX_HOME"] = str(codex_home(env, cwd=ROOT))
         os.environ["DSH_HOME"] = str(dsh_home(env, cwd=ROOT))
@@ -182,6 +183,16 @@ def deliver(event, emit=None):
     watches = artifacts / ".monitor-followup"
     phase = event.get("hookEventName")
     safe_watches = watches.resolve() == artifacts / watches.name
+    if phase == "PreToolUse":
+        dispatch = timer_dispatch(event)
+        if dispatch:
+            use_server_home()
+            import event_followup
+            with routing.connection() as db:
+                if event_followup.watched(db, dispatch) and db.execute(
+                    "SELECT 1 FROM event_watches WHERE dispatch=? AND owner=?", (dispatch, conversation)).fetchone():
+                    return {"decision": "deny", "reason": "Monitor is already delivering events for this dispatch."}
+        return {"decision": "allow"}
     if phase == "PostToolUse" and safe_watches:
         dispatch = timer_dispatch(event)
         if dispatch:
@@ -211,6 +222,10 @@ def deliver(event, emit=None):
         remember_existing_directory(conversation, artifacts)
         with locked(watches / ".lock"):
             response = read_watches(artifacts, watches, conversation, prompt_dispatch(event.get("lastUserInput")))
+    import event_followup
+    notices = event_followup.upgrade_notices(conversation)
+    if notices:
+        response.setdefault("injectSteps", []).extend(notices)
     with routing.connection() as db:
         version = db.execute("PRAGMA user_version").fetchone()[0] if db else 0
         pending = ((version >= 8 and db.execute("SELECT 1 FROM jobs WHERE conversation=? AND origin='panel' AND panel_notified=0 LIMIT 1", (conversation,)).fetchone())

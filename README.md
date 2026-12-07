@@ -59,9 +59,9 @@
 - **随插件启用的默认主动派单规则**
   安装启用插件后，新对话会自动加载内置协作规则：Antigravity 默认专注架构规划、独立验收与总结汇报，遇到功能实现、重构、写脚本、补单测、批处理与可视化等工作会**默认主动派单**给当前执行器（Codex 或 DSH），无需每次手动提醒；1–3 行微小改动与快速只读查询由 Antigravity 直接完成，用户说「你直接改」「先讲方案」或「暂停」时严格遵从。如需深度自定义分工，可复制 `examples/codex-delegation-rule.md` 到全局规则目录覆盖或补充。
 - **派单后自动跟进**
-  在支持 `schedule` 且启用插件跟进钩子的 Antigravity 对话中，点选执行器后，定时器会自动把这一单的状态送回原对话。任务结束后，Antigravity 读取本对话的结果文件，核对交付并汇报。自动跟进无需单独授权查进度，定时模式每单最多跟进 20 次。定时唤醒按宿主的常规用量计。关闭跟进钩子时仍可在面板查看进度。
+  面板顶部直接显示当前派单的「事件通知」或「定时跟进」，每轮派单旁也会标注。默认优先使用事件通知。在 Antigravity App 的标准插件目录安装或升级时，安装器会为 Monitor 启用自己的 followup sidecar，由 App 自动启动。安装和升级都沿用 `monitor` 连接名。从 v2.4.6 升级时，已打开的桌面聊天可以直接派单。即使原连接仍由旧进程处理，新版也会为这笔派单登记事件通知。第一笔派单最多等待 30 秒，让 sidecar 启动。任务完成、失败、手动停止或需要回答时，插件会等原对话空闲后通知它。切换聊天和关闭面板都不影响投递，回复产生的子单会延续跟进。等待期间没有模型查单，也没有 20 次上限。处理回执按宿主常规用量计。[sidecar 配置说明](https://antigravity.google/docs/sidecars/#user-configuration-configjson)
 
-  想在任务完成、失败、手动停止或等待回答时立即收到消息，可以在 Antigravity App 中启用插件自带的 `antigravity-codex-monitor/followup` sidecar（[官方配置说明](https://antigravity.google/docs/sidecars/#user-configuration-configjson)），再说“这单用事件跟进”。插件等原对话空闲后按对话 ID 投递，切换聊天或关闭面板都能收到；回复问题后的续单会沿用同一模式。等待期间没有模型定时查单，也没有 20 次上限。处理实际回执按宿主常规用量计。安装参数 `--followup-mode event` 将事件设为默认，`--followup-mode timer` 恢复定时默认。未启用 sidecar 或当前宿主缺少 App 对话状态时，新派单会返回定时跟进。
+  派单时 sidecar 或当前 App 对话状态不可用，插件会使用定时跟进。该方式需要宿主的 `schedule` 和插件跟进钩子，每单最多检查 20 次，每次唤醒按宿主常规用量计。升级会保留已指定的定时模式和已明确关闭的 sidecar。安装参数 `--followup-mode timer` 可固定使用定时跟进，`--followup-mode auto` 恢复自动选择。
 
 - **Codex 专属 Fast 速度开关**  
   首次派单弹窗里，Fast 关闭时本单使用标准速度，打开后本单使用 Fast。手动切换 Fast 会记住当前对话的速度，后续 Codex 派单和续跑沿用该设置。顶栏的「随配置」可恢复使用项目速度。
@@ -116,7 +116,7 @@
 - **情况 A：本机已通过系统环境变量或全局配置跑通 `dsh headless`**（不是仅写在被 `.gitignore` 忽略的项目 `.env` 里）  
   无需额外配置，装好插件直接派单。
 - **情况 B：只在 DSH 桌面端里保存过 API Key**  
-  默认不会读取桌面端凭据。装完插件后，打开 `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`，在 `mcpServers.monitor.env` 里加上 `"ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"`（没有 `env` 就新建一个），保存后重启 Monitor MCP 即可：
+  默认不会读取桌面端凭据。装完插件后，打开 `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`，在 `mcpServers` 中找到启动参数含 `${PLUGIN_ROOT}/server.py` 的服务，在它的 `env` 里加上 `"ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"`（没有 `env` 就新建一个），保存后重启 Monitor MCP 即可：
   ```json
   "monitor": {
     "...": "...",
@@ -126,7 +126,7 @@
   }
   ```
   > **懒得手改 JSON？** 直接发给 Antigravity：  
-  > `请帮我在 ~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json 的 mcpServers.monitor.env 中添加 "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"（保留其他已有字段），改完告诉我。`
+  > `请帮我在 ~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json 内启动 server.py 的 MCP 服务的 env 中添加 "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"（保留其他已有字段），改完告诉我。`
   
   密钥全程由 DSH 自己的凭据服务读取，不用填进插件；以后面板更新或手动升级都会自动保留这项设置。
 - **情况 C：安装后提示找不到 DSH（便携版 / 非默认路径）**  
@@ -210,7 +210,7 @@ python install.py verify
 <details>
 <summary><strong>🛠️ 环境变量、便携版 CLI 路径与手动中止/归档命令（点击展开）</strong></summary>
 
-可在已安装插件目录 `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json` 的 `mcpServers.monitor.env` 中按需添加以下环境变量（改完重启 Monitor MCP 生效）：
+可在已安装插件目录 `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json` 中启动 `server.py` 的 MCP 服务的 `env` 里按需添加以下环境变量（改完重启 Monitor MCP 生效）：
 
 | 环境变量 | 作用 | 默认行为 |
 | :--- | :--- | :--- |

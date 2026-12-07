@@ -1,4 +1,5 @@
 import argparse
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -10,11 +11,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from plugin.monitor_language import active_language, localize, use_language
 from plugin import dsh_groups, updates
-from plugin.dispatch_log import retry_sharing
-from plugin.codex_paths import codex_home, dsh_home, monitor_env
+from plugin.dispatch_log import retry_sharing, worker_alive
+from plugin.codex_paths import codex_home, dsh_home, monitor_env, monitor_connection
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_TARGET = Path.home() / '.gemini/config/plugins/antigravity-codex-monitor'
@@ -81,8 +83,8 @@ def executor_report(target, entry, script, python):
 
 def doctor(args):
     config = args.target_dir / 'mcp_config.json'
-    entry = (json.loads(config.read_text(encoding='utf-8-sig')).get('mcpServers', {}).get('monitor', {})
-             if config.is_file() else {})
+    settings = json.loads(config.read_text(encoding='utf-8-sig')) if config.is_file() else {}
+    entry = settings.get('mcpServers', {}).get(monitor_connection(settings), {})
     python = discover_python(args.python or entry.get('command'))
     if not python and not args.python and entry.get('command'):
         python = discover_python()
@@ -126,7 +128,7 @@ def require_owned_plugin(target):
 
 
 def configured_homes(target, config):
-    entry = config.get('mcpServers', {}).get('monitor', {})
+    entry = config.get('mcpServers', {}).get(monitor_connection(config), {})
     service_env = monitor_env(entry, target)
     homes = {(Path.home() / name).resolve() for name in ('.codex', '.dsh')}
     for env in (service_env, os.environ):
@@ -219,9 +221,42 @@ def install(args):
             require_owned_plugin(target)
             config = read_install_config(target)
             active, protected = configured_homes(target, config)
+            previous = updates.version_number(updates.installed_version(target))
             with updates.idle_dispatches(active):
-                return install_locked(args, target, config, protected=protected)
+                result = install_locked(args, target, config, protected=protected)
+            if previous and previous < (2, 5, 0):
+                wait_for_upgraded_sidecar(target, active)
+            return result
         return install_locked(args, target)
+
+
+def wait_for_upgraded_sidecar(target, home, timeout=30):
+    """Release the dispatch lock before a sidecar and a connected legacy MCP share the ledger."""
+    if target.parent != DEFAULT_TARGET.resolve().parent or target.name != PLUGIN_NAME:
+        return
+    schema = Path.home()/'.gemini/antigravity/mcp'/(target.name+'_monitor')/'open_codex_monitor.json'
+    try:
+        if 'followup_mode' in json.loads(schema.read_bytes())['parameters']['properties']:
+            return
+        host = json.loads((target.parent.parent/'config.json').read_bytes())
+        if host['sidecars'][target.name+'/followup'].get('enabled') is not True:
+            return
+        env = read_install_config(target)['mcpServers']['monitor'].get('env', {})
+        if env.get('ANTIGRAVITY_MONITOR_FOLLOWUP_MODE') == 'timer':
+            return
+    except (KeyError, OSError, ValueError, TypeError):
+        return
+    ledger = home/'antigravity-monitor.sqlite'
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with closing(sqlite3.connect(ledger.as_uri()+'?mode=ro', uri=True, timeout=.15)) as db:
+                row = db.execute("SELECT pid FROM event_listeners WHERE owner='*'").fetchone()
+            if row and worker_alive(row[0]):
+                return
+        except sqlite3.OperationalError:
+            pass
+        time.sleep(.15)
 
 
 def hook_command(command):
@@ -241,6 +276,39 @@ def ensure_log_reader(python):
         raise RuntimeError(localize("安装压缩日志依赖失败，请用 {0} -m pip install -r requirements.txt 后重试", python))
 
 
+def configure_followup_sidecar(target, mode):
+    # Only installations in the App's discovery directory own a host sidecar entry.
+    if target.parent != DEFAULT_TARGET.resolve().parent or target.name != PLUGIN_NAME or mode == 'timer':
+        return
+    path = target.parent.parent / 'config.json'
+    key = target.name + '/followup'
+    for _ in range(5):
+        original = path.read_bytes() if path.exists() else None
+        config = json.loads(original.decode('utf-8-sig')) if original is not None else {}
+        if not isinstance(config, dict) or not isinstance(config.setdefault('sidecars', {}), dict):
+            raise ValueError('Invalid Antigravity sidecar configuration')
+        entry = config['sidecars'].setdefault(key, {})
+        if not isinstance(entry, dict):
+            raise ValueError('Invalid Monitor sidecar configuration')
+        if 'enabled' in entry:  # This includes a user's explicit opt-out.
+            return
+        entry['enabled'] = True
+        fd, name = tempfile.mkstemp(prefix='.monitor-sidecar-', dir=path.parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(config, stream, indent=2, ensure_ascii=False)
+                stream.write('\n')
+            if path.exists():
+                shutil.copymode(path, name)
+            if (path.read_bytes() if path.exists() else None) != original:
+                continue
+            retry_sharing(os.replace, name, path)
+            return
+        finally:
+            Path(name).unlink(missing_ok=True)
+    raise RuntimeError('Antigravity configuration changed during installation. Retry the update.')
+
+
 def install_locked(args, target, config=None, *, protected=()):
     previous = updates.installed_version(target)
     version = updates.installed_version(ROOT / 'plugin')
@@ -258,7 +326,16 @@ def install_locked(args, target, config=None, *, protected=()):
     config_file = target / 'mcp_config.json'
     if config is None:
         config = json.loads(config_file.read_text(encoding='utf-8-sig')) if config_file.is_file() else {}
-    monitor = config.setdefault('mcpServers', {}).setdefault('monitor', {})
+    servers = config.setdefault('mcpServers', {})
+    connection = monitor_connection(config)
+    monitor = servers.setdefault(connection, {})
+    app_install = target.parent == DEFAULT_TARGET.resolve().parent and target.name == PLUGIN_NAME
+    if app_install and connection != 'monitor':
+        # Migrate the local preview without changing settings of another MCP service.
+        if 'monitor' in servers:
+            raise ValueError('MCP registration monitor already belongs to another service.')
+        servers['monitor'] = servers.pop(connection)
+        connection = 'monitor'
     info = doctor(args)
     py = info['python']
     configured = monitor.get('command')
@@ -288,9 +365,15 @@ def install_locked(args, target, config=None, *, protected=()):
             for path in (executable, executable.parent.resolve() / executable.name, executable.resolve()):
                 if path.is_relative_to(target) and path != target:
                     protected.add(target / path.relative_to(target).parts[0])
+    if app_install:
+        launch_args = [arg for arg in launch_args if not arg.startswith('--monitor-connection=')]
     monitor.update(command=py['path'], args=launch_args)
     if getattr(args, 'followup_mode', None):
         monitor.setdefault('env', {})['ANTIGRAVITY_MONITOR_FOLLOWUP_MODE'] = args.followup_mode
+    elif target.parent == DEFAULT_TARGET.resolve().parent and target.name == PLUGIN_NAME:
+        # An older default timer was implicit. An explicit timer is already in the MCP environment.
+        monitor.setdefault('env', {}).setdefault('ANTIGRAVITY_MONITOR_FOLLOWUP_MODE',
+                                                os.environ.get('ANTIGRAVITY_MONITOR_FOLLOWUP_MODE', 'auto'))
     service_env = monitor_env(monitor, target)
     desktop_home = dsh_home(service_env, cwd=target, resolve=False)
     change = dsh_groups.desktop_change(target, data_home=desktop_home) if target == DEFAULT_TARGET.resolve() else None
@@ -298,10 +381,17 @@ def install_locked(args, target, config=None, *, protected=()):
         if expected:
             verify(argparse.Namespace(target_dir=target, python=py['path'], panel_only=True))
         dsh_groups.publish_desktop(change)
+        configure_followup_sidecar(target, service_env.get('ANTIGRAVITY_MONITOR_FOLLOWUP_MODE'))
 
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=f'.{target.name}-') as staging:
         staged = Path(staging)/'plugin'
         shutil.copytree(ROOT/'plugin', staged, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        if app_install:
+            owner = PLUGIN_NAME + '_' + connection
+            for instructions in (staged/'rules/AGENTS.md', staged/'skills/codex-worker/SKILL.md'):
+                with instructions.open('a', encoding='utf-8') as stream:
+                    stream.write(f'\nFor this installation, call Monitor tools on MCP server `{owner}`. '
+                                 'Use this registered server when continuing a chat opened before an upgrade.\n')
         inventory = sorted(path.relative_to(staged).as_posix() for path in staged.rglob('*') if path.is_file())
         (staged / PACKAGE_FILES).write_text(json.dumps(inventory), encoding='utf-8')
         migration = notice or updates.read_notice(target)
@@ -318,11 +408,17 @@ def install_locked(args, target, config=None, *, protected=()):
         hooks_path = staged/'hooks.json'
         hooks = json.loads(hooks_path.read_text(encoding='utf-8'))
         commands = [(hooks['monitor-conversation']['PreToolUse'][0]['hooks'][0], 'scripts/conversation.py'),
+                    (hooks['monitor-followup']['PreToolUse'][0]['hooks'][0], 'followup_hook.py'),
                     (hooks['monitor-followup']['PostToolUse'][0]['hooks'][0], 'followup_hook.py'),
                     (hooks['monitor-followup']['PreInvocation'][0], 'followup_hook.py')]
         for handler, script in commands:
             command = [py['path'], str(target / script)]
+            if app_install and script == 'scripts/conversation.py':
+                command.append(owner)
             handler['command'] = hook_command(command)
+        if app_install:
+            rule = hooks['monitor-conversation']['PreToolUse'][0]
+            rule['matcher'] = rule['matcher'].replace('(antigravity.codex.monitor|monitor)', '(' + owner.replace('-', '.') + '|monitor)')
         hooks_path.write_text(json.dumps(hooks, indent=2)+'\n', encoding='utf-8')
         if os.name != 'nt':
             (staged/'scripts/run-codex.sh').chmod(0o755)
@@ -368,7 +464,7 @@ def install_locked(args, target, config=None, *, protected=()):
 def verify(args):
     target = check_target(args.target_dir)
     config = json.loads((target/'mcp_config.json').read_text(encoding='utf-8-sig'))
-    entry = config['mcpServers']['monitor']
+    entry = config['mcpServers'][monitor_connection(config)]
     command = args.python or entry['command']
     cmd = [command] + [x.replace('${PLUGIN_ROOT}', str(target)) for x in entry['args']]
     env = {**monitor_env(entry, target), 'ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY': '1'}
@@ -464,7 +560,7 @@ def uninstall_locked(target):
         with updates.idle_dispatches(active):
             change = None
             if target == DEFAULT_TARGET.resolve():
-                entry = config.get('mcpServers', {}).get('monitor', {})
+                entry = config.get('mcpServers', {}).get(monitor_connection(config), {})
                 desktop_home = dsh_home(monitor_env(entry, target), cwd=target, resolve=False)
                 try:
                     change = dsh_groups.desktop_change(target, enable=False, data_home=desktop_home)
@@ -512,8 +608,8 @@ def main(argv=None):
     common.add_argument('--lang', choices=('zh-CN', 'en'), default='zh-CN', help='安装提示语言 / Installer language')
     common.add_argument('--json', action='store_true')
     common.add_argument('--panel-only', action='store_true', help='Verify just the MCP tools and panel (no executors required)')
-    common.add_argument('--followup-mode', choices=('timer', 'event'),
-                        help='Automatic follow-up for new dispatches (default: timer)')
+    common.add_argument('--followup-mode', choices=('auto', 'timer', 'event'),
+                        help='Automatic follow-up for new dispatches (default: auto)')
     common.add_argument('--force', action='store_true')
     common.add_argument('--update-from', help='Apply a panel update only to this installed version and verify before committing')
     parser = argparse.ArgumentParser(parents=[common])

@@ -26,6 +26,15 @@ def dsh_home(env=None, *, cwd=None, resolve=True):
     return _data_home("DSH_HOME", "~/.dsh", env, cwd=cwd, resolve=resolve)
 
 
+def monitor_connection(config):
+    """Find the installer-owned registration, including the original unversioned entry."""
+    for name, entry in config.get("mcpServers", {}).items():
+        args = entry.get("args") if isinstance(entry, dict) else None
+        if isinstance(args, list) and "${PLUGIN_ROOT}/server.py" in args and "--monitor-connection=" + name in args:
+            return name
+    return "monitor"
+
+
 def monitor_env(entry, target):
     return {**os.environ, **{k: str(v).replace('${PLUGIN_ROOT}', str(target))
                              for k, v in entry.get('env', {}).items()}}

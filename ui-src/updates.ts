@@ -99,7 +99,7 @@ export function wireUpdates(call: Call) {
     }
     const available = state.available_version;
     bar.hidden = !actionError && !state.reload_required && !waiting && !installing;
-    const reload = tr("已安装 v{0}。重新加载 Monitor MCP 或重启 Antigravity 后生效。", state.installed_version);
+    const reload = tr("已安装 v{0}。此面板仍连接升级前的服务。", state.installed_version);
     message.textContent = installing ? tr("正在下载、安装并验证新版…")
       : waiting ? tr("任务还在运行。完成后将更新到 v{0}，等待期间请保持面板打开。", waiting)
       : state.reload_required ? reload : actionError;

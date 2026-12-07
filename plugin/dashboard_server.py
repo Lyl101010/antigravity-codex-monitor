@@ -1245,9 +1245,9 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
     with routing.connection() as db:
         if db is not None and db.execute("PRAGMA user_version").fetchone()[0] < 9:
             return compute_fingerprint(session_id, dispatch_id)
-        rows = db.execute("""SELECT id,executor,status,updated,attempt_id,cancel_requested,interaction_revision,
-            native_rollout_path,coalesce(native_session_id,json_extract(trace,'$.session_id'),resume),native_turn_id
-            FROM jobs WHERE conversation=? ORDER BY id""", (conversation,)).fetchall() if db else []
+        rows = db.execute(f"""SELECT id,executor,status,updated,attempt_id,cancel_requested,interaction_revision,
+            native_rollout_path,coalesce(native_session_id,json_extract(trace,'$.session_id'),resume),native_turn_id,
+            {routing.followup_mode_column(db)} FROM jobs WHERE conversation=? ORDER BY id""", (conversation,)).fetchall() if db else []
     ids = {r[0] for r in rows} | {item.dispatch for item in legacy}
     sessions = {r[8] for r in rows if r[1] == "codex" and r[8]} | {item.session for item in legacy}
     ledger = _launcher_snapshot(DISPATCH_LOG, _dispatch_log_stat())

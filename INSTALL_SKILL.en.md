@@ -22,11 +22,13 @@ python3 install.py install --lang en --json
 python3 install.py verify --lang en --json
 ```
 
+In the standard Antigravity App plugin directory the installer enables Monitor’s followup sidecar. The App starts it automatically. The MCP connection name stays `monitor` across upgrades. After the upgrade returns, the first dispatch can be submitted in the existing chat. The first dispatch waits for the sidecar to become ready. An explicit timer selection or disabled sidecar is preserved.
+
 For an existing installation, wait for active tasks to finish, then use `install --force --lang en` from the new ZIP. To select a Python interpreter explicitly, add `--python "/absolute/path/to/python"`. The default destination is `~/.gemini/config/plugins/antigravity-codex-monitor`. Verification opens an MCP connection to the installed plugin. Look for `"verified": true`, a nonempty HTML resource and the Monitor tools. The `--panel-only` option verifies the panel when no executor is available.
 
 ## Open the English panel
 
-Reload Monitor MCP or restart Antigravity. Open Codex Monitor in the side pane. On first use the panel shows Simplified Chinese. Choose **⋯ → Language / 语言 → English**. A wide panel has the same control beside the theme button. The first-dispatch dialog also has a language button. The choice is shared across chats on this installation and survives upgrades. Installer `--lang en` applies to the current command.
+Open Codex Monitor in the side pane. On first use the panel shows Simplified Chinese. Choose **⋯ → Language / 语言 → English**. A wide panel has the same control beside the theme button. The first-dispatch dialog also has a language button. The choice is shared across chats on this installation and survives upgrades. Installer `--lang en` applies to the current command.
 
 ## Uninstall
 

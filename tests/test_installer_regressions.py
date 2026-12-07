@@ -31,6 +31,59 @@ class InstallerRegressions(unittest.TestCase):
         self.addCleanup(env.stop)
         self.args = argparse.Namespace(target_dir=self.target, python=None, force=True, update_from=None)
 
+    def test_upgrade_configures_only_monitor_sidecar_and_preserves_explicit_choices(self):
+        target = self.base / "config/plugins" / install.PLUGIN_NAME
+        target.mkdir(parents=True)
+        host = target.parent.parent / "config.json"
+        key = target.name + "/followup"
+        previous = {"other": [1,2], "plugins": {"second": {"enabled": True}},
+                    "sidecars": {"other-plugin/report": {"enabled": False}, key: {"projectId": "keep"}}}
+        host.write_text(json.dumps(previous))
+        with patch.object(install, "DEFAULT_TARGET", target):
+            install.configure_followup_sidecar(target, "timer")
+            self.assertEqual(json.loads(host.read_bytes()), previous)
+            install.configure_followup_sidecar(target, "auto")
+            previous["sidecars"][key]["enabled"] = True
+            self.assertEqual(json.loads(host.read_bytes()), previous)
+            previous["sidecars"][key]["enabled"] = False
+            host.write_text(json.dumps(previous))
+            install.configure_followup_sidecar(target, "auto")
+            self.assertEqual(json.loads(host.read_bytes()), previous)
+
+    def test_app_upgrade_keeps_monitor_name_and_explicit_timer(self):
+        target = self.base / "config/plugins" / install.PLUGIN_NAME
+        target.mkdir(parents=True)
+        manifest = {"name": install.PLUGIN_NAME, "version": "2.4.6"}
+        (target / "plugin.json").write_text(json.dumps(manifest))
+        unrelated = {"command": "other", "disabled": True}
+        original = {"args": ["${PLUGIN_ROOT}/server.py", "--enable-http"], "timeout": 82,
+                    "env": {"ANTIGRAVITY_MONITOR_FOLLOWUP_MODE": "timer"}}
+        config = target / "mcp_config.json"
+        config.write_text(json.dumps({"mcpServers": {"monitor": original, "extra": unrelated}}))
+        self.args.target_dir = target
+        info = {"python": {"path": sys.executable}, "standalone_skill_conflict": False}
+        before = updates.MonitorUpdates(target)
+        with patch.object(install, "DEFAULT_TARGET", target), patch.object(install, "doctor", return_value=info):
+            install.install(self.args)
+            saved = json.loads(config.read_bytes())
+            self.assertTrue(before.local_state()["reload_required"])
+            name = install.monitor_connection(saved)
+            self.assertEqual(name, "monitor")
+            self.assertEqual(set(saved["mcpServers"]), {name, "extra"})
+            self.assertEqual(saved["mcpServers"]["extra"], unrelated)
+            entry = saved["mcpServers"][name]
+            self.assertEqual(entry["env"], original["env"])
+            self.assertEqual(entry["timeout"], 82)
+            self.assertEqual(entry["args"], original["args"])
+            self.assertFalse((target.parent.parent / "config.json").exists())
+            preview = json.loads(config.read_bytes())
+            preview_entry = preview["mcpServers"].pop(name)
+            preview_entry["args"].append("--monitor-connection=v2_5_0")
+            preview["mcpServers"]["v2_5_0"] = preview_entry
+            config.write_text(json.dumps(preview))
+            install.install(self.args)
+            self.assertEqual(json.loads(config.read_bytes()), saved)
+
     def test_upgrade_preserves_nested_interpreter_and_rolls_back_on_failure(self):
         nested = self.target / ".venv"
         venv.EnvBuilder(with_pip=False, system_site_packages=True, symlinks=os.name != "nt").create(nested)

@@ -23,8 +23,8 @@ def watched(db, dispatch):
     return db.execute("SELECT 1 FROM event_watches WHERE dispatch=?", (dispatch,)).fetchone() is not None
 
 
-def enabled():
-    return os.environ.get("ANTIGRAVITY_MONITOR_FOLLOWUP_MODE", "timer") == "event"
+def requested_mode(override=""):
+    return override or os.environ.get("ANTIGRAVITY_MONITOR_FOLLOWUP_MODE", "auto")
 
 
 def host_state(conversation):
@@ -64,15 +64,106 @@ def install_schema(db):
         SELECT NEW.id,owner FROM event_watches WHERE dispatch=NEW.parent_dispatch_id AND owner=NEW.conversation; END""")
 
 
+def legacy_table(db):
+    return db is not None and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='event_upgrade_calls'").fetchone() is not None
+
+
+def arm_upgrade_call(conversation, dispatch):
+    """The v2.4.6 MCP process can still insert its first job after the files are upgraded."""
+    routing.identity(conversation)
+    routing.identity(dispatch)
+    if not host_state(conversation)[0]:
+        return False
+    with routing.connection(True) as db:
+        if not listener_ready(db):
+            return False
+        if db.execute("SELECT 1 FROM jobs WHERE id=?", (dispatch,)).fetchone():
+            return watched(db, dispatch) and db.execute(
+                "SELECT owner FROM event_watches WHERE dispatch=?", (dispatch,)).fetchone()[0] == conversation
+        db.execute("""CREATE TABLE IF NOT EXISTS event_upgrade_calls (
+            owner TEXT, dispatch TEXT, created INTEGER NOT NULL, submitted INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(owner,dispatch))""")
+        db.execute("""CREATE TRIGGER IF NOT EXISTS event_upgrade_submit AFTER INSERT ON jobs
+            WHEN EXISTS (SELECT 1 FROM event_upgrade_calls WHERE owner=NEW.conversation AND dispatch=NEW.id
+                AND submitted=0 AND created >= NEW.created-120000)
+            BEGIN
+                INSERT OR IGNORE INTO event_watches(dispatch,owner) VALUES (NEW.id,NEW.conversation);
+                UPDATE event_upgrade_calls SET submitted=1 WHERE owner=NEW.conversation AND dispatch=NEW.id;
+            END""")
+        now = routing.now_ms()
+        db.execute("""DELETE FROM event_upgrade_calls WHERE created<? AND
+            (submitted=0 OR NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id=event_upgrade_calls.dispatch
+            AND jobs.conversation=event_upgrade_calls.owner AND status IN ('pending','running')))""", (now-120000,))
+        db.execute("INSERT OR REPLACE INTO event_upgrade_calls(owner,dispatch,created) VALUES (?,?,?)",
+                   (conversation, dispatch, now))
+        port = db.execute("SELECT port FROM event_listeners WHERE owner='*'").fetchone()[0]
+    signal((port,))
+    return True
+
+
+def upgrade_notices(conversation):
+    with routing.connection() as db:
+        if not legacy_table(db) or not db.execute(
+            "SELECT 1 FROM event_upgrade_calls WHERE owner=? AND submitted=1", (conversation,)).fetchone():
+            return []
+    with routing.connection(True) as db:
+        ids = [row[0] for row in db.execute("""SELECT u.dispatch FROM event_upgrade_calls u
+            JOIN event_watches w ON w.owner=u.owner AND w.dispatch=u.dispatch
+            WHERE u.owner=? AND u.submitted=1""", (conversation,))]
+        db.execute("UPDATE event_upgrade_calls SET submitted=2 WHERE owner=? AND submitted=1", (conversation,))
+    return [{"systemMessage": {"systemMessage": f"Monitor dispatch {dispatch} is registered for event delivery. "
+             "Wait for Monitor's receipt in this chat. Do not schedule a timer for this dispatch."}} for dispatch in ids]
+
+
 def register(conversation, dispatch):
     with routing.connection(True) as db:
         return register_in_transaction(db, conversation, dispatch)
 
 
-def register_in_transaction(db, conversation, dispatch):
-    install_schema(db)
+def listener_ready(db):
+    if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='event_listeners'").fetchone():
+        return False
     listener = db.execute("SELECT pid FROM event_listeners WHERE owner='*'").fetchone()
-    if not listener or not routing.worker_alive(listener[0]):
+    return bool(listener and routing.worker_alive(listener[0]))
+
+
+def available(db, conversation):
+    return listener_ready(db) and bool(host_state(conversation)[0])
+
+
+def wait_for_start(conversation, dispatch, mode, timeout=30):
+    if requested_mode(mode) not in ("auto", "event"):
+        return
+    root = Path(__file__).resolve().parent
+    config_dir = Path.home() / ".gemini/config"
+    if root.parent != (config_dir / "plugins").resolve() or not host_state(conversation)[0]:
+        return
+    try:
+        config = json.loads((config_dir / "config.json").read_text(encoding="utf-8-sig"))
+        enabled = config["sidecars"][root.name + "/followup"]["enabled"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if enabled is not True:
+        return
+    # The sidecar registers under the same SQLite writer lock used to submit a dispatch.
+    # Wait outside that lock and release each read before checking again.
+    deadline = time.monotonic() + timeout
+    while True:
+        with routing.connection() as db:
+            if listener_ready(db):
+                return
+            if (db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone()
+                    and db.execute("SELECT 1 FROM jobs WHERE id=?", (dispatch,)).fetchone()):
+                return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(.15, remaining))
+
+
+def register_in_transaction(db, conversation, dispatch):
+    if not available(db, conversation):
         return False
     # Include a fast panel continuation created between dispatch submission and registration.
     db.execute("""WITH RECURSIVE chain(id) AS (
@@ -91,8 +182,8 @@ def switch(conversation, dispatch, mode):
     with routing.connection(True) as db:
         if not db.execute("SELECT 1 FROM jobs WHERE id=? AND conversation=?", (dispatch, conversation)).fetchone():
             raise ValueError("Dispatch not found in this conversation.")
-        if mode == "event":
-            if host_state(conversation)[0] and register_in_transaction(db, conversation, dispatch):
+        if mode in ("auto", "event"):
+            if register_in_transaction(db, conversation, dispatch):
                 result["followup_mode"] = "event"
                 return result
             result["followup_fallback"] = "Monitor event sidecar or App conversation status unavailable."
@@ -260,12 +351,17 @@ def serve(agentapi, events_dir):
                 with routing.connection() as db:
                     owners = [r[0] for r in db.execute("""SELECT owner FROM event_watches WHERE dirty=1
                         UNION SELECT owner FROM event_outbox JOIN event_watches USING(dispatch)""")]
+                    # A still-loaded v2.4.6 writer does not signal the socket after a commit.
+                    active_legacy = legacy_table(db) and db.execute("""SELECT 1 FROM event_upgrade_calls u
+                        LEFT JOIN jobs j ON j.id=u.dispatch AND j.conversation=u.owner
+                        WHERE (u.submitted=0 AND u.created>=?) OR j.status IN ('pending','running') LIMIT 1""",
+                        (routing.now_ms()-120000,)).fetchone()
                 for owner in owners:
                     try:
                         process_owner(owner, idle_since, agentapi, events_dir)
                     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
                         print(f"Monitor delivery pending for {owner}: {exc}", file=sys.stderr, flush=True)
-                sock.settimeout(.35 if owners else 60)
+                sock.settimeout(.35 if owners or active_legacy else 60)
                 try:
                     sock.recv(1024)
                 except socket.timeout:

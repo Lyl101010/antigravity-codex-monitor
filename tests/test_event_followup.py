@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -100,6 +101,29 @@ print(json.dumps({'response':payload}))
     def journal_entries(self):
         return [json.loads(p.read_bytes())["payload"]["sendMessage"] for p in self.journal.glob("*.json")]
 
+    def test_retained_server_arms_only_the_requested_conversation_and_dispatch(self):
+        self.launch()
+        self.assertTrue(events.arm_upgrade_call(self.owner, "from-old"))
+        self.add_job("unrelated")
+        self.add_job("from-old")
+        with routing.connection() as db:
+            self.assertTrue(events.watched(db, "from-old"))
+            self.assertFalse(events.watched(db, "unrelated"))
+        schedule = {"hookEventName":"PreToolUse", "conversationId":self.owner,
+                    "artifactDirectoryPath":str(self.brain/self.owner),
+                    "toolCall":{"name":"schedule","args":{"DurationSeconds":30,"Prompt":"Monitor-Dispatch: from-old"}}}
+        self.assertEqual(followup_hook.deliver(schedule)["decision"], "deny")
+        schedule["toolCall"]["args"]["Prompt"] = "Monitor-Dispatch: unrelated"
+        self.assertEqual(followup_hook.deliver(schedule)["decision"], "allow")
+        self.assertEqual(events.upgrade_notices("other"), [])
+        self.assertEqual(len(events.upgrade_notices(self.owner)), 1)
+        self.assertEqual(events.upgrade_notices(self.owner), [])
+        with patch.object(routing, "executable", return_value="executor"):
+            self.assertTrue(events.arm_upgrade_call(self.owner, "from-new"))
+            routing.prepare(self.owner, "from-new", "test", str(self.root), followup_mode="timer")
+        with routing.connection() as db:
+            self.assertFalse(events.watched(db, "from-new"))
+
     def test_persistent_sidecar_routes_after_idle_and_inherits_child(self):
         self.set_host("CASCADE_RUN_STATUS_RUNNING")
         self.launch()
@@ -174,6 +198,74 @@ print(json.dumps({'response':payload}))
         self.assertEqual(len(messages), 26)
         self.assertEqual(sum("awaiting_user" in m for m in messages), 25)
         self.assertEqual(sum("completed" in m for m in messages), 1)
+
+    @patch.object(routing, "executable", return_value="test-executor")
+    def test_auto_submission_chooses_once_and_reports_actual_method(self, _executable):
+        import server
+        def submit(dispatch, **options):
+            result = server.open_codex_monitor(conversation_id=self.owner, prompt="check", dispatch_id=dispatch,
+                                               cwd=str(self.root), **options)
+            self.assertFalse(result.isError, result.content)
+            return result.structuredContent
+
+        os.environ.pop("ANTIGRAVITY_MONITOR_FOLLOWUP_MODE", None)
+        routing.cancel_pending(self.owner, "first")
+        initial = submit("fallback")
+        self.assertEqual(initial["followup_mode"], "timer")
+        self.assertEqual(initial["pending_choice"]["followup_mode"], "timer")
+        with routing.connection(True) as db:
+            db.execute("INSERT INTO event_listeners VALUES ('*',1,?)", (os.getpid(),))
+        self.assertEqual(submit("fallback")["followup_mode"], "timer")
+        self.assertEqual(submit("ready")["followup_mode"], "event")
+        self.assertEqual(submit("forced", followup_mode="timer")["followup_mode"], "timer")
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_FOLLOWUP_MODE="timer"):
+            self.assertEqual(submit("policy")["followup_mode"], "timer")
+            self.assertEqual(submit("override", followup_mode="auto")["followup_mode"], "event")
+        self.assertEqual(events.switch(self.owner, "fallback", "auto")["followup_mode"], "event")
+        with routing.connection() as db:
+            modes = dict(db.execute(f"SELECT id, {routing.followup_mode_column(db)} FROM jobs"))
+        self.assertEqual(modes["ready"], "event")
+        self.assertEqual(modes["forced"], "timer")
+        with routing.connection(True) as db:
+            db.execute("DELETE FROM event_listeners")
+            db.execute("UPDATE jobs SET executor='codex', status='completed', started=1, trace=? WHERE id='ready'",
+                       (json.dumps({"session_id":"native-ready","workdir":str(self.root)}),))
+        panel = server.open_codex_monitor(conversation_id=self.owner, dispatch_id="ready").structuredContent
+        turn, = [t for session in panel["sessions"] for t in session["turns"] if t.get("dispatch_id") == "ready"]
+        self.assertEqual(turn["followup_mode"], "event")
+        with patch.object(routing, "start_job"):
+            routing.continue_dispatch(self.owner, "ready", "child", "continue")
+        with routing.connection() as db:
+            self.assertFalse(events.watched(db, "child"))
+            self.assertTrue(events.watched(db, "ready"))
+
+    def test_first_dispatch_waits_for_delayed_sidecar_without_blocking_registration(self):
+        folder = self.root / ".gemini/config/plugins" / "antigravity-codex-monitor"
+        folder.mkdir(parents=True)
+        (folder.parent.parent / "config.json").write_text(json.dumps({
+            "sidecars": {folder.name + "/followup": {"enabled": True}}}))
+        waiting = threading.Event()
+        original = events.listener_ready
+        def observe(db):
+            value = original(db)
+            if not value:
+                waiting.set()
+            return value
+        def start_listener():
+            if waiting.wait(5):
+                with routing.connection(True) as db:
+                    db.execute("INSERT INTO event_listeners VALUES ('*',1,?)", (os.getpid(),))
+        worker = threading.Thread(target=start_listener)
+        worker.start()
+        try:
+            with patch.object(events, "__file__", str(folder/"event_followup.py")), \
+                    patch.object(events, "listener_ready", side_effect=observe), \
+                    patch.object(routing, "executable", return_value="test-executor"):
+                receipt = routing.prepare(self.owner, "cold-first", "go", str(self.root), followup_mode="auto")
+            with routing.connection() as db:
+                self.assertTrue(events.watched(db, receipt["dispatch_id"]))
+        finally:
+            worker.join(6)
 
     def test_mode_switch_and_unavailable_sidecar(self):
         import server
