@@ -114,6 +114,7 @@ type DashboardState = {
   dsh_model_policy?: 'inherit_only' | 'allow_override';
   default_dsh_model?: string | null;
   next_dsh_effort?: string | null;
+  dsh_allow_subagents?: boolean;
   model_policy_managed?: boolean;
   next_codex_effort?: string | null;
   default_codex_model?: string | null;
@@ -132,7 +133,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.5.0' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.6.0' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -837,6 +838,12 @@ function commandProgressRail(waiting: boolean, started?: number | null): string 
 
 function setLiveBadge(live: boolean, label: string): void {
   if (!live) freezeClocks(true);
+  const root = document.documentElement;
+  if (root?.dataset) {
+    root.dataset.syncStatus = live ? 'live' : 'offline';
+    root.dataset.syncLabelKey = label;
+    root.dataset.syncLabel = tr(label);
+  }
   const pill = document.getElementById('live-pill');
   const txt = document.getElementById('live-text');
   if (!pill || !txt) return;
@@ -1065,7 +1072,8 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     menuReset.disabled = choiceBusy || !bound || state.executors?.codex.available === false;
   }
   const hideAccess = !app || state.write_sandbox !== 'full-access';
-  document.getElementById('full-access-note')!.hidden = hideAccess;
+  const fullAccess = document.getElementById('full-access-note');
+  if (fullAccess) fullAccess.hidden = hideAccess;
   const menuAccess = document.getElementById('menu-access-note');
   if (menuAccess) menuAccess.hidden = hideAccess;
   const dialog = document.getElementById('first-choice') as HTMLDialogElement;
@@ -1165,7 +1173,7 @@ async function confirmDispatch(executor: Executor): Promise<void> {
   }
 }
 
-async function submitSetting(name: string, args: Record<string, string>): Promise<boolean> {
+async function submitSetting(name: string, args: Record<string, unknown>): Promise<boolean> {
   const defaults = name === 'save_new_chat_models';
   if (!app || choiceBusy || (defaults ? !state.new_chat_defaults : !state.conversation_id)) return false;
   const conversation = state.conversation_id;
@@ -1741,13 +1749,27 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       // Fixed speaker positions: Codex is ALWAYS on the LEFT, Antigravity is ALWAYS on the RIGHT
       const standalone = (t.direction || sess.direction) === 'local_codex';
       const panelReply = received.origin === 'panel';
-      const dispatcherName = panelReply ? tr("面板回复") : standalone ? tr("本机用户") : 'Antigravity';
+      const dispatcherName = standalone ? tr("本机用户") : 'Antigravity';
       const dispatcherAvatar = standalone ? '⌘' : GEMINI_SVG;
       const dispatcherAvatarCls = 'avatar-ag';
       const dispatcherOnLeft = false;
 
       const executorName = executorLabel(executor);
-      const dispatcherLabel = standalone || panelReply ? '' : runLabel(t.dispatcher_model, t.dispatcher_effort, t.status);
+      let inheritedModel = t.dispatcher_model;
+      let inheritedEffort = t.dispatcher_effort;
+      if (panelReply && (!inheritedModel || !inheritedEffort)) {
+        for (let j = idx - 1; j >= 0; j--) {
+          const prev = sess.turns[j];
+          if (!inheritedModel && prev?.dispatcher_model) inheritedModel = prev.dispatcher_model;
+          if (!inheritedEffort && prev?.dispatcher_effort) inheritedEffort = prev.dispatcher_effort;
+          if (inheritedModel && inheritedEffort) break;
+        }
+      }
+      const dispatcherLabel = standalone
+        ? ''
+        : panelReply
+          ? (inheritedModel || inheritedEffort ? runLabel(inheritedModel, inheritedEffort, t.status) : '')
+          : runLabel(t.dispatcher_model, t.dispatcher_effort, t.status);
       const execLabel = runLabel(turnModel(t), t.effort, t.status, executor === 'codex' && ['priority', 'fast'].includes(t.service_tier || ''));
       const executorAvatar = executor === 'dsh' ? DSH_SVG : OPENAI_SVG;
       const executorAvatarCls = 'avatar-cx';
@@ -1853,6 +1875,14 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
         .map((ev, eIdx) => {
           const eKey = ev.kind === 'command' && ev.call_id ? `${tKey}:call:${ev.call_id}` : `${tKey}:ev:${before + eIdx}`;
           if (ev.kind === 'commentary') {
+            const steerMatch = ev.text.match(/^(?:插队指令已送达：|Steer delivered:\s*)/);
+            if (steerMatch) {
+              return `
+                <div class="step step-note step-steer">
+                  <span class="steer-badge">${tr("插队已送达")}</span>
+                  <div class="step-text">${formatRichText(ev.text.slice(steerMatch[0].length))}</div>
+                </div>`;
+            }
             return `
               <div class="step step-note">
                 <span class="step-icon">💭</span>
@@ -1993,7 +2023,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       const owned = received.conversation_id && (!hostConversation || received.conversation_id === hostConversation);
       const composing = parent && owned && !received.pending_questions?.length && (canContinue(received) ||
         (received === latest && (received.worker_running || received.status === 'running')) || replyDrafts.has(parent));
-      return `<div class="round-pair${finishing ? ' finishing-turn' : ''}" data-executor="${executor}">${agBubble}${codexBubble}
+      return `<div class="round-pair${finishing ? ' finishing-turn' : ''}" data-executor="${executor}"${received.origin ? ` data-origin="${esc(received.origin)}"` : ''}>${agBubble}${codexBubble}
         ${parent && received.conversation_id ? questionCards(received, !!owned) : ''}
         ${composing ? `<form class="reply-compose" data-parent="${esc(parent)}">
           <textarea rows="2" required data-editor="reply:${esc(parent)}" maxlength="1000000" aria-label="${tr("回复本轮")}" placeholder="${tr("写下给执行器的回复…")}"></textarea>
@@ -2392,6 +2422,8 @@ function displayLanguage(next: Language): void {
   translateShell(next);
   render();
   applyTheme(document.documentElement.dataset.theme);
+  const labelKey = document.documentElement.dataset.syncLabelKey;
+  if (labelKey) document.documentElement.dataset.syncLabel = tr(labelKey);
   const badge = document.getElementById('live-text');
   if (badge?.dataset.label) badge.textContent = tr(badge.dataset.label);
   releasePanel?.redraw();
@@ -2538,7 +2570,7 @@ function syncModelSelection(saved: string): void {
   }
 }
 
-type ModelEdits = {policy?: NonNullable<DashboardState['codex_model_policy']>; model?: string; effort?: string};
+type ModelEdits = {policy?: NonNullable<DashboardState['codex_model_policy']>; model?: string; effort?: string; allow_subagents?: boolean};
 let modelDraft: ModelEdits = {};
 let toolbarModelExecutor: Executor = 'codex';
 let dialogModelExecutor: Executor = 'codex';
@@ -2552,9 +2584,9 @@ function emptyModelExecutors(): Executor[] {
 
 function settingsFor(executor: Executor) {
   if (executor === 'dsh') return {policy: state.dsh_model_policy, model: state.default_dsh_model,
-    effort: state.next_dsh_effort, managed: false, requested: null};
+    effort: state.next_dsh_effort, allow_subagents: state.dsh_allow_subagents ?? true, managed: false, requested: null};
   return {policy: state.codex_model_policy, model: state.default_codex_model, effort: state.next_codex_effort,
-    managed: !!state.model_policy_managed, requested: state.pending_choice?.requested_codex_model};
+    allow_subagents: true, managed: !!state.model_policy_managed, requested: state.pending_choice?.requested_codex_model};
 }
 
 function editedModelSettings() {
@@ -2571,7 +2603,8 @@ function editedModelSettings() {
   let effort = modelDraft.effort ?? saved.effort ?? '';
   if ((policy !== saved.policy || policy === 'allow_override' && model !== (saved.model || ''))
       && row?.efforts?.length && !row.efforts.includes(effort)) effort = '';
-  return {policy, model, effort, row, configured};
+  const allow_subagents = dialogModelExecutor === 'dsh' ? (modelDraft.allow_subagents ?? saved.allow_subagents) : true;
+  return {policy, model, effort, allow_subagents, row, configured};
 }
 
 function editModelSettings(changes: ModelEdits): void {
@@ -2580,6 +2613,7 @@ function editModelSettings(changes: ModelEdits): void {
   if (modelDraft.policy === saved.policy) delete modelDraft.policy;
   if (modelDraft.model === (saved.model || '')) delete modelDraft.model;
   if (modelDraft.effort === (saved.effort || '')) delete modelDraft.effort;
+  if (modelDraft.allow_subagents === saved.allow_subagents) delete modelDraft.allow_subagents;
   modelError = '';
   syncModelSettings(true);
 }
@@ -2611,9 +2645,18 @@ function syncModelSettings(available: boolean): void {
   const edit = editedModelSettings();
   document.getElementById('model-title')!.textContent = state.new_chat_defaults
     ? tr("新对话的 {0} 默认模型", executorLabel(dialogModelExecutor)) : tr("{0} 模型", executorLabel(dialogModelExecutor));
-  for (const id of ['model-preset-label', 'effort-title', 'next-effort']) {
+  for (const id of ['model-preset-label', 'effort-title', 'next-effort', 'dsh-subagent-title']) {
     const field = document.getElementById(id);
     if (field) field.title = state.new_chat_defaults ? tr("新对话的默认模型") : tr("仅当前对话生效");
+  }
+  const subSection = document.getElementById('dsh-subagent-section');
+  const subToggle = document.getElementById('dsh-allow-subagents') as HTMLButtonElement | null;
+  if (subSection && subToggle) {
+    subSection.hidden = dialogModelExecutor !== 'dsh';
+    subToggle.disabled = choiceBusy;
+    subToggle.setAttribute('aria-checked', String(edit.allow_subagents));
+    const subState = document.getElementById('dsh-subagent-state');
+    if (subState) subState.textContent = edit.allow_subagents ? tr("开") : tr("关");
   }
   const custom = edit.policy === 'allow_override';
   for (const button of dialog.querySelectorAll<HTMLButtonElement>('[data-model-policy]')) {
@@ -2906,6 +2949,13 @@ function wireModelSettings(): void {
     event.preventDefault();
     confirm.focus();
   };
+  const subToggle = document.getElementById('dsh-allow-subagents') as HTMLButtonElement | null;
+  if (subToggle) {
+    subToggle.onclick = () => {
+      if (choiceBusy || dialogModelExecutor !== 'dsh') return;
+      editModelSettings({allow_subagents: !editedModelSettings().allow_subagents});
+    };
+  }
   confirm.onclick = async () => {
     if (choiceBusy) return;
     if (!manualForm.hidden && input.value !== input.defaultValue) {
@@ -2920,12 +2970,13 @@ function wireModelSettings(): void {
       modelDraft.model = model;
     }
     input.setAttribute('aria-invalid', 'false');
-    const {policy, model, effort} = editedModelSettings();
+    const {policy, model, effort, allow_subagents} = editedModelSettings();
     const saved = settingsFor(dialogModelExecutor);
-    const changes: Record<string, string> = {};
+    const changes: Record<string, unknown> = {};
     if (policy && policy !== saved.policy) changes.policy = policy;
     if (policy === 'allow_override' && model !== (saved.model || '')) changes.model = model;
     if (effort !== (saved.effort || '')) changes.effort = effort;
+    if (dialogModelExecutor === 'dsh' && allow_subagents !== saved.allow_subagents) changes.allow_subagents = allow_subagents;
     const draft = modelDraft;
     const tool = state.new_chat_defaults ? 'save_new_chat_models'
       : dialogModelExecutor === 'dsh' ? 'save_dsh_model_settings' : 'save_codex_model_settings';
@@ -3024,6 +3075,14 @@ async function sendQuestion(form: HTMLFormElement): Promise<void> {
   }
 }
 
+const steerNotices = new Map<string, string>();
+
+function canSteer(turn?: Turn): boolean {
+  return !!turn?.dispatch_id && !!turn.conversation_id
+    && (turn.worker_running === true || turn.status === 'running')
+    && !turn.pending_questions?.length;
+}
+
 function syncReply(form: HTMLFormElement): void {
   const parent = form.dataset.parent!;
   const turn = replyTurn(parent);
@@ -3033,11 +3092,21 @@ function syncReply(form: HTMLFormElement): void {
   if (input.value !== text) input.value = text;
   input.readOnly = !!draft?.sending;
   input.setCustomValidity(text.trim() ? '' : tr("请先填写回复。"));
+  const steering = !canContinue(turn) && canSteer(turn);
+  const sentSteer = steering && steerNotices.has(parent);
+  form.dataset.mode = steering ? 'steer' : canContinue(turn) ? 'continue' : 'idle';
+  form.dataset.steerSent = sentSteer ? '1' : '0';
+  input.placeholder = steering ? tr("输入插队补充指令，将在下一步介入…") : tr("写下给执行器的回复…");
   const button = form.querySelector('button')!;
-  button.disabled = !canContinue(turn) || input.readOnly;
-  button.textContent = input.readOnly ? tr("发送中…") : tr("回复并继续");
-  form.querySelector('small')!.textContent = canContinue(turn) ? tr("发送后，将在原会话开始下一轮。")
-    : turn?.worker_running || turn?.status === 'running' ? tr("本轮正在执行，可先写草稿。需要你确认时会提醒你，本轮结束后也可以继续。") : tr("请从最新可续跑轮次发送");
+  button.disabled = (!canContinue(turn) && !steering) || input.readOnly;
+  button.textContent = input.readOnly ? tr("发送中…") : steering ? tr("插队发送") : tr("回复并继续");
+  form.querySelector('small')!.textContent = canContinue(turn)
+    ? tr("发送后，将在原会话开始下一轮。")
+    : steering
+      ? (steerNotices.get(parent) || tr("本轮正在执行，发送后将在下一步插队介入。"))
+      : turn?.worker_running || turn?.status === 'running'
+        ? tr("本轮正在执行，可先写草稿。需要你确认时会提醒你，本轮结束后也可以继续。")
+        : tr("请从最新可续跑轮次发送");
   const error = form.querySelector('p')!;
   error.textContent = draft?.error || '';
   error.hidden = !error.textContent;
@@ -3047,14 +3116,51 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
   const parent = form.dataset.parent!;
   const draft = replyDrafts.get(parent);
   const turn = replyTurn(parent);
-  if (!canContinue(turn) || !turn?.conversation_id || !draft?.text.trim() || draft.sending) return;
+  const continuing = canContinue(turn);
+  const steering = !continuing && canSteer(turn);
+  if ((!continuing && !steering) || !turn?.conversation_id || !draft?.text.trim() || draft.sending) return;
   draft.dispatchId ||= crypto.randomUUID();
-  const args = {parent_dispatch_id:parent, dispatch_id:draft.dispatchId, conversation_id:turn.conversation_id,
-    expected_parent_revision:turn.continue_revision || '', reply:draft.text, origin:'panel'};
   draft.sending = true;
   draft.error = '';
+  steerNotices.delete(parent);
   syncReply(form);
   try {
+    if (steering) {
+      const steerArgs = {
+        dispatch_id: parent, steer_id: draft.dispatchId, conversation_id: turn.conversation_id,
+        message: draft.text, delivery_mode: 'steer', fallback: 'continue', origin: 'panel',
+      };
+      type SteerResult = { steer_receipt?: { steer_id: string; delivery_state?: string; child_dispatch_id?: string }; error?: string };
+      let result: SteerResult | undefined;
+      if (isWebMode) {
+        const response = await fetch('/api/dispatch/steer', {method:'POST',
+          headers:{'Content-Type':'application/json', 'X-Monitor-Action':'steer'}, body:JSON.stringify(steerArgs)});
+        result = await response.json();
+        if (!response.ok) throw Error(result?.error || tr("发送失败，请重试"));
+      } else {
+        if (!app || !connected) throw Error(tr("面板尚未连接，请稍后重试"));
+        const response = await app.callServerTool({name:'steer_monitor_dispatch', arguments:steerArgs});
+        result = response.structuredContent as SteerResult;
+        if (response.isError) throw Error(result?.error || tr("发送失败，请重试"));
+      }
+      const receipt = result?.steer_receipt;
+      if (!receipt || receipt.steer_id !== steerArgs.steer_id) throw Error(result?.error || tr("未收到匹配的插队回执，请重试"));
+      replyDrafts.delete(parent);
+      if (receipt.child_dispatch_id) {
+        pinnedTarget = {dispatchId: receipt.child_dispatch_id};
+        pinResolved = false;
+        runningAtPinRelease = null;
+      } else {
+        steerNotices.set(parent, tr("插队指令已提交，将在下一步介入。"));
+      }
+      stateEpoch++;
+      lastFingerprint = '';
+      render();
+      void pollNow();
+      return;
+    }
+    const args = {parent_dispatch_id:parent, dispatch_id:draft.dispatchId, conversation_id:turn.conversation_id,
+      expected_parent_revision:turn.continue_revision || '', reply:draft.text, origin:'panel'};
     type ReplyResult = DashboardState & {dispatch_receipt?: {dispatch_id:string}; error?:string};
     let result: ReplyResult | undefined;
     if (isWebMode) {
@@ -3170,6 +3276,7 @@ function wireControls(): void {
     const form = input.closest<HTMLFormElement>('form[data-parent]');
     if (!form || !input.matches('textarea')) return;
     const parent = form.dataset.parent!;
+    steerNotices.delete(parent);
     if (input.value !== replyDrafts.get(parent)?.text) {
       if (input.value) replyDrafts.set(parent, {text:input.value, dispatchId:'', error:'', sending:false});
       else replyDrafts.delete(parent);

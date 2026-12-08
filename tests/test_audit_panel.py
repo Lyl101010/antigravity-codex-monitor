@@ -253,7 +253,7 @@ async function run(){
   }else{
     await until(()=>q('.finishing-turn'),'finish animation');
   }
-  failPoll=true;q('#refresh-btn').click();await until(()=>q('#live-text').textContent==='重连中','failed poll');
+  failPoll=true;q('#refresh-btn').click();await until(()=>doc().documentElement.dataset.syncLabel==='重连中','failed poll');
   await wait(1550);failPoll=false;unchanged=true;
   await until(finalVisible,'final reply after disconnect');
   unchanged=false;const second=job('second',baseline+20000);state.sessions.unshift(second);

@@ -82,3 +82,45 @@ class QuestionBridge:
             tmp = self.dir / f"ans-{qid}.tmp"
             tmp.write_text(json.dumps(dict(receipt, answers=answers), ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, self.dir / f"ans-{qid}.json")
+
+
+class SteerBridge:
+    def __init__(self, directory, job):
+        self.dir = Path(directory)
+        self.job = job
+        self.pending = {}
+
+    def poll(self, session, trace, *, exiting=False):
+        attempt = self.job.get("attempt_id")
+        if not attempt or not session:
+            return False
+        changed = False
+        for steer_id in list(self.pending):
+            steer = self.pending[steer_id]
+            safe_id = quote(steer_id, safe="-_.!~*'()")
+            ack_path = self.dir / ("sack-" + safe_id + ".json")
+            ack = read_record(ack_path)
+            if (ack.get("steer_id") == steer_id and ack.get("attempt_id") == attempt
+                    and ack.get("session_id") == session):
+                routing.mark_steer_delivered(steer_id)
+                preview = steer["message"].strip().replace("\n", " ")[:180]
+                trace["events"].append(dict(kind="commentary", ts="",
+                    text=localize("插队指令已送达：{0}", preview)))
+                trace["last_event_ms"] = routing.now_ms()
+                del self.pending[steer_id]
+                changed = True
+        if exiting:
+            return changed
+        while len(self.pending) < 4:
+            steer = routing.claim_pending_steer(self.job["id"], attempt)
+            if not steer:
+                break
+            steer_id = steer["steer_id"]
+            safe_id = quote(steer_id, safe="-_.!~*'()")
+            self.pending[steer_id] = steer
+            payload = dict(steer_id=steer_id, attempt_id=attempt, session_id=session,
+                           message=steer["message"], delivery_mode=steer["delivery_mode"])
+            tmp = self.dir / f"steer-{safe_id}.tmp"
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.dir / f"steer-{safe_id}.json")
+        return changed
