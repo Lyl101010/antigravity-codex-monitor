@@ -1151,7 +1151,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
             session.update(turns=owned, conversation_id=last["conversation_id"], status=last["status"],
                            dispatch_ids=[t["dispatch_id"] for t in owned if t.get("dispatch_id")])
         session["direction"] = session["turns"][-1]["direction"]
-        session["model"] = session["turns"][-1].get("model", "")
+        session["model"] = next((t.get("model", "") for t in reversed(session["turns"]) if t.get("model")), "")
         visible_sessions.append(session)
     sessions = visible_sessions
     if query:
@@ -1330,23 +1330,41 @@ def compute_fingerprint(include_session_id="", include_dispatch_id=""):
 
 
 
-def stop_dispatch(dispatch_id, run_token, scope):
-    if not isinstance(dispatch_id, str) or not dispatch_id or not isinstance(run_token, str) or not run_token:
+def stop_dispatch(dispatch_id, run_token="", scope="", *, reason=""):
+    if not isinstance(dispatch_id, str) or not dispatch_id or not isinstance(run_token, str):
         raise ValueError(localize("请刷新面板后再中止当前任务"))
+    note = str(reason or "").strip()[:500] or None
     with routing.connection() as db:
         job = None
+        version = 0
         if db is not None:
-            column = "attempt_id" if db.execute("PRAGMA user_version").fetchone()[0] >= 6 else "NULL"
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            column = "attempt_id" if version >= 6 else "NULL"
             job = db.execute(f"""SELECT conversation,executor,status,{column} AS attempt_id,
                 json_extract(trace,'$.dsh_control.run_token') AS control FROM jobs WHERE id=?""", (dispatch_id,)).fetchone()
     if job and scope and job["conversation"] != scope:
         raise ValueError(localize("当前范围内找不到这笔正在运行的任务"))
+    if job and job["status"] == "pending":
+        if not scope and not run_token:
+            raise ValueError(localize("请刷新面板后再中止当前任务"))
+        routing.cancel_pending(job["conversation"], dispatch_id, reason=note or "")
+        return {"requested": True, "status": "aborted"}
+    if not run_token:
+        if not job or not scope:
+            raise ValueError(localize("请刷新面板后再中止当前任务"))
+        if job["status"] != "running":
+            raise ValueError(localize("这笔任务已结束或已重新启动"))
+        run_token = job["attempt_id"] or job["control"] or ""
+        if not run_token:
+            raise ValueError(localize("这笔任务当前没有可确认的本机启动器"))
     attempt = job["attempt_id"] if job else None
     if attempt == run_token:
         with routing.connection(True) as db:
-            changed = db.execute("""UPDATE jobs SET cancel_requested=1
+            reason_sql = ",cancel_reason=coalesce(?,cancel_reason)" if version >= 15 else ""
+            params = (note, dispatch_id, job["conversation"], run_token) if version >= 15 else (dispatch_id, job["conversation"], run_token)
+            changed = db.execute(f"""UPDATE jobs SET cancel_requested=1{reason_sql}
                 WHERE id=? AND conversation=? AND attempt_id=? AND status='running'""",
-                (dispatch_id, job["conversation"], run_token)).rowcount
+                params).rowcount
             if not changed:
                 raise ValueError(localize("这笔任务已结束或已重新启动"))
             control = db.execute("SELECT json_extract(trace,'$.dsh_control.run_token') FROM jobs WHERE id=?",
@@ -1368,6 +1386,9 @@ def stop_dispatch(dispatch_id, run_token, scope):
     if job and job["executor"] == "dsh":
         if job["status"] != "running" or job["control"] != run_token:
             raise ValueError(localize("这笔任务已结束或已重新启动"))
+        if note and version >= 15:
+            with routing.connection(True) as db:
+                db.execute("UPDATE jobs SET cancel_reason=coalesce(?,cancel_reason) WHERE id=?", (note, dispatch_id))
         dsh_control.request_stop(run_token)
     else:
         dispatch_log.request_stop(dispatch_id, run_token, DISPATCH_LOG, attempt_id=attempt)
@@ -1413,9 +1434,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         action = {"/api/language": "language", "/api/conversation/delete": "delete", "/api/dispatch/stop": "stop",
-                  "/api/dispatch/continue": "continue", "/api/dispatch/question/reply": "question_reply",
+                  "/api/dispatch/continue": "continue", "/api/dispatch/steer": "steer",
+                  "/api/dispatch/question/reply": "question_reply",
                   "/api/update/install": "update", "/api/update/dismiss": "update"}.get(self.path)
-        reply_action = action in ("continue", "question_reply")
+        reply_action = action in ("continue", "question_reply", "steer")
         if not action:
             self.send_error(404)
             return
@@ -1457,8 +1479,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     raise ValueError(localize("当前对话找不到该父派单"))
                 receipt = routing.continue_dispatch(owner[0], parent, data.get("dispatch_id"), data.get("reply"),
                     expected_parent_revision=data.get("expected_parent_revision", ""), origin="panel",
-                    effort=data.get("effort"), codex_speed=data.get("codex_speed"), codex_model=data.get("codex_model"))
+                    effort=data.get("effort"), codex_speed=data.get("codex_speed"), codex_model=data.get("codex_model"),
+                    dsh_model=data.get("dsh_model"), dsh_allow_subagents=data.get("dsh_allow_subagents"))
                 result = {"dispatch_receipt": receipt, "requested": True}
+            elif action == "steer":
+                target = routing.identity(data.get("dispatch_id"))
+                with routing.connection() as db:
+                    owner = db.execute("SELECT conversation FROM jobs WHERE id=?", (target,)).fetchone() if db else None
+                if not owner or data.get("conversation_id", owner[0]) != owner[0]:
+                    raise ValueError(localize("当前对话找不到这笔派单，请核对派单编号。"))
+                receipt = routing.submit_steer(owner[0], target, data.get("steer_id") or uuid.uuid4().hex,
+                    data.get("message"), delivery_mode=data.get("delivery_mode", "steer"),
+                    fallback=data.get("fallback", "continue"), origin="panel")
+                result = {"steer_receipt": receipt, "requested": True}
             elif action == "stop":
                 result = stop_dispatch(data.get("dispatch_id"), data.get("run_token"), "")
             elif action == "delete":

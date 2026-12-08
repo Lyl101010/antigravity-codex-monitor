@@ -13,7 +13,7 @@ import time
 
 from question_detect import detect_text_question
 import dsh_control
-from dsh_bridge import QuestionBridge
+from dsh_bridge import QuestionBridge, SteerBridge
 from interaction_io import stdout_queue
 import dispatch_log
 import dsh_file_changes
@@ -220,6 +220,8 @@ def run_dsh(job, trace, diagnostics, control=None):
     if os.environ.get("ANTIGRAVITY_MONITOR_DSH_STORED_AUTH") == "1":
         args += ["--patch", str(routing.ROOT / "dsh-stored-auth.yml")]
     args += ["--patch", str(routing.ROOT / "dsh-effort.yml")]
+    if job.get("dsh_allow_subagents") == 0:
+        args += ["--patch", str(routing.ROOT / "dsh-no-subagent.yml")]
     args += ["--json", "--permission-mode",
              "danger-full-access" if sandbox == "full-access" else sandbox, "--approval-policy", "never"]
     if job["resume"]:
@@ -227,7 +229,8 @@ def run_dsh(job, trace, diagnostics, control=None):
     with (tempfile.TemporaryFile() as task, tempfile.TemporaryDirectory(prefix="dsh-questions-") as private,
           (nullcontext(control) if control else dsh_control.live_run()) as (_, flag)):
         bridge = QuestionBridge(private, job)
-        env.update(AGCM_DSH_QDIR=private, AGCM_DSH_ATTEMPT=job.get("attempt_id") or "",
+        steer_bridge = SteerBridge(private, job)
+        env.update(AGCM_DSH_QDIR=private, AGCM_DSH_STEER_DIR=private, AGCM_DSH_ATTEMPT=job.get("attempt_id") or "",
                    AGCM_DSH_SESSION=job["resume"] or "")
         trace["transport_kind"] = "dsh_headless_bridge"
         save(job, trace)
@@ -252,6 +255,8 @@ def run_dsh(job, trace, diagnostics, control=None):
                         dsh_control.stop_tree(child)
                         break
                     bridge.poll(trace.get("session_id"))
+                    if steer_bridge.poll(trace.get("session_id"), trace):
+                        save(job, trace)
                 try:
                     line = lines.get(timeout=.12)
                 except queue.Empty:
@@ -296,6 +301,8 @@ def run_dsh(job, trace, diagnostics, control=None):
                     save(job, trace)
             code = child.wait()
             bridge.poll(trace.get("session_id"), exiting=True)
+            if steer_bridge.poll(trace.get("session_id"), trace, exiting=True):
+                save(job, trace)
             if (trace.get("_text_question") or {}).get("question", "").strip() in bridge.question_texts:
                 trace.pop("_text_question", None)
             if job.get("attempt_id"):
@@ -445,7 +452,9 @@ class Cancelled(Exception):
 
 def main(job_id, attempt=None):
     with routing.connection(True) as db:
-        job = db.execute("""SELECT jobs.*,d.model AS dsh_model,d.effort AS dsh_effort FROM jobs
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        allow_col = "d.allow_subagents" if version >= 15 else "1"
+        job = db.execute(f"""SELECT jobs.*,d.model AS dsh_model,d.effort AS dsh_effort,{allow_col} AS dsh_allow_subagents FROM jobs
             LEFT JOIN dsh_launch_settings d USING(id) WHERE jobs.id=? AND status='running'""", (job_id,)).fetchone()
         launch_pids = {os.getpid()}
         if os.name == "nt" and sys.prefix != sys.base_prefix:
@@ -511,7 +520,16 @@ def main(job_id, attempt=None):
                 diagnostics.seek(max(0, diagnostics.seek(0, 2)-1600))
                 message = diagnostics.read().decode("utf-8", errors="replace").strip()
                 if message:
-                    trace["events"].append(dict(kind="commentary", ts="", text=message))
+                    normalized = message.removeprefix("dsh: ").strip()
+                    seen = {e.get("text", "").strip() for e in trace["events"] if e.get("kind") == "commentary"}
+                    if message not in seen and not any(normalized and normalized in s for s in seen):
+                        trace["events"].append(dict(kind="commentary", ts="", text=message))
+                if job["executor"] == "dsh" and any(
+                    "already owned by an active write handle" in text
+                    for text in [message, *(e.get("text", "") for e in trace["events"] if e.get("kind") == "commentary")]
+                ):
+                    trace["events"].append(dict(kind="commentary", ts="", text=localize(
+                        "该 DSH 会话正被 DeepSeek Harness 桌面端占用写锁，CLI 无法并发续写。请先关闭 DeepSeek Harness 桌面端后重试续跑，或直接在 DSH 桌面端内继续。")))
         except Cancelled:
             status = "aborted"
         except Exception as exc:
@@ -524,6 +542,12 @@ def main(job_id, attempt=None):
         for i, event in enumerate(trace["events"]):
             if event.get("phase") == "waiting":
                 edit_event(trace["events"], i)["phase"] = "interrupted"
+        if status == "aborted":
+            with routing.connection() as db:
+                if db is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 15:
+                    row = db.execute("SELECT cancel_reason FROM jobs WHERE id=?", (job_id,)).fetchone()
+                    if row and row[0]:
+                        trace["events"].append(dict(kind="commentary", ts="", text=localize("中止原因：{0}", row[0])))
         trace.pop("dsh_control", None)
         try:
             trace.update(run_models.labels(job, trace))

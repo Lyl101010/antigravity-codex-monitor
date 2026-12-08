@@ -12,3 +12,6 @@
     - id: monitor-dispatch-questions
       name: ./scripts/dsh-questions.mjs
       inject: [agents]
+    - id: monitor-dispatch-steer
+      name: ./scripts/dsh-steer.mjs
+      inject: [agents]

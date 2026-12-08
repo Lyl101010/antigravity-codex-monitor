@@ -314,5 +314,13 @@
   "共 {0} 笔": "{0} tasks",
   "已安装 v{0}。此面板仍连接升级前的服务。": "Installed v{0}. This panel is still connected to the previous server process.",
   "已安装 v{0}。重新加载 Monitor MCP 或重启 Antigravity 后生效。": "Installed v{0}. Reload Monitor MCP or restart Antigravity to finish.",
-  "任务还在运行。完成后将更新到 v{0}，等待期间请保持面板打开。": "Tasks are running. Keep this panel open to update to v{0} when they finish."
+  "任务还在运行。完成后将更新到 v{0}，等待期间请保持面板打开。": "Tasks are running. Keep this panel open to update to v{0} when they finish.",
+  "允许调用子代理": "Allow subagents",
+  "关闭后，本对话的 DSH 任务将禁用子代理工具（单次派单可动态覆盖）。": "When off, DSH dispatches in this chat disable subagent tools (overridable per dispatch).",
+  "插队发送": "Send steer",
+  "本轮正在执行，发送后将在下一步插队介入。": "This round is running. Your message will steer the next step.",
+  "插队指令已提交，将在下一步介入。": "Steer submitted; it will apply at the next step.",
+  "未收到匹配的插队回执，请重试": "No matching steer receipt received. Try again.",
+  "输入插队补充指令，将在下一步介入…": "Enter a mid-turn steer instruction for the next step…",
+  "插队已送达": "Steer delivered"
 }

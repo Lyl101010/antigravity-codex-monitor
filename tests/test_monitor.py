@@ -806,9 +806,10 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(title, 'Poll Codex State')
                 self.assertTrue(description)
                 self.assertEqual(meta, {'ui': {'visibility': ['app']}})
-                for name in ("save_new_chat_models", "list_dsh_models", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"):
+                for name in ("save_new_chat_models", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text"):
                     self.assertEqual(server.mcp.tools[name][2], {"ui": {"visibility": ["app"]}})
-                self.assertEqual(server.mcp.tools["continue_monitor_dispatch"][2], {"ui": {"visibility": ["model", "app"]}})
+                for name in ("continue_monitor_dispatch", "steer_monitor_dispatch", "cancel_monitor_dispatch", "list_dsh_models", "list_codex_models"):
+                    self.assertEqual(server.mcp.tools[name][2], {"ui": {"visibility": ["model", "app"]}})
                 self.assertEqual(server.mcp.resources[app_uri], (
                     'Codex Monitor UI', 'text/html;profile=mcp-app', {'ui': {'prefersBorder': False}},
                 ))
@@ -1315,10 +1316,11 @@ if sys.argv[1] != 'child':
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            panel_names = ["save_new_chat_models", "list_dsh_models", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "list_codex_models", "cancel_pending_dispatch", "get_monitor_text"]
+            panel_names = ["save_new_chat_models", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text"]
             tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
-                     "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "continue_monitor_dispatch", "reply_to_monitor_question", "set_monitor_executor", "set_codex_dispatch_speed")]
+                     "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "continue_monitor_dispatch", "steer_monitor_dispatch",
+                     "reply_to_monitor_question", "set_monitor_executor", "set_codex_dispatch_speed", "list_dsh_models", "list_codex_models")]
             tools.extend({"name": name, "_meta": {"ui": {"visibility": ["app"]}}} for name in panel_names)
             listing = fake.with_suffix(".json")
             listing.write_text(json.dumps(tools), encoding="utf-8")
@@ -1490,7 +1492,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.5.0')
+        self.assertEqual(manifest['version'],'2.6.0')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)

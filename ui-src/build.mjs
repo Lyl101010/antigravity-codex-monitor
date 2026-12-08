@@ -191,7 +191,6 @@ const css = `
 .choice-note { margin: 14px 0 0; color: var(--ink-2); font-size: 12px; }
 .choice-notice:not(:empty) { margin-top: 10px; color: var(--ink-2); font-size: 12px; }
 .reopen-choice { margin: 6px 12px; align-self: flex-start; padding: 6px 12px; background: var(--clay-soft); color: var(--ink); }
-.access-note { color: var(--ink-2); font-size: 11px; }
 @media (prefers-reduced-motion: reduce) {
   .choice[open], .choice-pick, .pick-arrow, .fast-thumb, .fast-track, .route-options button { animation: none; transition: none; }
 }
@@ -233,15 +232,13 @@ const css = `
   .shell .header-controls { gap: 3px; }
   .shell .chat-scroll { --feed-top: 12px; padding: 0 12px 28px; }
   .shell .exec-align-left { padding-left: 0; }
-  .shell .live-pill:not(.offline) #live-text, .follow-long { display: none; }
+  .follow-long { display: none; }
   .route-control { gap: 3px; }
   .route-options button { padding: 5px 7px; }
-  .route-control > .route-label, .route-control .fast-word, .access-note { display: none; }
+  .route-control > .route-label, .route-control .fast-word { display: none; }
 }
 @media (max-width: 380px) {
   .shell .chat-header { padding-inline: 7px; }
-  .shell .live-pill { padding: 2px; }
-  .shell .live-pill #live-text { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
   .shell .header-controls .icon-btn { width: 25px; }
 }
 * { box-sizing: border-box; }
@@ -452,14 +449,6 @@ html, body {
 }
 
 .header-controls { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-.live-pill {
-  display: inline-flex; align-items: center; gap: 5px;
-  padding: 4px 8px; border-radius: 999px;
-  font-size: 11px; color: var(--ink-3); background: transparent;
-}
-.live-pill.offline { color: var(--amber); }
-.live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--sage); }
-.live-pill.offline .live-dot { background: var(--amber); }
 
 .follow-toggle {
   display: inline-flex; align-items: center; flex: none; gap: 5px; white-space: nowrap;
@@ -925,8 +914,6 @@ ${dshLicense}
         <p id="followup-tip" role="tooltip" popover="manual" hidden>派单时优先使用事件通知，任务有结果或需要你回答时，会通知原对话。事件通知不可用时，改用定时跟进。</p>
       </div>
       <div class="header-controls">
-        <span id="full-access-note" class="access-note" hidden>写任务完全访问</span>
-        <span id="live-pill" class="live-pill offline" title="每 0.8 秒自动同步"><span class="live-dot"></span><span id="live-text">连接中</span></span>
         <button aria-label="自动跟随" id="follow-btn" class="follow-toggle" type="button" aria-pressed="true" title="新派单出现时自动切换并滚动到底部">
           <svg class="follow-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
             <path opacity=".7" d="m4.75 4.75 5.25 5 5.25-5"/><path d="m4.75 10.25 5.25 5 5.25-5"/>
@@ -937,7 +924,6 @@ ${dshLicense}
           <button id="check-update-btn" class="icon-btn" type="button" hidden>检查更新</button>
           <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
             <span id="more-menu" role="menu" aria-label="更多操作" hidden>
-              <small id="menu-access-note" hidden>写任务完全访问</small>
               <button role="menuitem" id="menu-check-update" hidden>检查更新</button>
               <button role="menuitem" id="menu-detect" hidden>重新检测执行器</button>
               <button role="menuitem" id="menu-reset" hidden>随配置</button>
@@ -1063,6 +1049,16 @@ ${dshLicense}
               `<button type="button" data-effort="${level}" aria-pressed="${!level}">${level || '智能分档'}</button>`).join('')}
           </div>
           <small id="effort-model" class="model-note"></small>
+        </section>
+        <section id="dsh-subagent-section" class="model-section" aria-labelledby="dsh-subagent-title" hidden>
+          <div class="effort-row">
+            <span id="dsh-subagent-title" title="仅当前对话生效">允许调用子代理</span>
+            <button type="button" id="dsh-allow-subagents" class="fast-switch" role="switch" aria-checked="true" aria-labelledby="dsh-subagent-title">
+              <span class="subagent-track" aria-hidden="true"><span class="subagent-thumb"></span></span>
+              <span id="dsh-subagent-state" class="fast-word">开</span>
+            </button>
+          </div>
+          <small id="dsh-subagent-hint" class="model-note">关闭后，本对话的 DSH 任务将禁用子代理工具（单次派单可动态覆盖）。</small>
         </section>
         <p id="model-status" class="choice-notice" role="status" hidden></p>
       </div>

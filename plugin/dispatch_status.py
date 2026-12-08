@@ -21,7 +21,7 @@ def _job(conversation, dispatch_id, db=None, *, page=None):
             interaction = "interaction_revision" if version >= 9 else "0"
             native_fields = "native_turn_id,native_rollout_path" if version >= 9 else "NULL AS native_turn_id,NULL AS native_rollout_path"
             page_sql = "substr(json_extract(trace,'$.final_message'),?,?)" if page else "NULL"
-            row = db.execute(f"""SELECT executor,status,cwd,started,updated,{native_fields},{lineage},{launch} AS launch_model,
+            row = db.execute(f"""SELECT executor,status,cwd,resume,started,updated,{native_fields},{lineage},{launch} AS launch_model,
                 {attempt} AS attempt_id, json_extract(trace,'$.handoff_from') AS handoff_from,
                 json_extract(trace,'$.workdir') AS workdir, json_extract(trace,'$.model') AS trace_model,
                 coalesce({registered}json_extract(trace,'$.session_id'),'') AS session_id,
@@ -128,6 +128,9 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
     if not model and job["launch_model"] and job["executor"] == "codex":
         model, source = job["launch_model"], "launch"
     native = job["session_id"] or None
+    if not native and terminal and job["resume"] and routing.is_identity(job["resume"]):
+        if not (job["executor"] == "dsh" and job["handoff_from"] == job["resume"]):
+            native = job["resume"]
     result = dict(dispatch_id=dispatch_id, conversation_id=conversation, status=job["status"], executor=job["executor"],
                   parent_dispatch_id=job["parent_dispatch_id"], origin=job["origin"],
                   attempt_id=job["attempt_id"], native_session_id=native, resume_session_id=native,

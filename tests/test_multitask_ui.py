@@ -193,7 +193,7 @@ const snapshot={sessions:[codex,foreign],conversation_id:'ag',route_executor:'co
   executors:{codex:{available:true},dsh:{available:true}}};
 const post = obj => panel.contentWindow.postMessage({jsonrpc:'2.0',...obj},location.origin);
 let polls=0, lastLimit;
-const stops=[], replies=[], answers=[];
+const stops=[], replies=[], answers=[], steers=[];
 window.addEventListener('message', e=>{
   if(e.source!==panel.contentWindow || e.data?.id == null) return;
   const {method,params,id}=e.data;
@@ -207,6 +207,11 @@ window.addEventListener('message', e=>{
     if(params.name==='cancel_monitor_dispatch') {
       stops.push(params.arguments);
       result={content:[],structuredContent:{requested:true}};
+    }
+    if(params.name==='steer_monitor_dispatch') {
+      const args=params.arguments;
+      steers.push(args);
+      result={content:[],structuredContent:{steer_receipt:{...args,delivery_state:'accepted'}}};
     }
     if(params.name==='continue_monitor_dispatch') {
       const args=params.arguments;
@@ -260,11 +265,11 @@ async function run(){
   const card=id=>q('.mt-card[data-sid="'+id+'"]');
   const refresh=async()=>{
     let synced=false;
-    const observer=new MutationObserver(()=>{synced=q('#live-text').textContent==='实时同步'});
-    observer.observe(q('#live-text'),{childList:true});
+    const observer=new MutationObserver(()=>{synced=doc().documentElement.dataset.syncLabel==='实时同步'});
+    observer.observe(doc().documentElement,{attributes:true,attributeFilter:['data-sync-label']});
     try {
       const before=polls; q('#refresh-btn').click();
-      await until(()=>polls>before && synced,'poll response ('+q('#live-text').textContent+')');
+      await until(()=>polls>before && synced,'poll response ('+doc().documentElement.dataset.syncLabel+')');
     } finally {observer.disconnect()}
   };
   await until(()=>q('#chat-feed .step-out'),'initial Codex log');
@@ -422,10 +427,9 @@ async function run(){
   card('left').click(); type('left draft'); input().focus(); input().setSelectionRange(2,4);
   const originalInput=input();
   const button=()=>form().querySelector('button');
-  check(!input().disabled && !input().readOnly && button().disabled && button().textContent==='回复并继续' &&
-    form().querySelector('small').textContent==='本轮正在执行，可先写草稿。需要你确认时会提醒你，本轮结束后也可以继续。','draft during run');
+  check(!input().disabled && !input().readOnly && !button().disabled && button().textContent==='插队发送' &&
+    form().querySelector('small').textContent==='本轮正在执行，发送后将在下一步插队介入。','steer ready during run');
   const shortcut=(meta=false)=>input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:!meta,metaKey:meta,bubbles:true}));
-  shortcut(); shortcut(true); form().requestSubmit();
   left.turns[0].events.push({kind:'commentary',text:'updated while typing'});
   // Poll without clicking a button that would take focus from the editor.
   post({method:'ui/notifications/tool-result',params:{content:[],structuredContent:snapshot}});
@@ -436,6 +440,11 @@ async function run(){
   button().click(); check(!input().validity.valid && replies.length===0,'empty reply requires text');
   type('right draft'); card('left').click();
   check(input().value==='left draft' && doc().activeElement===input() && input().selectionStart===2 && input().selectionEnd===4,'restore parent draft and selection');
+  shortcut();
+  await until(()=>steers.length===1 && !input().value,'send steer during run');
+  check(steers[0].dispatch_id==='live-left' && steers[0].message==='left draft' && steers[0].origin==='panel' &&
+    form().querySelector('small').textContent==='插队指令已提交，将在下一步介入。','steer notice shown');
+  type('left draft'); input().focus(); input().setSelectionRange(2,4);
   for(const status of ['completed','aborted','failed']){
     left.status=left.turns[0].status=status; left.turns[0].can_continue=true; await refresh();
     check(!button().disabled && button().textContent==='回复并继续' && form().querySelector('small').textContent==='发送后，将在原会话开始下一轮。' &&
@@ -503,7 +512,7 @@ async function run(){
   await until(()=>replies.length===2 && !form().querySelector('button').disabled,'retry');
   check(replies[1].dispatch_id===replies[0].dispatch_id,'retry uses same ID');
   type('edited reply'); shortcut();
-  await until(()=>replies.length===3 && feed.textContent.includes('面板回复'),'child focus and origin');
+  await until(()=>replies.length===3 && !!feed.querySelector('.round-pair[data-origin="panel"]') && feed.textContent.includes('edited reply') && !feed.textContent.includes('面板回复'),'child focus and origin');
   check(replies[2].dispatch_id!==replies[0].dispatch_id && replies[2].parent_dispatch_id==='live-right' &&
     replies[2].expected_parent_revision==='right-rev' && replies[2].origin==='panel' && replies[2].reply==='edited reply','edited draft identity');
   check(form().dataset.parent===replies[2].dispatch_id && !input().value,'focus child, clear draft');

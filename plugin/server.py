@@ -118,18 +118,21 @@ def _state_error(exc):
 @mcp.tool(
     name="open_codex_monitor",
     title="antigravity-codex-monitor",
-    description="Open or restore the current conversation monitor. Submit prompt and a fresh dispatch_id for each requested run, even for identical work after switching executor. Reuse an ID only to recover the same submission; check dispatch_receipt for its actual executor and status. Include cwd when available. A new conversation starts with the sole detected executor, or waits for a panel choice if both are detected. Choose effort for each dispatch or resume: low for mechanical work, medium for everyday tasks, high for difficult changes, xhigh for critical algorithms or concurrency. You may request max or ultra when the selected Codex model supports it. Optional codex_speed (fast, standard or inherit) applies to this Codex task only. Omit codex_model unless the user or their explicit routing rule supplies the exact Codex model ID and overrides are enabled. Never guess an ID from speed or cost. Pass the current Antigravity conversation_id on submission and route changes, including inside call_mcp_tool.Arguments. The hook also binds the host conversation when available. Omit followup_mode for automatic follow-up: use event delivery when available and a timer otherwise, unless the installation explicitly selects timer. Follow the receipt's followup_mode and the codex-worker skill. To switch an existing dispatch, supply its ID and followup_mode without a prompt. Event mode delivers via the enabled Monitor sidecar without scheduling or rearming. Timer mode uses a host one-shot schedule.",
+    description="Open or restore the current conversation monitor. Submit prompt and a fresh dispatch_id for each requested run, even for identical work after switching executor. Reuse an ID only to recover the same submission; check dispatch_receipt for its actual executor and status. Include cwd when available. A new conversation starts with the sole detected executor, or waits for a panel choice if both are detected. Choose effort for each dispatch or resume: low for mechanical work, medium for everyday tasks, high for difficult changes, xhigh for critical algorithms or concurrency. You may request max or ultra when the selected Codex model supports it. Optional codex_speed (fast, standard or inherit) applies to this Codex task only. Omit codex_model unless the user or their explicit routing rule supplies the exact Codex model ID and overrides are enabled. For DSH dispatches, optional dsh_model (supports provider/model from list_dsh_models) sets a per-dispatch model when DSH custom policy is enabled, and optional dsh_allow_subagents dynamically enables or disables DSH subagent tools for this dispatch. Never guess an ID from speed or cost. Pass the current Antigravity conversation_id on submission and route changes, including inside call_mcp_tool.Arguments. The hook also binds the host conversation when available. Omit followup_mode for automatic follow-up: use event delivery when available and a timer otherwise, unless the installation explicitly selects timer. Follow the receipt's followup_mode and the codex-worker skill. To switch an existing dispatch, supply its ID and followup_mode without a prompt. Event mode delivers via the enabled Monitor sidecar without scheduling or rearming. Timer mode uses a host one-shot schedule.",
     meta=PANE_META,
 )
 def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation_id: str = "", prompt: str = "",
                        cwd: str = "", mode: str = "write", effort: str = "medium",
                        resume_session_id: str = "", codex_speed: str | None = None,
-                       codex_model: str | None = None, followup_mode: str = "") -> CallToolResult:
+                       codex_model: str | None = None, followup_mode: str = "",
+                       dsh_model: str | None = None, dsh_allow_subagents: bool | None = None) -> CallToolResult:
     if followup_mode not in ("", "auto", "timer", "event"):
         return _state_error(ValueError("followup_mode must be auto, timer or event"))
     if prompt:
         return _route_result(lambda: routing.prepare(conversation_id, dispatch_id, prompt, cwd, mode,
-                                                     effort, resume_session_id, codex_speed, codex_model, followup_mode=followup_mode),
+                                                     effort, resume_session_id, codex_speed, codex_model,
+                                                     followup_mode=followup_mode, dsh_model=dsh_model,
+                                                     dsh_allow_subagents=dsh_allow_subagents),
                              conversation_id, cwd=cwd, followup_mode=event_followup.requested_mode(followup_mode))
     if followup_mode:
         try:
@@ -154,14 +157,37 @@ def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation
 
 
 @mcp.tool(name="continue_monitor_dispatch", title="回复并继续 / Reply and continue", meta={"ui": {"visibility": ["model", "app"]}},
-          description="Continue the latest finished parent dispatch in its native session and original executor. Reuse the child dispatch_id when retrying the same reply.")
+          description="Continue a finished dispatch in its native session and original executor. Multiple replies on the same dispatch or session are supported, including switching dsh_model or dsh_allow_subagents on retry. Reuse the child dispatch_id when retrying the same reply.")
 def continue_monitor_dispatch(parent_dispatch_id: str, reply: str, dispatch_id: str = "", conversation_id: str = "",
                               expected_parent_revision: str = "", origin: str = "agent", effort: str | None = None,
-                              codex_speed: str | None = None, codex_model: str | None = None) -> CallToolResult:
+                              codex_speed: str | None = None, codex_model: str | None = None,
+                              dsh_model: str | None = None, dsh_allow_subagents: bool | None = None) -> CallToolResult:
     child = dispatch_id or uuid.uuid4().hex
     return _route_result(lambda: routing.continue_dispatch(conversation_id, parent_dispatch_id, child, reply,
         expected_parent_revision=expected_parent_revision, origin=origin, effort=effort, codex_speed=codex_speed,
-        codex_model=codex_model), conversation_id, focus_dispatch_id=child)
+        codex_model=codex_model, dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents),
+        conversation_id, focus_dispatch_id=child)
+
+
+STEER_DISPATCH_TOOL = "steer_monitor_dispatch"
+if len("mcp_antigravity-codex-monitor_monitor_" + STEER_DISPATCH_TOOL) > 64:
+    raise ValueError("Monitor steer dispatch tool exceeds the host name limit")
+
+
+@mcp.tool(name=STEER_DISPATCH_TOOL, title="插队发送回复 / Steer running task", meta={"ui": {"visibility": ["model", "app"]}},
+          description="Send a mid-turn steer (or followup) message to a running Codex or DSH dispatch. When fallback='continue' and the round has already ended, automatically continues in a child dispatch.")
+def steer_monitor_dispatch(dispatch_id: str, message: str, steer_id: str = "", conversation_id: str = "",
+                           delivery_mode: str = "steer", fallback: str = "continue", origin: str = "agent") -> CallToolResult:
+    try:
+        sid = steer_id or uuid.uuid4().hex
+        receipt = routing.submit_steer(conversation_id, dispatch_id, sid, message,
+                                       delivery_mode=delivery_mode, fallback=fallback, origin=origin)
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps(receipt, ensure_ascii=False))],
+                              structuredContent={"steer_receipt": receipt})
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))],
+                              structuredContent={"error": str(exc), "code": getattr(exc, "code", "steer_failed")},
+                              isError=True)
 
 
 QUESTION_REPLY_TOOL = "reply_to_monitor_question"
@@ -272,13 +298,15 @@ async def dismiss_monitor_upgrade(from_version: str, to_version: str) -> CallToo
     return await _update_call(updates.monitor.acknowledge, from_version, to_version)
 
 
-@mcp.tool(name="cancel_monitor_dispatch", title="中止本单任务 / Stop task", meta=APP_ONLY_META,
-          description="Request cancellation of the selected live Codex or DSH dispatch on an explicit panel action.")
-def cancel_monitor_dispatch(dispatch_id: str, run_token: str, conversation_id: str = "",
-                            all_history: bool = False) -> CallToolResult:
+@mcp.tool(name="cancel_monitor_dispatch", title="中止本单任务 / Stop task", meta={"ui": {"visibility": ["model", "app"]}},
+          description="Cancel a running or pending Codex or DSH dispatch in the current conversation. Provide dispatch_id and conversation_id (and optional reason). Panel calls also supply run_token.")
+def cancel_monitor_dispatch(dispatch_id: str, run_token: str = "", conversation_id: str = "",
+                            all_history: bool = False, reason: str = "") -> CallToolResult:
     try:
+        if not run_token and (all_history or not conversation_id):
+            raise ValueError(localize("模型中止任务时必须提供当前 conversation_id，且不能跨对话中止"))
         scope = "" if all_history else routing.identity(conversation_id)
-        result = dashboard_server_loader.stop_dispatch(dispatch_id, run_token, scope)
+        result = dashboard_server_loader.stop_dispatch(dispatch_id, run_token, scope, reason=reason)
         return CallToolResult(content=[TextContent(type="text", text=localize("已请求中止该任务"))], structuredContent=result)
     except (OSError, ValueError) as exc:
         return CallToolResult(content=[TextContent(type="text", text=str(exc))], structuredContent={"error": str(exc)}, isError=True)
@@ -400,19 +428,20 @@ def save_codex_model_settings(conversation_id: str, policy: str | None = None, m
 
 
 @mcp.tool(name="save_dsh_model_settings", title="确认 DSH 模型设置 / Confirm DSH model settings", meta=APP_ONLY_META,
-          description="Save this conversation's DSH model policy, default model and reasoning effort.")
+          description="Save this conversation's DSH model policy, default model, reasoning effort, and subagent permission.")
 def save_dsh_model_settings(conversation_id: str, policy: str | None = None, model: str | None = None,
-                            effort: str | None = None, cwd: str = "") -> CallToolResult:
-    return _route_result(lambda: routing.save_dsh_model_settings(conversation_id, policy=policy, model=model, effort=effort),
+                            effort: str | None = None, allow_subagents: bool | None = None, cwd: str = "") -> CallToolResult:
+    return _route_result(lambda: routing.save_dsh_model_settings(conversation_id, policy=policy, model=model,
+                                                                 effort=effort, allow_subagents=allow_subagents),
                          conversation_id, cwd=cwd)
 
 
 @mcp.tool(name="save_new_chat_models", title="新对话默认模型 / New chat model defaults", meta=APP_ONLY_META,
           description="Save this executor's model settings for future conversations from the unbound panel.")
 def save_new_chat_models(executor: str, policy: str | None = None, model: str | None = None,
-                                 effort: str | None = None) -> CallToolResult:
+                         effort: str | None = None, allow_subagents: bool | None = None) -> CallToolResult:
     try:
-        routing.save_new_chat_models(executor, policy=policy, model=model, effort=effort)
+        routing.save_new_chat_models(executor, policy=policy, model=model, effort=effort, allow_subagents=allow_subagents)
         state = _panel_context("")
     except (ValueError, OSError, sqlite3.Error) as exc:
         return CallToolResult(content=[TextContent(type="text", text=str(exc))],
@@ -420,24 +449,28 @@ def save_new_chat_models(executor: str, policy: str | None = None, model: str | 
     return CallToolResult(content=[], structuredContent=state)
 
 
-@mcp.tool(name="list_dsh_models", title="读取 DSH 模型目录 / Read DSH model catalog", meta=APP_ONLY_META,
-          description="Read models and reasoning efforts from the local DSH headless provider.")
-async def list_dsh_models(conversation_id: str, cwd: str = "") -> CallToolResult:
+@mcp.tool(name="list_dsh_models", title="读取 DSH 模型目录 / Read DSH model catalog", meta={"ui": {"visibility": ["model", "app"]}},
+          annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+          description="Read models and reasoning efforts across all registered providers from the local DSH headless provider.")
+async def list_dsh_models(conversation_id: str = "", cwd: str = "") -> CallToolResult:
     try:
         models = await asyncio.to_thread(model_catalog.dsh_models, conversation_id, cwd)
-        return CallToolResult(content=[], structuredContent={"models": models})
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps({"models": models}, ensure_ascii=False))],
+                              structuredContent={"models": models})
     except (ValueError, OSError, subprocess.TimeoutExpired):
         message = localize("模型目录暂不可用")
         return CallToolResult(content=[TextContent(type="text", text=message)],
                               structuredContent={"models": [], "error": message}, isError=True)
 
 
-@mcp.tool(name="list_codex_models", title="读取 Codex 模型目录 / Read Codex model catalog", meta=APP_ONLY_META,
+@mcp.tool(name="list_codex_models", title="读取 Codex 模型目录 / Read Codex model catalog", meta={"ui": {"visibility": ["model", "app"]}},
+          annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
           description="List models and reasoning efforts for the local Codex configuration.")
-async def list_codex_models(conversation_id: str, cwd: str = "") -> CallToolResult:
+async def list_codex_models(conversation_id: str = "", cwd: str = "") -> CallToolResult:
     try:
         models = await model_catalog.available_models(conversation_id, cwd)
-        return CallToolResult(content=[], structuredContent={"models": models})
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps({"models": models}, ensure_ascii=False))],
+                              structuredContent={"models": models})
     except (ValueError, OSError, asyncio.TimeoutError):
         message = localize("模型目录暂不可用，可跟随配置或手动输入模型 ID。")
         return CallToolResult(content=[TextContent(type="text", text=message)],

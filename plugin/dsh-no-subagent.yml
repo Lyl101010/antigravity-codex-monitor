@@ -1,0 +1,11 @@
+# Disable model-facing subagent and workflow delegation tools for this DSH invocation.
+- id: tool-subagent
+  disabled: true
+- id: tool-subagent-fork
+  disabled: true
+- id: tool-subagent-control
+  disabled: true
+- id: tool-agent-team
+  disabled: true
+- id: tool-workflow
+  disabled: true
