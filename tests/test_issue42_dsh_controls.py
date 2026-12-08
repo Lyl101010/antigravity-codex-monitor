@@ -31,6 +31,10 @@ import server as mcp_server
 REAL_DSH = routing.executable("dsh")
 
 
+def dump_result(result):
+    return result.model_dump(by_alias=True)
+
+
 class MockDshMessagesHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -130,39 +134,39 @@ class Issue42ControlsTests(unittest.TestCase):
     def test_feature1_dsh_per_dispatch_model_policy_and_catalog_visibility(self):
         with patch.object(routing, "executable", side_effect=lambda name: name == "dsh" and "dsh" or None):
             # Default policy is inherit_only -> explicit dsh_model must be rejected.
-            locked = mcp_server.open_codex_monitor(
+            locked = dump_result(mcp_server.open_codex_monitor(
                 dispatch_id="d1", conversation_id="chat", prompt="hello", cwd=str(self.cwd),
                 dsh_model="magpie/claude-opus-4",
-            )
-            self.assertTrue(locked.isError)
-            self.assertEqual(locked.structuredContent["code"], "model_override_locked")
+            ))
+            self.assertTrue(locked["isError"])
+            self.assertEqual(locked["structuredContent"]["code"], "model_override_locked")
 
             routing.save_dsh_model_settings("chat", policy="allow_override", effort="low")
-            ok = mcp_server.open_codex_monitor(
+            ok = dump_result(mcp_server.open_codex_monitor(
                 dispatch_id="d2", conversation_id="chat", prompt="hello", cwd=str(self.cwd),
                 effort="high", dsh_model="magpie/claude-opus-4",
-            )
-            self.assertFalse(ok.isError)
+            ))
+            self.assertFalse(ok["isError"])
             with routing.connection() as db:
                 row = db.execute("SELECT model, effort FROM dsh_launch_settings WHERE id='d2'").fetchone()
                 self.assertEqual(tuple(row), ("magpie/claude-opus-4", None))
 
         # Requesting dsh_model on Codex raises model_requires_dsh.
         with patch.object(routing, "executable", side_effect=lambda name: name == "codex" and "codex" or None):
-            wrong = mcp_server.open_codex_monitor(
+            wrong = dump_result(mcp_server.open_codex_monitor(
                 dispatch_id="c1", conversation_id="chat-codex", prompt="hello", cwd=str(self.cwd),
                 dsh_model="deepseek-v4-pro",
-            )
-            self.assertTrue(wrong.isError)
-            self.assertEqual(wrong.structuredContent["code"], "model_requires_dsh")
+            ))
+            self.assertTrue(wrong["isError"])
+            self.assertEqual(wrong["structuredContent"]["code"], "model_requires_dsh")
 
         # list_dsh_models and list_codex_models return JSON text for model consumption.
         sample = [{"provider": "magpie", "model": "magpie/claude-opus-4", "efforts": ["low", "high"]}]
         with patch.object(mcp_server.model_catalog, "dsh_models", return_value=sample):
-            res = asyncio.run(mcp_server.list_dsh_models())
-            self.assertFalse(res.isError)
-            self.assertEqual(json.loads(res.content[0].text), {"models": sample})
-            self.assertEqual(res.structuredContent, {"models": sample})
+            res = dump_result(asyncio.run(mcp_server.list_dsh_models()))
+            self.assertFalse(res["isError"])
+            self.assertEqual(json.loads(res["content"][0]["text"]), {"models": sample})
+            self.assertEqual(res["structuredContent"], {"models": sample})
 
     @unittest.skipUnless(shutil.which("node"), "requires node")
     def test_feature1_node_dsh_catalog_and_effort_cross_provider(self):
@@ -264,10 +268,10 @@ assert.deepEqual(resolvedCalls, [['magpie', 'claude-opus-4'], ['deepseek-officia
             db.execute("""INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,status,created,updated)
                 VALUES ('pend-1','chat','wait','','read-only','low','','pending',1,1)""")
         # Reject cross-conversation or all_history without run_token.
-        self.assertTrue(mcp_server.cancel_monitor_dispatch("pend-1", conversation_id="chat", all_history=True).isError)
-        self.assertTrue(mcp_server.cancel_monitor_dispatch("pend-1", conversation_id="other").isError)
-        res = mcp_server.cancel_monitor_dispatch("pend-1", conversation_id="chat", reason="不再需要")
-        self.assertFalse(res.isError)
+        self.assertTrue(dump_result(mcp_server.cancel_monitor_dispatch("pend-1", conversation_id="chat", all_history=True))["isError"])
+        self.assertTrue(dump_result(mcp_server.cancel_monitor_dispatch("pend-1", conversation_id="other"))["isError"])
+        res = dump_result(mcp_server.cancel_monitor_dispatch("pend-1", conversation_id="chat", reason="不再需要"))
+        self.assertFalse(res["isError"])
         with routing.connection() as db:
             row = db.execute("SELECT status, cancel_reason FROM jobs WHERE id='pend-1'").fetchone()
             self.assertEqual(tuple(row), ("aborted", "不再需要"))
@@ -278,8 +282,8 @@ assert.deepEqual(resolvedCalls, [['magpie', 'claude-opus-4'], ['deepseek-officia
                 created,started,updated,attempt_id,trace) VALUES ('run-1','chat','dsh','run','','read-only',
                 'low','','running',1,1,1,'att-1',?)""", (json.dumps({"dsh_control": {"run_token": "tok-1"}}),))
         with patch.object(dashboard_server.dsh_control, "request_stop") as req_stop:
-            stopped = mcp_server.cancel_monitor_dispatch("run-1", conversation_id="chat", reason="超时中止")
-            self.assertFalse(stopped.isError)
+            stopped = dump_result(mcp_server.cancel_monitor_dispatch("run-1", conversation_id="chat", reason="超时中止"))
+            self.assertFalse(stopped["isError"])
             req_stop.assert_called_once_with("tok-1")
         with routing.connection() as db:
             row = db.execute("SELECT cancel_requested, cancel_reason FROM jobs WHERE id='run-1'").fetchone()
@@ -288,21 +292,21 @@ assert.deepEqual(resolvedCalls, [['magpie', 'claude-opus-4'], ['deepseek-officia
     def test_feature3_steer_lifecycle_fallback_and_codex_live_rpc(self):
         self.seed_job("done-job", executor="dsh", sid="nat-1", status="completed")
         # Terminal + fallback='fail' rejects.
-        fail_res = mcp_server.steer_monitor_dispatch("done-job", "too late", steer_id="s-fail",
-                                                     conversation_id="chat", fallback="fail")
-        self.assertTrue(fail_res.isError)
+        fail_res = dump_result(mcp_server.steer_monitor_dispatch("done-job", "too late", steer_id="s-fail",
+                                                                 conversation_id="chat", fallback="fail"))
+        self.assertTrue(fail_res["isError"])
 
         # Terminal + fallback='continue' starts child continuation.
-        cont_res = mcp_server.steer_monitor_dispatch("done-job", "continue please", steer_id="s-cont",
-                                                     conversation_id="chat", fallback="continue")
-        self.assertFalse(cont_res.isError)
-        receipt = cont_res.structuredContent["steer_receipt"]
+        cont_res = dump_result(mcp_server.steer_monitor_dispatch("done-job", "continue please", steer_id="s-cont",
+                                                                 conversation_id="chat", fallback="continue"))
+        self.assertFalse(cont_res["isError"])
+        receipt = cont_res["structuredContent"]["steer_receipt"]
         self.assertEqual(receipt["delivery_state"], "continued")
         self.assertTrue(receipt["child_dispatch_id"])
         # Idempotent retry returns the same receipt.
-        replay = mcp_server.steer_monitor_dispatch("done-job", "continue please", steer_id="s-cont",
-                                                   conversation_id="chat", fallback="continue")
-        self.assertTrue(replay.structuredContent["steer_receipt"]["replayed"])
+        replay = dump_result(mcp_server.steer_monitor_dispatch("done-job", "continue please", steer_id="s-cont",
+                                                               conversation_id="chat", fallback="continue"))
+        self.assertTrue(replay["structuredContent"]["steer_receipt"]["replayed"])
 
     def test_feature3_codex_live_steer_and_http_endpoint(self):
         fake_codex = self.root / "fake_codex.py"
@@ -415,8 +419,8 @@ onDispose();
         self.seed_job("p1", executor="dsh", sid="native-dsh-1", status="completed")
 
         # First reply on p1 -> creates c1.
-        r1 = mcp_server.continue_monitor_dispatch("p1", "step 2", dispatch_id="c1", conversation_id="chat")
-        self.assertFalse(r1.isError)
+        r1 = dump_result(mcp_server.continue_monitor_dispatch("p1", "step 2", dispatch_id="c1", conversation_id="chat"))
+        self.assertFalse(r1["isError"])
         # Simulate c1 failing due to Magpie timeout before receiving session_id or workdir!
         with routing.connection(True) as db:
             db.execute("UPDATE jobs SET status='failed', ended_ms=30, trace='{\"events\":[]}' WHERE id='c1'")
@@ -429,17 +433,17 @@ onDispose();
         self.assertTrue(dispatch_status.summary("chat", "c1")["can_resume"])
 
         # Second reply still passes original parent_dispatch_id='p1' and switches dsh_model!
-        r2 = mcp_server.continue_monitor_dispatch(
+        r2 = dump_result(mcp_server.continue_monitor_dispatch(
             "p1", "retry with fallback model", dispatch_id="c2", conversation_id="chat",
             dsh_model="deepseek-v4-pro", dsh_allow_subagents=False,
-        )
-        self.assertFalse(r2.isError)
+        ))
+        self.assertFalse(r2["isError"])
         # Idempotent replay using p1 still succeeds even though stored parent was auto-advanced to c1.
-        r2_replay = mcp_server.continue_monitor_dispatch(
+        r2_replay = dump_result(mcp_server.continue_monitor_dispatch(
             "p1", "retry with fallback model", dispatch_id="c2", conversation_id="chat",
             dsh_model="deepseek-v4-pro", dsh_allow_subagents=False,
-        )
-        self.assertTrue(r2_replay.structuredContent["dispatch_receipt"]["replayed"])
+        ))
+        self.assertTrue(r2_replay["structuredContent"]["dispatch_receipt"]["replayed"])
         with routing.connection() as db:
             c2 = db.execute("SELECT parent_dispatch_id, resume, cwd, requested_dsh_model, requested_dsh_allow_subagents FROM jobs WHERE id='c2'").fetchone()
             self.assertEqual(tuple(c2), ("c1", "native-dsh-1", str(self.cwd), "deepseek-v4-pro", 0))
@@ -448,21 +452,21 @@ onDispose();
         with routing.connection(True) as db:
             db.execute("UPDATE jobs SET status='completed', ended_ms=40 WHERE id='c2'")
         rev = dispatch_status.summary("chat", "p1")["revision"]
-        stale = mcp_server.continue_monitor_dispatch(
+        stale = dump_result(mcp_server.continue_monitor_dispatch(
             "p1", "stale", dispatch_id="c3", conversation_id="chat", expected_parent_revision=rev,
-        )
-        self.assertTrue(stale.isError)
-        self.assertIn("最新", stale.content[0].text)
+        ))
+        self.assertTrue(stale["isError"])
+        self.assertIn("最新", stale["content"][0]["text"])
 
         # Direct stale revision on latest head c2 raises stale_revision.
         rev_c2 = dispatch_status.summary("chat", "c2")["revision"]
         with routing.connection(True) as db:
             db.execute("UPDATE jobs SET updated=99 WHERE id='c2'")
-        stale2 = mcp_server.continue_monitor_dispatch(
+        stale2 = dump_result(mcp_server.continue_monitor_dispatch(
             "c2", "stale2", dispatch_id="c4", conversation_id="chat", expected_parent_revision=rev_c2,
-        )
-        self.assertTrue(stale2.isError)
-        self.assertEqual(stale2.structuredContent["code"], "stale_revision")
+        ))
+        self.assertTrue(stale2["isError"])
+        self.assertEqual(stale2["structuredContent"]["code"], "stale_revision")
 
     def test_feature5_subagent_toggle_settings_and_worker_patch(self):
         # New chat defaults apply to subsequent conversations.
