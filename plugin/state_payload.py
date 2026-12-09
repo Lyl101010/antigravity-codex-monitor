@@ -54,10 +54,6 @@ def _reply_preview(receipt, budget):
 
 
 def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
-    # The MCP entry point can create an empty conversation envelope directly.
-    if "codex_quota" not in state and state.get("history_version") == 3 and state.get("sessions") == []:
-        from dashboard_server import latest_codex_quota
-        state["codex_quota"] = latest_codex_quota()
     if state.get("codex_quota") is None:
         state.pop("codex_quota", None)
     try:

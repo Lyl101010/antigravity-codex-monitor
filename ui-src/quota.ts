@@ -42,48 +42,40 @@ export function wireQuota() {
     card!.style.setProperty('--quota-top', (anchor.bottom + 7) + 'px');
   }
 
-  card.addEventListener('beforetoggle', (event) => {
-    const open = (event as ToggleEvent).newState === 'open';
-    if (open) position();
-    button.setAttribute('aria-expanded', String(open));
-  });
-  window.addEventListener('resize', () => {
-    if (card.matches(':popover-open')) position();
-  });
-
   let formatLanguage = language;
   let percent = new Intl.NumberFormat(language, { style: 'percent', maximumFractionDigits: 1 });
   let date = new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' });
   let previousPill = '';
-  return (quota: CodexQuota | null | undefined, now: number) => {
+  let lastQuota: CodexQuota | null | undefined;
+  let lastNow = Date.now();
+  let lastNowAt = performance.now();
+
+  function syncFormats() {
     if (language !== formatLanguage) {
       formatLanguage = language;
       percent = new Intl.NumberFormat(language, { style: 'percent', maximumFractionDigits: 1 });
       date = new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' });
     }
+  }
+
+  function summarize(quota: CodexQuota | null | undefined, now: number) {
     const values = [quota?.primary, quota?.secondary];
     const names = ['5h', tr("周")];
-    const pills = values.map((window, i) => {
-      const stale = window?.resets_at_ms != null && window.resets_at_ms <= now;
-      const remaining = window?.remaining_percent;
-      const tone = stale || remaining == null ? 'muted' : remaining < 15 ? 'low' : remaining <= 30 ? 'warn' : 'normal';
-      const value = remaining == null ? '—' : percent.format(remaining / 100);
-      return { stale, tone, value, label: names[i] + ' ' + (stale ? tr("待刷新") : value) };
-    });
-    const label = quota ? pills.map(item => item.label).join(' · ') : tr("额度暂无");
-    const pillKey = [language, label, ...pills.map(item => item.tone)].join('|');
-    if (pillKey !== previousPill) {
-      previousPill = pillKey;
-      const segments = quota ? pills.map(({ tone, label }) => {
-        const segment = document.createElement('span');
-        segment.dataset.tone = tone;
-        segment.textContent = label;
-        return segment;
-      }) : [label];
-      summary.replaceChildren(segments[0], ...(segments.length > 1 ? [' · ', segments[1]] : []));
-      button.setAttribute('aria-label', tr("Codex 剩余额度：{0}", label));
-    }
+    return {
+      values,
+      pills: values.map((window, i) => {
+        const stale = window?.resets_at_ms != null && window.resets_at_ms <= now;
+        const remaining = window?.remaining_percent;
+        const tone = stale || remaining == null ? 'muted' : remaining < 15 ? 'low' : remaining <= 30 ? 'warn' : 'normal';
+        const value = remaining == null ? '—' : percent.format(remaining / 100);
+        return { stale, tone, value, label: names[i] + ' ' + (stale ? tr("待刷新") : value) };
+      }),
+    };
+  }
 
+  function paintCard(quota: CodexQuota | null | undefined, now: number) {
+    syncFormats();
+    const { values, pills } = summarize(quota, now);
     empty.hidden = !!quota;
     plan.hidden = !quota;
     if (quota) {
@@ -111,6 +103,42 @@ export function wireQuota() {
         time.textContent = tr("本地重置时间：{0}", date.format(resetAt));
       }
     });
+  }
+
+  card.addEventListener('beforetoggle', (event) => {
+    const open = (event as ToggleEvent).newState === 'open';
+    if (open) {
+      paintCard(lastQuota, lastNow + (performance.now() - lastNowAt));
+      position();
+    }
+    button.setAttribute('aria-expanded', String(open));
+  });
+  window.addEventListener('resize', () => {
     if (card.matches(':popover-open')) position();
+  });
+
+  return (quota: CodexQuota | null | undefined, now: number) => {
+    lastQuota = quota;
+    lastNow = now;
+    lastNowAt = performance.now();
+    syncFormats();
+    const { pills } = summarize(quota, now);
+    const label = quota ? pills.map(item => item.label).join(' · ') : tr("额度暂无");
+    const pillKey = [language, label, ...pills.map(item => item.tone)].join('|');
+    if (pillKey !== previousPill) {
+      previousPill = pillKey;
+      const segments = quota ? pills.map(({ tone, label }) => {
+        const segment = document.createElement('span');
+        segment.dataset.tone = tone;
+        segment.textContent = label;
+        return segment;
+      }) : [label];
+      summary.replaceChildren(segments[0], ...(segments.length > 1 ? [' · ', segments[1]] : []));
+      button.setAttribute('aria-label', tr("Codex 剩余额度：{0}", label));
+    }
+
+    if (!card.matches(':popover-open')) return;
+    paintCard(quota, now);
+    position();
   };
 }

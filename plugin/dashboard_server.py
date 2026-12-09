@@ -197,8 +197,25 @@ def newest_quota(*snapshots):
                key=lambda quota: (quota["limit_id"] == "codex", quota["updated_ms"]))
 
 
-@lru_cache(maxsize=512)
+_QUOTA_FILE_CACHE = OrderedDict()
+_QUOTA_FILE_CACHE_MAX = 256
+_QUOTA_SCAN_INTERVAL_SEC = 20.0
+_QUOTA_CANDIDATE_LIMIT = 32
+_QUOTA_STATE = {"root": None, "scanned_at": 0.0, "quota": None, "source_path": None}
+
+
+def _sync_quota_root():
+    root = os.path.normcase(os.fspath(SESSIONS_DIR))
+    if _QUOTA_STATE["root"] != root:
+        _QUOTA_STATE.update(root=root, scanned_at=0.0, quota=None, source_path=None)
+
+
 def _read_rollout_quota(path, stamp):
+    key = os.path.normcase(os.fspath(path))
+    cached = _QUOTA_FILE_CACHE.get(key)
+    if cached is not None and cached[0] == stamp:
+        _QUOTA_FILE_CACHE.move_to_end(key)
+        return cached[1]
     quota = None
     try:
         with open_rollout(path) as stream:
@@ -215,21 +232,108 @@ def _read_rollout_quota(path, stamp):
                         quota = newest_quota(parse_rate_limits(payload.get("rate_limits"), entry.get("timestamp")), quota)
     except (OSError, EOFError, getattr(run_models.zstd, "ZstdError", OSError)):
         pass
+    _QUOTA_FILE_CACHE[key] = (stamp, quota)
+    _QUOTA_FILE_CACHE.move_to_end(key)
+    while len(_QUOTA_FILE_CACHE) > _QUOTA_FILE_CACHE_MAX:
+        _QUOTA_FILE_CACHE.popitem(last=False)
     return quota
 
 
-def latest_codex_quota(extra_paths=()):
-    # Quota is shared across conversations, including ones with no visible tasks.
-    # File signatures keep the polling path from rereading unchanged logs.
-    paths = {path for path in SESSIONS_DIR.rglob("rollout-*.jsonl*")
-             if path.suffix == ".jsonl" or (path.name.endswith(".jsonl.zst") and not path.with_suffix("").is_file())}
-    paths.update(extra_paths)
-    quota = None
-    for path in sorted(paths):
-        stamp = run_models.signature(path)
+def remember_codex_quota(quota, source_path=None):
+    _sync_quota_root()
+    if not quota:
+        return _QUOTA_STATE["quota"]
+    merged = newest_quota(quota, _QUOTA_STATE["quota"])
+    if merged is quota:
+        _QUOTA_STATE["quota"] = quota
+        if source_path:
+            _QUOTA_STATE["source_path"] = existing_rollout(pathlib.Path(clean_path(source_path)))
+    return _QUOTA_STATE["quota"]
+
+
+def _recent_quota_candidates(limit=_QUOTA_CANDIDATE_LIMIT):
+    candidates = []
+    seen = set()
+
+    def add_candidate(raw_path):
+        if not raw_path:
+            return
+        rp = existing_rollout(pathlib.Path(clean_path(raw_path)))
+        key = os.path.normcase(os.fspath(rp))
+        if key not in seen and rp.is_file():
+            seen.add(key)
+            candidates.append(rp)
+
+    state_db = state_database()
+    if state_db.is_file():
+        try:
+            uri = state_db.as_uri()
+            if uri.startswith("file://") and not uri.startswith("file:///"):
+                uri = "file:////" + uri.removeprefix("file://")
+            with closing(sqlite3.connect(f"{uri}?mode=ro", uri=True)) as con:
+                rows = con.execute(
+                    "SELECT rollout_path FROM threads WHERE rollout_path IS NOT NULL AND rollout_path != '' "
+                    "ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            for (rp,) in rows:
+                add_candidate(rp)
+        except sqlite3.Error:
+            pass
+
+    if SESSIONS_DIR.is_dir():
+        dir_count = 0
+        try:
+            years = sorted((p for p in SESSIONS_DIR.iterdir() if p.is_dir() and p.name.isdigit()),
+                           key=lambda p: p.name, reverse=True)
+            for year in years:
+                months = sorted((p for p in year.iterdir() if p.is_dir() and p.name.isdigit()),
+                                key=lambda p: p.name, reverse=True)
+                for month in months:
+                    days = sorted((p for p in month.iterdir() if p.is_dir() and p.name.isdigit()),
+                                  key=lambda p: p.name, reverse=True)
+                    for day in days:
+                        files = sorted(rollout_files(day), key=lambda p: p.name, reverse=True)
+                        for fp in files:
+                            add_candidate(fp)
+                            dir_count += 1
+                            if dir_count >= limit:
+                                return candidates
+        except OSError:
+            pass
+        if dir_count < limit:
+            try:
+                for fp in sorted(rollout_files(SESSIONS_DIR), key=lambda p: p.name, reverse=True):
+                    add_candidate(fp)
+                    dir_count += 1
+                    if dir_count >= limit:
+                        break
+            except OSError:
+                pass
+    return candidates
+
+
+def latest_codex_quota(extra_paths=(), *, force_scan=False, allow_scan=True):
+    # Throttle directory/SQLite scans while keeping active rollouts and in-memory snapshots hot.
+    _sync_quota_root()
+    hot_paths = list(extra_paths or ())
+    if _QUOTA_STATE["source_path"] is not None:
+        hot_paths.append(_QUOTA_STATE["source_path"])
+    for raw_path in hot_paths:
+        if not raw_path:
+            continue
+        rp = existing_rollout(pathlib.Path(clean_path(raw_path)))
+        stamp = run_models.signature(rp)
         if stamp is not None:
-            quota = newest_quota(_read_rollout_quota(path, stamp), quota)
-    return quota
+            remember_codex_quota(_read_rollout_quota(rp, stamp), rp)
+    now = time.monotonic()
+    if allow_scan and (force_scan or _QUOTA_STATE["scanned_at"] == 0.0 or (now - _QUOTA_STATE["scanned_at"]) >= _QUOTA_SCAN_INTERVAL_SEC):
+        for path in _recent_quota_candidates():
+            stamp = run_models.signature(path)
+            if stamp is not None:
+                remember_codex_quota(_read_rollout_quota(path, stamp), path)
+        _QUOTA_STATE["scanned_at"] = now
+    return _QUOTA_STATE["quota"]
 
 
 def read_session_header(path):
@@ -947,7 +1051,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
     sessions = []
     by_sid = {}
     repo_identity = cache(_resolve_repo_identity)
-    quota = latest_codex_quota()
+    quota = latest_codex_quota(allow_scan=not bool(conversation))
 
     desktop_sessions = set()
     desktop_jobs = {(d["session_id"], d["dispatch_id"]) for d in dispatches if d.get("registered_sid")}
@@ -958,6 +1062,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
             if th.get("source") == "vscode":
                 desktop_sessions.add(th["session_id"])
             turns = parse_rollout(th["rollout_path"], summary_only=True) if query else parse_rollout(th["rollout_path"])
+            remember_codex_quota(turns.quota, th["rollout_path"])
             quota = newest_quota(turns.quota, quota)
             if not turns:
                 continue
@@ -1269,6 +1374,8 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
                                selection=(hits, dids, relevant, latest_omitted_ms))
         hydrated["codex_quota"] = newest_quota(hydrated["codex_quota"], quota)
         return hydrated
+    if not visible and quota is None:
+        quota = latest_codex_quota(allow_scan=True)
     workspace_names.apply_titles(visible, sync=os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") != "1")
     return {
         "history_version": 3,
@@ -1368,7 +1475,7 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
         paths.update(quota_paths)
     return (int(time.time() // 60), [tuple(row) for row in rows], launches,
             [(str(path), run_models.signature(path)) for path in sorted(paths)],
-            latest_codex_quota(quota_paths))
+            latest_codex_quota(quota_paths, allow_scan=not bool(quota_paths)))
 
 
 def compute_fingerprint(include_session_id="", include_dispatch_id=""):
