@@ -5,6 +5,7 @@ import {
 import { bindShell, language, tr, type Language } from './language';
 import { wireConversationMenu, type DeleteReply, type StopTarget } from './conversation-menu';
 import { wireUpdates, type UpdateAction, type UpdateState } from './updates';
+import { wireQuota, type CodexQuota } from './quota';
 import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from './highlighting';
 
 type Executor = 'codex' | 'dsh';
@@ -124,6 +125,7 @@ type DashboardState = {
   executors?: Availability;
   generated_at?: string;
   server_time_ms?: number;
+  codex_quota?: CodexQuota | null;
   fingerprint?: string;
   focus_session_id?: string;
   focus_dispatch_id?: string;
@@ -457,6 +459,12 @@ function choiceFastEnabled(pending: NonNullable<DashboardState['pending_choice']
 
 let lastConfirmedAt = Date.now();
 let clockFrozen = false;
+let paintQuota: ReturnType<typeof wireQuota>;
+let quotaClockOffset: number | undefined;
+
+function updateQuota() {
+  paintQuota?.(state.codex_quota, quotaClockOffset == null ? Date.now() : quotaClockOffset + performance.now());
+}
 
 function displayTime(): number {
   return clockFrozen ? lastConfirmedAt : Date.now();
@@ -1529,6 +1537,7 @@ function turnText(sessionId: string, turn: Turn, field: TextField) {
 }
 
 function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessions || []), migrated = false): void {
+  updateQuota();
   const scroller = document.getElementById('chat-scroll');
   const prevScrollTop = scroller?.scrollTop ?? 0;
   const wasNearBottom = !scroller || (scroller.scrollHeight ?? 0) - (scroller.clientHeight ?? 0) - prevScrollTop <= 48;
@@ -2155,9 +2164,13 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
     next = {...next, pending_choice:null};
   }
   lastConfirmedAt = Date.now();
+  if (typeof next.server_time_ms === 'number') quotaClockOffset = next.server_time_ms - performance.now();
   freezeClocks(false);
   if (next.fingerprint) lastFingerprint = next.fingerprint;
-  if (next.changed === false) return;
+  if (next.changed === false) {
+    updateQuota();
+    return;
+  }
   const updateNotice = document.getElementById('service-update');
   if (updateNotice) updateNotice.hidden = (next.history_version || 0) >= 3 || !next.sessions?.length;
   if (state.conversation_id !== next.conversation_id) choiceError = '';
@@ -3660,6 +3673,7 @@ async function boot(): Promise<void> {
   const params = new URLSearchParams(location.search);
   demoMode = params.get('demo') === '1';
   wireLanguage();
+  paintQuota = wireQuota();
   wireControls();
   if (demoMode) {
     const now = Date.now();
@@ -3829,6 +3843,7 @@ async function boot(): Promise<void> {
   document.addEventListener?.('visibilitychange', () => { if (!document.hidden) { render(); void pollNow(); } });
   setInterval(() => {
     if (document.hidden) return;
+    updateQuota();
     updateQuietTimes();
     paintRunningMeters();
     updateLiveTimers();
