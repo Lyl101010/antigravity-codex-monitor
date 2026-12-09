@@ -277,10 +277,6 @@ cd ..
 python3 -m unittest discover -s tests -v
 ```
 
-## Contributors
-
-[@ONEGAYI](https://github.com/ONEGAYI) — Fixed sparse checkout in isolated worktrees and submodules ([#45](https://github.com/Lyl101010/antigravity-codex-monitor/pull/45))
-
 ## License
 
 [MIT](./LICENSE)
