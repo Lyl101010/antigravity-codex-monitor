@@ -1729,3 +1729,329 @@ class GitWorkspaceTests(unittest.TestCase):
             (first / "result.txt").touch()
             self.assertTrue((dispatch_workspace.working_directory(dict(job, mode="read-only")) / "result.txt").is_file())
             self.assertFalse((sub / "result.txt").exists())
+
+    def test_sparse_cone_submodule_inherits_worktree_config_and_local_changes(self):
+        git = dispatch_workspace.git
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
+                GIT_ALLOW_PROTOCOL="file", ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+            root = Path(tmp).resolve()
+            upstream, parent = root / "upstream", root / "parent"
+            upstream.mkdir()
+            git(upstream, "init", "-q")
+            blob = git(upstream, "hash-object", "-w", "--stdin", input_data=b"base\n").stdout.strip().decode("ascii")
+            excl_tree = git(upstream, "mktree", "-z", input_data=f"100644 blob {blob}\tbad:file.log\x00".encode("ascii")).stdout.strip().decode("ascii")
+            keep_tree = git(upstream, "mktree", "-z", input_data=(
+                f"100644 blob {blob}\tkeep.txt\x00100644 blob {blob}\tdel.txt\x00"
+            ).encode("ascii")).stdout.strip().decode("ascii")
+            root_tree = git(upstream, "mktree", "-z", input_data=(
+                f"100644 blob {blob}\tREADME.md\x00"
+                f"040000 tree {keep_tree}\tbenchmarks\x00"
+                f"040000 tree {excl_tree}\tprototype\x00"
+            ).encode("ascii")).stdout.strip().decode("ascii")
+            rev = git(upstream, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                      "commit-tree", root_tree, input_data=b"base\n").stdout.strip().decode("ascii")
+            git(upstream, "update-ref", "refs/heads/main", rev)
+            git(upstream, "symbolic-ref", "HEAD", "refs/heads/main")
+
+            parent.mkdir()
+            git(parent, "init", "-q")
+            (parent / ".gitmodules").write_text(
+                f'[submodule "testcases/CirFix"]\n\tpath = testcases/CirFix\n\turl = {upstream.as_uri()}\n',
+                encoding="utf-8",
+            )
+            git(parent, "add", ".gitmodules")
+            git(parent, "update-index", "--add", "--cacheinfo", f"160000,{rev},testcases/CirFix")
+            git(parent, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+
+            module_git = parent / ".git/modules/testcases/CirFix"
+            module_git.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "clone", "-q", "--bare", str(upstream), str(module_git)], check=True, capture_output=True)
+            git(module_git, "config", "--bool", "core.bare", "false")
+            module = parent / "testcases/CirFix"
+            module.mkdir(parents=True)
+            (module / ".git").write_text("gitdir: ../../.git/modules/testcases/CirFix\n", encoding="utf-8")
+            git(module, "config", "core.worktree", "../../../../testcases/CirFix")
+            git(module, "sparse-checkout", "set", "--cone", "--sparse-index", "benchmarks")
+            git(module, "checkout", "-q", rev)
+            git(parent, "submodule", "init", "testcases/CirFix")
+
+            (module / "benchmarks/keep.txt").write_bytes(b"edited")
+            (module / "benchmarks/del.txt").unlink()
+            (module / "benchmarks/new.txt").write_bytes(b"untracked")
+
+            job = dict(id="sparse-sub", conversation="room", executor="codex", cwd=str(parent), mode="write", resume="")
+            checkout = dispatch_workspace.working_directory(job)
+            copy = checkout / "testcases/CirFix"
+            self.assertFalse((copy / "prototype").exists())
+            self.assertEqual((copy / "benchmarks/keep.txt").read_bytes(), b"edited")
+            self.assertFalse((copy / "benchmarks/del.txt").exists())
+            self.assertEqual((copy / "benchmarks/new.txt").read_bytes(), b"untracked")
+            self.assertEqual(git(copy, "sparse-checkout", "list").stdout, git(module, "sparse-checkout", "list").stdout)
+            self.assertEqual(git(copy, "status", "--porcelain=v1", "-z").stdout,
+                             git(module, "status", "--porcelain=v1", "-z").stdout)
+            self.assertIn(b"S prototype/\x00", git(copy, "ls-files", "--sparse", "-t", "-z").stdout)
+
+    def test_sparse_nocone_and_legacy_submodules_keep_skip_worktree_status(self):
+        git = dispatch_workspace.git
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
+                GIT_ALLOW_PROTOCOL="file", ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+            root = Path(tmp).resolve()
+            upstream, parent = root / "upstream", root / "parent"
+            upstream.mkdir()
+            git(upstream, "init", "-q")
+            for rel in ("README.md", "included/keep.txt", "included/del.txt", "excluded/secret.txt"):
+                p = upstream / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(rel, encoding="utf-8")
+            git(upstream, "add", ".")
+            git(upstream, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+            rev = git(upstream, "rev-parse", "HEAD").stdout.decode("ascii").strip()
+
+            parent.mkdir()
+            git(parent, "init", "-q")
+            git(parent, "submodule", "add", "-q", str(upstream), "mods/nocone")
+            git(parent, "submodule", "add", "-q", str(upstream), "mods/cone_no_si")
+            git(parent, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "parent")
+
+            nocone = parent / "mods/nocone"
+            git(nocone, "sparse-checkout", "set", "--no-cone", "/README.md", "/included/")
+            (nocone / "included/keep.txt").write_bytes(b"staged-and-local")
+            git(nocone, "add", "included/keep.txt")
+            (nocone / "included/del.txt").unlink()
+            (nocone / "included/new.txt").write_bytes(b"untracked")
+
+            cone_no_si = parent / "mods/cone_no_si"
+            git(cone_no_si, "config", "core.sparseCheckout", "true")
+            git(cone_no_si, "config", "core.sparseCheckoutCone", "true")
+            sparse_file = cone_no_si / git(cone_no_si, "rev-parse", "--git-path", "info/sparse-checkout").stdout.decode().strip()
+            sparse_file.parent.mkdir(parents=True, exist_ok=True)
+            sparse_file.write_text("/*\n!/*/\n/included/\n", encoding="utf-8")
+            git(cone_no_si, "read-tree", "-mu", rev)
+
+            job = dict(id="nocone", conversation="room", executor="codex", cwd=str(parent), mode="write", resume="")
+            checkout = dispatch_workspace.working_directory(job)
+            for name in ("mods/nocone", "mods/cone_no_si"):
+                copy = checkout / name
+                self.assertFalse((copy / "excluded").exists())
+                self.assertIn(b"S excluded/secret.txt\x00", git(copy, "ls-files", "-t", "-z").stdout)
+            copy_nc = checkout / "mods/nocone"
+            self.assertEqual((copy_nc / "included/keep.txt").read_bytes(), b"staged-and-local")
+            self.assertFalse((copy_nc / "included/del.txt").exists())
+            self.assertEqual((copy_nc / "included/new.txt").read_bytes(), b"untracked")
+            self.assertNotIn(b"excluded/secret.txt", git(copy_nc, "status", "--porcelain=v1", "-z").stdout)
+            self.assertEqual(git(checkout / "mods/cone_no_si", "status", "--porcelain=v1", "-z").stdout, b"")
+
+    def test_nested_sparse_submodules_and_excluded_gitlinks(self):
+        git = dispatch_workspace.git
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
+                GIT_ALLOW_PROTOCOL="file", ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+            root = Path(tmp).resolve()
+            leaf_sparse, leaf_excl, wrapper, parent = (root / n for n in ("leaf_sparse", "leaf_excl", "wrapper", "parent"))
+
+            # Inner sparse repo containing an NTFS-invalid path in its excluded tree.
+            leaf_sparse.mkdir()
+            git(leaf_sparse, "init", "-q")
+            blob = git(leaf_sparse, "hash-object", "-w", "--stdin", input_data=b"leaf").stdout.strip().decode("ascii")
+            bad_tree = git(leaf_sparse, "mktree", "-z", input_data=f"100644 blob {blob}\tbad:leaf.log\x00".encode("ascii")).stdout.strip().decode("ascii")
+            good_tree = git(leaf_sparse, "mktree", "-z", input_data=f"100644 blob {blob}\tcode.v\x00".encode("ascii")).stdout.strip().decode("ascii")
+            leaf_root = git(leaf_sparse, "mktree", "-z", input_data=(
+                f"040000 tree {bad_tree}\tignored_dir\x00"
+                f"040000 tree {good_tree}\tsrc\x00"
+            ).encode("ascii")).stdout.strip().decode("ascii")
+            leaf_rev = git(leaf_sparse, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                           "commit-tree", leaf_root, input_data=b"leaf\n").stdout.strip().decode("ascii")
+            git(leaf_sparse, "update-ref", "refs/heads/main", leaf_rev)
+            git(leaf_sparse, "symbolic-ref", "HEAD", "refs/heads/main")
+
+            leaf_excl.mkdir()
+            git(leaf_excl, "init", "-q")
+            (leaf_excl / "excl.txt").write_bytes(b"excl")
+            git(leaf_excl, "add", ".")
+            git(leaf_excl, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "excl")
+
+            # Wrapper has one nested submodule inside its included tree and one inside its sparse-excluded tree.
+            wrapper.mkdir()
+            git(wrapper, "init", "-q")
+            (wrapper / "included").mkdir()
+            (wrapper / "included/app.txt").write_bytes(b"app")
+            git(wrapper, "add", "included/app.txt")
+            git(wrapper, "submodule", "add", "-q", str(leaf_excl), "excluded_pkg/child_b")
+            (wrapper / ".gitmodules").write_text(
+                f'[submodule "excluded_pkg/child_b"]\n\tpath = excluded_pkg/child_b\n\turl = {leaf_excl.as_uri()}\n'
+                f'[submodule "included/child_a"]\n\tpath = included/child_a\n\turl = {leaf_sparse.as_uri()}\n',
+                encoding="utf-8",
+            )
+            git(wrapper, "add", ".gitmodules")
+            git(wrapper, "update-index", "--add", "--cacheinfo", f"160000,{leaf_rev},included/child_a")
+            git(wrapper, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "wrapper")
+
+            parent.mkdir()
+            git(parent, "init", "-q")
+            (parent / "docs").mkdir()
+            (parent / "docs/note.txt").write_bytes(b"note")
+            git(parent, "add", "docs")
+            git(parent, "submodule", "add", "-q", str(wrapper), "libs/wrapper")
+            git(parent, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "parent")
+
+            mod_wrapper = parent / "libs/wrapper"
+            git(mod_wrapper, "sparse-checkout", "set", "--cone", "--sparse-index", "included")
+            child_a_git = parent / ".git/modules/libs/wrapper/modules/included/child_a"
+            child_a_git.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "clone", "-q", "--bare", str(leaf_sparse), str(child_a_git)], check=True, capture_output=True)
+            git(child_a_git, "config", "--bool", "core.bare", "false")
+            child_a = mod_wrapper / "included/child_a"
+            child_a.mkdir(parents=True, exist_ok=True)
+            (child_a / ".git").write_text(f"gitdir: {Path(os.path.relpath(child_a_git, child_a)).as_posix()}\n", encoding="utf-8")
+            git(child_a, "config", "core.worktree", Path(os.path.relpath(child_a, child_a_git)).as_posix())
+            git(child_a, "sparse-checkout", "set", "--cone", "--sparse-index", "src")
+            git(child_a, "checkout", "-q", leaf_rev)
+            git(mod_wrapper, "submodule", "init", "included/child_a")
+
+            job = dict(id="nested", conversation="room", executor="codex", cwd=str(parent), mode="write", resume="")
+            checkout = dispatch_workspace.working_directory(job)
+            wrapper_copy = checkout / "libs/wrapper"
+            self.assertFalse((wrapper_copy / "excluded_pkg").exists())
+            self.assertEqual((wrapper_copy / "included/child_a/src/code.v").read_bytes(), b"leaf")
+            self.assertFalse((wrapper_copy / "included/child_a/ignored_dir").exists())
+            self.assertIn(b"S excluded_pkg/\x00", git(wrapper_copy, "ls-files", "--sparse", "-t", "-z").stdout)
+            self.assertEqual(git(wrapper_copy, "status", "--porcelain=v1", "-z").stdout,
+                             git(mod_wrapper, "status", "--porcelain=v1", "-z").stdout)
+            # Re-running working_directory (e.g., expanding scope or second dispatch) must keep excluded gitlink intact.
+            self.assertEqual(dispatch_workspace.working_directory(dict(job, id="two")), checkout)
+            self.assertIn(b"S excluded_pkg/\x00", git(wrapper_copy, "ls-files", "--sparse", "-t", "-z").stdout)
+            self.assertEqual(git(wrapper_copy, "status", "--porcelain=v1", "-z").stdout,
+                             git(mod_wrapper, "status", "--porcelain=v1", "-z").stdout)
+
+    def test_sparse_main_repo_preserves_excluded_gitlink_across_sparsity_changes(self):
+        git = dispatch_workspace.git
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
+                GIT_ALLOW_PROTOCOL="file", ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+            root = Path(tmp).resolve()
+            leaf, repo = root / "leaf", root / "repo"
+            leaf.mkdir()
+            git(leaf, "init", "-q")
+            (leaf / "item.txt").write_bytes(b"v1")
+            git(leaf, "add", ".")
+            git(leaf, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "v1")
+
+            repo_src = root / "repo_src"
+            repo_src.mkdir()
+            git(repo_src, "init", "-q")
+            for name in ("app/main.txt", "docs/readme.md"):
+                p = repo_src / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(name, encoding="utf-8")
+            git(repo_src, "add", ".")
+            git(repo_src, "submodule", "add", "-q", str(leaf), "excluded_pkg/child")
+            git(repo_src, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init")
+            (leaf / "item.txt").write_bytes(b"v2")
+            git(leaf, "add", ".")
+            git(leaf, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "v2")
+            v2 = git(leaf, "rev-parse", "HEAD").stdout.decode("ascii").strip()
+
+            subprocess.run(["git", "clone", "-q", "--no-checkout", str(repo_src), str(repo)], check=True, capture_output=True)
+            git(repo, "sparse-checkout", "set", "--cone", "--sparse-index", "app")
+            git(repo, "checkout", "-q")
+            self.assertIn(b"S excluded_pkg/\x00", git(repo, "ls-files", "--sparse", "-t", "-z").stdout)
+
+            job = dict(id="one", conversation="room", executor="codex", cwd=str(repo / "app"), mode="write", resume="")
+            checkout = dispatch_workspace.working_directory(job).parent
+            # Worker expands checkout and advances the submodule commit locally.
+            git(checkout, "sparse-checkout", "disable")
+            git(checkout, "submodule", "update", "--init", "excluded_pkg/child")
+            git(checkout, "update-index", "--cacheinfo", f"160000,{v2},excluded_pkg/child")
+            # Source repo widens sparse-checkout without modifying the submodule commit.
+            git(repo, "sparse-checkout", "add", "excluded_pkg")
+
+            second = dispatch_workspace.working_directory(dict(job, id="two", cwd=str(repo)))
+            self.assertEqual(second, checkout)
+            self.assertIn(f"160000 {v2} 0\texcluded_pkg/child".encode("ascii"),
+                          git(checkout, "ls-files", "--stage", "-z", "--", "excluded_pkg/child").stdout)
+
+    def test_sparse_main_repo_create_and_extend_checkout(self):
+        git = dispatch_workspace.git
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
+                ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+            root = Path(tmp).resolve()
+
+            # 1. Cone + sparse-index main repo with NTFS-invalid path in excluded dir.
+            cone_repo = root / "cone_repo"
+            cone_repo.mkdir()
+            git(cone_repo, "init", "-q")
+            blob = git(cone_repo, "hash-object", "-w", "--stdin", input_data=b"base").stdout.strip().decode("ascii")
+            bad_tree = git(cone_repo, "mktree", "-z", input_data=f"100644 blob {blob}\tbad:file.log\x00".encode("ascii")).stdout.strip().decode("ascii")
+            bench_tree = git(cone_repo, "mktree", "-z", input_data=(
+                f"100644 blob {blob}\tkeep.txt\x00100644 blob {blob}\tdel.txt\x00"
+            ).encode("ascii")).stdout.strip().decode("ascii")
+            docs_tree = git(cone_repo, "mktree", "-z", input_data=f"100644 blob {blob}\tguide.md\x00".encode("ascii")).stdout.strip().decode("ascii")
+            root_tree = git(cone_repo, "mktree", "-z", input_data=(
+                f"100644 blob {blob}\tREADME.md\x00"
+                f"040000 tree {bench_tree}\tbenchmarks\x00"
+                f"040000 tree {docs_tree}\tdocs\x00"
+                f"040000 tree {bad_tree}\tprototype\x00"
+            ).encode("ascii")).stdout.strip().decode("ascii")
+            rev = git(cone_repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                      "commit-tree", root_tree, input_data=b"base").stdout.strip().decode("ascii")
+            git(cone_repo, "update-ref", "refs/heads/main", rev)
+            git(cone_repo, "symbolic-ref", "HEAD", "refs/heads/main")
+            git(cone_repo, "sparse-checkout", "set", "--cone", "--sparse-index", "benchmarks", "docs")
+            git(cone_repo, "read-tree", "-mu", "HEAD")
+            (cone_repo / "benchmarks/keep.txt").write_bytes(b"source-edit")
+            (cone_repo / "benchmarks/del.txt").unlink()
+            (cone_repo / "docs/new.txt").write_bytes(b"new-doc")
+
+            job = dict(id="bench", conversation="main-sparse", executor="codex",
+                       cwd=str(cone_repo / "benchmarks"), mode="write", resume="")
+            bench_out = dispatch_workspace.working_directory(job)
+            checkout = bench_out.parent
+            self.assertFalse((checkout / "prototype").exists())
+            self.assertEqual((bench_out / "keep.txt").read_bytes(), b"source-edit")
+            self.assertFalse((bench_out / "del.txt").exists())
+            self.assertIn(b"S prototype/\x00", git(checkout, "ls-files", "--sparse", "-t", "-z").stdout)
+            (bench_out / "keep.txt").write_bytes(b"worker-edit")
+
+            docs_out = dispatch_workspace.working_directory(dict(job, id="docs", cwd=str(cone_repo / "docs")))
+            self.assertEqual(docs_out, checkout / "docs")
+            self.assertEqual((bench_out / "keep.txt").read_bytes(), b"worker-edit")
+            self.assertEqual((docs_out / "new.txt").read_bytes(), b"new-doc")
+            full_out = dispatch_workspace.working_directory(dict(job, id="root", cwd=str(cone_repo)))
+            self.assertEqual(full_out, checkout)
+            self.assertFalse((checkout / "prototype").exists())
+            self.assertEqual((bench_out / "keep.txt").read_bytes(), b"worker-edit")
+
+            # 2. Legacy non-worktreeConfig no-cone sparse repo must not mutate shared repo config.
+            legacy = root / "legacy_nocone"
+            legacy.mkdir()
+            git(legacy, "init", "-q")
+            for rel in ("included/a.txt", "excluded/secret.txt"):
+                p = legacy / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(rel, encoding="utf-8")
+            git(legacy, "add", ".")
+            git(legacy, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init")
+            git(legacy, "config", "core.sparseCheckout", "true")
+            legacy_patterns = legacy / ".git/info/sparse-checkout"
+            legacy_patterns.parent.mkdir(parents=True, exist_ok=True)
+            legacy_patterns.write_text("/included/\n", encoding="utf-8")
+            git(legacy, "read-tree", "-mu", "HEAD")
+
+            leg_out = dispatch_workspace.working_directory(
+                dict(id="leg", conversation="legacy-sparse", executor="codex", cwd=str(legacy / "included"), mode="write", resume=""))
+            leg_checkout = leg_out.parent
+            self.assertFalse((leg_checkout / "excluded").exists())
+            self.assertIn(b"S excluded/secret.txt\x00", git(leg_checkout, "ls-files", "-t", "-z").stdout)
+            self.assertEqual(git(leg_checkout, "status", "--porcelain=v1", "-z").stdout, b"")
+            self.assertEqual(git(legacy, "config", "--get", "extensions.worktreeConfig", check=False).returncode, 1)
+
+            # 3. Unborn main repo with sparse-checkout rules retains its sparse configuration.
+            unborn = root / "unborn_sparse"
+            unborn.mkdir()
+            git(unborn, "init", "-q")
+            git(unborn, "sparse-checkout", "set", "--cone", "--sparse-index", "included")
+            (unborn / "included").mkdir()
+            (unborn / "included/draft.txt").write_bytes(b"draft")
+            unborn_out = dispatch_workspace.working_directory(
+                dict(id="unborn", conversation="unborn-sparse", executor="codex", cwd=str(unborn / "included"), mode="write", resume=""))
+            self.assertEqual((unborn_out / "draft.txt").read_bytes(), b"draft")
+            self.assertEqual(git(unborn_out.parent, "sparse-checkout", "list").stdout,
+                             git(unborn, "sparse-checkout", "list").stdout)
