@@ -216,12 +216,61 @@ def git(repo, *args, check=True, input_data=None):
     return result
 
 
+def git_bool(repo, key):
+    result = git(repo, "config", "--bool", "--get", key, check=False)
+    if result.returncode:
+        return None
+    value = result.stdout.strip().lower()
+    return True if value == b"true" else (False if value == b"false" else None)
+
+
+def git_path(repo, name):
+    raw = git(repo, "rev-parse", "--git-path", name).stdout.rstrip(b"\r\n")
+    path = Path(os.fsdecode(raw))
+    return path if path.is_absolute() else repo / path
+
+
+def sparse_checkout_patterns(repo):
+    if git_bool(repo, "core.sparseCheckout") is not True:
+        return None
+    patterns = git_path(repo, "info/sparse-checkout")
+    return patterns if patterns.is_file() else None
+
+
+def inherit_sparse_checkout(source, dest, *, linked_worktree=False):
+    """Copy active sparse-checkout rules and settings from source to dest."""
+    patterns = sparse_checkout_patterns(source)
+    if patterns is None:
+        return False
+    dest_patterns = git_path(dest, "info/sparse-checkout")
+    dest_patterns.parent.mkdir(parents=True, exist_ok=True)
+    if dest_patterns.resolve() != patterns.resolve():
+        shutil.copy2(patterns, dest_patterns)
+    settings = (
+        ("core.sparseCheckout", True),
+        ("core.sparseCheckoutCone", git_bool(source, "core.sparseCheckoutCone")),
+        ("index.sparse", git_bool(source, "index.sparse")),
+    )
+    config_scope = "--local" if not linked_worktree else (
+        "--worktree" if git_bool(source, "extensions.worktreeConfig") is True else None
+    )
+    if config_scope:
+        for key, value in settings:
+            if value is not None:
+                git(dest, "config", config_scope, key, "true" if value else "false")
+    return True
+
+
 def copy_project_files(repo, destination, scope, *, untracked_only=False):
     # Git supplies literal paths, including non-ASCII names. Never traverse a
     # linked directory or copy another repository's metadata.
-    entries = git(repo, "--literal-pathspecs", "ls-files", "-z", *([] if untracked_only else ["--cached"]), "--others",
+    sparse_args = ["--sparse"] if not untracked_only and git_bool(repo, "index.sparse") is True else []
+    entries = git(repo, "--literal-pathspecs", "ls-files", *sparse_args, "-z",
+                  *([] if untracked_only else ["--cached"]), "--others",
                   "--exclude-standard", "--", scope).stdout
     for entry in set(entries.split(b"\0")) - {b""}:
+        if entry.endswith(b"/"):
+            continue
         relative = Path(entry.decode("utf-8", "surrogateescape"))
         source = repo / relative
         if relative.is_absolute() or ".." in relative.parts or ".git" in relative.parts:
@@ -262,24 +311,40 @@ def checkout_base(repo):
     return head.decode("ascii")
 
 
+def _parse_module_records(repo, records, *, from_tree, prefix=b""):
+    entries, sparse_trees = {}, []
+    for record in records.split(b"\0"):
+        if not record:
+            continue
+        if not (record.startswith(b"160000 ") or record.endswith(b"\t.gitmodules")
+                or (not from_tree and record.startswith(b"040000 "))):
+            continue
+        header, path = record.split(b"\t", 1)
+        mode, second, third = header.split()
+        if not from_tree and mode == b"040000":
+            sparse_trees.append((prefix + path, second))
+            continue
+        if mode != b"160000" and (prefix or path != b".gitmodules"):
+            continue
+        if not from_tree and third != b"0":
+            raise ValueError(localize("请先解决子模块的合并冲突：{0}", repo / os.fsdecode(path)))
+        oid = third if from_tree else second
+        entries[os.fsdecode(prefix + path)] = (mode + b" " + oid).decode("ascii")
+    return entries, sparse_trees
+
+
 def module_entries(repo, revision=None):
     """Read only gitlinks and their manifest, from an index or its original commit."""
     if revision == "":
         return {}
+    sparse_args = ["--sparse"] if revision is None and git_bool(repo, "index.sparse") is True else []
     listing = (git(repo, "ls-tree", "-r", "-z", revision) if revision is not None
-               else git(repo, "ls-files", "--stage", "-z"))
-    entries = {}
-    for record in listing.stdout.split(b"\0"):
-        if not (record.startswith(b"160000 ") or record.endswith(b"\t.gitmodules")):
-            continue
-        header, path = record.split(b"\t", 1)
-        mode, second, third = header.split()
-        if mode != b"160000" and path != b".gitmodules":
-            continue
-        if revision is None and third != b"0":
-            raise ValueError(localize("请先解决子模块的合并冲突：{0}", repo / os.fsdecode(path)))
-        oid = third if revision is not None else second
-        entries[os.fsdecode(path)] = (mode + b" " + oid).decode("ascii")
+               else git(repo, "ls-files", *sparse_args, "--stage", "-z"))
+    entries, sparse_trees = _parse_module_records(repo, listing.stdout, from_tree=revision is not None)
+    for prefix, tree_oid in sparse_trees:
+        subtree = git(repo, "ls-tree", "-r", "-z", tree_oid.decode("ascii"))
+        nested, _ = _parse_module_records(repo, subtree.stdout, from_tree=True, prefix=prefix)
+        entries.update(nested)
     return entries
 
 
@@ -392,7 +457,11 @@ def seed_submodules(repo, target, scope, covered, entries, *, migrate):
                 revision = git(source, "rev-parse", "--verify", "HEAD^{commit}").stdout.decode("ascii").strip()
                 git(clone, "update-ref", "--no-deref", "HEAD", revision)
                 git(clone, "remote", "remove", "origin")
-                git(clone, "read-tree", revision)
+                if inherit_sparse_checkout(source, clone):
+                    git(clone, "read-tree", "-m", revision)
+                    git(clone, "sparse-checkout", "reapply")
+                else:
+                    git(clone, "read-tree", revision)
                 copy_project_files(source, clone, Path("."))
                 prepare_submodules(source, clone, revision, Path("."), set(), module_clone=True)
                 if dest.is_dir():
@@ -415,10 +484,14 @@ def create_checkout(repo, target, scope=Path(".")):
         revision = head.stdout.decode("ascii").strip()
         # Apply the working-tree version (index + unstaged edits) to this exact revision.
         # Stage and publish under the checkout lock so a failed snapshot can be retried.
+        sparse = sparse_checkout_patterns(repo) is not None
         with tempfile.TemporaryDirectory(dir=target.parent, prefix=".dispatch-") as staging:
             stage = Path(staging) / "checkout"
-            git(repo, "worktree", "add", "--detach", stage, revision)
+            git(repo, "worktree", "add", *(["--no-checkout"] if sparse else []), "--detach", stage, revision)
             try:
+                if sparse:
+                    inherit_sparse_checkout(repo, stage, linked_worktree=True)
+                    git(stage, "read-tree", "-mu", revision)
                 changes = snapshot_patch(repo, revision, scope)
                 if changes:
                     applied = subprocess.run(["git", "-C", str(stage), "apply", "--whitespace=nowarn", "-"],
@@ -445,6 +518,7 @@ def create_checkout(repo, target, scope=Path(".")):
         branch = "codex/dispatch-" + Path(staging).name.removeprefix(".dispatch-")
         git(repo, "worktree", "add", "--orphan", "-b", branch, stage)
         try:
+            inherit_sparse_checkout(repo, stage, linked_worktree=True)
             copy_project_files(repo, stage, Path("."))
             git(repo, "worktree", "move", stage, target)
         finally:
