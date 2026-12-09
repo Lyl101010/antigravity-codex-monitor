@@ -2055,3 +2055,151 @@ class GitWorkspaceTests(unittest.TestCase):
             self.assertEqual((unborn_out / "draft.txt").read_bytes(), b"draft")
             self.assertEqual(git(unborn_out.parent, "sparse-checkout", "list").stdout,
                              git(unborn, "sparse-checkout", "list").stdout)
+
+    def test_sparse_nocone_with_ntfs_invalid_excluded_path_and_safety_guard(self):
+        git = dispatch_workspace.git
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
+                GIT_ALLOW_PROTOCOL="file", ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+            root = Path(tmp).resolve()
+            upstream, parent = root / "upstream", root / "parent"
+            upstream.mkdir()
+            git(upstream, "init", "-q")
+            blob = git(upstream, "hash-object", "-w", "--stdin", input_data=b"ok").stdout.strip().decode("ascii")
+            amber = git(upstream, "mktree", "-z",
+                        input_data=f"100644 blob {blob}\trepair_2020-08-31-14:39:42.log\x00".encode("ascii")).stdout.strip().decode("ascii")
+            logs = git(upstream, "mktree", "-z", input_data=f"040000 tree {amber}\tamber\x00".encode("ascii")).stdout.strip().decode("ascii")
+            proto = git(upstream, "mktree", "-z", input_data=f"040000 tree {logs}\trepair_logs\x00".encode("ascii")).stdout.strip().decode("ascii")
+            bench = git(upstream, "mktree", "-z", input_data=f"100644 blob {blob}\tkeep.txt\x00".encode("ascii")).stdout.strip().decode("ascii")
+            root_tree = git(upstream, "mktree", "-z", input_data=(
+                f"100644 blob {blob}\tLICENSE\x00"
+                f"040000 tree {bench}\tbenchmarks\x00"
+                f"040000 tree {proto}\tprototype\x00"
+            ).encode("ascii")).stdout.strip().decode("ascii")
+            rev = git(upstream, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                      "commit-tree", root_tree, input_data=b"base").stdout.strip().decode("ascii")
+            git(upstream, "update-ref", "refs/heads/master", rev)
+            git(upstream, "symbolic-ref", "HEAD", "refs/heads/master")
+
+            def attach_sparse_module(name, cone):
+                mod_git = parent / ".git/modules" / name
+                mod_git.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["git", "clone", "-q", "--bare", str(upstream), str(mod_git)], check=True, capture_output=True)
+                git(mod_git, "config", "--bool", "core.bare", "false")
+                mod_dir = parent / name
+                mod_dir.mkdir(parents=True, exist_ok=True)
+                rel_gitdir = Path(os.path.relpath(mod_git, mod_dir)).as_posix()
+                (mod_dir / ".git").write_text(f"gitdir: {rel_gitdir}\n", encoding="utf-8")
+                git(mod_dir, "config", "core.worktree", Path(os.path.relpath(mod_dir, mod_git)).as_posix())
+                git(mod_dir, "config", "extensions.worktreeConfig", "true")
+                git(mod_dir, "config", "--worktree", "core.sparseCheckout", "true")
+                git(mod_dir, "config", "--worktree", "core.sparseCheckoutCone", cone)
+                sp = mod_dir / git(mod_dir, "rev-parse", "--git-path", "info/sparse-checkout").stdout.decode().strip()
+                sp.parent.mkdir(parents=True, exist_ok=True)
+                sp.write_text("/*\n!/*/\n/benchmarks/\n", encoding="utf-8")
+                git(mod_dir, "-c", "core.protectNTFS=false", "read-tree", "-m", rev)
+                git(mod_dir, "-c", "core.protectNTFS=false", "sparse-checkout", "reapply")
+                git(mod_dir, "checkout-index", "-a")
+                return mod_dir
+
+            parent.mkdir()
+            git(parent, "init", "-q")
+            (parent / ".gitmodules").write_text(
+                f'[submodule "testcases/CirFix"]\n\tpath = testcases/CirFix\n\turl = {upstream.as_uri()}\n'
+                f'[submodule "testcases/CirFixCone"]\n\tpath = testcases/CirFixCone\n\turl = {upstream.as_uri()}\n',
+                encoding="utf-8",
+            )
+            git(parent, "add", ".gitmodules")
+            git(parent, "update-index", "--add", "--cacheinfo", f"160000,{rev},testcases/CirFix")
+            git(parent, "update-index", "--add", "--cacheinfo", f"160000,{rev},testcases/CirFixCone")
+            git(parent, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "parent")
+
+            mod_nocone = attach_sparse_module("testcases/CirFix", "false")
+            mod_cone_nosi = attach_sparse_module("testcases/CirFixCone", "true")
+            git(parent, "submodule", "init", "testcases/CirFix", "testcases/CirFixCone")
+            (mod_nocone / "benchmarks/keep.txt").write_bytes(b"edited")
+
+            job = dict(id="nocone-ntfs", conversation="room-ntfs", executor="codex", cwd=str(parent), mode="write", resume="")
+            checkout = dispatch_workspace.working_directory(job)
+            for name in ("testcases/CirFix", "testcases/CirFixCone"):
+                copy = checkout / name
+                self.assertFalse((copy / "prototype").exists())
+                self.assertTrue((copy / "LICENSE").is_file())
+                self.assertIn(b"S prototype/repair_logs/amber/repair_2020-08-31-14:39:42.log\x00",
+                              git(copy, "ls-files", "-t", "-z").stdout)
+            self.assertEqual((checkout / "testcases/CirFix/benchmarks/keep.txt").read_bytes(), b"edited")
+            self.assertEqual(git(checkout / "testcases/CirFix", "status", "--porcelain=v1", "-z").stdout,
+                             git(mod_nocone, "status", "--porcelain=v1", "-z").stdout)
+            self.assertEqual(git(checkout / "testcases/CirFixCone", "status", "--porcelain=v1", "-z").stdout, b"")
+
+            # A no-cone sparse main repo with excluded NTFS-invalid paths must also succeed.
+            main_nocone = root / "main_nocone"
+            subprocess.run(["git", "clone", "-q", "--no-checkout", str(upstream), str(main_nocone)], check=True, capture_output=True)
+            git(main_nocone, "config", "core.sparseCheckout", "true")
+            git(main_nocone, "config", "core.sparseCheckoutCone", "false")
+            main_sp = main_nocone / git(main_nocone, "rev-parse", "--git-path", "info/sparse-checkout").stdout.decode().strip()
+            main_sp.parent.mkdir(parents=True, exist_ok=True)
+            main_sp.write_text("/*\n!/*/\n/benchmarks/\n", encoding="utf-8")
+            git(main_nocone, "-c", "core.protectNTFS=false", "read-tree", "-m", rev)
+            git(main_nocone, "-c", "core.protectNTFS=false", "sparse-checkout", "reapply")
+            git(main_nocone, "checkout-index", "-a")
+
+            main_out = dispatch_workspace.working_directory(
+                dict(id="main-nc", conversation="main-nc", executor="codex", cwd=str(main_nocone), mode="write", resume=""))
+            self.assertFalse((main_out / "prototype").exists())
+            self.assertTrue((main_out / "benchmarks/keep.txt").is_file())
+            self.assertEqual(git(main_out, "status", "--porcelain=v1", "-z").stdout, b"")
+
+            # NTFS protection must still reject invalid paths that are NOT excluded by sparse rules.
+            if os.name == "nt":
+                bad_bench = git(upstream, "mktree", "-z",
+                                input_data=f"100644 blob {blob}\tbad:included.log\x00".encode("ascii")).stdout.strip().decode("ascii")
+                bad_root = git(upstream, "mktree", "-z", input_data=(
+                    f"040000 tree {bad_bench}\tbenchmarks\x00040000 tree {proto}\tprototype\x00"
+                ).encode("ascii")).stdout.strip().decode("ascii")
+                bad_rev = git(upstream, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                              "commit-tree", bad_root, input_data=b"bad").stdout.strip().decode("ascii")
+                bad_repo = root / "bad_included"
+                subprocess.run(["git", "clone", "-q", "--no-checkout", str(upstream), str(bad_repo)], check=True, capture_output=True)
+                git(bad_repo, "update-ref", "--no-deref", "HEAD", bad_rev)
+                git(bad_repo, "config", "core.sparseCheckout", "true")
+                git(bad_repo, "config", "core.sparseCheckoutCone", "false")
+                bad_sp = bad_repo / git(bad_repo, "rev-parse", "--git-path", "info/sparse-checkout").stdout.decode().strip()
+                bad_sp.parent.mkdir(parents=True, exist_ok=True)
+                bad_sp.write_text("/*\n!/*/\n/benchmarks/\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    dispatch_workspace.working_directory(
+                        dict(id="bad-inc", conversation="bad-inc", executor="codex", cwd=str(bad_repo), mode="write", resume=""))
+
+                # Submodule safety guard: non-excluded GIT~1 alias must also be rejected.
+                git1_bench = git(upstream, "mktree", "-z",
+                                 input_data=f"100644 blob {blob}\tGIT~1\x00".encode("ascii")).stdout.strip().decode("ascii")
+                git1_root = git(upstream, "mktree", "-z", input_data=(
+                    f"040000 tree {git1_bench}\tbenchmarks\x00040000 tree {proto}\tprototype\x00"
+                ).encode("ascii")).stdout.strip().decode("ascii")
+                git1_rev = git(upstream, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                               "commit-tree", git1_root, input_data=b"git1").stdout.strip().decode("ascii")
+                bad_parent = root / "bad_sub_parent"
+                bad_parent.mkdir()
+                git(bad_parent, "init", "-q")
+                (bad_parent / ".gitmodules").write_text(
+                    f'[submodule "mod"]\n\tpath = mod\n\turl = {upstream.as_uri()}\n', encoding="utf-8")
+                git(bad_parent, "add", ".gitmodules")
+                git(bad_parent, "update-index", "--add", "--cacheinfo", f"160000,{git1_rev},mod")
+                git(bad_parent, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "bad sub")
+                mod_git = bad_parent / ".git/modules/mod"
+                mod_git.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["git", "clone", "-q", "--bare", str(upstream), str(mod_git)], check=True, capture_output=True)
+                git(mod_git, "config", "--bool", "core.bare", "false")
+                bad_mod = bad_parent / "mod"
+                bad_mod.mkdir()
+                (bad_mod / ".git").write_text("gitdir: ../.git/modules/mod\n", encoding="utf-8")
+                git(bad_mod, "config", "core.worktree", "../../../mod")
+                git(bad_mod, "update-ref", "--no-deref", "HEAD", git1_rev)
+                git(bad_mod, "config", "core.sparseCheckout", "true")
+                bad_mod_sp = bad_mod / git(bad_mod, "rev-parse", "--git-path", "info/sparse-checkout").stdout.decode().strip()
+                bad_mod_sp.parent.mkdir(parents=True, exist_ok=True)
+                bad_mod_sp.write_text("/*\n!/*/\n/benchmarks/\n", encoding="utf-8")
+                git(bad_parent, "submodule", "init", "mod")
+                with self.assertRaises(ValueError):
+                    dispatch_workspace.working_directory(
+                        dict(id="bad-sub", conversation="bad-sub", executor="codex", cwd=str(bad_parent), mode="write", resume=""))

@@ -202,13 +202,14 @@ def git_root(cwd, *, writing=False):
     return None
 
 
-def git(repo, *args, check=True, input_data=None):
+def git(repo, *args, check=True, input_data=None, env=None):
     # Detach stdin so MCP stdio servers on Windows never share their JSON-RPC pipe with git.
     io = {"input": input_data} if input_data is not None else {"stdin": subprocess.DEVNULL}
     result = subprocess.run(
         ["git", "-C", str(repo), *map(str, args)],
         capture_output=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        env=env,
         **io,
     )
     if check and result.returncode:
@@ -259,6 +260,36 @@ def inherit_sparse_checkout(source, dest, *, linked_worktree=False):
             if value is not None:
                 git(dest, "config", config_scope, key, "true" if value else "false")
     return True
+
+
+def _verify_included_ntfs_paths(repo):
+    if os.name != "nt":
+        return
+    sparse_args = ["--sparse"] if git_bool(repo, "index.sparse") is True else []
+    listing = git(repo, "--literal-pathspecs", "ls-files", *sparse_args, "-t", "--stage", "-z").stdout
+    included = [line[2:] + b"\0" for line in listing.split(b"\0") if line.startswith(b"H ")]
+    if not included:
+        return
+    with tempfile.TemporaryDirectory() as staging:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(staging) / "index")}
+        result = git(repo, "-c", "core.protectNTFS=true", "update-index", "-z", "--index-info",
+                     check=False, input_data=b"".join(included), env=env)
+        if result.returncode:
+            raise ValueError(result.stderr.decode("utf-8", "replace").strip() or localize("Git 退出码 {0}", result.returncode))
+        recorded = git(repo, "ls-files", "--stage", "-z", env=env).stdout
+        if sum(1 for item in recorded.split(b"\0") if item) != len(included):
+            raise ValueError(result.stderr.decode("utf-8", "replace").strip() or localize("工作区包含无效路径"))
+
+
+def populate_sparse_index(repo, revision, *, checkout=False):
+    # Apply sparse exclusions before enforcing Windows NTFS path checks so excluded
+    # paths marked SKIP_WORKTREE do not fail valid sparse checkouts (e.g. no-cone mode).
+    ntfs_args = ("-c", "core.protectNTFS=false") if os.name == "nt" else ()
+    git(repo, *ntfs_args, "read-tree", "-m", revision)
+    git(repo, *ntfs_args, "sparse-checkout", "reapply")
+    _verify_included_ntfs_paths(repo)
+    if checkout:
+        git(repo, "checkout-index", "-a")
 
 
 def copy_project_files(repo, destination, scope, *, untracked_only=False):
@@ -458,8 +489,7 @@ def seed_submodules(repo, target, scope, covered, entries, *, migrate):
                 git(clone, "update-ref", "--no-deref", "HEAD", revision)
                 git(clone, "remote", "remove", "origin")
                 if inherit_sparse_checkout(source, clone):
-                    git(clone, "read-tree", "-m", revision)
-                    git(clone, "sparse-checkout", "reapply")
+                    populate_sparse_index(clone, revision)
                 else:
                     git(clone, "read-tree", revision)
                 copy_project_files(source, clone, Path("."))
@@ -491,7 +521,7 @@ def create_checkout(repo, target, scope=Path(".")):
             try:
                 if sparse:
                     inherit_sparse_checkout(repo, stage, linked_worktree=True)
-                    git(stage, "read-tree", "-mu", revision)
+                    populate_sparse_index(stage, revision, checkout=True)
                 changes = snapshot_patch(repo, revision, scope)
                 if changes:
                     applied = subprocess.run(["git", "-C", str(stage), "apply", "--whitespace=nowarn", "-"],
