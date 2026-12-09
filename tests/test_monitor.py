@@ -822,12 +822,13 @@ class MonitorTests(unittest.TestCase):
         tools = asyncio.run(server.mcp.list_tools())
         self.assertEqual(len(tools), 26)
         for tool in tools:
-            with self.subTest(tool=tool.name):
-                self.assertTrue(tool.description.strip())
-                self.assertIsNotNone(tool.annotations)
+            wire = tool.model_dump(by_alias=True)
+            with self.subTest(tool=wire['name']):
+                self.assertTrue((wire.get('description') or '').strip())
+                annotations = wire.get('annotations') or {}
                 for hint in ('readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint'):
-                    self.assertIs(type(getattr(tool.annotations, hint)), bool)
-                properties = tool.inputSchema['properties']
+                    self.assertIs(type(annotations.get(hint)), bool)
+                properties = wire['inputSchema']['properties']
                 self.assertTrue(properties)
                 for name, schema in properties.items():
                     with self.subTest(parameter=name):
