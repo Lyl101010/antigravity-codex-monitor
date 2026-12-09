@@ -285,6 +285,10 @@ cd ..
 python -m unittest discover -s tests -v
 ```
 
+## 贡献者
+
+[@ONEGAYI](https://github.com/ONEGAYI) — 修复了隔离工作副本和子模块中的稀疏检出问题 ([#45](https://github.com/Lyl101010/antigravity-codex-monitor/pull/45))
+
 ## License
 
 [MIT](./LICENSE)
