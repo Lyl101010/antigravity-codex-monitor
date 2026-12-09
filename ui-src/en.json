@@ -223,6 +223,7 @@
   "更新失败，请稍后重试。": "Update failed. Try again later.",
   "提醒暂未关闭，请稍后再试。": "Could not dismiss the notice. Try again.",
   "单向实时监控": "Live task monitor",
+  "调度与实时监控": "Live dispatch & monitor",
   "历史范围": "History scope",
   "当前对话": "This chat",
   "全部历史": "All history",

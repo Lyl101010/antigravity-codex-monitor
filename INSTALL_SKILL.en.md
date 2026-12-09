@@ -24,7 +24,7 @@ python3 install.py verify --lang en --json
 
 In the standard Antigravity App plugin directory the installer enables Monitor’s followup sidecar. The App starts it automatically. The MCP connection name stays `monitor` across upgrades. After the upgrade returns, the first dispatch can be submitted in the existing chat. The first dispatch waits for the sidecar to become ready. An explicit timer selection or disabled sidecar is preserved.
 
-For an existing installation, wait for active tasks to finish, then use `install --force --lang en` from the new ZIP. To select a Python interpreter explicitly, add `--python "/absolute/path/to/python"`. The default destination is `~/.gemini/config/plugins/antigravity-codex-monitor`. Verification opens an MCP connection to the installed plugin. Look for `"verified": true`, a nonempty HTML resource and the Monitor tools. The `--panel-only` option verifies the panel when no executor is available.
+For an existing installation, wait for active tasks to finish, then use `install --force --lang en` from the new ZIP. To select a Python interpreter explicitly, add `--python "/absolute/path/to/python"`. The default destination is `~/.gemini/config/plugins/antigravity-codex-monitor`. Verification opens an MCP connection to the installed plugin. Look for `"verified": true`, a nonempty HTML resource, and the Monitor tools (`open_codex_monitor`, `continue_monitor_dispatch`, `steer_monitor_dispatch`, `reply_to_monitor_question`, `get_dispatch_status`, `cancel_monitor_dispatch`, `list_codex_models`, `list_dsh_models`, `set_monitor_executor`, plus panel state, model settings, history, and update tools). The `--panel-only` option verifies the panel when no executor is available.
 
 ## Open the English panel
 

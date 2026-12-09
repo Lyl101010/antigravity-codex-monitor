@@ -1,0 +1,63 @@
+name: Deploy Monitor demo
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - plugin/ui/app.html
+      - plugin/assets/logo.svg
+      - .github/workflows/pages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/configure-pages@v5
+      - name: Assemble demo site
+        run: |
+          mkdir -p _site
+          cp plugin/ui/app.html _site/app.html
+          cp plugin/assets/logo.svg _site/logo.svg
+          touch _site/.nojekyll
+          cat > _site/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Monitor demo</title>
+            <script>
+              const incoming = new URLSearchParams(location.search);
+              const demo = new URLSearchParams({demo: '1'});
+              for (const key of ['theme', 'lang']) {
+                if (incoming.has(key)) demo.set(key, incoming.get(key));
+              }
+              location.replace('./app.html?' + demo.toString());
+            </script>
+          </head>
+          <body>
+            <noscript><a href="./app.html?demo=1">Open the Monitor demo</a></noscript>
+          </body>
+          </html>
+          HTML
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - uses: actions/deploy-pages@v4
+        id: deployment

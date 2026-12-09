@@ -10,6 +10,9 @@ import sys
 import threading
 import time
 import uuid
+from typing import Annotated
+
+from pydantic import Field
 
 import dispatch_status
 import event_followup
@@ -58,7 +61,17 @@ PANE_META = {
 }
 APP_ONLY_META = {"ui": {"visibility": ["app"]}}
 
-mcp = _MCPServer("antigravity-codex-monitor")
+mcp = _MCPServer(
+    "antigravity-codex-monitor",
+    instructions=(
+        "Monitor dispatches local Codex and DSH tasks from Antigravity and reports their progress. "
+        "Use the current Antigravity conversation_id for scoped calls. Open the panel or submit a task "
+        "with open_codex_monitor, then use continue_monitor_dispatch for a finished turn, "
+        "steer_monitor_dispatch for a running turn, reply_to_monitor_question for a pending question, "
+        "or cancel_monitor_dispatch to stop the task. Use get_dispatch_status for a manual progress check. "
+        "Tools marked _meta.ui.visibility=[\"app\"] are internal panel-UI actions and are not meant for LLM calls."
+    ),
+)
 
 
 def _panel_context(conversation, cwd=""):
@@ -118,14 +131,53 @@ def _state_error(exc):
 @mcp.tool(
     name="open_codex_monitor",
     title="antigravity-codex-monitor",
-    description="Open or restore the current conversation monitor. Submit prompt and a fresh dispatch_id for each requested run, even for identical work after switching executor. Reuse an ID only to recover the same submission; check dispatch_receipt for its actual executor and status. Include cwd when available. A new conversation starts with the sole detected executor, or waits for a panel choice if both are detected. Choose effort for each dispatch or resume: low for mechanical work, medium for everyday tasks, high for difficult changes, xhigh for critical algorithms or concurrency. You may request max or ultra when the selected Codex model supports it. Optional codex_speed (fast, standard or inherit) applies to this Codex task only. Omit codex_model unless the user or their explicit routing rule supplies the exact Codex model ID and overrides are enabled. For DSH dispatches, optional dsh_model (supports provider/model from list_dsh_models) sets a per-dispatch model when DSH custom policy is enabled, and optional dsh_allow_subagents dynamically enables or disables DSH subagent tools for this dispatch. Never guess an ID from speed or cost. Pass the current Antigravity conversation_id on submission and route changes, including inside call_mcp_tool.Arguments. The hook also binds the host conversation when available. Omit followup_mode for automatic follow-up: use event delivery when available and a timer otherwise, unless the installation explicitly selects timer. Follow the receipt's followup_mode and the codex-worker skill. To switch an existing dispatch, supply its ID and followup_mode without a prompt. Event mode delivers via the enabled Monitor sidecar without scheduling or rearming. Timer mode uses a host one-shot schedule.",
+    description=(
+        "Open or restore this conversation's Monitor, submit a new Codex or DSH dispatch, or switch its follow-up "
+        "mode. "
+        "Submit prompt with a fresh dispatch_id for each new run. Reuse that ID only to recover the original "
+        "receipt, which identifies the actual executor and status. When both executors are available, the first "
+        "dispatch waits for the user's choice in the panel. "
+        "Use continue_monitor_dispatch for a reply to a finished dispatch, steer_monitor_dispatch for a running "
+        "turn, and reply_to_monitor_question for a pending question. "
+        "Pass the current conversation_id and include cwd when available. Choose effort for the work: low for "
+        "mechanical tasks, medium for routine tasks, high for difficult work, xhigh for critical algorithms or "
+        "concurrency. Use max or ultra only when supported by the Codex model. "
+        "Supply an exact model ID only when authorized and overrides are enabled. Pass followup_mode with "
+        "dispatch_id and no prompt to switch an existing dispatch. Follow the receipt and codex-worker skill: "
+        "event uses the Monitor sidecar, timer uses a host one-shot schedule."
+    ),
     meta=PANE_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
 )
-def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation_id: str = "", prompt: str = "",
-                       cwd: str = "", mode: str = "write", effort: str = "medium",
-                       resume_session_id: str = "", codex_speed: str | None = None,
-                       codex_model: str | None = None, followup_mode: str = "",
-                       dsh_model: str | None = None, dsh_allow_subagents: bool | None = None) -> CallToolResult:
+def open_codex_monitor(
+    session_id: Annotated[str, Field(description="Native executor session ID to focus when opening the panel.")] = "",
+    dispatch_id: Annotated[
+        str, Field(description="Fresh ID for a new run, or the original ID to recover its receipt or change follow-up mode.")
+    ] = "",
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
+    prompt: Annotated[
+        str, Field(description="Task instructions to dispatch. Leave empty to open the panel or switch follow-up mode.")
+    ] = "",
+    cwd: Annotated[str, Field(description="Absolute workspace path for the task. Empty uses the configured default.")] = "",
+    mode: Annotated[str, Field(description="Task access mode: write or read-only.")] = "write",
+    effort: Annotated[str, Field(description="Executor reasoning effort for this task.")] = "medium",
+    resume_session_id: Annotated[str, Field(description="Native session ID to resume in the selected executor.")] = "",
+    codex_speed: Annotated[
+        str | None, Field(description="Per-dispatch Codex speed: fast, standard, or inherit. Null uses the saved setting.")
+    ] = None,
+    codex_model: Annotated[
+        str | None, Field(description="Exact Codex model ID for an authorized override. Null uses the configured selection.")
+    ] = None,
+    followup_mode: Annotated[
+        str, Field(description="Follow-up delivery: auto, timer, or event. Empty uses automatic delivery on submission.")
+    ] = "",
+    dsh_model: Annotated[
+        str | None, Field(description="Exact DSH model ID, optionally provider/model, for an authorized override. Null uses the configured selection.")
+    ] = None,
+    dsh_allow_subagents: Annotated[
+        bool | None, Field(description="DSH subagent permission for this dispatch. Null uses the saved setting.")
+    ] = None,
+) -> CallToolResult:
     if followup_mode not in ("", "auto", "timer", "event"):
         return _state_error(ValueError("followup_mode must be auto, timer or event"))
     if prompt:
@@ -156,12 +208,45 @@ def open_codex_monitor(session_id: str = "", dispatch_id: str = "", conversation
     )
 
 
-@mcp.tool(name="continue_monitor_dispatch", title="回复并继续 / Reply and continue", meta={"ui": {"visibility": ["model", "app"]}},
-          description="Continue a finished dispatch in its native session and original executor. Multiple replies on the same dispatch or session are supported, including switching dsh_model or dsh_allow_subagents on retry. Reuse the child dispatch_id when retrying the same reply.")
-def continue_monitor_dispatch(parent_dispatch_id: str, reply: str, dispatch_id: str = "", conversation_id: str = "",
-                              expected_parent_revision: str = "", origin: str = "agent", effort: str | None = None,
-                              codex_speed: str | None = None, codex_model: str | None = None,
-                              dsh_model: str | None = None, dsh_allow_subagents: bool | None = None) -> CallToolResult:
+@mcp.tool(
+    name="continue_monitor_dispatch",
+    title="回复并继续 / Reply and continue",
+    description=(
+        "Send a normal reply to a finished dispatch in the same native session and executor. Use "
+        "steer_monitor_dispatch for an active turn or reply_to_monitor_question for a pending question. "
+        "Use a fresh child dispatch_id for each new reply, including additional replies to the same parent. Reuse "
+        "the child ID to recover the original receipt without launching another run."
+    ),
+    meta={"ui": {"visibility": ["model", "app"]}},
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+def continue_monitor_dispatch(
+    parent_dispatch_id: Annotated[
+        str, Field(description="Finished dispatch ID whose native session and executor should receive the reply.")
+    ],
+    reply: Annotated[str, Field(description="User follow-up to send to the finished dispatch's native session.")],
+    dispatch_id: Annotated[
+        str, Field(description="Child dispatch ID to reuse for retries of this reply. Empty generates a new ID.")
+    ] = "",
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
+    expected_parent_revision: Annotated[
+        str, Field(description="Parent revision from the panel. Empty skips the stale-revision check.")
+    ] = "",
+    origin: Annotated[str, Field(description="Request source: agent for an LLM call or panel for a UI action.")] = "agent",
+    effort: Annotated[str | None, Field(description="Optional reasoning effort for this continuation.")] = None,
+    codex_speed: Annotated[
+        str | None, Field(description="Per-dispatch Codex speed: fast, standard, or inherit. Null uses the saved setting.")
+    ] = None,
+    codex_model: Annotated[
+        str | None, Field(description="Exact Codex model ID for an authorized override. Null uses the configured selection.")
+    ] = None,
+    dsh_model: Annotated[
+        str | None, Field(description="Exact DSH model ID, optionally provider/model, for an authorized override. Null uses the configured selection.")
+    ] = None,
+    dsh_allow_subagents: Annotated[
+        bool | None, Field(description="DSH subagent permission for this dispatch. Null uses the saved setting.")
+    ] = None,
+) -> CallToolResult:
     child = dispatch_id or uuid.uuid4().hex
     return _route_result(lambda: routing.continue_dispatch(conversation_id, parent_dispatch_id, child, reply,
         expected_parent_revision=expected_parent_revision, origin=origin, effort=effort, codex_speed=codex_speed,
@@ -174,10 +259,30 @@ if len("mcp_antigravity-codex-monitor_monitor_" + STEER_DISPATCH_TOOL) > 64:
     raise ValueError("Monitor steer dispatch tool exceeds the host name limit")
 
 
-@mcp.tool(name=STEER_DISPATCH_TOOL, title="插队发送回复 / Steer running task", meta={"ui": {"visibility": ["model", "app"]}},
-          description="Send a mid-turn steer (or followup) message to a running Codex or DSH dispatch. When fallback='continue' and the round has already ended, automatically continues in a child dispatch.")
-def steer_monitor_dispatch(dispatch_id: str, message: str, steer_id: str = "", conversation_id: str = "",
-                           delivery_mode: str = "steer", fallback: str = "continue", origin: str = "agent") -> CallToolResult:
+@mcp.tool(
+    name=STEER_DISPATCH_TOOL,
+    title="插队发送回复 / Steer running task",
+    description=(
+        "Send a steer or queued follow-up to a running Codex or DSH turn. With fallback='continue', a finished "
+        "turn starts a child dispatch. Use reply_to_monitor_question for structured answers. "
+        "Reuse steer_id with the same request to retrieve its receipt without delivering another message."
+    ),
+    meta={"ui": {"visibility": ["model", "app"]}},
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+def steer_monitor_dispatch(
+    dispatch_id: Annotated[str, Field(description="Monitor dispatch ID for the selected task.")],
+    message: Annotated[str, Field(description="Message to deliver to the active turn.")],
+    steer_id: Annotated[str, Field(description="Replay key for this steer. Empty creates a new key.")] = "",
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
+    delivery_mode: Annotated[
+        str, Field(description="Send into the current turn with steer, or queue a followup.")
+    ] = "steer",
+    fallback: Annotated[
+        str, Field(description="When the turn is finished, use continue to start a child dispatch or fail to reject delivery.")
+    ] = "continue",
+    origin: Annotated[str, Field(description="Request source: agent for an LLM call or panel for a UI action.")] = "agent",
+) -> CallToolResult:
     try:
         sid = steer_id or uuid.uuid4().hex
         receipt = routing.submit_steer(conversation_id, dispatch_id, sid, message,
@@ -195,11 +300,32 @@ if len("mcp_antigravity-codex-monitor_monitor_" + QUESTION_REPLY_TOOL) > 64:
     raise ValueError("Monitor question reply tool exceeds the host name limit")
 
 
-@mcp.tool(name=QUESTION_REPLY_TOOL, title="提交本单回答 / Submit task answer", meta={"ui": {"visibility": ["model", "app"]}},
-          description="Submit the user's own answers to an open Monitor question. Reuse reply_id for retries. Never select options or approve on the user's behalf.")
-def reply_to_monitor_question(dispatch_id: str, question_id: str, reply_id: str, answers: dict | list,
-                              conversation_id: str = "", attempt_id: str = "",
-                              expected_question_revision: int | None = None, origin: str = "agent") -> CallToolResult:
+@mcp.tool(
+    name=QUESTION_REPLY_TOOL,
+    title="提交本单回答 / Submit task answer",
+    description=(
+        "Forward the user's own answers to a specific open Monitor question or approval in the current "
+        "conversation. Use steer_monitor_dispatch for a free-form message to a running turn. "
+        "Reuse reply_id with the same question and answers to recover the existing receipt. Provide the displayed "
+        "attempt and revision when available. Never answer or approve on the user's behalf."
+    ),
+    meta={"ui": {"visibility": ["model", "app"]}},
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+def reply_to_monitor_question(
+    dispatch_id: Annotated[str, Field(description="Monitor dispatch ID for the selected task.")],
+    question_id: Annotated[str, Field(description="ID of the pending user question in this dispatch.")],
+    reply_id: Annotated[str, Field(description="Stable replay key for the same question and answers.")],
+    answers: Annotated[dict | list, Field(description="Answers supplied by the user, as an object or list.")],
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
+    attempt_id: Annotated[
+        str, Field(description="Execution attempt ID from the displayed question. Empty uses the question's attempt.")
+    ] = "",
+    expected_question_revision: Annotated[
+        int | None, Field(description="Revision from the displayed question. Null skips the stale-revision check.")
+    ] = None,
+    origin: Annotated[str, Field(description="Request source: agent for an LLM call or panel for a UI action.")] = "agent",
+) -> CallToolResult:
     try:
         receipt = routing.submit_question_reply(conversation_id, dispatch_id, question_id, reply_id, answers,
             attempt_id=attempt_id, expected_question_revision=expected_question_revision, origin=origin)
@@ -211,11 +337,27 @@ def reply_to_monitor_question(dispatch_id: str, question_id: str, reply_id: str,
                               isError=True)
 
 
-@mcp.tool(name="get_dispatch_status", title="读取本单进度 / Read task progress", meta={"ui": {"visibility": ["model", "app"]}},
-          annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-          description="Read one dispatch in the current Antigravity conversation. Terminal replies default to a 4000-character summary; use final_message_offset and final_message_limit to read the full reply in segments. Use for a requested manual lookup. Scheduled follow-ups receive native plugin receipts.")
-def get_dispatch_status(dispatch_id: str, conversation_id: str = "", final_message_offset: int | None = None,
-                        final_message_limit: int | None = None) -> CallToolResult:
+@mcp.tool(
+    name="get_dispatch_status",
+    title="读取本单进度 / Read task progress",
+    description=(
+        "Read the status and latest or terminal reply of one dispatch in the current conversation for a manual "
+        "lookup. Terminal replies default to a 4000-character summary. Use final_message_offset and "
+        "final_message_limit to read the full reply in segments. Scheduled follow-ups use native plugin receipts."
+    ),
+    meta={"ui": {"visibility": ["model", "app"]}},
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def get_dispatch_status(
+    dispatch_id: Annotated[str, Field(description="Monitor dispatch ID for the selected task.")],
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
+    final_message_offset: Annotated[
+        int | None, Field(description="Zero-based character offset into the terminal reply. Null starts at the beginning.")
+    ] = None,
+    final_message_limit: Annotated[
+        int | None, Field(description="Maximum characters in this terminal reply page (1 to 16000). Null uses 4000.")
+    ] = None,
+) -> CallToolResult:
     try:
         result = dispatch_status.summary(conversation_id, dispatch_id, final_message_offset=final_message_offset,
                                          final_message_limit=final_message_limit)
@@ -228,12 +370,42 @@ def get_dispatch_status(dispatch_id: str, conversation_id: str = "", final_messa
 @mcp.tool(
     name="get_codex_state",
     title="Poll Codex State",
-    description="App-only live polling tool returning updated Codex exec sessions when fingerprint changes.",
+    description=(
+        "Panel-UI-only tool (visibility=['app']); LLM agents must use get_dispatch_status instead. "
+        "Poll the panel snapshot across Codex and DSH tasks, with optional history search and executor refresh. A "
+        "matching fingerprint returns an unchanged marker."
+    ),
     meta=APP_ONLY_META,
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
-def get_codex_state(last_fingerprint: str = "", limit: int | None = None, session_id: str = "", dispatch_id: str = "",
-                    conversation_id: str = "", all_history: bool = False, query: str = "",
-                    refresh_executors: bool = False, cwd: str = "", include_conversation_tasks: bool = False) -> CallToolResult:
+def get_codex_state(
+    last_fingerprint: Annotated[
+        str, Field(description="Fingerprint from the last panel snapshot. Empty requests a full snapshot.")
+    ] = "",
+    limit: Annotated[
+        int | None, Field(description="Maximum number of sessions to return (0 to 200). Null uses the scope default.")
+    ] = None,
+    session_id: Annotated[
+        str, Field(description="Native session ID to include even if it falls outside the session limit.")
+    ] = "",
+    dispatch_id: Annotated[
+        str, Field(description="Monitor dispatch ID to include even if it falls outside the session limit.")
+    ] = "",
+    conversation_id: Annotated[
+        str, Field(description="Antigravity conversation ID for the panel context. Empty permits the unbound panel.")
+    ] = "",
+    all_history: Annotated[
+        bool, Field(description="Read across conversations when true. False uses the current conversation.")
+    ] = False,
+    query: Annotated[str, Field(description="Search text to filter Monitor history, up to 240 characters.")] = "",
+    refresh_executors: Annotated[
+        bool, Field(description="Re-detect locally installed Codex and DSH executors before reading state.")
+    ] = False,
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+    include_conversation_tasks: Annotated[
+        bool, Field(description="Include current-conversation tasks alongside the search or all-history results.")
+    ] = False,
+) -> CallToolResult:
     try:
         if refresh_executors:
             import executables
@@ -264,9 +436,19 @@ def get_codex_state(last_fingerprint: str = "", limit: int | None = None, sessio
     )
 
 
-@mcp.tool(name="set_monitor_language", title="Language / 语言", meta=APP_ONLY_META,
-          description="Save the local panel language selected by the user (zh-CN or en).")
-def set_monitor_language(language: str) -> CallToolResult:
+@mcp.tool(
+    name="set_monitor_language",
+    title="Language / 语言",
+    description=(
+        "Panel-UI-only tool (visibility=['app']). Save the user's selected Monitor display language (zh-CN or en) "
+        "to local preferences."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def set_monitor_language(
+    language: Annotated[str, Field(description="Monitor display language selected by the user: zh-CN or en.")],
+) -> CallToolResult:
     try:
         result = save_language(language)
     except (OSError, ValueError) as exc:
@@ -280,28 +462,80 @@ async def _update_call(action, *args):
                           structuredContent=result, isError=bool(result.get("error")))
 
 
-@mcp.tool(name="check_monitor_update", title="检查 Monitor 正式版 / Check for Monitor releases", meta=APP_ONLY_META,
-          description="Read update and migration notices without downloading or installing a package.")
-async def check_monitor_update(manual: bool = False) -> CallToolResult:
+@mcp.tool(
+    name="check_monitor_update",
+    title="检查 Monitor 正式版 / Check for Monitor releases",
+    description=(
+        "Panel-UI-only tool (visibility=['app']). Query GitHub Releases metadata and read local Monitor migration "
+        "notices. Returns the available release and highlights without downloading or installing a package."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+async def check_monitor_update(
+    manual: Annotated[
+        bool, Field(description="Whether the user explicitly requested a release check. A manual check can retry a cached error.")
+    ] = False,
+) -> CallToolResult:
     return await _update_call(updates.monitor.check, manual)
 
 
-@mcp.tool(name="install_monitor_update", title="安装所选 Monitor 正式版 / Install selected Monitor release", meta=APP_ONLY_META,
-          description="Install the exact release version selected by the user in the panel.")
-async def install_monitor_update(version: str) -> CallToolResult:
+@mcp.tool(
+    name="install_monitor_update",
+    title="安装所选 Monitor 正式版 / Install selected Monitor release",
+    description=(
+        "Panel-UI-only tool (visibility=['app']). Download and install the exact release selected by the user in "
+        "an installed Monitor panel. Use check_monitor_update to look up releases. Installation requires idle "
+        "dispatches and a current panel version."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+)
+async def install_monitor_update(
+    version: Annotated[str, Field(description="Exact Monitor release version selected for installation.")],
+) -> CallToolResult:
     return await _update_call(updates.monitor.install, version)
 
 
-@mcp.tool(name="dismiss_monitor_upgrade", title="关闭大版本升级提醒 / Dismiss major upgrade notice", meta=APP_ONLY_META,
-          description="Acknowledge the installed major-version migration notice.")
-async def dismiss_monitor_upgrade(from_version: str, to_version: str) -> CallToolResult:
+@mcp.tool(
+    name="dismiss_monitor_upgrade",
+    title="关闭大版本升级提醒 / Dismiss major upgrade notice",
+    description=(
+        "Panel-UI-only tool (visibility=['app']). Clear the installed Monitor migration notice only if both "
+        "versions match. This acknowledges a completed upgrade."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+async def dismiss_monitor_upgrade(
+    from_version: Annotated[str, Field(description="Source version shown in the migration notice.")],
+    to_version: Annotated[str, Field(description="Installed destination version shown in the migration notice.")],
+) -> CallToolResult:
     return await _update_call(updates.monitor.acknowledge, from_version, to_version)
 
 
-@mcp.tool(name="cancel_monitor_dispatch", title="中止本单任务 / Stop task", meta={"ui": {"visibility": ["model", "app"]}},
-          description="Cancel a running or pending Codex or DSH dispatch in the current conversation. Provide dispatch_id and conversation_id (and optional reason). Panel calls also supply run_token.")
-def cancel_monitor_dispatch(dispatch_id: str, run_token: str = "", conversation_id: str = "",
-                            all_history: bool = False, reason: str = "") -> CallToolResult:
+@mcp.tool(
+    name="cancel_monitor_dispatch",
+    title="中止本单任务 / Stop task",
+    description=(
+        "Stop one active or queued Codex or DSH dispatch, or withdraw a pending dispatch. Agents must pass its "
+        "dispatch_id and current conversation_id. Panel history calls use the run_token for the selected "
+        "dispatch."
+    ),
+    meta={"ui": {"visibility": ["model", "app"]}},
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+)
+def cancel_monitor_dispatch(
+    dispatch_id: Annotated[str, Field(description="Monitor dispatch ID for the selected task.")],
+    run_token: Annotated[
+        str, Field(description="Panel token for the selected execution. Agents use the scoped conversation and omit it.")
+    ] = "",
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
+    all_history: Annotated[
+        bool, Field(description="Whether this panel call targets all-history scope. Requires a run_token.")
+    ] = False,
+    reason: Annotated[str, Field(description="Optional reason to record for the cancellation.")] = "",
+) -> CallToolResult:
     try:
         if not run_token and (all_history or not conversation_id):
             raise ValueError(localize("模型中止任务时必须提供当前 conversation_id，且不能跨对话中止"))
@@ -312,20 +546,54 @@ def cancel_monitor_dispatch(dispatch_id: str, run_token: str = "", conversation_
         return CallToolResult(content=[TextContent(type="text", text=str(exc))], structuredContent={"error": str(exc)}, isError=True)
 
 
-@mcp.tool(name="delete_monitor_chat", title="永久删除此对话 / Delete conversation permanently", meta=APP_ONLY_META,
-          description="Prepare or confirm deletion of one monitor-dispatched conversation.")
-async def delete_monitor_chat(dispatch_id: str, session_id: str, conversation_id: str = "",
-                                      all_history: bool = False, confirmation: str = "") -> CallToolResult:
+@mcp.tool(
+    name="delete_monitor_chat",
+    title="永久删除此对话 / Delete conversation permanently",
+    description=(
+        "Panel-UI-only tool (visibility=['app']). With confirmation empty, preview the scope of deleting one "
+        "Monitor conversation. With a current confirmation token, permanently delete its native executor session "
+        "logs and Monitor dispatch history. Stale tokens are rejected."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+)
+async def delete_monitor_chat(
+    dispatch_id: Annotated[str, Field(description="Monitor dispatch ID for the selected task.")],
+    session_id: Annotated[str, Field(description="Native executor session ID to focus or read.")],
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
+    all_history: Annotated[
+        bool, Field(description="Whether to resolve the target from all-history view. Otherwise use the current conversation.")
+    ] = False,
+    confirmation: Annotated[
+        str, Field(description="Preview token for permanent deletion. Empty requests a deletion preview.")
+    ] = "",
+) -> CallToolResult:
     result = await asyncio.to_thread(conversation_delete.result, dispatch_id=dispatch_id, session_id=session_id,
                                      conversation_id=conversation_id, all_history=all_history, confirmation=confirmation)
     return CallToolResult(content=[TextContent(type="text", text=result.get("error") or localize("已处理删除请求"))],
                           structuredContent=result, isError="error" in result)
 
 
-@mcp.tool(name="get_monitor_events", title="读取更早执行记录 / Read earlier events", meta=APP_ONLY_META,
-          description="Read a bounded page of earlier events for the selected turn.")
-def get_monitor_events(session_id: str, turn_id: str, before: int, conversation_id: str = "",
-                       all_history: bool = False, dispatch_id: str = "") -> CallToolResult:
+@mcp.tool(
+    name="get_monitor_events",
+    title="读取更早执行记录 / Read earlier events",
+    description=(
+        "Panel-UI-only tool (visibility=['app']); LLM agents must use get_dispatch_status instead. "
+        "Read a bounded page of earlier execution events before a cursor in the selected native session and turn."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def get_monitor_events(
+    session_id: Annotated[str, Field(description="Native executor session ID to focus or read.")],
+    turn_id: Annotated[str, Field(description="Native turn ID within the selected executor session.")],
+    before: Annotated[int, Field(description="Exclusive event index at the end of the requested history page.")],
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
+    all_history: Annotated[
+        bool, Field(description="Read across conversations when true. False uses the current conversation.")
+    ] = False,
+    dispatch_id: Annotated[str, Field(description="Monitor dispatch ID for the selected task.")] = "",
+) -> CallToolResult:
     try:
         scope = "" if all_history else routing.identity(conversation_id)
         snapshot = dashboard_server_loader.build_state(1, session_id, dispatch_id, conversation=scope)
@@ -335,10 +603,29 @@ def get_monitor_events(session_id: str, turn_id: str, before: int, conversation_
         return _state_error(exc)
 
 
-@mcp.tool(name="get_monitor_text", title="读取完整派单或答复 / Read the full request or reply", meta=APP_ONLY_META,
-          description="Read a bounded text page for the selected turn and revision.")
-def get_monitor_text(session_id: str, turn_id: str, field: str, revision: str, start: int,
-                     conversation_id: str = "", all_history: bool = False, dispatch_id: str = "") -> CallToolResult:
+@mcp.tool(
+    name="get_monitor_text",
+    title="读取完整派单或答复 / Read the full request or reply",
+    description=(
+        "Panel-UI-only tool (visibility=['app']); LLM agents must use get_dispatch_status instead. "
+        "Read a bounded page of the selected turn's full prompt or final reply. The revision must match the "
+        "current text."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def get_monitor_text(
+    session_id: Annotated[str, Field(description="Native executor session ID to focus or read.")],
+    turn_id: Annotated[str, Field(description="Native turn ID within the selected executor session.")],
+    field: Annotated[str, Field(description="Turn text field to read: prompt or final_message.")],
+    revision: Annotated[str, Field(description="Revision token from the turn whose text is being paged.")],
+    start: Annotated[int, Field(description="Zero-based character offset into the selected turn text.")],
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
+    all_history: Annotated[
+        bool, Field(description="Read across conversations when true. False uses the current conversation.")
+    ] = False,
+    dispatch_id: Annotated[str, Field(description="Monitor dispatch ID for the selected task.")] = "",
+) -> CallToolResult:
     try:
         scope = "" if all_history else routing.identity(conversation_id)
         snapshot = dashboard_server_loader.build_state(1, session_id, dispatch_id, conversation=scope)
@@ -407,39 +694,137 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", foll
     return CallToolResult(content=[TextContent(type="text", text=message)], structuredContent=state)
 
 
-@mcp.tool(name="set_codex_model_policy", title="设置 Codex 模型策略 / Set Codex model policy", meta=APP_ONLY_META,
-          description="Set the persistent Codex model override policy for this conversation.")
-def set_codex_model_policy(policy: str, conversation_id: str, cwd: str = "") -> CallToolResult:
+@mcp.tool(
+    name="set_codex_model_policy",
+    title="设置 Codex 模型策略 / Set Codex model policy",
+    description=(
+        "Panel-UI-only tool (visibility=['app']); LLM agents must use open_codex_monitor instead for authorized "
+        "per-dispatch overrides. "
+        "Change only the conversation's persisted Codex override policy. The atomic panel save is "
+        "save_codex_model_settings. An environment-managed policy cannot be changed here."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def set_codex_model_policy(
+    policy: Annotated[str, Field(description="Conversation Codex override policy: inherit_only or allow_override.")],
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+) -> CallToolResult:
     return _route_result(lambda: routing.save_model_settings(conversation_id, policy=policy), conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="set_default_codex_model", title="设置对话默认 Codex 模型 / Set the default Codex model for this chat", meta=APP_ONLY_META,
-          description="Set or clear the persistent default Codex model for this conversation.")
-def set_default_codex_model(model: str, conversation_id: str, cwd: str = "") -> CallToolResult:
+@mcp.tool(
+    name="set_default_codex_model",
+    title="设置对话默认 Codex 模型 / Set the default Codex model for this chat",
+    description=(
+        "Panel-UI-only tool (visibility=['app']); LLM agents must use open_codex_monitor instead for authorized "
+        "per-dispatch model overrides. "
+        "Set or clear only the current conversation's default Codex model when overrides are enabled. The atomic "
+        "panel save is save_codex_model_settings."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def set_default_codex_model(
+    model: Annotated[str, Field(description="Exact Codex model ID to save. An empty string clears the saved default.")],
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+) -> CallToolResult:
     return _route_result(lambda: routing.save_model_settings(conversation_id, model=model), conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="save_codex_model_settings", title="确认 Codex 模型设置 / Confirm Codex model settings", meta=APP_ONLY_META,
-          description="Save the confirmed policy, default model and reasoning effort together for this conversation.")
-def save_codex_model_settings(conversation_id: str, policy: str | None = None, model: str | None = None,
-                              effort: str | None = None, cwd: str = "") -> CallToolResult:
+@mcp.tool(
+    name="save_codex_model_settings",
+    title="确认 Codex 模型设置 / Confirm Codex model settings",
+    description=(
+        "Panel-UI-only tool (visibility=['app']); LLM agents must use open_codex_monitor instead for authorized "
+        "per-dispatch settings. "
+        "Atomically persist the current conversation's Codex policy, default model, and effort from the dialog. "
+        "The single-field actions change only policy, model, or effort. Use save_dsh_model_settings for DSH and "
+        "save_new_chat_models for future conversations."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def save_codex_model_settings(
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
+    policy: Annotated[
+        str | None, Field(description="Model override policy: inherit_only or allow_override. Null preserves the saved value.")
+    ] = None,
+    model: Annotated[
+        str | None, Field(description="Exact model ID to save. An empty string clears the saved model. Null preserves the saved value.")
+    ] = None,
+    effort: Annotated[
+        str | None, Field(description="Codex reasoning effort to save. Empty restores automatic selection. Null preserves the saved value.")
+    ] = None,
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+) -> CallToolResult:
     return _route_result(lambda: routing.save_model_settings(conversation_id, policy=policy, model=model, effort=effort),
                          conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="save_dsh_model_settings", title="确认 DSH 模型设置 / Confirm DSH model settings", meta=APP_ONLY_META,
-          description="Save this conversation's DSH model policy, default model, reasoning effort, and subagent permission.")
-def save_dsh_model_settings(conversation_id: str, policy: str | None = None, model: str | None = None,
-                            effort: str | None = None, allow_subagents: bool | None = None, cwd: str = "") -> CallToolResult:
+@mcp.tool(
+    name="save_dsh_model_settings",
+    title="确认 DSH 模型设置 / Confirm DSH model settings",
+    description=(
+        "Panel-UI-only tool (visibility=['app']); LLM agents must use open_codex_monitor instead for authorized "
+        "per-dispatch settings. "
+        "Atomically persist the current conversation's DSH policy, model, effort, and subagent permission. Use "
+        "save_codex_model_settings for Codex and save_new_chat_models for future conversations."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def save_dsh_model_settings(
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
+    policy: Annotated[
+        str | None, Field(description="Model override policy: inherit_only or allow_override. Null preserves the saved value.")
+    ] = None,
+    model: Annotated[
+        str | None, Field(description="Exact DSH model ID, optionally provider/model. Empty clears it. Null preserves the saved model.")
+    ] = None,
+    effort: Annotated[
+        str | None, Field(description="DSH reasoning effort to save. Empty restores automatic selection. Null preserves the saved value.")
+    ] = None,
+    allow_subagents: Annotated[
+        bool | None, Field(description="Whether to allow DSH subagents. Null preserves the saved permission.")
+    ] = None,
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+) -> CallToolResult:
     return _route_result(lambda: routing.save_dsh_model_settings(conversation_id, policy=policy, model=model,
                                                                  effort=effort, allow_subagents=allow_subagents),
                          conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="save_new_chat_models", title="新对话默认模型 / New chat model defaults", meta=APP_ONLY_META,
-          description="Save this executor's model settings for future conversations from the unbound panel.")
-def save_new_chat_models(executor: str, policy: str | None = None, model: str | None = None,
-                         effort: str | None = None, allow_subagents: bool | None = None) -> CallToolResult:
+@mcp.tool(
+    name="save_new_chat_models",
+    title="新对话默认模型 / New chat model defaults",
+    description=(
+        "Panel-UI-only tool (visibility=['app']); LLM agents must use open_codex_monitor instead for authorized "
+        "per-dispatch settings. "
+        "From the unbound panel, persist defaults for one executor in future conversations. Existing "
+        "conversations retain their settings. The bound panel uses save_codex_model_settings or "
+        "save_dsh_model_settings."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def save_new_chat_models(
+    executor: Annotated[str, Field(description="Executor whose defaults will apply to future conversations: codex or dsh.")],
+    policy: Annotated[
+        str | None, Field(description="Model override policy: inherit_only or allow_override. Null preserves the saved value.")
+    ] = None,
+    model: Annotated[
+        str | None, Field(description="Exact model ID to save. An empty string clears the saved model. Null preserves the saved value.")
+    ] = None,
+    effort: Annotated[
+        str | None, Field(description="Default reasoning effort for new chats. Empty restores automatic selection. Null preserves the saved value.")
+    ] = None,
+    allow_subagents: Annotated[
+        bool | None, Field(description="Whether to allow DSH subagents. Null preserves the saved permission.")
+    ] = None,
+) -> CallToolResult:
     try:
         routing.save_new_chat_models(executor, policy=policy, model=model, effort=effort, allow_subagents=allow_subagents)
         state = _panel_context("")
@@ -449,10 +834,20 @@ def save_new_chat_models(executor: str, policy: str | None = None, model: str | 
     return CallToolResult(content=[], structuredContent=state)
 
 
-@mcp.tool(name="list_dsh_models", title="读取 DSH 模型目录 / Read DSH model catalog", meta={"ui": {"visibility": ["model", "app"]}},
-          annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-          description="Read models and reasoning efforts across all registered providers from the local DSH headless provider.")
-async def list_dsh_models(conversation_id: str = "", cwd: str = "") -> CallToolResult:
+@mcp.tool(
+    name="list_dsh_models",
+    title="读取 DSH 模型目录 / Read DSH model catalog",
+    description=(
+        "Read model IDs and supported reasoning efforts across registered providers from the local DSH headless "
+        "catalog. Use list_codex_models for the Codex catalog."
+    ),
+    meta={"ui": {"visibility": ["model", "app"]}},
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+async def list_dsh_models(
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+) -> CallToolResult:
     try:
         models = await asyncio.to_thread(model_catalog.dsh_models, conversation_id, cwd)
         return CallToolResult(content=[TextContent(type="text", text=json.dumps({"models": models}, ensure_ascii=False))],
@@ -463,10 +858,20 @@ async def list_dsh_models(conversation_id: str = "", cwd: str = "") -> CallToolR
                               structuredContent={"models": [], "error": message}, isError=True)
 
 
-@mcp.tool(name="list_codex_models", title="读取 Codex 模型目录 / Read Codex model catalog", meta={"ui": {"visibility": ["model", "app"]}},
-          annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-          description="List models and reasoning efforts for the local Codex configuration.")
-async def list_codex_models(conversation_id: str = "", cwd: str = "") -> CallToolResult:
+@mcp.tool(
+    name="list_codex_models",
+    title="读取 Codex 模型目录 / Read Codex model catalog",
+    description=(
+        "Read model IDs and supported reasoning efforts for the local Codex configuration. Use list_dsh_models "
+        "for the DSH provider catalog."
+    ),
+    meta={"ui": {"visibility": ["model", "app"]}},
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+async def list_codex_models(
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+) -> CallToolResult:
     try:
         models = await model_catalog.available_models(conversation_id, cwd)
         return CallToolResult(content=[TextContent(type="text", text=json.dumps({"models": models}, ensure_ascii=False))],
@@ -477,36 +882,113 @@ async def list_codex_models(conversation_id: str = "", cwd: str = "") -> CallToo
                               structuredContent={"models": [], "error": message}, isError=True)
 
 
-@mcp.tool(name="set_next_codex_effort", title="设置对话 Codex 思考强度 / Set Codex reasoning effort", meta=APP_ONLY_META,
-          description="Set the reasoning effort for Codex dispatches in this conversation until changed. An empty string restores automatic selection.")
-def set_next_codex_effort(effort: str, conversation_id: str, cwd: str = "") -> CallToolResult:
+@mcp.tool(
+    name="set_next_codex_effort",
+    title="设置对话 Codex 思考强度 / Set Codex reasoning effort",
+    description=(
+        "Panel-UI-only tool (visibility=['app']); LLM agents must use open_codex_monitor instead for per-dispatch "
+        "effort. "
+        "Change only the persisted Codex reasoning effort for this conversation. An empty value restores "
+        "automatic selection. The atomic panel save is save_codex_model_settings."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def set_next_codex_effort(
+    effort: Annotated[
+        str, Field(description="Codex reasoning effort to persist. An empty string restores automatic selection.")
+    ],
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+) -> CallToolResult:
     return _route_result(lambda: routing.save_model_settings(conversation_id, effort=effort), conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="set_codex_dispatch_speed", title="设置对话 Codex 速度 / Set Codex speed", meta=APP_ONLY_META,
-          description="Save this conversation's Codex speed. With a pending dispatch ID, also apply it to that dispatch.")
-def set_codex_dispatch_speed(speed: str, conversation_id: str, dispatch_id: str = "", cwd: str = "") -> CallToolResult:
+@mcp.tool(
+    name="set_codex_dispatch_speed",
+    title="设置对话 Codex 速度 / Set Codex speed",
+    description=(
+        "Panel-UI-only tool (visibility=['app']); LLM agents must use open_codex_monitor instead for per-dispatch "
+        "Codex speed. "
+        "Persist the selected Codex speed for this conversation. A supplied dispatch ID also applies it to that "
+        "dispatch, which must still be pending."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def set_codex_dispatch_speed(
+    speed: Annotated[str, Field(description="Conversation Codex speed: fast, standard, or inherit.")],
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
+    dispatch_id: Annotated[
+        str, Field(description="Optional pending dispatch ID to update in addition to the conversation preference.")
+    ] = "",
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+) -> CallToolResult:
     return _route_result(lambda: routing.set_speed(conversation_id, speed, dispatch_id), conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="cancel_pending_dispatch", title="撤销这笔待派单 / Cancel pending task", meta=APP_ONLY_META,
-          description="Withdraw this conversation's dispatch while it is still pending.")
-def cancel_pending_dispatch(dispatch_id: str, conversation_id: str, cwd: str = "") -> CallToolResult:
+@mcp.tool(
+    name="cancel_pending_dispatch",
+    title="撤销这笔待派单 / Cancel pending task",
+    description=(
+        "Panel-UI-only tool (visibility=['app']); LLM agents must use cancel_monitor_dispatch instead. "
+        "Withdraw the selected first dispatch while it is still awaiting an executor choice in this conversation."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+)
+def cancel_pending_dispatch(
+    dispatch_id: Annotated[str, Field(description="ID of the dispatch still awaiting executor selection.")],
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+) -> CallToolResult:
     return _route_result(lambda: routing.cancel_pending(conversation_id, dispatch_id), conversation_id, cwd=cwd)
 
 
-@mcp.tool(name="confirm_monitor_dispatch", title="确认首次派单 / Confirm first dispatch", meta=APP_ONLY_META,
-          description="Start the selected pending dispatch once.")
-def confirm_monitor_dispatch(dispatch_id: str, executor: str, conversation_id: str, cwd: str = "",
-                             codex_speed: str | None = None, conversation_speed: str | None = None) -> CallToolResult:
+@mcp.tool(
+    name="confirm_monitor_dispatch",
+    title="确认首次派单 / Confirm first dispatch",
+    description=(
+        "Panel-UI-only tool (visibility=['app']); LLM agents must use open_codex_monitor instead. "
+        "Launch the pending first dispatch after the user chooses an available executor. Repeating the same "
+        "dispatch ID and executor returns the original receipt."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+def confirm_monitor_dispatch(
+    dispatch_id: Annotated[str, Field(description="ID of the pending dispatch. Reuse it to recover the existing receipt.")],
+    executor: Annotated[str, Field(description="Executor to select: codex or dsh.")],
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+    codex_speed: Annotated[
+        str | None, Field(description="Optional speed override for this pending Codex dispatch: fast, standard, or inherit.")
+    ] = None,
+    conversation_speed: Annotated[
+        str | None, Field(description="Optional Codex speed preference to save for this conversation when launching the dispatch.")
+    ] = None,
+) -> CallToolResult:
     return _route_result(lambda: routing.choose(conversation_id, executor, dispatch_id, codex_speed=codex_speed,
                                                conversation_speed=conversation_speed),
                          conversation_id, dispatch_id, cwd=cwd)
 
 
-@mcp.tool(name="set_monitor_executor", title="更改后续执行器 / Change the next executor", meta={"ui": {"visibility": ["model", "app"]}},
-          description="After the first dispatch has launched, set codex or dsh for future dispatches in this conversation. For a pending first dispatch, use the panel choice.")
-def set_monitor_executor(executor: str, conversation_id: str = "", cwd: str = "") -> CallToolResult:
+@mcp.tool(
+    name="set_monitor_executor",
+    title="更改后续执行器 / Change the next executor",
+    description=(
+        "Set the executor for future new dispatches after the first launch in this conversation. An active "
+        "dispatch or continued native session keeps its executor. A pending first dispatch requires the user's "
+        "panel choice."
+    ),
+    meta={"ui": {"visibility": ["model", "app"]}},
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def set_monitor_executor(
+    executor: Annotated[str, Field(description="Executor to select: codex or dsh.")],
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+) -> CallToolResult:
     return _route_result(lambda: routing.choose(conversation_id, executor), conversation_id, cwd=cwd)
 
 

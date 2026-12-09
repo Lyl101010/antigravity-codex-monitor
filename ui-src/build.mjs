@@ -878,7 +878,7 @@ ${dshLicense}
       </div>
       <div class="brand-copy">
         <span class="brand-title">Antigravity<span class="brand-x">×</span><span id="brand-executor">Codex</span></span>
-        <span class="brand-sub">单向实时监控</span>
+        <span class="brand-sub">调度与实时监控</span>
       </div>
     </div>
     <div class="side-head">

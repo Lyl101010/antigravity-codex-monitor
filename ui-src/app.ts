@@ -9,7 +9,7 @@ import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from '
 
 type Executor = 'codex' | 'dsh';
 type CodexSpeed = 'inherit' | 'standard' | 'fast';
-type Availability = Record<Executor, { available: boolean; reason?: string }>;
+type Availability = Record<Executor, { available: boolean; label?: string; reason?: string }>;
 type FileSummary = { path: string; kind: string; move_path?: string };
 type DiffChange = FileSummary & { diff: string };
 type TurnEvent =
@@ -95,6 +95,7 @@ type Session = {
   updated_ms: number | null;
   tokens_used: number;
   status: string;
+  followup_mode?: FollowupMode;
   turns: Turn[];
 };
 type DashboardState = {
@@ -108,6 +109,7 @@ type DashboardState = {
   configured_fast?: boolean | null;
   conversation_id?: string;
   route_executor?: Executor | null;
+  followup_mode?: FollowupMode;
   catalog_cwd?: string;
   next_codex_speed?: CodexSpeed;
   codex_model_policy?: 'inherit_only' | 'allow_override';
@@ -132,6 +134,7 @@ type DashboardState = {
 export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
 const isWebMode = window.parent === window;
+let demoMode = false;
 
 const newApp = () => new App({ name: 'Codex Monitor', version: '2.6.0' }, {});
 let app = isWebMode ? null : newApp();
@@ -979,8 +982,8 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const control = document.getElementById('route-control');
   if (!control) return;
   const pending = state.pending_choice;
-  const bound = !!app && !!state.conversation_id && (!hostConversation && viewedConversation === null
-    || state.conversation_id === (hostConversation || viewedConversation) || !!pending && !hostConversation);
+  const bound = demoMode || (!!app && !!state.conversation_id && (!hostConversation && viewedConversation === null
+    || state.conversation_id === (hostConversation || viewedConversation) || !!pending && !hostConversation));
   const available = (['codex', 'dsh'] as const).filter(key => state.executors?.[key].available);
   const saved = state.route_executor;
   const effective = saved && (!state.executors || available.includes(saved)) ? saved
@@ -1106,7 +1109,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const missing = bound && state.executors ? Object.values(state.executors).filter(e => !e.available) : [];
   const reason = missing.length === 2 ? missing.map(e => e.reason).filter(Boolean).join(' · ') : '';
   const detect = document.getElementById('menu-detect');
-  if (detect) detect.hidden = !bound;
+  if (detect) detect.hidden = !bound || demoMode;
   const progress = sendingTo ? tr("正在派给 {0}…", executorLabel(sendingTo)) : verifying ? tr("正在确认待派任务…") : choiceBusy ? tr("正在保存…") : choiceError;
   const message = [progress, reason].filter(Boolean).join(' · ');
   document.getElementById('choice-notice')!.textContent = message;
@@ -1174,6 +1177,20 @@ async function confirmDispatch(executor: Executor): Promise<void> {
 }
 
 async function submitSetting(name: string, args: Record<string, unknown>): Promise<boolean> {
+  if (demoMode) {
+    switch (name) {
+      case 'set_monitor_executor':
+        state.route_executor = args.executor as Executor;
+        break;
+      case 'set_codex_dispatch_speed':
+        state.next_codex_speed = args.speed as CodexSpeed;
+        break;
+      default:
+        return false;
+    }
+    render();
+    return true;
+  }
   const defaults = name === 'save_new_chat_models';
   if (!app || choiceBusy || (defaults ? !state.new_chat_defaults : !state.conversation_id)) return false;
   const conversation = state.conversation_id;
@@ -1667,7 +1684,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
 
   const currentFollowup = document.getElementById('followup-current');
   if (!sess) {
-    if (currentFollowup) currentFollowup.textContent = followupLabel(state.pending_choice?.followup_mode);
+    if (currentFollowup) currentFollowup.textContent = followupLabel(state.pending_choice?.followup_mode ?? (demoMode ? state.followup_mode : undefined));
     for (const key of turnMeters.keys()) if (!retainedMeters.has(key)) turnMeters.delete(key);
     lastRenderedSid = null;
     lastRoundMarkup = [];
@@ -1688,7 +1705,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const latest = sess.turns[sess.turns.length - 1];
   const dispatchId = pinnedTarget?.dispatchId;
   const activeTurn = focusedTurn || (pinned === sess ? findPinnedTurn(sess, dispatchId) : undefined) || latest;
-  if (currentFollowup) currentFollowup.textContent = followupLabel(activeTurn?.followup_mode);
+  if (currentFollowup) currentFollowup.textContent = followupLabel(activeTurn?.followup_mode ?? sess.followup_mode);
   const activeExecutor = activeTurn?.executor || sess.executor || 'codex';
   syncRouteUi(activeExecutor, activeTurn?.status || sess.status, cohort.length >= 2);
   const tok = activeTurn?.tokens;
@@ -2340,6 +2357,7 @@ async function connectHost(): Promise<void> {
 }
 
 async function pollNow(): Promise<void> {
+  if (demoMode) return;
   const epoch = stateEpoch;
   const localeAtRequest = languageRevision;
   if (document.hidden || choiceBusy || pollInFlight === epoch) return;
@@ -2433,6 +2451,12 @@ async function chooseLanguage(next: Language): Promise<void> {
   const dialog = document.getElementById('language-dialog') as HTMLDialogElement;
   if (savingLanguage) return;
   if (next === language) { dialog.close(); return; }
+  if (demoMode) {
+    state.language = next;
+    displayLanguage(next);
+    dialog.close();
+    return;
+  }
   languageRevision++;
   savingLanguage = true;
   const error = document.getElementById('language-error')!;
@@ -2686,6 +2710,13 @@ function syncModelSettings(available: boolean): void {
 }
 
 type CatalogModel = {model: string; efforts?: string[]; configured?: boolean};
+const demoCatalog: Record<Executor, CatalogModel[]> = {
+  codex: [{model: 'gpt-6.2-astra', efforts: ['low', 'medium', 'high', 'xhigh'], configured: true}],
+  dsh: [
+    {model: 'deepseek/deepseek-chat', efforts: ['medium', 'high'], configured: true},
+    {model: 'deepseek/deepseek-reasoner', efforts: ['medium', 'high']},
+  ],
+};
 let catalogModels: CatalogModel[] = [];
 function syncEffortOptions(): void {
   const {policy, model, effort, row, configured} = editedModelSettings();
@@ -2747,7 +2778,7 @@ function toggleManualModel(open: boolean): void {
 
 let catalogRequest = 0;
 async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
-  if (!app) return;
+  if (!app && !demoMode) return;
   const request = ++catalogRequest;
   const conversation = state.conversation_id;
   const status = document.getElementById('catalog-status')!;
@@ -2759,12 +2790,12 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
   const current = () => dialog.open && request === catalogRequest && state.conversation_id === conversation;
   try {
     const cwd = state.pending_choice?.cwd || (conversation === hostConversation ? hostCatalogCwd : '');
-    const reply = await app.callServerTool({name: dialogModelExecutor === 'dsh' ? 'list_dsh_models' : 'list_codex_models',
-      arguments: {conversation_id: conversation || '', ...(cwd ? {cwd} : {})}});
+    const reply = !demoMode && app ? await app.callServerTool({name: dialogModelExecutor === 'dsh' ? 'list_dsh_models' : 'list_codex_models',
+      arguments: {conversation_id: conversation || '', ...(cwd ? {cwd} : {})}}) : undefined;
     if (!current()) return;
-    const models = (reply.structuredContent as {models?: unknown} | undefined)?.models;
+    const models = demoMode ? demoCatalog[dialogModelExecutor] : (reply?.structuredContent as {models?: unknown} | undefined)?.models;
     const rows = Array.isArray(models) ? models.filter((row): row is CatalogModel => typeof row?.model === 'string' && !!row.model) : [];
-    if (reply.isError || !rows.length) throw new Error();
+    if (reply?.isError || !rows.length) throw new Error();
     if (dialogModelExecutor === 'dsh') {
       const levels = document.getElementById('effort-options')!;
       for (const level of new Set(rows.flatMap(row => row.efforts || []))) {
@@ -2971,6 +3002,21 @@ function wireModelSettings(): void {
     }
     input.setAttribute('aria-invalid', 'false');
     const {policy, model, effort, allow_subagents} = editedModelSettings();
+    if (demoMode) {
+      if (dialogModelExecutor === 'dsh') {
+        state.dsh_model_policy = policy;
+        if (policy === 'allow_override') state.default_dsh_model = model;
+        state.next_dsh_effort = effort;
+        state.dsh_allow_subagents = allow_subagents;
+      } else {
+        state.codex_model_policy = policy;
+        if (policy === 'allow_override') state.default_codex_model = model;
+        state.next_codex_effort = effort;
+      }
+      dialog.close();
+      render();
+      return;
+    }
     const saved = settingsFor(dialogModelExecutor);
     const changes: Record<string, unknown> = {};
     if (policy && policy !== saved.policy) changes.policy = policy;
@@ -3309,6 +3355,7 @@ function wireControls(): void {
   wireModelSettings();
   wireOverflowMenu();
   refreshConversationMenu = wireConversationMenu(sid => {
+    if (demoMode) return;
     const session = state.sessions?.find(s => s.session_id === sid);
     const did = session?.dispatch_ids?.[0];
     if (!session || !did) return;
@@ -3484,8 +3531,10 @@ function wireControls(): void {
       searchQuery = box.value.slice(0, 240);
       for (const other of searches) other.value = searchQuery;
       stateEpoch++; lastFingerprint = ''; pinnedTarget = null;
-      window.clearTimeout(searchTimer);
-      searchTimer = window.setTimeout(() => void pollNow(), 250);
+      if (!demoMode) {
+        window.clearTimeout(searchTimer);
+        searchTimer = window.setTimeout(() => void pollNow(), 250);
+      }
       render();
     };
   }
@@ -3509,7 +3558,8 @@ function wireControls(): void {
       refreshBtn.classList.add('spinning');
       setTimeout(() => refreshBtn.classList.remove('spinning'), 520);
       lastFingerprint = '';
-      void pollNow();
+      if (demoMode) render();
+      else void pollNow();
     };
   }
   const themeBtn = document.getElementById('theme-btn');
@@ -3518,10 +3568,8 @@ function wireControls(): void {
       const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
       userPinnedTheme = next;
       applyTheme(next);
-      try {
-        localStorage.setItem('ag_cx_theme', next);
-      } catch {
-        // Ignore
+      if (!demoMode) {
+        try { localStorage.setItem('ag_cx_theme', next); } catch { /* optional */ }
       }
     };
   }
@@ -3609,32 +3657,40 @@ function bindHost(host: App): void {
 }
 
 async function boot(): Promise<void> {
+  const params = new URLSearchParams(location.search);
+  demoMode = params.get('demo') === '1';
   wireLanguage();
   wireControls();
-  const params = new URLSearchParams(location.search);
-  if (params.get('demo') === '1') {
-    const demo1: Session = {
-      session_id: 'demo-1',
+  if (demoMode) {
+    const now = Date.now();
+    const context = {
+      conversation_id: 'demo',
       cwd: '/workspace/auth-service',
+      dispatcher_model: 'gemini-4-high',
+      dispatcher_effort: 'high',
+      followup_mode: 'event' as const,
+    };
+    const codex = { ...context, executor: 'codex' as const, model: demoCatalog.codex[0].model, effort: 'high' };
+    const dsh = { ...context, executor: 'dsh' as const, model: demoCatalog.dsh[0].model, effort: 'medium' };
+    const demo1: Session = {
+      ...codex,
+      session_id: 'demo-1',
+      direction: 'ag_to_codex',
       project: 'auth-service',
-      model: 'config default',
-      dispatcher_model: 'gemini-4-neon-high',
-      effort: 'high',
+      display_title: 'Deduplicate concurrent token refreshes',
       updated_fmt: '2026-11-26 10:15:00',
-      updated_ms: Date.now(),
+      updated_ms: now,
       tokens_used: 18320,
       status: 'completed',
       turns: [{
+        ...codex,
         turn_id: 'demo-1',
-        started_ms: Date.now() - 38000,
+        started_ms: now - 38000,
         started_fmt: '2026-11-26 10:14:22',
         ended_fmt: '2026-11-26 10:15:00',
         duration_s: 38,
         status: 'completed',
-        model: 'config default',
-        dispatcher_model: 'gemini-4-neon-high',
-        effort: 'high',
-        cwd: '/workspace/auth-service',
+        codex_speed: 'fast',
         prompt: 'Refactor token refresh single-flight lock in `src/auth/token_refresh.ts` so concurrent 401 responses share one refresh call, then run `npm test`.',
         final_message: 'Updated `src/auth/token_refresh.ts` with a shared in-flight promise guard and verified all 12 unit tests pass.',
         events: [
@@ -3645,7 +3701,7 @@ async function boot(): Promise<void> {
             changes: [{
               path: 'src/auth/token_refresh.ts',
               kind: 'update',
-              diff: '@@ -14,6 +14,11 @@ export async function getValidToken(): Promise<string> {\n-  if (cached && cached.expiresAt > Date.now()) return cached.value;\n-  return await fetchFreshToken();\n+  if (cached && cached.expiresAt > Date.now() + 5000) {\n+    return cached.value;\n+  }\n+  if (!inFlightRefresh) {\n+    inFlightRefresh = fetchFreshToken().finally(() => { inFlightRefresh = null; });\n+  }\n+  return await inFlightRefresh;\n }',
+              diff: '@@ -14,4 +14,9 @@\n export async function getValidToken(): Promise<string> {\n   if (cached && cached.expiresAt > Date.now()) return cached.value;\n-  return await fetchFreshToken();\n+  if (!inFlightRefresh) {\n+    inFlightRefresh = fetchFreshToken().finally(() => {\n+      inFlightRefresh = null;\n+    });\n+  }\n+  return await inFlightRefresh;\n }',
             }],
           },
           {
@@ -3659,43 +3715,80 @@ async function boot(): Promise<void> {
         ],
         files: [{ path: 'src/auth/token_refresh.ts', kind: 'update' }],
         cmd_count: 1,
-        tokens: { input: 15200, cached: 12400, output: 3120, reasoning: 640, total: 18320 },
+        tokens: { input: 15200, cached: 12400, output: 3120, reasoning: 640, total: 18320, scope: 'turn' },
       }],
     };
     const demo2: Session = {
+      ...dsh,
       session_id: 'demo-2',
-      cwd: '/workspace/cache-parser',
-      project: 'cache-parser',
-      model: 'config default',
-      dispatcher_model: 'gemini-4-neon-high',
-      effort: 'medium',
-      updated_fmt: '2026-11-26 09:42:10',
-      updated_ms: Date.now() - 1800000,
+      direction: 'ag_to_dsh',
+      project: 'auth-service',
+      display_title: 'Cover session cookie edge cases',
+      updated_fmt: '2026-11-26 10:10:10',
+      updated_ms: now - 290000,
       tokens_used: 9640,
       status: 'completed',
       turns: [{
+        ...dsh,
         turn_id: 'demo-2',
-        started_ms: Date.now() - 1824000,
-        started_fmt: '2026-11-26 09:41:46',
-        ended_fmt: '2026-11-26 09:42:10',
+        started_ms: now - 314000,
+        started_fmt: '2026-11-26 10:09:46',
+        ended_fmt: '2026-11-26 10:10:10',
         duration_s: 24,
         status: 'completed',
-        model: 'config default',
-        dispatcher_model: 'gemini-4-neon-high',
-        effort: 'medium',
-        cwd: '/workspace/cache-parser',
-        prompt: 'Add edge-case unit tests for empty WAL snapshots in `tests/test_parser.py`.',
-        final_message: 'Added 4 edge-case tests and confirmed the test suite passes.',
-        events: [],
-        files: [{ path: 'tests/test_parser.py', kind: 'update' }],
+        prompt: 'Cover empty and duplicate session cookies in `tests/session_cookie.test.ts`, then run the cookie test suite.',
+        final_message: 'Added regression tests for empty and duplicate session cookies. All 8 session cookie tests passed.',
+        events: [
+          { kind: 'commentary', ts: '10:09', text: 'The parser rejects ambiguous sessions. I’ll cover empty values and duplicate keys in the existing suite.' },
+          {
+            kind: 'file_change',
+            ts: '10:10',
+            changes: [{
+              path: 'tests/session_cookie.test.ts',
+              kind: 'update',
+              diff: '@@ -22,2 +22,10 @@\n     expect(readSessionCookie("other=1")).toBeNull();\n   });\n+\n+  it("rejects an empty session cookie", () => {\n+    expect(readSessionCookie("session=")).toBeNull();\n+  });\n+\n+  it("rejects duplicate session cookies", () => {\n+    expect(readSessionCookie("session=first; session=second")).toBeNull();\n+  });',
+            }],
+          },
+          {
+            kind: 'command',
+            ts: '10:10',
+            cmd: 'npm test -- tests/session_cookie.test.ts',
+            exit_code: 0,
+            duration_s: 1.2,
+            output: 'PASS tests/session_cookie.test.ts\n  ✓ rejects an empty session cookie\n  ✓ rejects duplicate session cookies\nTests: 8 passed, 8 total',
+          },
+        ],
+        files: [{ path: 'tests/session_cookie.test.ts', kind: 'update' }],
         cmd_count: 1,
-        tokens: { input: 8100, cached: 6480, output: 1540, reasoning: 220, total: 9640 },
+        tokens: { input: 8100, cached: 6480, output: 1540, total: 9640, scope: 'turn' },
       }],
     };
-    state = { sessions: [demo1, demo2] };
-    userToggledTraces.set('demo-1:demo-1:trace', true);
-    expandedKeys.add('demo-1:demo-1:ev:1:f:0');
-    expandedKeys.add('demo-1:demo-1:ev:2');
+    const locale = params.get('lang');
+    const demoLanguage = locale === 'en' ? 'en' : 'zh-CN';
+    const sessions = [demo1, demo2];
+    state = {
+      conversation_id: context.conversation_id,
+      followup_mode: context.followup_mode,
+      route_executor: 'codex',
+      executors: { codex: { available: true, label: 'Codex' }, dsh: { available: true, label: 'DSH' } },
+      configured_fast: false,
+      next_codex_speed: 'fast',
+      codex_model_policy: 'allow_override',
+      dsh_model_policy: 'allow_override',
+      default_codex_model: codex.model,
+      default_dsh_model: dsh.model,
+      next_codex_effort: codex.effort,
+      next_dsh_effort: dsh.effort,
+      dsh_allow_subagents: true,
+      language: demoLanguage,
+      sessions,
+    };
+    for (const session of sessions) {
+      const key = `${session.session_id}:${session.turns[0].turn_id}`;
+      userToggledTraces.set(`${key}:trace`, true);
+      taskLogDetails.set(session.session_id, {open: [`${key}:ev:1:f:0`, `${key}:ev:2`], inner: new Map()});
+    }
+    translateShell(demoLanguage);
     applyTheme(params.get('theme') === 'dark' ? 'dark' : 'light');
     setLiveBadge(true, '演示模式');
     render();

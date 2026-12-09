@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import closing, redirect_stderr, redirect_stdout
 import importlib.metadata
 import importlib.util
@@ -695,8 +696,9 @@ class MonitorTests(unittest.TestCase):
 
     def server_modules(self, calls=None, *, sdk='fastmcp'):
         class FastMCP:
-            def __init__(self, name):
+            def __init__(self, name, instructions=None, **kwargs):
                 self.name = name
+                self.instructions = instructions
                 self.tools = {}
                 self.resources = {}
 
@@ -792,6 +794,7 @@ class MonitorTests(unittest.TestCase):
                                   else sys.modules[sdk].MCPServer)
                 self.assertIs(type(server.mcp), implementation)
                 self.assertEqual(server.mcp.name, 'antigravity-codex-monitor')
+                self.assertIn('conversation_id', server.mcp.instructions)
                 title, description, meta = server.mcp.tools['open_codex_monitor']
                 self.assertEqual(title, 'antigravity-codex-monitor')
                 self.assertTrue(description)
@@ -813,6 +816,22 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(server.mcp.resources[app_uri], (
                     'Codex Monitor UI', 'text/html;profile=mcp-app', {'ui': {'prefersBorder': False}},
                 ))
+
+    def test_mcp_tool_input_schema_metadata(self):
+        server = load('monitor_server_schema', ROOT/'plugin/server.py')
+        tools = asyncio.run(server.mcp.list_tools())
+        self.assertEqual(len(tools), 26)
+        for tool in tools:
+            with self.subTest(tool=tool.name):
+                self.assertTrue(tool.description.strip())
+                self.assertIsNotNone(tool.annotations)
+                for hint in ('readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint'):
+                    self.assertIs(type(getattr(tool.annotations, hint)), bool)
+                properties = tool.inputSchema['properties']
+                self.assertTrue(properties)
+                for name, schema in properties.items():
+                    with self.subTest(parameter=name):
+                        self.assertTrue(schema.get('description', '').strip())
 
     def test_continue_tool_focuses_child_and_names_its_artifact(self):
         server = self.load_server()
@@ -1964,7 +1983,7 @@ const code = require('esbuild').buildSync({stdin:{contents, loader:'ts', resolve
   bundle:true, format:'esm', treeShaking:false, write:false}).outputFiles[0].text;
 
 function fixture({ web = false, search = '', controls = false } = {}) {
-  const badge = {}, labels = {}, input = {}, scrolls = [], intervals = [], requests = [];
+  const badge = {}, labels = {dataset:{}}, input = {}, scrolls = [], intervals = [], requests = [], fetches = [];
   const feed = { querySelectorAll: () => [], addEventListener(){}, children: { item: (index) => ({ scrollIntoView: () => scrolls.push(index) }) } };
   const follow = { classList: { toggle() {} }, setAttribute() {} };
   const nodes = {
@@ -1975,13 +1994,19 @@ function fixture({ web = false, search = '', controls = false } = {}) {
   const picks = [], policyButtons = [];
   let focused;
   const element = () => ({
-    dataset:{}, attrs:{}, style:{}, events:{}, children:[], classList:{toggle(){}},
+    dataset:{}, attrs:{}, style:{}, events:{}, children:[], classList:{toggle(){}, add(){}, remove(){}},
     getBoundingClientRect:()=>({top:230,bottom:269,width:340,right:530}),
     addEventListener(name,fn){this.events[name]=fn}, focus(){focused=this}, closest(){return null}, matches(){return false},
     setAttribute(name,value){this.attrs[name]=value}, getAttribute(name){return this.attrs[name]},
     replaceChildren(){this.children=[]}, append(child){this.children.push(child)},
     querySelectorAll(){return this.children},
   });
+  const root = element();
+  const setRootAttribute = root.setAttribute.bind(root);
+  root.setAttribute = (name, value) => {
+    if (name.startsWith('data-')) root.dataset[name.slice(5)] = value;
+    setRootAttribute(name, value);
+  };
   if (controls) {
     for (const id of ['route-control','route-fast','menu-reset','full-access-note','first-choice','choice-summary','choice-speed','choice-fast',
                       'cancel-pending','reopen-choice','choice-notice','route-notice','route-message','mixed-route']) nodes[id] = element();
@@ -2011,14 +2036,18 @@ function fixture({ web = false, search = '', controls = false } = {}) {
   window.parent = web ? window : {};
   const context = vm.createContext({
     window, location: { search }, URLSearchParams, AbortSignal, App: function () { return bridge; },
-    fetch: async (url) => ({ ok: url.startsWith('/api/state?'), json: async () => ({ sessions: [] }) }),
+    fetch: async (url) => {
+      fetches.push(url);
+      return { ok: url.startsWith('/api/state?'), json: async () => ({ sessions: [] }) };
+    },
+    setTimeout: (fn) => fn(),
     setInterval: (_fn, delay) => intervals.push(delay),
-    document: { addEventListener() {}, createElement: element, get activeElement() {return focused}, querySelector: () => null, getElementById: (id) => nodes[id], querySelectorAll: (s) => s.includes('#side-search') ? [input] : s.includes('[data-route-pick]') ? picks : controls && s === '[data-fast]' ? [nodes.fast] : [], documentElement: { setAttribute() {}, classList:{toggle(){}} } },
+    document: { addEventListener() {}, createElement: element, get activeElement() {return focused}, querySelector: () => null, getElementById: (id) => nodes[id], querySelectorAll: (s) => s.includes('#side-search') ? [input] : s.includes('[data-route-pick]') ? picks : controls && s === '[data-fast]' ? [nodes.fast] : [], documentElement: root },
   });
   vm.runInContext(code + '\nif(app){bindHost(app);connected=true;}', context);
   const read = (expression) => vm.runInContext(expression, context);
   const query = (value) => { input.value = value; input.oninput(); };
-  return { read, bridge, query, input, follow, badge, feed, scrolls, intervals, requests, nodes, picks, policyButtons };
+  return { read, bridge, query, input, follow, badge, feed, scrolls, intervals, requests, fetches, nodes, picks, policyButtons, element };
 }
 
 function turn(turn_id, status, dispatch_id) {
@@ -2546,10 +2575,36 @@ function session(session_id, project, turns) {
   await settleCheck({installed_version:'2.1.4', reload_required:true});
   assert.equal(bar.hidden, false);
 
-  const demo = fixture({ web: true, search: '?demo=1' });
+  const demo = fixture({ web: true, controls: true, search: '?demo=1&theme=dark&lang=en' });
+  const languageButton = Object.assign(demo.element(), {dataset:{language:'zh-CN'}});
+  Object.assign(demo.nodes, {
+    'theme-btn': demo.element(),
+    'refresh-btn': demo.element(),
+    'language-dialog': {open:true, querySelectorAll: () => [languageButton], close() { this.open = false; }},
+  });
   await demo.read('boot()');
   assert.equal(demo.read('state.sessions.length'), 2);
+  assert.equal(demo.read('state.sessions.map(s => s.executor).join()'), 'codex,dsh');
+  assert.equal(demo.read('language'), 'en');
+  assert.equal(demo.read('document.documentElement.dataset.theme'), 'dark');
+  assert.equal(demo.nodes['route-control'].hidden, false);
+  assert.equal(demo.nodes['model-entry-value'].textContent, 'gpt-6.2-astra');
+  demo.nodes.fast.onclick();
+  assert.equal(demo.nodes.fast.getAttribute('aria-checked'), 'false');
+  demo.picks.find(b => b.dataset.routePick === 'dsh').onclick();
+  assert.equal(demo.read('state.route_executor'), 'dsh');
+  assert.equal(demo.nodes['model-entry-value'].textContent, 'deepseek/deepseek-chat');
+  languageButton.onclick();
+  assert.equal(demo.read('language'), 'zh-CN');
+  demo.nodes['theme-btn'].onclick();
+  assert.equal(demo.read('document.documentElement.dataset.theme'), 'light');
+  demo.query('session cookie');
+  assert.equal(demo.read('selectedSid'), 'demo-2');
+  demo.nodes['refresh-btn'].onclick();
+  await demo.read('pollNow()');
+  assert.equal(demo.read('state.sessions.length'), 2);
   assert.equal(demo.intervals.length, 0);
+  assert.deepEqual(demo.fetches, []);
   const web = fixture({ web: true });
   await web.read('boot()');
   assert.ok(web.intervals.includes(800));

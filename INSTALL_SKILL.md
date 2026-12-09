@@ -58,7 +58,7 @@ python install.py verify --json
 确认返回：
 - `"verified": true`
 - `"html_bytes"` > 0 且小于 10 MiB
-- `tools` 列出实际握手取得的工具，包括 `open_codex_monitor`、`get_codex_state`、`get_dispatch_status`、`continue_monitor_dispatch`、`reply_to_monitor_question`、`cancel_monitor_dispatch`，以及模型、路由、历史和更新工具。
+- `tools` 列出实际握手取得的工具，包括 `open_codex_monitor`、`get_codex_state`、`get_dispatch_status`、`continue_monitor_dispatch`、`steer_monitor_dispatch`、`reply_to_monitor_question`、`cancel_monitor_dispatch`、`list_codex_models`、`list_dsh_models`、`set_monitor_executor`，以及模型配置、历史分页与面板更新工具。
 
 ## Step 4：启用与交付指引
 

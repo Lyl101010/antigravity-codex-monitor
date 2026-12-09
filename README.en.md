@@ -1,80 +1,89 @@
 # Antigravity Codex Monitor
 
-[简体中文](./README.md) · **English**
+[简体中文](./README.md) · **English** · [🎮 Live Interactive Demo (No Install)](https://lyl101010.github.io/antigravity-codex-monitor/?lang=en)
 
-The panel opens in Simplified Chinese the first time. Choose **⋯ → Language / 语言 → English** in the side pane, or **Language / 语言** beside the theme button in a wide window. Your choice is shared by all local chats and survives upgrades.
-
-[![Version](https://img.shields.io/badge/version-2.6.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
-[![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
-[![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/version-2.6.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#quick-install-new-users)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#quick-install-new-users)
+[![Zero Patch](https://img.shields.io/badge/Zero%20CDP%20%2F%20No%20ASAR-2E7D5B.svg)](#how-it-works--local-data)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Antigravity Codex Monitor MCP server](https://glama.ai/mcp/servers/Lyl101010/antigravity-codex-monitor/badges/score.svg)](https://glama.ai/mcp/servers/Lyl101010/antigravity-codex-monitor)
 [![Antigravity Codex Monitor publisher badge](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dlyl101010%252Fantigravity-codex-monitor%26metric%3Dpublisher%26style%3Dflat)](https://hol.org/registry/plugins/lyl101010%2Fantigravity-codex-monitor)
 [![Antigravity Codex Monitor trust badge](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dlyl101010%252Fantigravity-codex-monitor%26metric%3Dtrust%26style%3Dflat)](https://hol.org/registry/plugins/lyl101010%2Fantigravity-codex-monitor)
 
-> **Stop guessing what your background CLI agent is doing.**  
-> Dispatch coding, refactoring, and test tasks straight from **Google Antigravity** to your local **Codex CLI** or **DeepSeek Harness (DSH)**—and watch commands, syntax-highlighted diffs, adaptive progress bars, and token usage live in the side pane.
+> **Stop guessing what your background CLI agent is doing.**<br>
+> Dispatch coding, refactoring, and test runs straight from **Google Antigravity** to your local **Codex CLI** or **DeepSeek Harness (DSH)**—watch live commands, syntax-highlighted diffs, adaptive progress bars, and token usage in the side pane, **steer tasks mid-turn**, and answer agent questions right inside the card.
 
-Task history is polled locally every 0.8s with **zero extra LLM cost**, built as a native **MCP App** with **no `.asar` patching and no CDP injection**, so Antigravity updates won't break it.
+Task state syncs locally every 0.8s with **zero extra LLM token cost**. Built as a native **MCP App** with **no `.asar` patching and no CDP injection**, so Antigravity client updates never break your setup.
 
-> 🤖 Want your AI agent to install it for you? See [`INSTALL_SKILL.en.md`](./INSTALL_SKILL.en.md) or jump to [One-Prompt Agent Install](#option-1-let-antigravity-install-it-for-you-recommended).
+> 🤖 **Want your AI agent to install it for you?** See [`INSTALL_SKILL.en.md`](./INSTALL_SKILL.en.md) or jump to [One-Prompt Agent Install](#option-1-let-antigravity-install-it-for-you-recommended).<br>
+> 💡 **Want to click around first?** Try the zero-install [Live Interactive Demo (Light Codex)](https://lyl101010.github.io/antigravity-codex-monitor/?lang=en) / [Dark DSH Theme](https://lyl101010.github.io/antigravity-codex-monitor/?theme=dark&lang=en), or open `plugin/ui/app.html?demo=1&lang=en` locally in any browser.
 
 ---
 
 ## See It in Action
 
-Recorded from the v2.0.2 panel using sample tasks: first watch the amber **Codex** progress bar, then see how the blue **DSH** bar stays pinned at the top of a growing command log before filling, brightening, and revealing the final summary.
+Watch **Codex** run with its warm amber progress bar, live TypeScript diff, and test output—then switch to **DSH** in dark blue as the sticky progress bar tracks each command check before brightening on completion to reveal the summary.
 
-![Codex and DSH task progress, sticky auto-follow and the completion summary](assets/demo.gif?v=2.0.2)
+![Animated demo of Codex and DSH live progress, sticky auto-follow, and completion summary](assets/demo.gif?v=2.6.0)
 
 ### ☀️ Codex · Warm Light Theme
-Switch the next task's executor or toggle **Codex Fast** right in the header while watching live commands and the amber progress bar.
+Switch the next task's executor, adjust **Codex model / Fast speed**, or toggle **UI language** right from the toolbar while inspecting highlighted diffs and test runs.
 
-![Light Codex panel with the amber task bar and keyboard navigation test](assets/preview-light.png?v=2.0.2)
+![Light Codex panel showing the amber progress bar, highlighted TypeScript diff, and passing test command](assets/preview-light.png?v=2.6.0)
 
-### 🌙 DSH · Dark Theme
-Switch to DeepSeek Harness and the panel shifts into its signature blue theme with live command logs.
+### 🌙 DSH · Dark Blue Theme
+Switching to DeepSeek Harness shifts the panel into its signature blue palette with cross-provider model controls, subagent toggles, and live command checks.
 
-![Dark DSH panel with the blue task bar and focus order checks](assets/preview-dark.png?v=2.0.2)
-
-> 💡 **Want to click around before installing?** Open `plugin/ui/app.html?demo=1` (or `?demo=1&theme=dark`) locally in any browser for an interactive offline demo.
+![Dark DSH panel showing the blue task progress bar and session verification commands](assets/preview-dark.png?v=2.6.0)
 
 ---
 
-## Highlights in 2.x
+## Highlights in 2.6
 
-- **Codex & DSH in One Panel**  
-  Only have one executor installed? Your first task in a new conversation starts immediately with no extra prompt. Have both? Pick once per conversation and switch anytime from the header. Both executors run write tasks with full access by default, including files outside the workspace. Read-only dispatches use read-only permissions.
-- **Adaptive Executor-Colored Progress Bars**  
-  Amber for Codex, blue for DSH. Pace adapts to the task description, similar completed runs, and observed work. With auto-follow enabled, the bar stays pinned above long command lists and briefly brightens on completion before revealing the summary.
-- **Live Commands, Highlighted Diffs & Token Breakdown**  
-  Expand live shell/PowerShell output, syntax-highlighted source & Markdown reads, and red/green diffs. Check the real dispatcher and executor model, reasoning effort, and input/output/cache token totals at a glance. When long logs shorten a prompt or reply in the panel, use the inline button to read the full text. A terminal receipt previews 4,000 characters and links to the full reply when it is longer. Manual status lookups support paging.
-- **Two-Mode Codex Model Control (v2.2)**  
-  Defaults to **Follow configuration** (`ANTIGRAVITY_MONITOR_CODEX_MODEL` or local CLI default, blocking accidental model overrides). Switch to **Customize** in the toolbar's Codex model settings to pick a default for the current conversation from your live Codex CLI catalog, or pass an explicit `codex_model` for a single dispatch (`param > panel default > env > CLI default`). DSH preserves the selection, returning to **Follow configuration** suspends it, and Antigravity chooses the task effort by default. The Codex model dialog lets you choose a reasoning effort for all Codex dispatches and resumes in this conversation until you change it. Available levels come from the selected model and can include `max` and `ultra`. Both new and resumed dispatches accept `effort`. Choose Confirm to apply the policy, model and reasoning effort together. Closing the dialog discards your edits. On first open or after clearing history, use the model buttons at the top of the panel. In an unbound panel, choose Customize and confirm to set defaults for new chats, starting with their first dispatch. In a bound panel, changes apply to the current chat.
+### 1. Zero-Cost Live Observability
 
-  You can also open DSH settings before the first dispatch. Later, use the blue **DSH model** control in the toolbar to choose a model and reasoning effort from your local DeepSeek Harness. Confirm your selection to apply it to new and resumed DSH tasks in this conversation. Codex keeps its own settings.
-- **Answer Codex and DSH questions in the task card**
-  Draft a reply while a task runs. When the executor asks a question, select its notification to jump to the right card, then pick an option or enter your own text. The card keeps the submitted answers under each question and shows delivery status. You can reopen the panel to read them. After a task finishes, use the reply button to continue in the same executor session and working directory.
-- **Built-in proactive delegation rules**
-  Enabling the plugin automatically loads collaboration rules in new conversations: Antigravity focuses on architecture planning, independent verification, and user-facing summaries, and **proactively dispatches** feature coding, refactoring, scripting, test authoring, batch work, visualizations, and read-only reviews to the active executor (Codex or DSH) without needing repeated reminders. Antigravity still handles 1–3 line micro-edits and quick lookups directly, and strictly honors explicit requests to edit directly, plan only, or pause. Copy `examples/codex-delegation-rule.md` into `~/.gemini/config/rules/` to customize the split further.
-- **Automatic dispatch follow-up**
-  The top of the panel shows **Event notification** or **Timer follow-up** for the selected dispatch. Each round also shows its own method. By default, Monitor prefers event notifications. When installing or upgrading in the standard Antigravity App plugin directory, the installer enables Monitor’s own followup sidecar. The App starts it automatically. New installs and upgrades use the same `monitor` connection name. An App chat left open during a v2.4.6 upgrade can submit its next dispatch immediately. The plugin registers event delivery even while the original MCP process handles that call. The first dispatch waits up to 30 seconds for the sidecar. Results, failures, stops and questions arrive in the original chat once it is idle. Delivery continues after switching chats or closing the panel, and child dispatches inherit follow-up. Waiting uses no model checks and has no 20-check cap. Processing a notification uses normal host model usage. [Sidecar configuration](https://antigravity.google/docs/sidecars/#user-configuration-configjson)
+- **Adaptive Executor-Colored Sticky Progress Bars**<br>
+  Warm amber for Codex, signature blue for DSH. Pace adapts dynamically from the task description, similar completed runs, and live work. With **Auto-follow** enabled, the progress bar stays pinned above growing command logs and brightens on completion before revealing the summary.
+- **Live Commands, Highlighted Diffs & Token Breakdown**<br>
+  Expand live shell/PowerShell output, syntax-highlighted source & Markdown reads, and red/green diffs. Audit the real dispatcher and executor models, reasoning effort, and input/output/cached token totals at a glance—and page through truncated long prompts or replies inline.
+- **Conversation-Scoped Focus & Global History Search**<br>
+  Opens on the current chat's tasks by default; switch to **All History** to search across projects or inspect standalone Codex runs started in your terminal (even in narrow side panes).
 
-  If the sidecar or App conversation state is unavailable at dispatch time, Monitor selects timer follow-up. This requires Antigravity’s scheduler and the plugin’s follow-up hook. Each dispatch has at most 20 timer checks, and each wake uses normal host model usage. Upgrades preserve a user-selected timer mode or a sidecar explicitly turned off. Use `--followup-mode timer` to always use timers or `--followup-mode auto` to restore automatic selection.
+### 2. Two-Way Control & Fine-Grained Model Routing (Expanded in v2.6)
 
-- **Per-Task Codex Fast Toggle**  
-  In the first-dispatch dialog, leave Fast off for standard speed or turn it on for that Codex task. For subsequent tasks, the toolbar offers Fast, standard, or the project's CLI-configured speed. A manual speed change applies to future Codex tasks and resumes in this conversation. Choose Follow configuration to return to the project setting.
-- **Parallel Codex edits from one Antigravity chat**
-  Ask Codex to handle frontend and backend changes as two concurrent tasks in the same Git project. When the chat's worktree is occupied, a new write dispatch gets its own worktree from the source project. Use **Reply and continue** on a task to return to its files. Review the changes in each worktree before merging.
-- **Concurrent Codex edits in ordinary folders**
-  Select the same folder in one or more chats and give each Codex task its own files. For example, assign `frontend/` to one and `backend/` to another. Dispatch the second while the first is running. Both write directly to the folder and see each other's saved edits. Assign any given file to one writer at a time.
-- **Read-Only → Write Resumes & Safe Git Checkouts**  
-  Start with a read-only inspection in a Git repo and continue seamlessly in an isolated writable worktree. The initial checkout carries over your **uncommitted edits/deletions/new files** as well as **initialized Git submodules** (Git 2.42+ required before a repo's first commit). If Git is missing or a submodule isn't ready, write tasks pause safely before launching so you can retry with the same dispatch ID once fixed; plain folders and read-only runs don't require Git, and no-project conversations share one scratch directory across both executors.
-- **Conversation-Scoped History, One-Click Cancel & Cleanup**  
-  Opens on the current conversation by default; switch to **All History** to search across projects or inspect standalone Codex runs (even in narrow panes). Confirmations launch only the active task (with a cancel option for pending dispatches), you can stop a running Codex or DSH dispatch from its row’s **`⋮` → 立即终止本单** menu, and finished conversations can be permanently deleted from their **`⋮`** menu with a clear scope preview.
-- **Opt-In In-Panel Updates**  
-  Checks GitHub Releases on open (and every 6 hours while open). Nothing downloads until you click **Update to v…**; active tasks finish safely first, and local history stays readable offline.
+- **Codex & DSH in One Panel**<br>
+  Only have one executor installed? Your first task in a new chat launches immediately with zero extra prompts. Have both? Pick once per chat and switch anytime from the header or by telling Antigravity *"route future tasks to DSH / Codex"*. Write dispatches run with full access by default (configurable to workspace-only sandboxing), while read-only reviews stay strictly read-only.
+- **Mid-Turn Steer, In-Card Question Replies & Multi-Turn Recovery**<br>
+  - **Course-correct without restarting**: Inject guidance into a running Codex or DSH task from the panel's **Steer** composer or directly from chat via `steer_monitor_dispatch` (if the turn just finished, it automatically continues in a child run with your overrides preserved).
+  - **Answer questions inline**: Jump from the top banner straight to open executor questions, pick options or type free-text answers (or pre-draft while the task runs), and track delivery confirmation persistently.
+  - **Multi-turn continuation & failed-run recovery**: Click **Reply and continue** (or call `continue_monitor_dispatch`) across multiple rounds in the same native session and workdir—even recovering from a failed or timed-out child turn while switching `dsh_model` or subagent permissions on retry.
+- **Two-Mode Model Control, Codex Fast & DSH Subagent Toggle**<br>
+  Defaults to **Follow configuration** (honoring local CLI config or env vars while blocking unapproved AI model overrides). Switch **Codex model** or **DSH model** in the toolbar to **Customize** to pick conversation defaults (or unbound new-chat defaults) from your live local catalog, or pass per-dispatch `codex_model` / cross-provider `dsh_model` (`provider/model`). Includes a per-chat **Codex Fast** toggle and a per-chat / per-dispatch **Allow subagent calls** (`dsh_allow_subagents`) toggle for DSH.
+- **Event-Driven Automatic Follow-Up**<br>
+  Installing or upgrading in the standard Antigravity App plugin directory automatically enables Monitor's **Followup Sidecar**: completions, errors, stops, and pending questions arrive back in the originating chat once idle—even if you switch chats or close the panel—with **zero model polling and no 20-check cap** while waiting ([Sidecar docs](https://antigravity.google/docs/sidecars/#user-configuration-configjson)). Automatically falls back to host timer follow-up (up to 20 checks) when the sidecar is unavailable.
+- **Built-In Proactive Delegation Rules**<br>
+  Enabling the plugin automatically loads collaboration rules in new chats: Antigravity focuses on architecture, independent verification, and concise summaries while **proactively dispatching** coding, refactoring, scripts, tests, charts, and read-only reviews to Codex or DSH—handling 1–3 line micro-edits directly and strictly honoring requests to edit directly, plan only, or pause.
+
+### 3. Safe Concurrency & Effortless Maintenance
+
+- **Parallel Dispatches & Isolated Git Worktrees**<br>
+  - **Concurrent Git worktrees**: Split frontend and backend work into parallel dispatches from a single Antigravity chat—new write tasks automatically spin up isolated Git worktrees carrying over your **uncommitted edits/deletions/new files** and **initialized submodules** (Git 2.42+ required before a repo's first commit), or promote seamlessly from a read-only inspection into an isolated writable checkout.
+  - **Plain-folder concurrency**: Run concurrent tasks on distinct subdirectories/files in non-Git folders (e.g., `frontend/` vs `backend/`); no-workspace chats share one clean scratch directory across both executors.
+- **Instant Stop, Safe Cleanup & Opt-In In-Panel Updates**<br>
+  Stop any running or queued dispatch from its row menu (**`⋮` → Stop task immediately**) or straight from chat (`cancel_monitor_dispatch`), and permanently delete finished dispatch sessions after reviewing a clear scope preview. Opening the panel checks GitHub Releases automatically (and every 6 hours while open), downloading only after you click **Update to v…** and waiting safely for active tasks to finish.
+
+### Automatic Reasoning Effort Matching
+
+The bundled `codex-worker` skill matches reasoning effort to each task's complexity (honoring your panel lock or explicit prompt override first, and mapping tiers automatically for DSH models):
+
+| Effort Tier | Best For | Behavior |
+| :--- | :--- | :--- |
+| `low` | Batch renames, formatting, fixed boilerplate | Fastest, lowest token cost |
+| `medium` (default) | Everyday scripts, unit tests, single-module bug fixes | Balanced speed and first-pass accuracy |
+| `high` | Multi-file refactors, tricky debugging, training/eval pipelines | Fewer detours and reworks |
+| `xhigh` | Core algorithms, auth/security logic, complex concurrency | Deep reasoning verification |
+| `max`, `ultra` | Maximum-depth reasoning tasks | Available when supported by the selected Codex model |
 
 ---
 
@@ -82,23 +91,23 @@ Switch to DeepSeek Harness and the panel shifts into its signature blue theme wi
 
 ### Prerequisites
 1. **Google Antigravity 2.x** desktop app
-2. **Python 3.10+** (the UI is precompiled into a single HTML file—**no Node.js required**)
-3. **At least one local executor**: official **Codex CLI** (logged in) or **DeepSeek Harness** (`dsh headless` configured)
+2. **Python 3.10+** (the UI is precompiled into a single `app.html`—**no Node.js required**)
+3. **At least one local executor**: official **Codex CLI** (signed in) or **DeepSeek Harness** (`dsh headless` configured)
 
-> 💡 **Codex Desktop & Login FAQ**:
-> - **Windows users**: Run `python install.py doctor --lang en` first. If no usable Codex CLI is found (for example, if you only installed the desktop app), install the standalone Codex CLI (`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` or `npm install -g @openai/codex`).
-> - **macOS users**: Official `Codex.app` bundles an internal `codex` binary that the monitor auto-detects.
-> - **Where do I sign in?** The plugin never handles login itself—it reuses your local Codex session (shared with the desktop app). Check with `codex login status`, or sign in via `codex login`.
-> - **Why do dispatched chats appear in Codex Desktop?** Monitor starts the session through the local CLI's `codex app-server`. The desktop app can open that same chat. On CLI versions that support sidebar organization, new chats appear under the desktop project containing the dispatch directory. Chats from other directories share the **Monitor 派单** section. Resuming a chat preserves its placement.
+> 💡 **Panel Language & Codex Desktop FAQ**:
+> - **Switching the panel to English**: On first launch the panel opens in Simplified Chinese. Click **Language / 语言 → English** in the wide toolbar (or **`⋯` → Language / 语言 → English** in a narrow side pane). Your choice applies across all local chats and persists across upgrades.
+> - **Windows users**: Run `python install.py doctor --lang en` first. If you only installed Codex Desktop and no standalone CLI binary is detected, install Codex CLI via `powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` or `npm install -g @openai/codex`.
+> - **macOS users**: Official `Codex.app` bundles an internal `codex` binary that Monitor auto-detects.
+> - **Sign-in & Codex Desktop sync**: Monitor never handles credentials itself—it reuses your local `codex login` session. Because sessions run through `codex app-server`, dispatched chats also appear in Codex Desktop under the matching workspace project (or the fallback `Monitor 派单` group for scratch folders).
 
 <details>
-<summary><strong>🔑 Using DeepSeek Harness (DSH)? Click for credentials & stored-auth setup</strong></summary>
+<summary><strong>🔑 Using DeepSeek Harness (DSH)? Click for credentials & portable path setup</strong></summary>
 
-Pick the case that matches your setup:
+Pick the case that matches your machine:
 
-- **Case A: `dsh headless` already works via system environment variables or global CLI config** (not only in a `.gitignore`'d project `.env` file)  
+- **Case A: `dsh headless` already works via system environment variables or global CLI config** (not only in a `.gitignore`'d project `.env` file)<br>
   No extra setup needed—install the plugin and start dispatching.
-- **Case B: Your API key is only saved inside DSH Desktop**  
+- **Case B: Your API key is only saved inside DSH Desktop**<br>
   Stored desktop credentials are opt-in. After installing, open `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`, add `"ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"` under `env` in the `mcpServers` entry that launches `${PLUGIN_ROOT}/server.py` (create `env` if missing), and restart Monitor MCP:
   ```json
   "monitor": {
@@ -108,12 +117,12 @@ Pick the case that matches your setup:
     }
   }
   ```
-  > **Prefer not to edit JSON by hand?** Paste into Antigravity:  
+  > **Prefer not to edit JSON by hand?** Paste into Antigravity:<br>
   > `Please add "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1" to the env of the MCP service that launches server.py in ~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json (keeping all existing fields) and let me know when done.`
-  
-  DSH reads the key through its own credential service—you never put API keys into this plugin, and future upgrades preserve this setting.
-- **Case C: DSH is not detected after install (portable / custom path)**  
-  Run `python3 install.py doctor --lang en` to inspect detected paths. For an unregistered portable binary, add `"ANTIGRAVITY_MONITOR_DSH_PATH": "/absolute/path/to/dsh"` under the same `env` block and restart Monitor MCP.
+<br>
+  DSH reads the key through its own credential service—you never enter API keys into Monitor, and upgrades preserve this setting.
+- **Case C: Portable / custom DSH binary path not detected**<br>
+  Run `python3 install.py doctor --lang en` to check detected paths. Add `"ANTIGRAVITY_MONITOR_DSH_PATH": "/absolute/path/to/dsh"` under the same `env` block and restart Monitor MCP.
 
 </details>
 
@@ -125,7 +134,7 @@ Paste this prompt into Antigravity:
 
 ### Option 2: Manual CLI Install
 
-Clone the repo or download and unzip the latest release from [Releases](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest), then run:
+Clone the repo or download and extract the latest `.zip` from [Releases](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest), then run:
 
 ```bash
 git clone https://github.com/Lyl101010/antigravity-codex-monitor.git
@@ -138,64 +147,64 @@ python3 install.py verify --lang en
 ```
 
 > **Tips**:
-> - On Windows, use `python` if `python3` is unavailable. To verify only the MCP panel without checking executors, run `python3 install.py verify --lang en --panel-only`.
-> - If `pip` reports `externally-managed-environment`, create and activate a dedicated venv first in the same terminal (and keep it for Monitor):  
+> - On Windows, replace `python3` with `python`. To verify the MCP panel without testing executors, add `--panel-only`. Pass `--followup-mode timer` during `install` if you prefer timer follow-up over the default event sidecar (`--followup-mode auto` restores event preference).
+> - If `pip` reports `externally-managed-environment`, create and activate a dedicated venv first and keep that directory for Monitor:<br>
 >   `python3 -m venv ~/.local/share/antigravity-monitor/venv && . ~/.local/share/antigravity-monitor/venv/bin/activate`
 
 ### Restart Monitor MCP in Antigravity
 
-After installing, updating, or changing `mcp_config.json`, apply the changes in 3 quick steps:
+After installing, updating, or editing `mcp_config.json`, reload the server in 3 steps:
 
 1. In the Antigravity sidebar, open **Customizations** → **Installed**.
-2. Scroll to **MCP Servers** and find `antigravity-codex-monitor_monitor`.
+2. Scroll to **MCP Servers** and locate `antigravity-codex-monitor_monitor`.
 3. Click **`⋮`** on that row → select **Restart**, then reopen the Monitor panel once reconnected.
 
-*(If the service isn't listed, quit Antigravity completely and reopen it. See the [Antigravity MCP guide](https://antigravity.google/docs/mcp?app=antigravity).)*
+*(If the entry isn't listed yet, quit Antigravity completely and reopen it. See the [Antigravity MCP guide](https://antigravity.google/docs/mcp?app=antigravity).)*
 
 ---
 
 ## Updating Monitor
 
 ### Already on `v2.1.1+`: One-Click In-Panel Update
-- **Auto-check**: Opening the panel checks GitHub's latest stable release (and rechecks every 6 hours while open; local history stays available offline).
-- **Manual check**: Click **检查更新 (Check for updates)** in the wide toolbar, or **`⋯` → 检查版本更新** in narrow panes.
-- From v2.1.5, the update dialog shows up to four highlights and a link to the matching GitHub Release. Choose **稍后再更新 (Later)** or press Esc to dismiss it. A manual check reopens the offer.
-- **Safe install**: Downloads only after you click **更新到 v… (Update)** and waits if a task is running (with a **Cancel waiting** option). Afterward, [restart Monitor MCP](#restart-monitor-mcp-in-antigravity).
+- **Auto & manual check**: The panel checks GitHub's latest stable release on open (and every 6 hours while open), or whenever you click **Check for updates** in the wide toolbar (**`⋯` → Check for updates** in narrow panes), displaying up to four release highlights and a link to the GitHub Release.
+- **Safe in-place install**: Nothing downloads until you click **Update to v…** (press **Later** or `Esc` to dismiss). If a task is running, the updater waits safely first; once installed, [restart Monitor MCP](#restart-monitor-mcp-in-antigravity) and continue dispatching right in your existing chat.
 
 ### First Upgrade from `v1.x` or `v2.0.0–v2.1.0`
-- **From 1.x**: Version 2 adds optional **DeepSeek Harness (DSH)** support—**Codex-only workflows keep working unchanged** (the upgraded panel shows a one-time dismissible notice).
-- **Safe in-place upgrade**: Your dispatch history, per-conversation executor choices, working Python interpreter, MCP environment variables, and workspace naming preferences are all preserved. Once upgraded, future updates happen inside the panel.
-
-Download and unzip the latest release (or run `git pull` inside your clone), then run:
-
-```bash
-python3 -m pip install -r requirements.txt
-python3 install.py install --lang en --force
-python3 install.py verify --lang en
-```
-
-Then [restart Monitor MCP](#restart-monitor-mcp-in-antigravity) to load the new version.
+- **Zero data loss**: Version 2 adds optional DSH support while **keeping Codex-only workflows completely unchanged**. Your history, per-chat executor choices, Python environment, MCP env settings, and workspace naming rules all carry over automatically.
+- **One-Prompt Agent Upgrade (paste into Antigravity)**:
+  > Please update `antigravity-codex-monitor` to the latest release (download the latest Release ZIP or run `git pull` in my local clone), run `python3 -m pip install -r requirements.txt`, `python3 install.py install --lang en --force`, and `python3 install.py verify --lang en`, and report the result.
+- **Manual CLI Upgrade**: Extract the [latest Release](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest) (or `git pull`) and run:
+  ```bash
+  python3 -m pip install -r requirements.txt
+  python3 install.py install --lang en --force
+  python3 install.py verify --lang en
+  ```
+  Then [restart Monitor MCP](#restart-monitor-mcp-in-antigravity). Future updates happen right inside the panel.
 
 ---
 
 ## Advanced Configuration & Troubleshooting
 
+### Optional: Customizing Global Delegation Rules
+The bundled plugin rules automatically guide Antigravity to delegate implementation, refactoring, scripting, tests, visuals, and reviews to Codex or DSH. To tailor those boundaries further (for example, pairing local Codex coding with remote GPU SSH workflows), copy [`examples/codex-delegation-rule.md`](./examples/codex-delegation-rule.md) into `~/.gemini/config/rules/` and adjust as needed.
+
 <details>
 <summary><strong>🛠️ Environment variables, portable CLI paths & manual cancel/archive commands</strong></summary>
 
-Add any of these under `env` in the MCP entry that launches `server.py` in `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`, then restart Monitor MCP:
+Add any of these under `env` in the MCP entry launching `server.py` inside `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json`, then restart Monitor MCP:
 
 | Variable | Purpose | Default |
 | :--- | :--- | :--- |
 | `ANTIGRAVITY_MONITOR_CODEX_PATH` | Absolute path to a portable Codex CLI binary | Auto-detected |
 | `ANTIGRAVITY_MONITOR_DSH_PATH` | Absolute path to a portable DSH CLI binary | Auto-detected |
-| `ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY` | Override the panel policy with `inherit_only` or `allow_override` | Follow configuration, editable in the panel |
-| `ANTIGRAVITY_MONITOR_CODEX_MODEL` | Pin a Codex model for monitor dispatches only | Uses local Codex CLI config |
+| `ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY` | Override panel Codex policy (`inherit_only` or `allow_override`) | Follow configuration (editable in panel) |
+| `ANTIGRAVITY_MONITOR_CODEX_MODEL` | Pin a specific Codex model for Monitor dispatches | Uses local Codex CLI config |
 | `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1` | Opt in to credentials saved in DSH Desktop | Disabled |
-| `ANTIGRAVITY_MONITOR_WRITE_SANDBOX` | Codex and DSH write tasks use full access by default. Set `workspace-write` to restrict them to the workspace. Upgrades preserve explicit settings. | `full-access` (read-only dispatches use `read-only`) |
+| `ANTIGRAVITY_MONITOR_WRITE_SANDBOX` | Set `workspace-write` to restrict write tasks to the workspace (preserved across upgrades) | `full-access` (read-only tasks always use `read-only`) |
+| `ANTIGRAVITY_MONITOR_FOLLOWUP_MODE` | Override follow-up delivery (`auto`, `event`, or `timer`) | `auto` (prefers event sidecar, falls back to timer) |
 
 **Manual CLI cancellation & archiving** (run inside the installed plugin directory):
-- Stop a running Codex dispatch: `python3 dispatch_log.py --cancel DISPATCH_ID` (or use the in-panel Cancel control)
+- Stop a running dispatch: `python3 dispatch_log.py --cancel DISPATCH_ID` (or stop from the panel menu / chat)
 - Archive an older unverified standalone record after confirming the process exited: `python3 dispatch_log.py --mark-ended DISPATCH_ID`
 
 </details>
@@ -204,24 +213,66 @@ Add any of these under `env` in the MCP entry that launches `server.py` in `~/.g
 ```bash
 python3 install.py uninstall --lang en
 ```
-The default uninstall removes the plugin directory. When `CODEX_HOME` or `DSH_HOME` is inside it, upgrades and uninstall keep the data subtree and MCP settings in place, lists the retained paths, and supports reinstalling in the same location.
+Removes the installed plugin directory and its managed DSH desktop workspace group. When `CODEX_HOME` or `DSH_HOME` lives inside the plugin directory, upgrades and uninstall keep the data subtree and MCP settings in place, list the retained paths, and support reinstalling in the same location.
 
 ---
 
 ## How It Works & Local Data
 
-![Antigravity dispatches tasks through the local Monitor MCP server to Codex or DeepSeek. The monitor panel syncs progress every 0.8 seconds.](assets/architecture-en-light.svg)
+![Antigravity dispatches, steers, and resumes tasks through the local Monitor MCP server to Codex or DeepSeek, receiving zero-poll event receipts while the panel syncs every 0.8 seconds.](assets/architecture-en-light.svg)
 
-Monitor stores its own dispatch history, executor choices, command output, and usage counters locally (the optional HTTP preview binds strictly to `127.0.0.1`). Each executor communicates with its configured model service according to its own settings.
+- **Local-only telemetry**: Monitor stores dispatch history, executor preferences, command logs, and token counters strictly on your machine (the optional HTTP preview binds only to `127.0.0.1`). Each executor talks directly to its configured model provider using its own local settings.
+
+<details>
+<summary><strong>📂 Repository Layout (click to expand)</strong></summary>
+
+```text
+antigravity-codex-monitor/
+├── install.py                       # Cross-platform installer (doctor / install / verify / uninstall)
+├── requirements.txt                 # Python dependencies
+├── INSTALL_SKILL.en.md              # AI Agent deployment contract (Chinese: INSTALL_SKILL.md)
+├── plugin/                          # Self-contained native Antigravity plugin bundle
+│   ├── plugin.json                  # Plugin manifest and suggested prompts
+│   ├── server.py                    # MCP server (dispatch, steer, continue, models, stop & UI state)
+│   ├── routing.py                   # Per-chat executor routing, lineage recovery & deduplication
+│   ├── event_followup.py            # Event follow-up watcher & App sidecar delivery
+│   ├── followup_hook.py             # Timer/event receipt writer & pending-question reminders
+│   ├── codex_app_server.py          # Codex app-server sessions, mid-turn steer & event stream
+│   ├── dsh_bridge.py                # DSH interactive form questions & answer confirmation
+│   ├── dsh_control.py               # DSH model overrides, subagent toggle & mid-turn steer
+│   ├── dashboard_server.py          # Local session parser, log streaming & fingerprint engine
+│   ├── dispatch_worker.py           # Cross-platform background worker supervisor
+│   ├── dispatch_workspace.py        # Isolated Git worktrees, submodule carryover & scratch dirs
+│   ├── dispatch_status.py           # Per-dispatch status summary & paged final-reply reader
+│   ├── dispatch_log.py              # Dispatch log maintenance, cancellation & archiving
+│   ├── model_catalog.py             # Live local Codex & multi-provider DSH model catalogs
+│   ├── executables.py               # Windows / macOS / Linux binary auto-detection
+│   ├── conversation_delete.py       # Two-step scope preview & permanent session deletion
+│   ├── updates.py                   # Opt-in release check & safe in-place updater
+│   ├── sidecars/followup/           # Antigravity App event-notification sidecar manifest
+│   ├── rules/AGENTS.md              # Bundled default proactive collaboration rules
+│   ├── skills/codex-worker/SKILL.md # Bundled cross-platform delegation & follow-up skill
+│   ├── scripts/                     # Cross-platform runner & DSH helper scripts (ps1 / sh / py / mjs)
+│   └── ui/app.html                  # Precompiled single-file UI (no Node.js required for users)
+├── ui-src/                          # Frontend source (TypeScript + esbuild, i18n & offline demo)
+├── examples/
+│   └── codex-delegation-rule.md     # Optional custom global delegation rule template
+├── assets/                          # Animated demo, light/dark v2.6 captures & architecture SVGs
+└── tests/                           # Automated regression test suite
+```
+
+</details>
 
 ---
 
 ## Contributing & UI Development
 
+Frontend sources live in `ui-src/`:
+
 ```bash
 cd ui-src
 npm install
-npm run build   # Rebuilds plugin/ui/app.html
+npm run build   # Rebuilds single-file plugin/ui/app.html
 cd ..
 python3 -m unittest discover -s tests -v
 ```
