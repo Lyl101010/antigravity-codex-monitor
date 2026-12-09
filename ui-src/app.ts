@@ -2164,7 +2164,9 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
     next = {...next, pending_choice:null};
   }
   lastConfirmedAt = Date.now();
-  if (typeof next.server_time_ms === 'number') quotaClockOffset = next.server_time_ms - performance.now();
+  if (typeof next.server_time_ms === 'number' && Number.isFinite(next.server_time_ms)) {
+    quotaClockOffset = next.server_time_ms - performance.now();
+  }
   freezeClocks(false);
   if (next.fingerprint) lastFingerprint = next.fingerprint;
   if (next.changed === false) {

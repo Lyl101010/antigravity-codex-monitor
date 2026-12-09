@@ -933,12 +933,12 @@ ${dshLicense}
           <div class="quota-plan" hidden></div>
           <div class="quota-empty">本机 Codex 日志中暂无额度记录。</div>
           <div class="quota-window" hidden>
-            <div class="quota-window-head"><strong id="quota-primary-label">5 小时窗口</strong><span class="quota-value"></span></div>
+            <div class="quota-window-head"><strong id="quota-primary-label">主窗口</strong><span class="quota-value"></span></div>
             <meter min="0" max="100" aria-labelledby="quota-primary-label"></meter>
             <div class="quota-reset"></div><time></time>
           </div>
           <div class="quota-window" hidden>
-            <div class="quota-window-head"><strong id="quota-secondary-label">7 天周窗口</strong><span class="quota-value"></span></div>
+            <div class="quota-window-head"><strong id="quota-secondary-label">次窗口</strong><span class="quota-value"></span></div>
             <meter min="0" max="100" aria-labelledby="quota-secondary-label"></meter>
             <div class="quota-reset"></div><time></time>
           </div>
