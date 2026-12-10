@@ -108,7 +108,7 @@ def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, se
         fingerprint = _fingerprint(limit, session_id, dispatch_id, context, conversation)
     state = ({"history_version": 3, "sessions": [], "pending_questions": [],
               "server_time_ms": routing.now_ms(),
-              "codex_quota": dashboard_server_loader.latest_codex_quota(scoped=bool(conversation))} if empty
+              "codex_quota": dashboard_server_loader.latest_codex_quota()} if empty
              else dashboard_server_loader.build_state(limit=max(0, min(limit, 200)), **args))
     if deck_conversation:
         dashboard_server_loader.add_conversation_tasks(state, deck_conversation, max(0, min(limit, 200)), session_id, dispatch_id)

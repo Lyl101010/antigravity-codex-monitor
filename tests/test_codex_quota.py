@@ -1,7 +1,6 @@
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-from io import StringIO
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -10,7 +9,7 @@ import sys
 import tempfile
 from threading import Barrier, Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
@@ -36,7 +35,7 @@ class CodexQuotaTests(unittest.TestCase):
             STATE_DB=self.home / "state_missing.sqlite", DISPATCH_LOG=self.home / "unused.json"))
         self.enterContext(patch.object(dashboard, "_QUOTA_FILE_CACHE", OrderedDict()))
         self.enterContext(patch.object(dashboard, "_QUOTA_STATE", {
-            "root": None, "scanned_at": None, "scanned_scoped": False, "scan": None,
+            "root": None, "scanned_at": None, "scan": None,
             "quota": None, "source_path": None, "source_stamp": None}))
         self.enterContext(patch.object(dashboard.workspace_names, "apply_titles"))
 
@@ -132,7 +131,7 @@ class CodexQuotaTests(unittest.TestCase):
         empty_without_quota = dict(history_version=3, sessions=[], server_time_ms=0)
         self.assertNotIn("codex_quota", _fit_state(empty_without_quota, MAX_PAYLOAD_BYTES))
 
-    def test_empty_scoped_payload_reuses_index_discovery_from_its_fingerprint(self):
+    def test_empty_scoped_payload_finds_newest_quota_and_reuses_fingerprint_scan(self):
         indexed = self.write_rollout("indexed", self.earlier, used=30, turn=False)
         self.write_rollout("unindexed", self.later, used=50, turn=False)
         db_path = self.index_rollouts(indexed)
@@ -141,23 +140,22 @@ class CodexQuotaTests(unittest.TestCase):
              patch.object(dashboard, "STATE_DB", db_path), \
              patch.object(dashboard, "_recent_quota_candidates", wraps=dashboard._recent_quota_candidates) as scan:
             state = mcp_server._compact_state(empty=True, context={}, conversation="new-conversation")
-        self.assertEqual(state["codex_quota"]["primary"]["remaining_percent"], 70.0)
-        scan.assert_called_once_with(scoped=True)
+        self.assertEqual(state["codex_quota"]["primary"]["remaining_percent"], 50.0)
+        scan.assert_called_once_with()
 
-    def test_wider_discovery_can_follow_scoped_sqlite_scan_without_waiting(self):
-        indexed = self.write_rollout("indexed", self.earlier, turn=False)
+    def test_scoped_fingerprint_finds_unindexed_quota_with_empty_sqlite_index(self):
         self.write_rollout("unindexed", self.later, used=50, turn=False)
-        db_path = self.index_rollouts(indexed)
+        db_path = self.index_rollouts()
         with patch.object(dashboard, "STATE_DB", db_path):
-            self.assertEqual(dashboard.latest_codex_quota(scoped=True)["primary"]["remaining_percent"], 92.0)
-            self.assertEqual(dashboard.latest_codex_quota()["primary"]["remaining_percent"], 50.0)
+            result = dashboard.conversation_fingerprint("new-conversation")[-1]
+        self.assertEqual(result["primary"]["remaining_percent"], 50.0)
 
     def test_scoped_discovery_recovers_when_sqlite_index_is_unreadable(self):
         self.write_rollout("unindexed", self.later)
         broken_db = self.home / "broken.sqlite"
         broken_db.write_bytes(b"invalid sqlite database")
         with patch.object(dashboard, "STATE_DB", broken_db):
-            self.assertIsNotNone(dashboard.latest_codex_quota(scoped=True))
+            self.assertIsNotNone(dashboard.conversation_fingerprint("new-conversation")[-1])
 
     def test_equal_event_timestamps_prefer_newer_file_in_either_poll_order(self):
         first = self.write_rollout("first", self.later, used=12)
@@ -215,7 +213,7 @@ class CodexQuotaTests(unittest.TestCase):
                 dashboard.latest_codex_quota([p2])
                 read.assert_not_called()
                 dashboard.latest_codex_quota([p1])
-                read.assert_called_once_with(p1)
+                read.assert_called_once_with(p1, binary=True)
             self.assertEqual(list(dashboard._QUOTA_FILE_CACHE),
                              [dashboard.path_key(p2), dashboard.path_key(p1)])
 
@@ -287,6 +285,48 @@ class CodexQuotaTests(unittest.TestCase):
         self.assertIsNone(dashboard._QUOTA_STATE["source_stamp"])
         self.assertNotIn(dashboard.path_key(old), dashboard._QUOTA_FILE_CACHE)
 
+    def test_appended_quota_reads_only_new_lines_and_retries_partial_records(self):
+        path = self.write_rollout("hot", self.earlier, used=25.0)
+        other = self.write_rollout("other", self.later, used=40.0)
+        latest_line = other.read_bytes().splitlines(keepends=True)[-1]
+        other.unlink()
+        ordinary = b'{"type":"response_item"}\n'
+        with path.open("ab") as stream:
+            stream.write(ordinary * 4096)
+        first = dashboard.latest_codex_quota([path])
+        self.assertEqual(first["primary"]["remaining_percent"], 75.0)
+        open_rollout = dashboard.open_rollout
+        read = []
+
+        @contextmanager
+        def track_lines(candidate, *, binary=False):
+            with open_rollout(candidate, binary=binary) as stream:
+                tracked = MagicMock(wraps=stream)
+
+                def lines():
+                    for line in stream:
+                        read.append(line)
+                        yield line
+
+                tracked.__iter__.side_effect = lines
+                yield tracked
+
+        with patch.object(dashboard, "open_rollout", side_effect=track_lines):
+            with path.open("ab") as stream:
+                stream.write(ordinary + latest_line[:-4])
+            self.assertEqual(dashboard.latest_codex_quota([path]), first)
+            self.assertEqual(read, [ordinary, latest_line[:-4]])
+            read.clear()
+            with path.open("ab") as stream:
+                stream.write(latest_line[-4:])
+            latest = dashboard.latest_codex_quota([path])
+            self.assertEqual(latest["primary"]["remaining_percent"], 60.0)
+            self.assertEqual(read, [latest_line])
+
+        # A longer in-place replacement may still have the same file identity.
+        path.write_bytes(b'{"type":"event_msg"}\n' * 8192)
+        self.assertIsNone(dashboard.latest_codex_quota([path]))
+
     @unittest.skipIf(dashboard.run_models.zstd is None, "requires Zstandard")
     def test_source_follows_in_place_compression_and_later_deletion(self):
         path = self.write_rollout("winner", self.later)
@@ -330,16 +370,17 @@ class CodexQuotaTests(unittest.TestCase):
 
     def test_slow_read_cannot_overwrite_new_file_signature(self):
         path = self.write_rollout("race", self.later, used=8.0)
-        stale_text = path.read_text(encoding="utf-8")
+        stale_copy = self.home / "old-sample.jsonl"
+        stale_copy.write_bytes(path.read_bytes())
         reading, release = Event(), Event()
         open_rollout = dashboard.open_rollout
 
-        def read(candidate):
+        def read(candidate, *, binary=False):
             if not reading.is_set():
                 reading.set()
                 self.assertTrue(release.wait(5))
-                return StringIO(stale_text)
-            return open_rollout(candidate)
+                return open_rollout(stale_copy, binary=binary)
+            return open_rollout(candidate, binary=binary)
 
         with patch.object(dashboard, "open_rollout", side_effect=read), ThreadPoolExecutor(max_workers=2) as pool:
             old = pool.submit(dashboard.latest_codex_quota, [path])
@@ -351,8 +392,8 @@ class CodexQuotaTests(unittest.TestCase):
                 release.set()
             self.assertEqual(new["primary"]["remaining_percent"], 56.0)
             self.assertEqual(old.result(timeout=5), new)
-            self.assertEqual(dashboard._QUOTA_FILE_CACHE[dashboard.path_key(path)],
-                             (dashboard.run_models.signature(path), new))
+            cached = dashboard._QUOTA_FILE_CACHE[dashboard.path_key(path)]
+            self.assertEqual((cached.stamp, cached.quota), (dashboard.run_models.signature(path), new))
 
     def test_scan_is_throttled_while_remembered_snapshot_updates_fingerprint(self):
         self.write_rollout("s1", self.earlier, used=10.0, turn=False)

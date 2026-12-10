@@ -94,6 +94,23 @@ class RolloutCompatibilityTests(unittest.TestCase):
         os.utime(path, (10, 10))
         self.assertNotEqual(stamp, dashboard.compute_fingerprint("example"))
 
+    def test_unindexed_rollout_restores_legacy_dispatch_without_a_session_id(self):
+        self.index()
+        now = (datetime.now().astimezone() - timedelta(seconds=1)).isoformat()
+        dispatch_id = "legacy-dispatch"
+        entry = dict(dispatch_id=dispatch_id, status="running", target_root=str(self.root),
+                     prompt_preview="legacy task", started_at=now)
+        launch = dashboard.legacy_dispatch.Launch("chat", dispatch_id, dashboard.to_epoch_ms(now), "", "", "")
+        with patch.object(dashboard, "load_dispatches", return_value=[entry]), \
+                patch.object(dashboard.legacy_dispatch, "conversation_launches", return_value=[launch]):
+            before = dashboard.conversation_fingerprint("chat")
+            self.rollout([("event_msg", {"type": "user_message", "message": "legacy task"}),
+                          ("event_msg", {"type": "agent_message", "message": "native reply"})])
+            self.assertNotEqual(dashboard.conversation_fingerprint("chat"), before)
+            session, = dashboard.build_state(conversation="chat")["sessions"]
+            self.assertEqual(session["session_id"], "example")
+            self.assertEqual(session["turns"][0]["final_message"], "native reply")
+
     def test_legacy_events_replies_and_command_pairing(self):
         command = {"type": "function_call", "name": "exec_command", "arguments": '{"cmd":"pwd"}', "call_id": "cmd"}
         response = {"type": "function_call_output", "call_id": "cmd", "output": "Process exited with code 2\nOutput:\nerror"}

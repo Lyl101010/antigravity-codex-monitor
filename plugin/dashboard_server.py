@@ -28,6 +28,7 @@ from functools import cache, lru_cache
 from itertools import islice
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import NamedTuple
 
 
 CODEX_HOME = routing.codex_home()
@@ -154,11 +155,15 @@ def rollout_files(directory):
             yield path
 
 
-def open_rollout(path):
+def open_rollout(path, *, binary=False):
     if path.name.endswith(".jsonl.zst"):
         if run_models.zstd is None:
             raise OSError("Zstandard support is unavailable")
+        if binary:
+            return run_models.zstd.open(path, "rb")
         return run_models.zstd.open(path, "rt", encoding="utf-8", errors="replace")
+    if binary:
+        return path.open("rb")
     return path.open(encoding="utf-8", errors="replace")
 
 
@@ -214,10 +219,19 @@ _QUOTA_FILE_CACHE_MAX = 256
 _QUOTA_SCAN_INTERVAL_SEC = 20.0
 _QUOTA_CANDIDATE_LIMIT = 32
 _QUOTA_HOT_PATH_LIMIT = 16
+_QUOTA_CHECKPOINT_BYTES = 128
 _QUOTA_STATE = {
-    "root": None, "scanned_at": None, "scanned_scoped": False, "scan": None,
+    "root": None, "scanned_at": None, "scan": None,
     "quota": None, "source_path": None, "source_stamp": None,
 }
+
+
+class _QuotaFile(NamedTuple):
+    stamp: tuple[int, int]
+    quota: dict | None
+    identity: tuple[int, int] | None
+    offset: int | None
+    checkpoint: bytes | None
 
 
 def _quota_root():
@@ -225,7 +239,7 @@ def _quota_root():
     root = path_key(SESSIONS_DIR)
     if _QUOTA_STATE["root"] != root:
         _QUOTA_FILE_CACHE.clear()
-        _QUOTA_STATE.update(root=root, scanned_at=None, scanned_scoped=False, scan=None,
+        _QUOTA_STATE.update(root=root, scanned_at=None, scan=None,
                             quota=None, source_path=None, source_stamp=None)
     return root
 
@@ -233,30 +247,59 @@ def _quota_root():
 def _read_rollout_quota(path, stamp, root):
     key = path_key(path)
     with _QUOTA_LOCK:
+        if root != _quota_root():
+            return None
         cached = _QUOTA_FILE_CACHE.get(key)
-        if cached is not None and cached[0] == stamp and root == _quota_root():
+        if cached is not None and cached.stamp == stamp:
             _QUOTA_FILE_CACHE.move_to_end(key)
-            return cached[1]
-    quota = None
+            return cached.quota
+    quota = identity = offset = checkpoint = None
     try:
-        with open_rollout(path) as stream:
+        with open_rollout(path, binary=True) as stream:
+            if path.suffix == ".jsonl":
+                stat = os.fstat(stream.fileno())
+                if stat.st_ino:
+                    identity = (stat.st_dev, stat.st_ino)
+                    offset = 0
+                # Plain active rollouts are appended. Verify the previous boundary
+                # before resuming, so a rewrite or replacement starts from zero.
+                if (cached and identity is not None and cached.identity == identity
+                        and cached.offset is not None and stamp[0] > cached.stamp[0]):
+                    length = min(cached.offset, _QUOTA_CHECKPOINT_BYTES)
+                    stream.seek(cached.offset - length)
+                    if hashlib.blake2s(stream.read(length)).digest() == cached.checkpoint:
+                        offset, quota = cached.offset, cached.quota
+                    else:
+                        stream.seek(0)
             for line in stream:
-                if '"token_count"' not in line or '"rate_limits"' not in line:
+                complete = line.endswith(b"\n")
+                if offset is not None and complete:
+                    offset += len(line)
+                if b'"token_count"' not in line or b'"rate_limits"' not in line:
                     continue
                 try:
-                    entry = json.loads(line)
+                    entry = json.loads(line.decode("utf-8", errors="replace"))
                 except ValueError:
                     continue  # The writer may still be appending the last record.
                 if isinstance(entry, dict) and entry.get("type") == "event_msg":
                     payload = entry.get("payload")
                     if isinstance(payload, dict) and payload.get("type") == "token_count":
-                        quota = newest_quota(parse_rate_limits(payload.get("rate_limits"), entry.get("timestamp")), quota)
+                        latest = newest_quota(parse_rate_limits(payload.get("rate_limits"), entry.get("timestamp")), quota)
+                        if not complete and latest is not quota:
+                            # Display valid unterminated records, but don't reuse a
+                            # checkpoint with a snapshot from an unfinished line.
+                            offset = None
+                        quota = latest
+            if offset is not None:
+                length = min(offset, _QUOTA_CHECKPOINT_BYTES)
+                stream.seek(offset - length)
+                checkpoint = hashlib.blake2s(stream.read(length)).digest()
     except (OSError, EOFError, getattr(run_models.zstd, "ZstdError", OSError)):
         return None
     with _QUOTA_LOCK:
         if root != _quota_root() or run_models.signature(path) != stamp:
             return None
-        _QUOTA_FILE_CACHE[key] = (stamp, quota)
+        _QUOTA_FILE_CACHE[key] = _QuotaFile(stamp, quota, identity, offset, checkpoint)
         _QUOTA_FILE_CACHE.move_to_end(key)
         while len(_QUOTA_FILE_CACHE) > _QUOTA_FILE_CACHE_MAX:
             _QUOTA_FILE_CACHE.popitem(last=False)
@@ -296,7 +339,7 @@ def _consider_quota(path, root):
                 _commit_quota(quota, path, stamp)
 
 
-def _recent_quota_candidates(limit=_QUOTA_CANDIDATE_LIMIT, *, scoped=False):
+def _recent_quota_candidates(limit=_QUOTA_CANDIDATE_LIMIT):
     indexed = {}
     recent = {}
 
@@ -319,9 +362,6 @@ def _recent_quota_candidates(limit=_QUOTA_CANDIDATE_LIMIT, *, scoped=False):
                 add_candidate(indexed, path)
         except sqlite3.Error:
             pass
-        else:
-            if scoped:
-                return [path for _, path in sorted(indexed.values(), reverse=True)]
 
     def date_dirs(directory, digits):
         return sorted((p for p in directory.iterdir()
@@ -344,7 +384,7 @@ def _recent_quota_candidates(limit=_QUOTA_CANDIDATE_LIMIT, *, scoped=False):
     return [path for _, path in sorted(merged.values(), reverse=True)]
 
 
-def latest_codex_quota(extra_paths=(), *, force_scan=False, scoped=False):
+def latest_codex_quota(extra_paths=(), *, force_scan=False):
     with _QUOTA_LOCK:
         root = _quota_root()
         source = _QUOTA_STATE["source_path"]
@@ -370,9 +410,9 @@ def latest_codex_quota(extra_paths=(), *, force_scan=False, scoped=False):
                     if newest_quota(quota, previous) is previous:
                         _QUOTA_STATE["scanned_at"] = None
                         # The file cache bounds recovery. Try its newest observations first.
-                        fallback = [pathlib.Path(key) for key, (_, cached) in
-                                    sorted(_QUOTA_FILE_CACHE.items(), key=lambda item: item[1][0][1], reverse=True)
-                                    if cached]
+                        fallback = [pathlib.Path(key) for key, cached in
+                                    sorted(_QUOTA_FILE_CACHE.items(), key=lambda item: item[1].stamp[1], reverse=True)
+                                    if cached.quota]
 
     paths = dict.fromkeys(existing_rollout(pathlib.Path(clean_path(raw)))
                           for raw in (*extra_paths, *fallback) if raw)
@@ -384,13 +424,12 @@ def latest_codex_quota(extra_paths=(), *, force_scan=False, scoped=False):
     with _QUOTA_LOCK:
         last = _QUOTA_STATE["scanned_at"]
         if (root == _quota_root() and _QUOTA_STATE["scan"] is None and
-                (force_scan or last is None or now - last >= _QUOTA_SCAN_INTERVAL_SEC or
-                 (_QUOTA_STATE["scanned_scoped"] and not scoped))):
+                (force_scan or last is None or now - last >= _QUOTA_SCAN_INTERVAL_SEC)):
             scan = object()
-            _QUOTA_STATE.update(scan=scan, scanned_at=now, scanned_scoped=scoped)
+            _QUOTA_STATE.update(scan=scan, scanned_at=now)
     if scan is not None:
         try:
-            for path in _recent_quota_candidates(scoped=scoped):
+            for path in _recent_quota_candidates():
                 if path not in paths:
                     _consider_quota(path, root)
         finally:
@@ -1108,8 +1147,8 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         threads, latest_omitted_ms = selection[0], selection[3]
     else:
         native_limit = -1 if query else limit
-        scoped = bool(conversation)
-        if scoped and all(item.session for item in legacy):
+        scoped = bool(conversation) and not any(not item.session for item in legacy)
+        if scoped:
             native_limit = 0
         threads, latest_omitted_ms = _collect_exec_threads(native_limit, target_sids, scan_sessions=not scoped, db_lookahead=0 if scoped else 1,
                                                           focus_session_id=include_session_id, owned=owned_rollouts(recent))
@@ -1118,7 +1157,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
     by_sid = {}
     repo_identity = cache(_resolve_repo_identity)
     # Validate the current source before incorporating snapshots parsed for history.
-    latest_codex_quota(scoped=bool(conversation))
+    latest_codex_quota()
 
     desktop_sessions = set()
     desktop_jobs = {(d["session_id"], d["dispatch_id"]) for d in dispatches if d.get("registered_sid")}
@@ -1439,7 +1478,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         hydrated = build_state(limit, include_session_id, include_dispatch_id, conversation=conversation,
                                selection=(hits, dids, relevant, latest_omitted_ms))
         return hydrated
-    quota = latest_codex_quota(scoped=bool(conversation))
+    quota = latest_codex_quota()
     workspace_names.apply_titles(visible, sync=os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") != "1")
     return {
         "history_version": 3,
@@ -1500,19 +1539,17 @@ def _launcher_snapshot(path, stamp):
 
 
 def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
-    # Conversation history remains scoped. Only the quota is shared globally.
+    # Keep global discovery for old records without a known native session.
     routing.reap_interrupted(conversation)
     legacy = legacy_dispatch.conversation_launches(conversation)
-    rows = []
+    if any(not item.session for item in legacy):
+        return compute_fingerprint(session_id, dispatch_id)
     with routing.connection() as db:
-        if db is not None:
-            if db.execute("PRAGMA user_version").fetchone()[0] >= 9:
-                fields = """attempt_id,cancel_requested,interaction_revision,native_rollout_path,
-                    coalesce(native_session_id,json_extract(trace,'$.session_id'),resume),native_turn_id"""
-            else:
-                fields = "NULL,NULL,NULL,NULL,coalesce(json_extract(trace,'$.session_id'),resume),NULL"
-            rows = db.execute(f"""SELECT id,executor,status,updated,{fields},{routing.followup_mode_column(db)}
-                FROM jobs WHERE conversation=? ORDER BY id""", (conversation,)).fetchall()
+        if db is not None and db.execute("PRAGMA user_version").fetchone()[0] < 9:
+            return compute_fingerprint(session_id, dispatch_id)
+        rows = db.execute(f"""SELECT id,executor,status,updated,attempt_id,cancel_requested,interaction_revision,
+            native_rollout_path,coalesce(native_session_id,json_extract(trace,'$.session_id'),resume),native_turn_id,
+            {routing.followup_mode_column(db)} FROM jobs WHERE conversation=? ORDER BY id""", (conversation,)).fetchall() if db else []
     ids = {r[0] for r in rows} | {item.dispatch for item in legacy}
     sessions = {r[8] for r in rows if r[1] == "codex" and r[8]} | {item.session for item in legacy}
     ledger = _launcher_snapshot(DISPATCH_LOG, _dispatch_log_stat())
@@ -1534,12 +1571,10 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
         elif row[1] == "dsh" and (row[2] == "running" or row[3] > routing.now_ms() - 30_000):
             paths.update(run_models.dsh_paths(row[8]))
     missing = sessions - registered
-    unresolved_legacy = any(not item.session for item in legacy)
     threads = []
-    if missing or unresolved_legacy:
+    if missing:
         owned = {r[8]: None for r in rows if r[1] == "codex" and r[8] in missing}
-        # For a legacy launcher without an ID, find recent indexed history to match its turn.
-        threads = collect_exec_threads(50 if unresolved_legacy else 0, missing, scan_sessions=False, owned=owned)
+        threads = collect_exec_threads(0, missing, scan_sessions=False, owned=owned)
         paths.update(pathlib.Path(th["rollout_path"]) for th in threads if th["rollout_path"])
     ordered = sorted((row for row in rows if row[0] in native_paths),
                      key=lambda row: (row[2] == "running", row[3] or 0), reverse=True)
@@ -1549,7 +1584,7 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
     ])
     return (int(time.time() // 60), [tuple(row) for row in rows], launches,
             [(str(path), run_models.signature(path)) for path in sorted(paths)],
-            latest_codex_quota(islice(quota_paths, _QUOTA_HOT_PATH_LIMIT), scoped=True))
+            latest_codex_quota(islice(quota_paths, _QUOTA_HOT_PATH_LIMIT)))
 
 
 def compute_fingerprint(include_session_id="", include_dispatch_id=""):
