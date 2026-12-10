@@ -68,8 +68,12 @@ class CodexQuotaTests(unittest.TestCase):
         folder = self.sessions / day[0] / day[1] / day[2]
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"rollout-{sid}.jsonl"
+        previous = dashboard.run_models.signature(path)
         path.write_text("".join(json.dumps(dict(timestamp=ts, type=kind, payload=payload)) + "\n"
                                 for kind, payload in events), encoding="utf-8")
+        if previous is not None and dashboard.run_models.signature(path) == previous:
+            # An equally sized fixture rewrite can land in the same filesystem clock tick.
+            os.utime(path, ns=(path.stat().st_atime_ns, previous[1] + 1_000_000_000))
         return path
 
     def test_parses_top_level_rate_limits_alongside_usage(self):
