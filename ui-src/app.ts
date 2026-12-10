@@ -138,7 +138,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 const isWebMode = window.parent === window;
 let demoMode = false;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.6.1' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.7.0' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
