@@ -821,6 +821,7 @@ for (const {family, weight, style, data} of ${JSON.stringify(panelFonts)}) {
 ${fs.readFileSync(path.join(here, 'dispatch.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'sidebar.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'conversation-menu.css'), 'utf8')}
+${fs.readFileSync(path.join(here, 'quota.css'), 'utf8')}
 </style>
 </head>
 <body>
@@ -920,6 +921,29 @@ ${dshLicense}
           </svg>
           <span class="follow-label"><span class="follow-long">自动</span>跟随</span>
         </button>
+        <button id="codex-quota-btn" type="button" popovertarget="codex-quota-card" aria-controls="codex-quota-card" aria-haspopup="dialog" aria-expanded="false">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M3.5 13.5a6.5 6.5 0 1 1 11 0H3.5ZM9 10l2.6-3"/></svg>
+          <span>额度暂无</span>
+        </button>
+        <section id="codex-quota-card" popover="auto" role="dialog" aria-labelledby="codex-quota-heading">
+          <div class="quota-head">
+            <h2 id="codex-quota-heading">Codex 剩余额度</h2>
+            <button type="button" class="quota-close" popovertarget="codex-quota-card" popovertargetaction="hide" aria-label="关闭额度详情" autofocus>×</button>
+          </div>
+          <div class="quota-plan" hidden></div>
+          <div class="quota-empty">本机 Codex 日志中暂无额度记录。</div>
+          <div class="quota-window" hidden>
+            <div class="quota-window-head"><strong id="quota-primary-label">主窗口</strong><span class="quota-value"></span></div>
+            <meter min="0" max="100" aria-labelledby="quota-primary-label"></meter>
+            <div class="quota-reset"></div><time></time>
+          </div>
+          <div class="quota-window" hidden>
+            <div class="quota-window-head"><strong id="quota-secondary-label">次窗口</strong><span class="quota-value"></span></div>
+            <meter min="0" max="100" aria-labelledby="quota-secondary-label"></meter>
+            <div class="quota-reset"></div><time></time>
+          </div>
+          <div class="quota-source"><time class="quota-updated" hidden></time><span>基于本机最新 Codex 日志</span></div>
+        </section>
         <span class="update-anchor">
           <button id="check-update-btn" class="icon-btn" type="button" hidden>检查更新</button>
           <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>

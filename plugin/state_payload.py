@@ -54,6 +54,8 @@ def _reply_preview(receipt, budget):
 
 
 def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
+    if state.get("codex_quota") is None:
+        state.pop("codex_quota", None)
     try:
         size = _payload_size(state)
     except UnicodeEncodeError:

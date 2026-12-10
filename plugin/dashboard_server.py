@@ -25,12 +25,21 @@ import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from functools import cache, lru_cache
+from itertools import islice
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import NamedTuple
 
 
 CODEX_HOME = routing.codex_home()
 STATE_DB = CODEX_HOME / "state_missing.sqlite"
+
+
+def _sqlite_ro_uri(path):
+    uri = path.as_uri()
+    if uri.startswith("file://") and not uri.startswith("file:///"):
+        uri = "file:////" + uri.removeprefix("file://")
+    return f"{uri}?mode=ro"
 
 
 def state_database():
@@ -146,12 +155,289 @@ def rollout_files(directory):
             yield path
 
 
-def open_rollout(path):
+def open_rollout(path, *, binary=False):
     if path.name.endswith(".jsonl.zst"):
         if run_models.zstd is None:
             raise OSError("Zstandard support is unavailable")
+        if binary:
+            return run_models.zstd.open(path, "rb")
         return run_models.zstd.open(path, "rt", encoding="utf-8", errors="replace")
+    if binary:
+        return path.open("rb")
     return path.open(encoding="utf-8", errors="replace")
+
+
+def parse_rate_limits(limits, ts):
+    if not isinstance(limits, dict):
+        return None
+
+    def parse_window(window):
+        if not isinstance(window, dict):
+            return None
+        used = window.get("used_percent")
+        if type(used) not in (int, float) or not -float("inf") < used < float("inf"):
+            return None
+        minutes = window.get("window_minutes")
+        resets = window.get("resets_at")
+        # Keep Unix epoch zero so the panel can still classify it as expired.
+        reset_ms = None
+        if type(resets) in (int, float) and -8_640_000_000_000 <= resets <= 8_640_000_000_000:
+            reset_ms = int(resets * 1000)
+        return {
+            "used_percent": used,
+            "remaining_percent": float(max(0.0, min(100.0, 100 - used))),
+            "window_minutes": minutes if type(minutes) is int and 0 < minutes < 2**53 else None,
+            "resets_at_ms": reset_ms,
+        }
+
+    primary = parse_window(limits.get("primary"))
+    secondary = parse_window(limits.get("secondary"))
+    try:
+        updated_ms = to_epoch_ms(ts)
+    except (OSError, OverflowError, ValueError):
+        return None
+    if updated_ms is None or not (primary or secondary):
+        return None
+    limit_id, plan_type = limits.get("limit_id"), limits.get("plan_type")
+    return {
+        "limit_id": limit_id if isinstance(limit_id, str) and len(limit_id) <= 64 else None,
+        "plan_type": (plan_type.strip()[:64] or None) if isinstance(plan_type, str) else None,
+        "primary": primary,
+        "secondary": secondary,
+        "updated_ms": updated_ms,
+    }
+
+
+def newest_quota(*snapshots):
+    return max((quota for quota in snapshots if quota), default=None,
+               key=lambda quota: (quota["limit_id"] == "codex", quota["updated_ms"]))
+
+
+_QUOTA_LOCK = threading.Lock()
+_QUOTA_FILE_CACHE = OrderedDict()
+_QUOTA_FILE_CACHE_MAX = 256
+_QUOTA_SCAN_INTERVAL_SEC = 20.0
+_QUOTA_CANDIDATE_LIMIT = 32
+_QUOTA_HOT_PATH_LIMIT = 16
+_QUOTA_CHECKPOINT_BYTES = 128
+_QUOTA_STATE = {
+    "root": None, "scanned_at": None, "scan": None,
+    "quota": None, "source_path": None, "source_stamp": None,
+}
+
+
+class _QuotaFile(NamedTuple):
+    stamp: tuple[int, int]
+    quota: dict | None
+    identity: tuple[int, int] | None
+    offset: int | None
+    checkpoint: bytes | None
+
+
+def _quota_root():
+    # Call with _QUOTA_LOCK held.
+    root = path_key(SESSIONS_DIR)
+    if _QUOTA_STATE["root"] != root:
+        _QUOTA_FILE_CACHE.clear()
+        _QUOTA_STATE.update(root=root, scanned_at=None, scan=None,
+                            quota=None, source_path=None, source_stamp=None)
+    return root
+
+
+def _read_rollout_quota(path, stamp, root):
+    key = path_key(path)
+    with _QUOTA_LOCK:
+        if root != _quota_root():
+            return None
+        cached = _QUOTA_FILE_CACHE.get(key)
+        if cached is not None and cached.stamp == stamp:
+            _QUOTA_FILE_CACHE.move_to_end(key)
+            return cached.quota
+    quota = identity = offset = checkpoint = None
+    try:
+        with open_rollout(path, binary=True) as stream:
+            if path.suffix == ".jsonl":
+                stat = os.fstat(stream.fileno())
+                if stat.st_ino:
+                    identity = (stat.st_dev, stat.st_ino)
+                    offset = 0
+                # Plain active rollouts are appended. Verify the previous boundary
+                # before resuming, so a rewrite or replacement starts from zero.
+                if (cached and identity is not None and cached.identity == identity
+                        and cached.offset is not None and stamp[0] > cached.stamp[0]):
+                    length = min(cached.offset, _QUOTA_CHECKPOINT_BYTES)
+                    stream.seek(cached.offset - length)
+                    if hashlib.blake2s(stream.read(length)).digest() == cached.checkpoint:
+                        offset, quota = cached.offset, cached.quota
+                    else:
+                        stream.seek(0)
+            for line in stream:
+                complete = line.endswith(b"\n")
+                if offset is not None and complete:
+                    offset += len(line)
+                if b'"token_count"' not in line or b'"rate_limits"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue  # The writer may still be appending the last record.
+                if isinstance(entry, dict) and entry.get("type") == "event_msg":
+                    payload = entry.get("payload")
+                    if isinstance(payload, dict) and payload.get("type") == "token_count":
+                        latest = newest_quota(parse_rate_limits(payload.get("rate_limits"), entry.get("timestamp")), quota)
+                        if not complete and latest is not quota:
+                            # Display valid unterminated records, but don't reuse a
+                            # checkpoint with a snapshot from an unfinished line.
+                            offset = None
+                        quota = latest
+            if offset is not None:
+                length = min(offset, _QUOTA_CHECKPOINT_BYTES)
+                stream.seek(offset - length)
+                checkpoint = hashlib.blake2s(stream.read(length)).digest()
+    except (OSError, EOFError, getattr(run_models.zstd, "ZstdError", OSError)):
+        return None
+    with _QUOTA_LOCK:
+        if root != _quota_root() or run_models.signature(path) != stamp:
+            return None
+        _QUOTA_FILE_CACHE[key] = _QuotaFile(stamp, quota, identity, offset, checkpoint)
+        _QUOTA_FILE_CACHE.move_to_end(key)
+        while len(_QUOTA_FILE_CACHE) > _QUOTA_FILE_CACHE_MAX:
+            _QUOTA_FILE_CACHE.popitem(last=False)
+    return quota
+
+
+def _commit_quota(quota, path, stamp):
+    # Call with _QUOTA_LOCK held, after verifying the signature.
+    previous = _QUOTA_STATE["quota"]
+    if quota is None or newest_quota(quota, previous) is not quota:
+        return
+    if previous and newest_quota(previous, quota) is previous:
+        # Equal event timestamps across files must not make the winner depend on poll order.
+        if (stamp[1], path_key(path)) < (_QUOTA_STATE["source_stamp"][1], path_key(_QUOTA_STATE["source_path"])):
+            return
+    _QUOTA_STATE.update(quota=quota, source_path=path, source_stamp=stamp)
+
+
+def remember_codex_quota(quota, path, stamp):
+    with _QUOTA_LOCK:
+        _quota_root()
+        if stamp is not None and run_models.signature(path) == stamp:
+            _commit_quota(quota, path, stamp)
+
+
+def _consider_quota(path, root):
+    stamp = run_models.signature(path)
+    if stamp is None:
+        with _QUOTA_LOCK:
+            if root == _quota_root() and run_models.signature(path) is None:
+                _QUOTA_FILE_CACHE.pop(path_key(path), None)
+        return
+    quota = _read_rollout_quota(path, stamp, root)
+    if quota is not None:
+        with _QUOTA_LOCK:
+            if root == _quota_root() and run_models.signature(path) == stamp:
+                _commit_quota(quota, path, stamp)
+
+
+def _recent_quota_candidates(limit=_QUOTA_CANDIDATE_LIMIT):
+    indexed = {}
+    recent = {}
+
+    def add_candidate(candidates, raw_path):
+        path = existing_rollout(pathlib.Path(clean_path(raw_path)))
+        stamp = run_models.signature(path)
+        if stamp is not None:
+            candidates[path_key(path)] = (stamp[1], path)
+
+    state_db = state_database()
+    if state_db.is_file():
+        try:
+            with closing(sqlite3.connect(_sqlite_ro_uri(state_db), uri=True, timeout=0.1)) as con:
+                rows = con.execute(
+                    "SELECT rollout_path FROM threads WHERE rollout_path IS NOT NULL AND rollout_path != '' "
+                    "ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            for (path,) in rows:
+                add_candidate(indexed, path)
+        except sqlite3.Error:
+            pass
+
+    def date_dirs(directory, digits):
+        return sorted((p for p in directory.iterdir()
+                       if len(p.name) == digits and p.name.isdigit() and p.is_dir()), reverse=True)
+
+    if SESSIONS_DIR.is_dir():
+        try:
+            days = (day for year in date_dirs(SESSIONS_DIR, 4) for month in date_dirs(year, 2)
+                    for day in date_dirs(month, 2))
+            for directory in (*islice(days, 3), SESSIONS_DIR):
+                for path in directory.glob("rollout-*.jsonl*"):
+                    if path.suffix == ".jsonl" or path.name.endswith(".jsonl.zst"):
+                        add_candidate(recent, path)
+        except OSError:
+            pass
+    # Cap the directory scan independently so indexed rollouts from older dates are retained.
+    merged = {path_key(path): (mtime, path)
+              for mtime, path in sorted(recent.values(), reverse=True)[:limit]}
+    merged.update(indexed)
+    return [path for _, path in sorted(merged.values(), reverse=True)]
+
+
+def latest_codex_quota(extra_paths=(), *, force_scan=False):
+    with _QUOTA_LOCK:
+        root = _quota_root()
+        source = _QUOTA_STATE["source_path"]
+        source_stamp = _QUOTA_STATE["source_stamp"]
+
+    fallback = []
+    if source is not None:
+        path = existing_rollout(source)
+        stamp = run_models.signature(path)
+        source_key = path_key(source)
+        replaced = path_key(path) != source_key
+        if replaced or stamp != source_stamp:
+            quota = _read_rollout_quota(path, stamp, root) if stamp is not None else None
+            with _QUOTA_LOCK:
+                if (root == _quota_root() and
+                        (_QUOTA_STATE["source_path"], _QUOTA_STATE["source_stamp"]) == (source, source_stamp) and
+                        run_models.signature(path) == stamp):
+                    previous = _QUOTA_STATE["quota"]
+                    if stamp is None or replaced:
+                        _QUOTA_FILE_CACHE.pop(source_key, None)
+                    _QUOTA_STATE.update(quota=quota, source_path=path if quota else None,
+                                        source_stamp=stamp if quota else None)
+                    if newest_quota(quota, previous) is previous:
+                        _QUOTA_STATE["scanned_at"] = None
+                        # The file cache bounds recovery. Try its newest observations first.
+                        fallback = [pathlib.Path(key) for key, cached in
+                                    sorted(_QUOTA_FILE_CACHE.items(), key=lambda item: item[1].stamp[1], reverse=True)
+                                    if cached.quota]
+
+    paths = dict.fromkeys(existing_rollout(pathlib.Path(clean_path(raw)))
+                          for raw in (*extra_paths, *fallback) if raw)
+    for path in paths:
+        _consider_quota(path, root)
+
+    now = time.monotonic()
+    scan = None
+    with _QUOTA_LOCK:
+        last = _QUOTA_STATE["scanned_at"]
+        if (root == _quota_root() and _QUOTA_STATE["scan"] is None and
+                (force_scan or last is None or now - last >= _QUOTA_SCAN_INTERVAL_SEC)):
+            scan = object()
+            _QUOTA_STATE.update(scan=scan, scanned_at=now)
+    if scan is not None:
+        try:
+            for path in _recent_quota_candidates():
+                if path not in paths:
+                    _consider_quota(path, root)
+        finally:
+            with _QUOTA_LOCK:
+                if _QUOTA_STATE["scan"] is scan:
+                    _QUOTA_STATE["scan"] = None
+    with _QUOTA_LOCK:
+        return _QUOTA_STATE["quota"] if root == _quota_root() else None
 
 
 def read_session_header(path):
@@ -223,10 +509,7 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
     state_db = state_database()
     if state_db.is_file():
         try:
-            uri = state_db.as_uri()
-            if uri.startswith("file://") and not uri.startswith("file:///"):
-                uri = "file:////" + uri.removeprefix("file://")
-            with closing(sqlite3.connect(f"{uri}?mode=ro", uri=True)) as con:
+            with closing(sqlite3.connect(_sqlite_ro_uri(state_db), uri=True)) as con:
                 query = """
                     SELECT id, rollout_path, cwd, created_at, updated_at, model, reasoning_effort, tokens_used, source
                     FROM threads
@@ -395,7 +678,7 @@ def rollout_lines(path, summary_only):
                 if not summary_only or any(marker in line for marker in (
                         '"turn_context"', '"task_started"', '"task_complete"', '"turn_aborted"',
                         '"thread_settings_applied"', '"UserMessage"', '"AgentMessage"', '"session_meta"',
-                        '"user_message"', '"agent_message"', '"message"')):
+                        '"user_message"', '"agent_message"', '"message"', '"token_count"')):
                     yield line
     except (OSError, EOFError, getattr(run_models.zstd, "ZstdError", OSError)):
         return
@@ -408,12 +691,20 @@ _rollout_cache_size = 0
 _rollout_cache_lock = threading.Lock()
 
 
+class RolloutTurns(list):
+    """Turn records with session-level quota, even if the file has zero turns."""
+    def __init__(self, turns=(), quota=None):
+        super().__init__(turns)
+        self.quota = quota
+        self.quota_source = None
+
+
 def parse_rollout(path_str, *, summary_only=False):
     global _rollout_cache_size
     path = existing_rollout(pathlib.Path(path_str))
     stamp = run_models.signature(path)
     if stamp is None:
-        return []
+        return RolloutTurns()
     key = (path, summary_only, active_language())
     with _rollout_cache_lock:
         cached = _rollout_cache.get(key)
@@ -422,10 +713,13 @@ def parse_rollout(path_str, *, summary_only=False):
         else:
             cached = None
     if cached:
-        return json.loads(cached[1])
+        turns = RolloutTurns(*json.loads(cached[1]))
+        turns.quota_source = (path, stamp)
+        return turns
     turns = _parse_rollout(path, summary_only=summary_only)
-    if turns and run_models.signature(path) == stamp:
-        encoded = json.dumps(turns, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    turns.quota_source = (path, stamp)
+    if (turns or turns.quota) and run_models.signature(path) == stamp:
+        encoded = json.dumps([turns, turns.quota], ensure_ascii=True, separators=(",", ":")).encode("ascii")
         if len(encoded) <= 2 * 1024 * 1024:
             with _rollout_cache_lock:
                 previous = _rollout_cache.pop(key, None)
@@ -438,10 +732,10 @@ def parse_rollout(path_str, *, summary_only=False):
 
 def _parse_rollout(path_str, *, summary_only=False):
     p = existing_rollout(pathlib.Path(path_str))
+    turns = RolloutTurns()
     if not p.is_file():
-        return []
+        return turns
 
-    turns = []
     current = None
     thread_model = ""
     context_model = ""
@@ -673,6 +967,7 @@ def _parse_rollout(path_str, *, summary_only=False):
                             "changes": file_items,
                         })
             elif sub == "token_count":
+                turns.quota = newest_quota(parse_rate_limits(pl.get("rate_limits"), ts), turns.quota)
                 info = pl.get("info") or {}
                 usage = info.get("last_token_usage") or info.get("total_token_usage") or {}
                 if current and usage:
@@ -861,6 +1156,8 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
     sessions = []
     by_sid = {}
     repo_identity = cache(_resolve_repo_identity)
+    # Validate the current source before incorporating snapshots parsed for history.
+    latest_codex_quota()
 
     desktop_sessions = set()
     desktop_jobs = {(d["session_id"], d["dispatch_id"]) for d in dispatches if d.get("registered_sid")}
@@ -870,6 +1167,8 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
             if th.get("source") == "vscode":
                 desktop_sessions.add(th["session_id"])
             turns = parse_rollout(th["rollout_path"], summary_only=True) if query else parse_rollout(th["rollout_path"])
+            if turns.quota and turns.quota_source:
+                remember_codex_quota(turns.quota, *turns.quota_source)
             if not turns:
                 continue
             for tr in turns:
@@ -1176,13 +1475,16 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         relevant = [d for d in dispatches if d.get("session_id") in sids or d.get("dispatch_id") in dids]
         # The full search can find old, unindexed files outside the normal scan window.
         hits = [thread for thread in threads if thread["session_id"] in sids]
-        return build_state(limit, include_session_id, include_dispatch_id, conversation=conversation,
-                           selection=(hits, dids, relevant, latest_omitted_ms))
+        hydrated = build_state(limit, include_session_id, include_dispatch_id, conversation=conversation,
+                               selection=(hits, dids, relevant, latest_omitted_ms))
+        return hydrated
+    quota = latest_codex_quota()
     workspace_names.apply_titles(visible, sync=os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") != "1")
     return {
         "history_version": 3,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "server_time_ms": int(time.time() * 1000),
+        "codex_quota": quota,
         "sessions": visible,
         "pending_questions": pending_question_notices(visible, conversation),
     }
@@ -1225,6 +1527,7 @@ def add_conversation_tasks(state, conversation, limit, session_id="", dispatch_i
     state["history_session_ids"] = [row["session_id"] for row in rows[:limit]]
     scoped = build_state(50, session_id, dispatch_id, conversation=conversation)
     rows.extend(row for row in scoped["sessions"] if row["session_id"] not in history)
+    state["codex_quota"] = scoped["codex_quota"]
     state["pending_questions"] = list({(n["dispatch_id"], n["question_id"]): n for n in
         [*state.get("pending_questions", []), *scoped["pending_questions"]]}.values())
 
@@ -1236,8 +1539,7 @@ def _launcher_snapshot(path, stamp):
 
 
 def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
-    # A foreign rollout or a write to the shared Monitor WAL is not a change to
-    # this conversation. Keep global discovery for old records with no identity.
+    # Keep global discovery for old records without a known native session.
     routing.reap_interrupted(conversation)
     legacy = legacy_dispatch.conversation_launches(conversation)
     if any(not item.session for item in legacy):
@@ -1258,32 +1560,47 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
              workspace_names.dsh_groups.home() / "storages/workspace.json",
              *run_models.transcript_paths(conversation)}
     registered = set()
+    native_paths = {}
     for row in rows:
         if row[1] == "codex" and row[7]:
             path = existing_rollout(pathlib.Path(row[7]))
             paths.add(path)
+            native_paths[row[0]] = path
             if path.is_file():
                 registered.add(row[8])
         elif row[1] == "dsh" and (row[2] == "running" or row[3] > routing.now_ms() - 30_000):
             paths.update(run_models.dsh_paths(row[8]))
     missing = sessions - registered
+    threads = []
     if missing:
         owned = {r[8]: None for r in rows if r[1] == "codex" and r[8] in missing}
         threads = collect_exec_threads(0, missing, scan_sessions=False, owned=owned)
         paths.update(pathlib.Path(th["rollout_path"]) for th in threads if th["rollout_path"])
+    ordered = sorted((row for row in rows if row[0] in native_paths),
+                     key=lambda row: (row[2] == "running", row[3] or 0), reverse=True)
+    quota_paths = dict.fromkeys([
+        *(native_paths[row[0]] for row in ordered),
+        *(pathlib.Path(th["rollout_path"]) for th in threads if th["rollout_path"]),
+    ])
     return (int(time.time() // 60), [tuple(row) for row in rows], launches,
-            [(str(path), run_models.signature(path)) for path in sorted(paths)])
+            [(str(path), run_models.signature(path)) for path in sorted(paths)],
+            latest_codex_quota(islice(quota_paths, _QUOTA_HOT_PATH_LIMIT)))
 
 
 def compute_fingerprint(include_session_id="", include_dispatch_id=""):
     # Quiet native sessions can cross the inactivity threshold without another file write.
     parts = [str(routing.fingerprint()), str(int(time.time() // 60))]
+    quota_paths = {}
     recover_launchers()
     with routing.connection() as db:
         if db is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 9:
-            for (registered,) in db.execute("""SELECT DISTINCT native_rollout_path FROM jobs
-                    WHERE executor='codex' AND native_rollout_path IS NOT NULL ORDER BY native_rollout_path"""):
-                parts.append(str(run_models.signature(existing_rollout(pathlib.Path(registered)))))
+            for (registered,) in db.execute("""SELECT native_rollout_path FROM jobs
+                    WHERE executor='codex' AND native_rollout_path IS NOT NULL GROUP BY native_rollout_path
+                    ORDER BY MAX(status='running') DESC, MAX(updated) DESC, native_rollout_path"""):
+                path = existing_rollout(pathlib.Path(registered))
+                if len(quota_paths) < _QUOTA_HOT_PATH_LIMIT:
+                    quota_paths[path] = None
+                parts.append(str(run_models.signature(path)))
     summaries = workspace_names.summary_db()
     for path in (summaries, summaries.with_name(summaries.name + "-wal"), workspace_names.dsh_groups.home() / "storages/workspace.json"):
         parts.append(str(run_models.signature(path)))
@@ -1307,6 +1624,8 @@ def compute_fingerprint(include_session_id="", include_dispatch_id=""):
                 if not thread["rollout_path"]:
                     continue
                 path = pathlib.Path(thread["rollout_path"])
+                if len(quota_paths) < _QUOTA_HOT_PATH_LIMIT:
+                    quota_paths[path] = None
                 try:
                     st = path.stat()
                     parts.append(f"{path.name}:{st.st_mtime_ns}:{st.st_size}")
@@ -1326,6 +1645,7 @@ def compute_fingerprint(include_session_id="", include_dispatch_id=""):
                 parts.append(f"{fp.name}:{st.st_mtime_ns}:{st.st_size}")
             except OSError:
                 pass
+    parts.append(json.dumps(latest_codex_quota(quota_paths), sort_keys=True))
     return "|".join(parts)
 
 
