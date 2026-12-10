@@ -1,6 +1,6 @@
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -27,17 +27,19 @@ class CodexQuotaTests(unittest.TestCase):
     later = "2026-12-09T04:00:00Z"
 
     def setUp(self):
-        self.home = Path(self.enterContext(tempfile.TemporaryDirectory(dir=ROOT / "tests")))
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.home = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=ROOT / "tests")))
         self.sessions = self.home / "sessions"
-        self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(self.home)}))
-        self.enterContext(patch.multiple(
+        stack.enter_context(patch.dict(os.environ, {"CODEX_HOME": str(self.home)}))
+        stack.enter_context(patch.multiple(
             dashboard, CODEX_HOME=self.home, SESSIONS_DIR=self.sessions,
             STATE_DB=self.home / "state_missing.sqlite", DISPATCH_LOG=self.home / "unused.json"))
-        self.enterContext(patch.object(dashboard, "_QUOTA_FILE_CACHE", OrderedDict()))
-        self.enterContext(patch.object(dashboard, "_QUOTA_STATE", {
+        stack.enter_context(patch.object(dashboard, "_QUOTA_FILE_CACHE", OrderedDict()))
+        stack.enter_context(patch.object(dashboard, "_QUOTA_STATE", {
             "root": None, "scanned_at": None, "scan": None,
             "quota": None, "source_path": None, "source_stamp": None}))
-        self.enterContext(patch.object(dashboard.workspace_names, "apply_titles"))
+        stack.enter_context(patch.object(dashboard.workspace_names, "apply_titles"))
 
     def index_rollouts(self, *paths):
         db_path = self.home / "state_5#%.sqlite"
