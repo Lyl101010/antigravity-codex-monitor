@@ -140,7 +140,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 const isWebMode = window.parent === window;
 let demoMode = false;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.7.0' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.7.1' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -727,7 +727,10 @@ function patchLogNode(old: Node, fresh: Node): void {
     old.replaceWith(fresh);
     return;
   }
-  for (const attr of Array.from(old.attributes)) if (!fresh.hasAttribute(attr.name)) old.removeAttribute(attr.name);
+  // IntersectionObserver owns this flag and only reports changes in visibility.
+  for (const attr of Array.from(old.attributes)) {
+    if (attr.name !== 'data-offscreen' && !fresh.hasAttribute(attr.name)) old.removeAttribute(attr.name);
+  }
   for (const attr of Array.from(fresh.attributes)) if (old.getAttribute(attr.name) !== attr.value) old.setAttribute(attr.name, attr.value);
   const children = Array.from(fresh.childNodes);
   children.forEach((child, index) => {
@@ -1783,13 +1786,19 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const feedEl = document.getElementById('chat-feed');
   const metaEl = document.getElementById('thread-meta');
   if (!feedEl) return;
+  const previousSid = lastRenderedSid;
+  const captureInner = () => {
+    const saved = new Map(previousSid ? taskLogDetails.get(previousSid)?.inner : []);
+    for (const [key, el] of innerScrollers(feedEl)) saved.set(key, el.scrollTop);
+    return saved;
+  };
   if (sess?.history_preview) {
     // Selection triggers an immediate full read. Never render a partial log as complete.
     if (lastRenderedSid !== sess.session_id) {
       if (scroller && lastRenderedSid) taskScrollPositions.set(lastRenderedSid, prevScrollTop);
       if (lastRenderedSid && feedEl.ownerDocument) {
         const open = [...feedEl.querySelectorAll<HTMLElement>('details[open][data-key]')].map(el => el.dataset.key!);
-        taskLogDetails.set(lastRenderedSid, {open, inner:new Map([...innerScrollers(feedEl)].map(([k,el]) => [k,el.scrollTop]))});
+        taskLogDetails.set(lastRenderedSid, {open, inner:captureInner()});
       }
       lastRoundMarkup = [];
       lastRenderedSid = null;
@@ -1798,14 +1807,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     }
     return;
   }
-  const previousSid = lastRenderedSid;
   const sameTask = !!sess && sess.session_id === previousSid;
   if (!sameTask) expandedTurnTexts.clear();
-  const captureInner = () => {
-    const saved = new Map(previousSid ? taskLogDetails.get(previousSid)?.inner : []);
-    for (const [key, el] of innerScrollers(feedEl)) saved.set(key, el.scrollTop);
-    return saved;
-  };
   if (!sameTask && previousSid) {
     if (scroller) taskScrollPositions.set(previousSid, prevScrollTop);
     const open = [...feedEl.querySelectorAll<HTMLElement>('details[open][data-key]')].map(el => el.dataset.key!);
@@ -2523,6 +2526,7 @@ function syncRailVisibility() {
   const rails = new Set(document.querySelectorAll<HTMLElement>('.turn-progress.is-waiting, .command-progress.is-waiting, .typing-dots, .fast-switch'));
   for (const el of observedRails) if (!rails.has(el)) {
     railObserver.unobserve(el);
+    el.removeAttribute('data-offscreen');
     observedRails.delete(el);
   }
   for (const el of rails) if (!observedRails.has(el)) {
@@ -2588,6 +2592,7 @@ function startPanelTimers() {
     railObserver = new IntersectionObserver(entries => {
       for (const entry of entries) {
         const el = entry.target as HTMLElement;
+        if (!observedRails.has(el)) continue;
         if (entry.isIntersecting) el.removeAttribute('data-offscreen');
         else el.setAttribute('data-offscreen', '');
       }

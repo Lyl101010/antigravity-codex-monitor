@@ -308,7 +308,15 @@ async function run(){
     check(q('.side-item[data-sid="work-dsh"] .status-dot.'+(status==='completed'?'done':status)),'sidebar '+status);
     reading();
   }
+  const rail=q('#chat-feed .turn-progress.is-waiting');
+  const railStyle=doc().createElement('style');
+  railStyle.textContent='#chat-feed .turn-progress.is-waiting {transform:translateX(-500vw)}';
+  doc().head.append(railStyle);
+  // Seed the observer result: Chromium virtual time does not schedule intersections reliably.
+  rail.setAttribute('data-offscreen','');
   ct.events.push({kind:'commentary',text:'Codex 新活动'}); await refresh();
+  check(rail.isConnected && rail.hasAttribute('data-offscreen'),'log updates preserve an offscreen progress pause');
+  railStyle.remove();
   check(feed.firstElementChild===first && q('.step-out')===out && scroll.scrollTop===170 && q('.step-out').scrollTop===48,'changed log keeps both scroll positions');
   scroll.scrollTop=250; codex.session_id='real-rollout'; await refresh();
   check(card('real-rollout').getAttribute('aria-pressed')==='true' && scroll.scrollTop===250,'selected rollout migration');
