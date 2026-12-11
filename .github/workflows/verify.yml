@@ -48,7 +48,7 @@ jobs:
         run: |
           $bin = Join-Path (Split-Path (Split-Path (Get-Command git).Source)) bin
           $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - run: python -m pip install -r requirements.txt
+      - run: python -m pip install --require-hashes -r .github/requirements-ci.txt
       - run: npm ci --no-audit --no-fund
         working-directory: ui-src
       - run: npm run build
