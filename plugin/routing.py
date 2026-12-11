@@ -68,6 +68,15 @@ def worker_database():
             _worker_db.reset(token)
 
 
+def worker_change_stamp():
+    """Observe external commits without keeping a read transaction across pipe waits."""
+    shared = _worker_db.get()
+    if shared is not None and not shared[1].in_transaction:
+        return shared[1].execute("PRAGMA data_version").fetchone()[0]
+    path = database()
+    return run_models.signature(path), run_models.signature(path.with_name(path.name + "-wal"))
+
+
 @contextmanager
 def connection(write=False):
     path = database()

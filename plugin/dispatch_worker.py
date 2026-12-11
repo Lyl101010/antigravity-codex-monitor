@@ -245,18 +245,26 @@ def run_dsh(job, trace, diagnostics, control=None):
                               encoding="utf-8", errors="replace",
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child, dsh_control.watch(child, flag) as stopped:
             lines = stdout_queue(child.stdout)
-            next_poll = 0
+            next_poll = rescan_at = 0
+            control_stamp = None
             cancelled = False
             while True:
-                if time.monotonic() >= next_poll:
-                    next_poll = time.monotonic() + .12
-                    if job.get("attempt_id") and routing.attempt_cancelled(job["id"], job["attempt_id"]):
-                        cancelled = True
-                        dsh_control.stop_tree(child)
-                        break
-                    bridge.poll(trace.get("session_id"))
-                    if steer_bridge.poll(trace.get("session_id"), trace):
-                        save(job, trace)
+                now = time.monotonic()
+                if now >= next_poll:
+                    next_poll = now + .12
+                    session = trace.get("session_id")
+                    # External SQLite commits and atomic bridge file publications wake
+                    # the expensive checks. The deadline also covers in-place writes.
+                    stamp = (session, routing.worker_change_stamp(), run_models.signature(bridge.dir))
+                    if stamp != control_stamp or now >= rescan_at:
+                        control_stamp, rescan_at = stamp, now + .8
+                        if job.get("attempt_id") and routing.attempt_cancelled(job["id"], job["attempt_id"]):
+                            cancelled = True
+                            dsh_control.stop_tree(child)
+                            break
+                        bridge.poll(session)
+                        if steer_bridge.poll(session, trace):
+                            save(job, trace)
                 try:
                     line = lines.get(timeout=.12)
                 except queue.Empty:

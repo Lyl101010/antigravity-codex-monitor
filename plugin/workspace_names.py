@@ -1,6 +1,6 @@
 """Human-readable workspace labels shared by the monitor and the DSH desktop bridge."""
 from contextlib import closing
-from functools import cache
+from functools import cache, lru_cache
 import json
 import os
 from pathlib import Path
@@ -68,10 +68,16 @@ def prompt_title(prompt):
 
 def read_json(path):
     try:
-        record = json.loads(path.read_text("utf-8-sig"))
-        return record if isinstance(record, dict) else {}
+        stat = path.stat()
+        return _read_json(path, (stat.st_mtime_ns, stat.st_size, stat.st_ino))
     except (OSError, ValueError):
         return {}
+
+
+@lru_cache(maxsize=32)
+def _read_json(path, stamp):
+    record = json.loads(path.read_text("utf-8-sig"))
+    return record if isinstance(record, dict) else {}
 
 
 class WorkspaceNames:
@@ -91,10 +97,13 @@ class WorkspaceNames:
                 pass
             with routing.connection() as db:
                 if db is not None:
-                    for cid in ids:
-                        row = db.execute("SELECT prompt FROM jobs WHERE conversation=? ORDER BY created, rowid LIMIT 1", (cid,)).fetchone()
-                        if row:
-                            self.prompts[cid] = row[0]
+                    ordered = sorted(ids)
+                    for start in range(0, len(ordered), 300):
+                        group = ordered[start:start + 300]
+                        slots = ",".join("(?)" for _ in group)
+                        self.prompts.update(db.execute(f"""WITH wanted(cid) AS (VALUES {slots})
+                            SELECT cid,(SELECT prompt FROM jobs WHERE conversation=cid
+                            ORDER BY created,rowid LIMIT 1) FROM wanted""", group))
                     self.shared = len(db.execute("SELECT DISTINCT conversation FROM jobs WHERE cwd=? LIMIT 2", (str(self.root),)).fetchall()) > 1
         registry = read_json(dsh_groups.home() / "storages/workspace.json")
         self.native = {ws.workspace_path(group["path"]): (wid, group["title"])

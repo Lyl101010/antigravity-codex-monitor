@@ -309,7 +309,7 @@ async function run(){
     reading();
   }
   ct.events.push({kind:'commentary',text:'Codex 新活动'}); await refresh();
-  check(feed.firstElementChild!==first && scroll.scrollTop===170 && q('.step-out').scrollTop===48,'changed log keeps both scroll positions');
+  check(feed.firstElementChild===first && q('.step-out')===out && scroll.scrollTop===170 && q('.step-out').scrollTop===48,'changed log keeps both scroll positions');
   scroll.scrollTop=250; codex.session_id='real-rollout'; await refresh();
   check(card('real-rollout').getAttribute('aria-pressed')==='true' && scroll.scrollTop===250,'selected rollout migration');
   card(dsh.session_id).click();
@@ -351,6 +351,7 @@ async function run(){
   check(qa('.mt-card').length===2,'completed wave');
   card(codex.session_id).click();
   for(const detail of qa('#chat-feed details')) detail.open=true;
+  await until(()=>q('.step-out')?.textContent.includes('output line'),'expanded command body');
   scroll.scrollTop=250; q('.step-out').scrollTop=48;
   check(scroll.scrollTop===250 && q('.step-out').scrollTop===48,'reading completed log');
   const solo=job('later','codex',baseline+90000); snapshot.sessions.unshift(solo); await refresh();
