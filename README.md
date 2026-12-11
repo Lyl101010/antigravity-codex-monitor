@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md) · [🎮 在线交互试玩（免安装）](https://lyl101010.github.io/antigravity-codex-monitor/)
 
-[![Version](https://img.shields.io/badge/version-2.7.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.7.1-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#快速安装新用户)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#快速安装新用户)
 [![Windows、macOS 和 Linux 验证](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -19,7 +19,7 @@
 > **别再盲猜后台 CLI 在干嘛了。**<br>
 > 在 **Google Antigravity** 右侧栏里，把编码、重构、跑测试的活直接派给本机 **Codex CLI** 或 **DeepSeek Harness（DSH）**，像看直播一样盯着它敲命令、改红绿 Diff、跑进度条和算 Token；方向偏了随时**插队纠偏**，有疑问直接在卡片里拍板回复。
 
-任务状态从本机只读同步（0.8 秒刷新），**面板刷新不额外消耗模型额度**；走原生 MCP App 规范，**不改 `.asar`、不搞 CDP 注入**，Antigravity 客户端怎么升级都照样稳。
+任务运行时，面板约每 0.8 秒从本机刷新状态。长时间空闲时，间隔逐步延长至 4.8 秒。收起面板会暂停查询，重新展开会立即刷新。**面板刷新不额外消耗模型额度**；走原生 MCP App 规范，**不改 `.asar`、不搞 CDP 注入**，Antigravity 客户端怎么升级都照样稳。
 
 > 🤖 **想让 AI 直接帮你装？** 看 [`INSTALL_SKILL.md`](./INSTALL_SKILL.md) 或跳到下方 [复制一句话一键安装](#方式一让-antigravity-帮你一键装推荐)。<br>
 > 💡 **还没装也想先点着玩？** 直接点开浏览器 [在线交互面板（浅色 Codex）](https://lyl101010.github.io/antigravity-codex-monitor/) / [深色 DSH 视角](https://lyl101010.github.io/antigravity-codex-monitor/?theme=dark)，或克隆仓库后用浏览器打开 `plugin/ui/app.html?demo=1`。
@@ -232,7 +232,7 @@ python install.py uninstall
 
 ## 背后是怎么跑的？
 
-![Antigravity 主对话通过本机 Monitor MCP 派单、插队与续跑 Codex 或 DSH，经事件 Sidecar 免轮询回传回执，右侧面板每 0.8 秒同步进度。](assets/architecture-light.svg)
+![Antigravity 主对话通过本机 Monitor MCP 派单、插队与续跑 Codex 或 DSH，经事件 Sidecar 免轮询回传回执，任务运行时右侧面板约每 0.8 秒同步进度。](assets/architecture-light.svg)
 
 - **监控数据仅留本机**：派单历史、执行器偏好、命令输出与 Token 统计全部保存在本机；启用可选本地网页预览时仅绑定 `127.0.0.1`。执行器按你本机配置直接与对应模型服务通信。
 

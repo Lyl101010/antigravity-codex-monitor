@@ -9,7 +9,7 @@ import workspace_names
 import legacy_dispatch
 import run_models
 from rollout_compat import is_user_context, legacy_item, message_text
-from state_payload import _fit_state, event_page, turn_text_page, MAX_PAYLOAD_BYTES
+from state_payload import _fit_state, history_previews, event_page, turn_text_page, MAX_PAYLOAD_BYTES
 
 import argparse
 import hashlib
@@ -22,6 +22,7 @@ import socket
 import sqlite3
 import threading
 import time
+from concurrent.futures import Future
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from functools import cache, lru_cache
@@ -671,17 +672,41 @@ def format_cmd(item):
     return str(cmd or "")
 
 
-def rollout_lines(path, summary_only):
-    try:
-        with open_rollout(path) as stream:
-            for line in stream:
-                if not summary_only or any(marker in line for marker in (
-                        '"turn_context"', '"task_started"', '"task_complete"', '"turn_aborted"',
-                        '"thread_settings_applied"', '"UserMessage"', '"AgentMessage"', '"session_meta"',
-                        '"user_message"', '"agent_message"', '"message"', '"token_count"')):
-                    yield line
-    except (OSError, EOFError, getattr(run_models.zstd, "ZstdError", OSError)):
-        return
+def rollout_lines(stream, summary_only):
+    for raw in stream:
+        line = raw.decode("utf-8", errors="replace")
+        if not summary_only or any(marker in line for marker in (
+                '"turn_context"', '"task_started"', '"task_complete"', '"turn_aborted"',
+                '"thread_settings_applied"', '"UserMessage"', '"AgentMessage"', '"session_meta"',
+                '"user_message"', '"agent_message"', '"message"', '"token_count"')):
+            yield line
+
+
+class _ParseCheckpoint(NamedTuple):
+    offset: int
+    head: bytes
+    tail: bytes
+    state: bytes
+
+
+class _CachedRollout(NamedTuple):
+    stamp: tuple
+    data: bytes
+    checkpoint: _ParseCheckpoint | None
+    preview: bytes | None
+
+    def size(self):
+        point = self.checkpoint
+        return len(self.data) + len(self.preview or b"") + (len(point.state) + len(point.head) + len(point.tail) if point else 0)
+
+
+def _boundary(stream, offset):
+    # Keep bounded samples of both ends; a truncated/replaced file must start over.
+    length = min(512, offset)
+    stream.seek(0)
+    head = stream.read(length)
+    stream.seek(offset - length)
+    return head, stream.read(length)
 
 
 # Cache compact immutable JSON. Panel assembly annotates/mutates turns, so each
@@ -697,55 +722,92 @@ class RolloutTurns(list):
         super().__init__(turns)
         self.quota = quota
         self.quota_source = None
+        self.preview = False
 
 
-def parse_rollout(path_str, *, summary_only=False):
-    global _rollout_cache_size
+# Share identical reads across panels without holding the cache lock during I/O.
+_parse_locks = [threading.Lock() for _ in range(32)]
+
+
+def parse_rollout(path_str, *, summary_only=False, preview=False):
     path = existing_rollout(pathlib.Path(path_str))
-    stamp = run_models.signature(path)
-    if stamp is None:
-        return RolloutTurns()
     key = (path, summary_only, active_language())
+    with _parse_locks[hash(key) % len(_parse_locks)]:
+        return _read_cached_rollout(path, key, summary_only, preview)
+
+
+def _read_cached_rollout(path, key, summary_only, preview):
+    global _rollout_cache_size
+    try:
+        st = path.stat()
+    except OSError:
+        return RolloutTurns()
+    stamp = (st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino)
     with _rollout_cache_lock:
         cached = _rollout_cache.get(key)
-        if cached and cached[0] == stamp:
+        if cached and cached.stamp == stamp:
             _rollout_cache.move_to_end(key)
-        else:
-            cached = None
-    if cached:
-        turns = RolloutTurns(*json.loads(cached[1]))
-        turns.quota_source = (path, stamp)
-        return turns
-    turns = _parse_rollout(path, summary_only=summary_only)
-    turns.quota_source = (path, stamp)
-    if (turns or turns.quota) and run_models.signature(path) == stamp:
-        encoded = json.dumps([turns, turns.quota], ensure_ascii=True, separators=(",", ":")).encode("ascii")
-        if len(encoded) <= 2 * 1024 * 1024:
-            with _rollout_cache_lock:
-                previous = _rollout_cache.pop(key, None)
-                _rollout_cache_size += len(encoded) - (len(previous[1]) if previous else 0)
-                _rollout_cache[key] = (stamp, encoded)
-                while len(_rollout_cache) > 128 or _rollout_cache_size > 12 * 1024 * 1024:
-                    _rollout_cache_size -= len(_rollout_cache.popitem(last=False)[1][1])
+    if cached and cached.stamp == stamp:
+        light = cached.preview if preview else None
+        turns = RolloutTurns(*json.loads(light or cached.data))
+        turns.preview = bool(light)
+    else:
+        point = cached.checkpoint if (cached and st.st_ino and stamp[2:] == cached.stamp[2:]
+                                      and stamp[0] > cached.stamp[0]) else None
+        try:
+            with open_rollout(path, binary=True) as stream:
+                reusable = path.suffix == ".jsonl" and bool(st.st_ino)
+                if point and _boundary(stream, point.offset) == (point.head, point.tail):
+                    stream.seek(point.offset)
+                else:
+                    point = None
+                    if reusable:
+                        stream.seek(0)
+                turns = _parse_rollout(path, stream, summary_only=summary_only, checkpoint=point, reusable=reusable)
+        except (OSError, EOFError, getattr(run_models.zstd, "ZstdError", OSError)):
+            return RolloutTurns()
+        if (turns or turns.quota) and run_models.signature(path) == stamp[:2]:
+            encoded = json.dumps([turns, turns.quota], ensure_ascii=True, separators=(",", ":")).encode("ascii")
+            if len(encoded) <= 2 * 1024 * 1024:
+                light = None
+                if not summary_only and len(encoded) >= 16_384 and all(t["status"] != "running" for t in turns):
+                    # Preserve event identities, counts, times and command phases for
+                    # merging launcher/worker records; omit large unopened log bodies.
+                    records, quota = json.loads(encoded)
+                    for record in records:
+                        for event in record["events"]:
+                            if "output" in event:
+                                event["output"] = ""
+                            for change in event.get("changes", ()):
+                                change["diff"] = ""
+                    projected = json.dumps([records, quota], separators=(",", ":")).encode("ascii")
+                    if len(projected) < len(encoded) * .8:
+                        light = projected
+                entry = _CachedRollout(stamp, encoded, turns.checkpoint, light)
+                with _rollout_cache_lock:
+                    previous = _rollout_cache.pop(key, None)
+                    _rollout_cache_size += entry.size() - (previous.size() if previous else 0)
+                    _rollout_cache[key] = entry
+                    while len(_rollout_cache) > 128 or _rollout_cache_size > 12 * 1024 * 1024:
+                        _rollout_cache_size -= _rollout_cache.popitem(last=False)[1].size()
+        del turns.checkpoint
+    turns.quota_source = (path, stamp[:2])
     return turns
 
 
-def _parse_rollout(path_str, *, summary_only=False):
-    p = existing_rollout(pathlib.Path(path_str))
+def _parse_rollout(path_str, stream, *, summary_only=False, checkpoint=None, reusable=False):
     turns = RolloutTurns()
-    if not p.is_file():
-        return turns
-
     current = None
-    thread_model = ""
-    context_model = ""
-    last_effort = ""
+    thread_model = context_model = last_effort = last_cwd = ""
     next_tier = None
-    last_cwd = ""
-    paginated = False
+    paginated = anonymous_turn = False
     shell_calls = {}
     raw_messages = {}
-    anonymous_turn = False
+    if checkpoint:
+        (records, turns.quota, thread_model, context_model, last_effort, last_cwd, next_tier,
+         paginated, anonymous_turn, shell_calls, raw_messages) = json.loads(checkpoint.state)
+        turns.extend(records)
+        current = turns[-1] if turns else None
 
     def ensure_turn(turn_id, ts, *, new=False):
         nonlocal current, next_tier, context_model, anonymous_turn
@@ -785,7 +847,7 @@ def _parse_rollout(path_str, *, summary_only=False):
             turns.append(current)
         return current
 
-    for raw in rollout_lines(p, summary_only):
+    for raw in rollout_lines(stream, summary_only):
         if not raw.strip():
             continue
         try:
@@ -998,6 +1060,23 @@ def _parse_rollout(path_str, *, summary_only=False):
                 if pl.get("last_agent_message"):
                     tr["final_message"] = pl["last_agent_message"]
 
+    # Capture the parser before applying display fallbacks (such as incomplete
+    # command status). A later append can still complete that command or turn.
+    turns.checkpoint = None
+    if reusable:
+        offset = stream.tell()
+        head, tail = _boundary(stream, offset)
+        if tail.endswith(b"\n"):
+            raw_state = json.dumps([turns, turns.quota, thread_model, context_model, last_effort,
+                                    last_cwd, next_tier, paginated, anonymous_turn, shell_calls, raw_messages],
+                                   separators=(",", ":")).encode("ascii")
+            if len(raw_state) <= 2 * 1024 * 1024:
+                turns.checkpoint = _ParseCheckpoint(offset, head, tail, raw_state)
+        else:
+            # Display a valid last record without a newline as before. Resume
+            # from the previous complete boundary if the writer adds more bytes.
+            turns.checkpoint = checkpoint
+
     for tr in turns:
         messages = raw_messages.get(tr["turn_id"], {})
         if not tr["prompt"] and messages.get("user"):
@@ -1107,7 +1186,45 @@ def dispatch_session_ids(dispatches, session_id, dispatch_id):
     return ids
 
 
-def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conversation="", query="", selection=None):
+_state_reads = {}
+_state_reads_lock = threading.Lock()
+
+
+def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conversation="", query="", selection=None, preview_history=False):
+    if selection is not None:
+        return _build_state(limit, include_session_id, include_dispatch_id, conversation, query, selection, preview_history)
+    key = (CODEX_HOME, active_language(), limit, include_session_id, include_dispatch_id, conversation, query, preview_history)
+    with _state_reads_lock:
+        owner = key not in _state_reads
+        if owner:
+            _state_reads[key] = None
+        else:
+            future = _state_reads[key]
+            if future is None:
+                future = _state_reads[key] = Future()
+    if not owner:
+        return json.loads(future.result())
+    try:
+        state = _build_state(limit, include_session_id, include_dispatch_id, conversation, query, preview_history=preview_history)
+    except BaseException as exc:
+        with _state_reads_lock:
+            waiting = _state_reads.pop(key)
+        if waiting is not None:
+            waiting.set_exception(exc)
+        raise
+    with _state_reads_lock:
+        waiting = _state_reads.pop(key)
+    if waiting is not None:
+        # Downstream callers decorate or trim their own snapshot.
+        try:
+            waiting.set_result(json.dumps(state, separators=(",", ":")))
+        except Exception as exc:
+            waiting.set_exception(exc)
+            raise
+    return state
+
+
+def _build_state(limit, include_session_id, include_dispatch_id, conversation, query, selection=None, preview_history=False):
     routing.reap_interrupted(conversation)
     recover_launchers()
     query = query.strip().casefold()[:240]
@@ -1166,7 +1283,12 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         for th in rollout_threads:
             if th.get("source") == "vscode":
                 desktop_sessions.add(th["session_id"])
-            turns = parse_rollout(th["rollout_path"], summary_only=True) if query else parse_rollout(th["rollout_path"])
+            if query:
+                turns = parse_rollout(th["rollout_path"], summary_only=True)
+            elif preview_history and include_session_id and not include_dispatch_id and th["session_id"] != include_session_id:
+                turns = parse_rollout(th["rollout_path"], preview=True)
+            else:
+                turns = parse_rollout(th["rollout_path"])
             if turns.quota and turns.quota_source:
                 remember_codex_quota(turns.quota, *turns.quota_source)
             if not turns:
@@ -1193,6 +1315,8 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
                 "status": turns[-1]["status"],
                 "turns": turns,
             }
+            if turns.preview:
+                item["history_preview"] = True
             sessions.append(item)
             by_sid[th["session_id"]] = item
 
@@ -1476,7 +1600,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
         # The full search can find old, unindexed files outside the normal scan window.
         hits = [thread for thread in threads if thread["session_id"] in sids]
         hydrated = build_state(limit, include_session_id, include_dispatch_id, conversation=conversation,
-                               selection=(hits, dids, relevant, latest_omitted_ms))
+                               selection=(hits, dids, relevant, latest_omitted_ms), preview_history=preview_history)
         return hydrated
     quota = latest_codex_quota()
     workspace_names.apply_titles(visible, sync=os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") != "1")
@@ -1520,12 +1644,12 @@ def pending_question_notices(sessions, conversation=""):
     return notices
 
 
-def add_conversation_tasks(state, conversation, limit, session_id="", dispatch_id=""):
+def add_conversation_tasks(state, conversation, limit, session_id="", dispatch_id="", *, preview_history=False):
     """Keep the history page in its original order and include the current conversation's cards."""
     rows = state["sessions"]
     history = {row["session_id"] for row in rows}
     state["history_session_ids"] = [row["session_id"] for row in rows[:limit]]
-    scoped = build_state(50, session_id, dispatch_id, conversation=conversation)
+    scoped = build_state(50, session_id, dispatch_id, conversation=conversation, preview_history=preview_history)
     rows.extend(row for row in scoped["sessions"] if row["session_id"] not in history)
     state["codex_quota"] = scoped["codex_quota"]
     state["pending_questions"] = list({(n["dispatch_id"], n["question_id"]): n for n in
@@ -1855,11 +1979,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 # An explicit empty ID selects standalone Codex history.
                 selected = opts.get("conversation_id", [None])[0]
                 language = preferred_language()
-                fp = hashlib.sha256(json.dumps([language, query, sid, did, selected, compute_fingerprint(sid, did)]).encode()).hexdigest()
+                preview = get("preview") == "1"
+                fp = hashlib.sha256(json.dumps([language, query, sid, did, selected, preview, compute_fingerprint(sid, did)]).encode()).hexdigest()
                 if fp == get("last_fingerprint"):
                     data = {"language": language, "changed": False, "fingerprint": fp, "server_time_ms": routing.now_ms()}
                 else:
-                    data = build_state(25, sid, did, query=query)
+                    data = build_state(25, sid, did, query=query, preview_history=preview)
                     if selected is None:
                         initial = build_state(25) if query.strip() else data
                         selected = next((row["conversation_id"] for row in initial["sessions"] if row.get("conversation_id")), "")
@@ -1869,8 +1994,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         except ValueError:
                             self.send_error(400)
                             return
-                        add_conversation_tasks(data, selected, 25, sid, did)
+                        add_conversation_tasks(data, selected, 25, sid, did, preview_history=preview)
                     data.update(language=language, changed=True, fingerprint=fp, history_query=query, conversation_id=selected)
+                    data["supports_history_previews"] = True
+                    if preview and not did:
+                        history_previews(data, sid)
                     data = _fit_state(data, MAX_PAYLOAD_BYTES, sid, did)
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             content_type = "application/json; charset=utf-8"

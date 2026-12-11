@@ -908,6 +908,74 @@ class MonitorTests(unittest.TestCase):
             db.execute("UPDATE jobs SET prompt='different' WHERE id='B'")
         self.assertEqual(turns()["A"]["model"], "native-B")
 
+    def test_append_checkpoint_matches_full_parse_after_partial_records_and_replacement(self):
+        dashboard = self.dashboard
+        log = self.path / "rollout-check.jsonl"
+        def line(kind, payload):
+            return (json.dumps(dict(timestamp="2026-01-01T00:00:00Z", type=kind, payload=payload)) + "\n").encode()
+        start = line("turn_context", {"turn_id":"one", "model":"before"})
+        call = line("response_item", {"type":"function_call", "name":"exec_command", "call_id":"c",
+                                      "arguments":json.dumps({"cmd":"echo hello"})})
+        response = line("response_item", {"type":"function_call_output", "call_id":"c", "output":"hello"})
+        final = line("event_msg", {"type":"task_complete", "turn_id":"one", "last_agent_message":"complete"})
+        log.write_bytes(start + call)
+        initial = dashboard.parse_rollout(log)
+        initial[0]["events"].clear()
+        def compare():
+            result = dashboard.parse_rollout(log)
+            with log.open("rb") as stream:
+                full = dashboard._parse_rollout(log, stream)
+            self.assertEqual(result, full)
+            return result
+        with log.open("ab") as stream:
+            stream.write(response[:22])
+        compare()
+        with log.open("ab") as stream:
+            stream.write(response[22:] + final)
+        starts = []
+        lines = dashboard.rollout_lines
+        def count(stream, summary):
+            starts.append(stream.tell())
+            yield from lines(stream, summary)
+        with patch.object(dashboard, "rollout_lines", side_effect=count):
+            result = compare()
+        self.assertEqual(starts, [len(start + call), 0])
+        self.assertEqual(result[0]["events"][0]["output"], "hello")
+        self.assertEqual(result[0]["final_message"], "complete")
+        log.write_bytes(start.replace(b"before", b"edited") + call + response + final + final)
+        self.assertEqual(compare()[0]["model"], "edited")
+        log.write_bytes(start)
+        self.assertFalse(compare()[0]["events"])
+        temp = self.path / "replacement"
+        temp.write_bytes(start.replace(b"before", b"change") + call)
+        temp.replace(log)
+        self.assertEqual(compare()[0]["model"], "change")
+
+    def test_opt_in_history_preview_restores_detail_when_focused(self):
+        server = self.load_server()
+        stamp = "2026-11-26T10:00:00Z"
+        for sid in ("one", "two"):
+            data = [(stamp,"turn_context",{"turn_id":sid})]
+            for i in range(30):
+                data.append((stamp,"event_msg",{"type":"item_completed","turn_id":sid,"item":{
+                    "type":"CommandExecution","id":str(i),"command":["echo",str(i)],"exit_code":0,"aggregated_output":"x"*2000}}))
+            data.append((stamp,"event_msg",{"type":"task_complete","turn_id":sid,"last_agent_message":"done"}))
+            path = self.write_rollout(sid, *data)
+            with server.routing.connection(True) as db:
+                when = self.dashboard.to_epoch_ms(stamp)
+                db.execute("""INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,executor,status,created,started,
+                    updated,native_session_id,native_rollout_path,native_turn_id)
+                    VALUES (?, 'owner','task','','read-only','low','','codex','completed',?,?,?,?,?,?)""",
+                    (sid,when,when,when,sid,str(path),sid))
+        def fetch(sid, preview):
+            result = server.get_codex_state(conversation_id="owner", session_id=sid, preview_history=preview)
+            return {s["session_id"]:s for s in result.structuredContent["sessions"]}
+        full = fetch("one", False)
+        first = fetch("one", True)
+        self.assertTrue(first["two"]["history_preview"])
+        self.assertEqual(first["one"]["turns"],full["one"]["turns"])
+        self.assertEqual(fetch("two", True)["two"]["turns"],full["two"]["turns"])
+
     def test_scoped_poll_ignores_foreign_rollout_and_reuses_parsed_history(self):
         server = self.load_server()
         dashboard = self.dashboard
@@ -1512,7 +1580,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.7.0')
+        self.assertEqual(manifest['version'],'2.7.1')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -2033,7 +2101,7 @@ function fixture({ web = false, search = '', controls = false } = {}) {
   for (const id of ['release-current','release-title','release-link','release-empty','release-major','release-later','release-install']) nodes[id] = {};
   nodes['release-dialog'] = {open:false, showModal() { this.open = true; }, close() { this.open = false; }};
   nodes['release-notes'] = {replaceChildren(...items) { this.items = items; }};
-  const window = {addEventListener(){}, clearTimeout(){}, setTimeout(){return 0}, setInterval: (_fn, delay) => intervals.push(delay)};
+  const window = {addEventListener(){}, clearTimeout(){}, setTimeout(_fn, delay){intervals.push(delay);return 0}, setInterval: (_fn, delay) => intervals.push(delay)};
   window.parent = web ? window : {};
   const context = vm.createContext({
     window, location: { search }, URLSearchParams, AbortSignal, App: function () { return bridge; },

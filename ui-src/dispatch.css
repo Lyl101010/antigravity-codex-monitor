@@ -157,7 +157,7 @@
   background:linear-gradient(90deg,var(--tail),var(--body) 66%,var(--tip));
   box-shadow:0 0 7px var(--glow);
 }
-.turn-progress.is-waiting .turn-fill { width:var(--turn-width); }
+.turn-progress.is-waiting .turn-fill { width:var(--turn-width); transform-origin:left center; }
 .turn-sheen, .turn-fill > i { display:none; }
 .clocks-frozen .turn-sheen::before, .clocks-frozen .turn-fill > i,
 .clocks-frozen .command-progress.is-waiting .command-track i { animation-play-state:paused; }
@@ -765,3 +765,9 @@ html[lang="en"] #model-settings[data-executor="dsh"] {
 #language-error { margin: 8px 10px 2px; font: 13px/1.45 var(--sans); color: var(--ink); overflow-wrap: anywhere; }
 #language-error:empty { display: none; }
 @media (max-width: 780px) { #language-btn { display: none; } }
+
+[data-panel-suspended="true"] *, [data-panel-suspended="true"] *::before,
+[data-offscreen] *, [data-offscreen] *::before { animation-play-state: paused !important; }
+@media (prefers-reduced-motion:reduce) {
+  .pulse-dot, .header-run-dot, .status-dot.running, .typing-dots span, .spinner { animation:none; }
+}

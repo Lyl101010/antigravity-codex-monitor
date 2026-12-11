@@ -79,6 +79,7 @@ type Turn = {
   tokens: TokenStats | null;
 };
 type Session = {
+  history_preview?: boolean;
   session_id: string;
   executor?: Executor;
   conversation_id?: string;
@@ -100,6 +101,7 @@ type Session = {
   turns: Turn[];
 };
 type DashboardState = {
+  supports_history_previews?: boolean;
   new_chat_defaults?: boolean;
   language?: Language;
   pending_questions?: QuestionNotice[];
@@ -138,7 +140,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 const isWebMode = window.parent === window;
 let demoMode = false;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.7.0' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.7.1' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -563,7 +565,27 @@ function isTableDivider(line: string): boolean {
   return /^\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(t);
 }
 
+const richTextCache = new Map<string, string>();
+let richTextChars = 0;
 function formatRichText(text: string): string {
+  if (!text) return '';
+  const existing = richTextCache.get(text);
+  if (existing !== undefined) return existing;
+  const html = formatRichBody(text);
+  const chars = text.length + html.length;
+  if (chars <= 128_000) {
+    while (richTextCache.size >= 256 || richTextChars + chars > 1_000_000) {
+      const [key, value] = richTextCache.entries().next().value!;
+      richTextCache.delete(key);
+      richTextChars -= key.length + value.length;
+    }
+    richTextCache.set(text, html);
+    richTextChars += chars;
+  }
+  return html;
+}
+
+function formatRichBody(text: string): string {
   if (!text) return '';
   const lines = text.replace(/\r\n/g, '\n').trim().split('\n');
   const out: string[] = [];
@@ -692,6 +714,33 @@ function captureExpanded(): void {
 }
 
 // Preserve an expanded command's finish animation across feed replacements.
+// Patch the changed turn in place. Native disclosures, editors and unrelated log rows
+// retain their DOM identity while an output arrives or another event is appended.
+function patchLogNode(old: Node, fresh: Node): void {
+  if (old.isEqualNode(fresh)) return;
+  if (!(old instanceof HTMLElement) || !(fresh instanceof HTMLElement)) {
+    if (old.nodeType === Node.TEXT_NODE && fresh.nodeType === Node.TEXT_NODE) old.nodeValue = fresh.nodeValue;
+    else old.parentNode!.replaceChild(fresh, old);
+    return;
+  }
+  if (old.tagName !== fresh.tagName || old.dataset.key !== fresh.dataset.key || old.dataset.editor !== fresh.dataset.editor) {
+    old.replaceWith(fresh);
+    return;
+  }
+  // IntersectionObserver owns this flag and only reports changes in visibility.
+  for (const attr of Array.from(old.attributes)) {
+    if (attr.name !== 'data-offscreen' && !fresh.hasAttribute(attr.name)) old.removeAttribute(attr.name);
+  }
+  for (const attr of Array.from(fresh.attributes)) if (old.getAttribute(attr.name) !== attr.value) old.setAttribute(attr.name, attr.value);
+  const children = Array.from(fresh.childNodes);
+  children.forEach((child, index) => {
+    const current = old.childNodes[index];
+    if (current) patchLogNode(current, child);
+    else old.appendChild(child);
+  });
+  while (old.childNodes.length > children.length) old.lastChild!.remove();
+}
+
 function replaceCommandFeed(feed: HTMLElement, rounds: string[], sameTask: boolean): void {
   function updateRows() {
     if (!sameTask || !feed.ownerDocument || feed.children.length !== lastRoundMarkup.length) {
@@ -701,7 +750,11 @@ function replaceCommandFeed(feed: HTMLElement, rounds: string[], sameTask: boole
     for (let i = 0; i < rounds.length; i++) {
       const old = feed.children.item(i);
       if (!old) feed.insertAdjacentHTML('beforeend', rounds[i]);
-      else if (rounds[i] !== lastRoundMarkup[i]) old.outerHTML = rounds[i];
+      else if (rounds[i] !== lastRoundMarkup[i]) {
+        const template = feed.ownerDocument.createElement('template');
+        template.innerHTML = rounds[i].trim();
+        patchLogNode(old, template.content.firstElementChild!);
+      }
     }
     while (feed.children.length > rounds.length) feed.lastElementChild!.remove();
   }
@@ -728,6 +781,7 @@ function replaceCommandFeed(feed: HTMLElement, rounds: string[], sameTask: boole
       if (parent.moveBefore) parent.moveBefore(input, before);
       else parent.insertBefore(input, before);
     };
+    input.before(input.cloneNode(false));
     move(feed.parentElement!, feed.nextElementSibling);
     updateRows();
     const slot = feed.querySelector<HTMLTextAreaElement>(`textarea[data-editor="${CSS.escape(input.dataset.editor)}"]`);
@@ -764,22 +818,35 @@ function taskFamily(prompt = ''): 'read' | 'change' | 'large' | 'general' {
   return 'general';
 }
 
+let estimateSessions: Session[] | undefined;
+const durationSamples = new Map<string, number[]>();
+
 function estimatedSeconds(turn: Turn, executor: Executor, sessions: Session[]): number {
   const family = taskFamily(turn.prompt);
   const listedSteps = (turn.prompt || '').match(/(?:^|\n)\s*\d{1,2}[.、)]/g)?.length || 0;
   const prior = { read:30, general:65, change:110, large:210 }[family]
     * (1 + .15 * Math.min(4, Math.max(0, listedSteps - 1)));
   const commands = turn.cmd_count || 0;
-  const samples: number[] = [];
-  for (const session of sessions) {
-    for (const past of session.turns) {
-      if (past.status !== 'completed' || (past.executor || session.executor || 'codex') !== executor
-          || !past.duration_s || past.duration_s <= 0 || !Number.isFinite(past.duration_s)
-          || taskFamily(past.prompt) !== family || (past.cmd_count || 0) < commands * .65) continue;
-      samples.push(past.duration_s);
-    }
+  const cacheKey = JSON.stringify([executor, family, commands]);
+  if (estimateSessions !== sessions) {
+    estimateSessions = sessions;
+    durationSamples.clear();
   }
-  samples.sort((a,b) => a-b);
+  let samples = durationSamples.get(cacheKey);
+  if (!samples) {
+    samples = [];
+    for (const session of sessions) {
+      for (const past of session.turns) {
+        if (past.status === 'completed' && (past.executor || session.executor || 'codex') === executor
+            && past.duration_s && past.duration_s > 0 && Number.isFinite(past.duration_s)
+            && taskFamily(past.prompt) === family && (past.cmd_count || 0) >= commands * .65) {
+          samples.push(past.duration_s);
+        }
+      }
+    }
+    samples.sort((a,b) => a-b);
+    durationSamples.set(cacheKey, samples);
+  }
   const mid = Math.floor(samples.length / 2);
   const median = samples.length ? (samples[mid] + samples[Math.floor((samples.length-1)/2)]) / 2 : prior;
   const weight = Math.min(.85, samples.length / (samples.length + 2));
@@ -815,15 +882,18 @@ function observeRunningTurn(key: string, turn: Turn | undefined, executor: Execu
 }
 
 function paintRunningMeters(): void {
+  if (document.hidden || document.documentElement?.dataset?.panelSuspended === 'true') return;
   const now = displayTime();
   document.querySelectorAll<HTMLElement>('.turn-progress.is-waiting .turn-fill').forEach(fill => {
     const meter = turnMeters.get(fill.dataset.meterKey || '');
-    if (!meter) return;
-    const width = meterPercent(meter, now) + '%';
+    if (!meter || fill.closest?.('[data-offscreen]')) return;
+    const percent = meterPercent(meter, now);
+    const width = percent + '%';
     fill.getAnimations().forEach(animation => animation.cancel());
     fill.style.width = width;
     if (!clockFrozen && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      fill.animate([{width}, {width:meterPercent(meter, now + 1000) + '%'}], {duration:1000, fill:'forwards'});
+      const scale = meterPercent(meter, now + 1000) / percent;
+      fill.animate([{transform:'scaleX(1)'}, {transform:`scaleX(${scale})`}], {duration:1000, fill:'forwards'});
     }
   });
 }
@@ -961,6 +1031,7 @@ function selectSession(sessionId: string | null): void {
   lastRunningJumpKey = running ? runningKey(running) : '';
   selectedSid = inspectedSession = sessionId;
   const selected = state.sessions?.find(s => s.session_id === sessionId);
+  if (selected?.history_preview) refresh = true;
   if (selected && !matchesSearch(selected)) {
     searchQuery = '';
     document.querySelectorAll<HTMLInputElement>('#side-search, #picker-search').forEach(input => { input.value = ''; });
@@ -1511,9 +1582,9 @@ function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now
 function innerScrollers(feed: HTMLElement): Map<string, HTMLElement> {
   const nodes = new Map<string, HTMLElement>();
   for (const el of feed.querySelectorAll<HTMLElement>('.step-out, .diff-view, .prompt-full')) {
+    if (el.closest('details:not([open])')) continue;
     const key = el.closest<HTMLElement>('details[data-key]')?.dataset.key;
-    const kind = ['step-out', 'diff-view', 'prompt-full'].find(cls => el.classList.contains(cls));
-    if (key && kind) nodes.set(JSON.stringify([key, kind]), el);
+    if (key) nodes.set(scrollKey(el, key), el);
   }
   return nodes;
 }
@@ -1536,7 +1607,40 @@ function turnText(sessionId: string, turn: Turn, field: TextField) {
   return {text:turn[field], button};
 }
 
+let previousMenusKey = "";
+const detailBodies = new Map<string, () => string>();
+const hydratedBodies = new WeakMap<HTMLElement, () => string>();
+function lazyDetail(key: string, body: () => string, open: boolean, placeholder: string): string {
+  detailBodies.set(key, body);
+  return open ? body() : placeholder;
+}
+
+function scrollKey(el: HTMLElement, key: string): string {
+  const kind = ['step-out', 'diff-view', 'prompt-full'].find(cls => el.classList.contains(cls));
+  return JSON.stringify([key, kind]);
+}
+
+function openDetail(detail: HTMLDetailsElement) {
+  const placeholder = detail.querySelector<HTMLElement>(':scope > [data-lazy-body], :scope > .command-output > div > [data-lazy-body]');
+  const key = detail.dataset.key || '';
+  const body = detailBodies.get(key);
+  if (placeholder && body && hydratedBodies.get(placeholder) !== body) {
+    hydratedBodies.set(placeholder, body);
+    const template = document.createElement('template');
+    template.innerHTML = body();
+    const content = template.content.firstElementChild!;
+    placeholder.className = content.className;
+    placeholder.replaceChildren(...content.childNodes);
+    const position = selectedSid && taskLogDetails.get(selectedSid)?.inner.get(scrollKey(placeholder, key));
+    if (position) requestAnimationFrame(() => {
+      if (placeholder.isConnected && detail.open) placeholder.scrollTop = position;
+    });
+  }
+}
+
 function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessions || []), migrated = false): void {
+  if (document.hidden || document.documentElement?.dataset?.panelSuspended === 'true') return;
+  detailBodies.clear();
   updateQuota();
   const scroller = document.getElementById('chat-scroll');
   const prevScrollTop = scroller?.scrollTop ?? 0;
@@ -1585,10 +1689,20 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     g.sessions.push(s);
   }
 
+  // Sidebar rows depend on task metadata. A new log event alone does not
+  // invalidate either layout or the duplicate-title/time disambiguation.
+  const picker = document.getElementById('task-picker') as HTMLDetailsElement | null;
+  const sideEl = document.getElementById('side-list');
+  const menusKey = (picker || sideEl) && JSON.stringify([language, new Date().toDateString(), selectedSid, state.history_session_ids,
+    [...userToggledGroups], list.map(s => [s.session_id, s.project_key, s.project, s.project_root, s.cwd,
+      s.executor, s.direction, s.status, taskTitle(s), s.turns.length, s.turns[0]?.started_ms,
+      s.turns.length ? turnModel(s.turns[s.turns.length - 1]) : s.model, !!s.dispatch_ids?.length, waitingBadge(s)]),
+    list.length === sessions.length ? [] : sessions.map(s => [s.session_id, s.project_key || s.cwd || s.project, taskTitle(s), s.turns[0]?.started_ms])]);
+  const menusChanged = !!menusKey && menusKey !== previousMenusKey;
+  if (menusKey) previousMenusKey = menusKey;
   const groupOpen = (g: ProjectGroup, index: number) => userToggledGroups.get('proj:' + g.key)
     ?? (g.hasRunning || index === 0 || g.sessions.some(s => s.session_id === selectedSid));
-  const picker = document.getElementById('task-picker') as HTMLDetailsElement | null;
-  if (picker) {
+  if (menusChanged && picker) {
     const active = list.find(s => s.session_id === selectedSid);
     const avatar = (s: Session) => s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG;
     const trigger = document.getElementById('task-trigger')!;
@@ -1616,8 +1730,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   }
 
   // Wide sidebar: collapsible project groups
-  const sideEl = document.getElementById('side-list');
-  if (sideEl) {
+  if (menusChanged && sideEl) {
     const sideHtml = groups.length
       ? groups
           .map((g, gi) => {
@@ -1674,9 +1787,28 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const metaEl = document.getElementById('thread-meta');
   if (!feedEl) return;
   const previousSid = lastRenderedSid;
+  const captureInner = () => {
+    const saved = new Map(previousSid ? taskLogDetails.get(previousSid)?.inner : []);
+    for (const [key, el] of innerScrollers(feedEl)) saved.set(key, el.scrollTop);
+    return saved;
+  };
+  if (sess?.history_preview) {
+    // Selection triggers an immediate full read. Never render a partial log as complete.
+    if (lastRenderedSid !== sess.session_id) {
+      if (scroller && lastRenderedSid) taskScrollPositions.set(lastRenderedSid, prevScrollTop);
+      if (lastRenderedSid && feedEl.ownerDocument) {
+        const open = [...feedEl.querySelectorAll<HTMLElement>('details[open][data-key]')].map(el => el.dataset.key!);
+        taskLogDetails.set(lastRenderedSid, {open, inner:captureInner()});
+      }
+      lastRoundMarkup = [];
+      lastRenderedSid = null;
+      feedEl.textContent = tr("正在加载执行记录…");
+      if (metaEl) metaEl.textContent = taskTitle(sess);
+    }
+    return;
+  }
   const sameTask = !!sess && sess.session_id === previousSid;
   if (!sameTask) expandedTurnTexts.clear();
-  const captureInner = () => new Map([...innerScrollers(feedEl)].map(([key, el]) => [key, el.scrollTop]));
   if (!sameTask && previousSid) {
     if (scroller) taskScrollPositions.set(previousSid, prevScrollTop);
     const open = [...feedEl.querySelectorAll<HTMLElement>('details[open][data-key]')].map(el => el.dataset.key!);
@@ -1698,6 +1830,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     lastRenderedSid = null;
     lastRoundMarkup = [];
     lastSessionTurnKey = '';
+    if (typeof syncRailVisibility === 'function') syncRailVisibility();
     paintRunningMeters();
     updateLiveTimers();
     syncRouteUi();
@@ -1942,7 +2075,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
                     <span class="step-pill ${stCls}">${stText}${time}</span>
                   </summary>
                   ${commandProgress}
-                  ${pending && !ev.output ? '' : `<div class="command-output"><div>${renderCommandOutput(ev, ev.output || tr("(无终端输出)"))}</div></div>`}
+                  ${pending && !ev.output ? '' : `<div class="command-output"><div>${lazyDetail(eKey, () => renderCommandOutput(ev, ev.output || tr("(无终端输出)")), open && traceOpen, '<pre class="step-out" data-lazy-body></pre>')}</div></div>`}
                 </details>
               </div>`;
           }
@@ -1960,7 +2093,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
                         <span class="file-name" ${ch.move_path ? 'data-move' : ''}>${esc(filePathLabel(ch, sess.cwd))}</span>
                         <span class="diff-hint">${ch.diff ? tr("查看变更 ▾") : (ch.kind === 'write' || ch.move_path) ? tr("查看记录 ▾") : tr("文件已更新")}</span>
                       </summary>
-                      ${ch.diff ? `<pre class="diff-view"><code>${diffRows(ch.diff, ch.move_path || ch.path)}</code></pre>` : `<div class="diff-view">${missingDiff}</div>`}
+                      ${ch.diff ? lazyDetail(cKey, () => `<pre class="diff-view"><code>${diffRows(ch.diff, ch.move_path || ch.path)}</code></pre>`, traceOpen && expandedKeys.has(cKey), '<pre class="diff-view" data-lazy-body></pre>') : `<div class="diff-view">${missingDiff}</div>`}
                     </details>
                   </div>`;
               })
@@ -2075,12 +2208,13 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   }
   if (innerPositions?.size) innerScrollers(feedEl).forEach((el, key) => {
     const position = innerPositions.get(key);
-    if (position != null) el.scrollTop = position;
+    if (position != null && position !== el.scrollTop) el.scrollTop = position;
   });
   lastRoundMarkup = blocks;
   feedEl.querySelectorAll<HTMLFormElement>('form[data-parent]').forEach(form => syncReply(form));
   feedEl.querySelectorAll<HTMLFormElement>('form[data-question]').forEach(syncQuestion);
   lastRenderedSid = sess.session_id;
+  if (typeof syncRailVisibility === 'function') syncRailVisibility();
   paintRunningMeters();
   updateQuietTimes();
   updateLiveTimers();
@@ -2167,7 +2301,9 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
   if (typeof next.server_time_ms === 'number' && Number.isFinite(next.server_time_ms)) {
     quotaClockOffset = next.server_time_ms - performance.now();
   }
+  const resumeClock = clockFrozen;
   freezeClocks(false);
+  if (resumeClock) scheduleClock();
   if (next.fingerprint) lastFingerprint = next.fingerprint;
   if (next.changed === false) {
     updateQuota();
@@ -2274,6 +2410,8 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
     }
   }
   render(focusedTurn, cohort, migrated && !explicitFocus);
+  scheduleClock();
+  schedulePoll();
 }
 
 async function loadEarlier(button: HTMLButtonElement): Promise<void> {
@@ -2371,22 +2509,120 @@ async function connectHost(): Promise<void> {
   }
 }
 
+let pollTimer = 0;
+let clockTimer = 0;
+let panelStarted = false;
+let panelSuspended = false;
+let paneIntersecting = true;
+let paneUnloaded = false;
+let paneDisposed = false;
+let quietPolls = 0;
+let paneObserver: IntersectionObserver | undefined;
+let railObserver: IntersectionObserver | undefined;
+const observedRails = new Set<HTMLElement>();
+
+function syncRailVisibility() {
+  if (!railObserver) return;
+  const rails = new Set(document.querySelectorAll<HTMLElement>('.turn-progress.is-waiting, .command-progress.is-waiting, .typing-dots, .fast-switch'));
+  for (const el of observedRails) if (!rails.has(el)) {
+    railObserver.unobserve(el);
+    el.removeAttribute('data-offscreen');
+    observedRails.delete(el);
+  }
+  for (const el of rails) if (!observedRails.has(el)) {
+    observedRails.add(el);
+    railObserver.observe(el);
+  }
+}
+
+function schedulePoll() {
+  if (!panelStarted || panelSuspended || paneDisposed) return;
+  window.clearTimeout(pollTimer);
+  const active = state.pending_choice || choiceChecks.size || state.sessions?.some(s =>
+    s.status === 'running' || s.turns.some(t => t.worker_running || t.status === 'running'));
+  const delay = active || quietPolls < 2 ? 800 : Math.min(4800, quietPolls * 800);
+  pollTimer = window.setTimeout(() => { void pollNow(); }, delay);
+}
+
+function syncPanelVisibility() {
+  const suspended = paneDisposed || paneUnloaded || document.hidden || !paneIntersecting;
+  if (!!suspended === panelSuspended) return;
+  panelSuspended = !!suspended;
+  if (document.documentElement.dataset) document.documentElement.dataset.panelSuspended = String(panelSuspended);
+  window.clearTimeout(pollTimer);
+  window.clearTimeout(clockTimer);
+  if (panelSuspended) {
+    for (const fill of document.querySelectorAll<HTMLElement>('.turn-fill')) fill.getAnimations().forEach(a => a.cancel());
+  } else {
+    quietPolls = 0;
+    render();
+    void pollNow();
+    scheduleClock();
+  }
+}
+
+function scheduleClock() {
+  if (!panelStarted || panelSuspended || paneDisposed) return;
+  window.clearTimeout(clockTimer);
+  const live = !clockFrozen && turnMeters.size > 0;
+  const quotaOpen = document.getElementById('codex-quota-card')?.matches?.(':popover-open');
+  if (!live && !quotaOpen) return;
+  clockTimer = window.setTimeout(() => {
+    if (live) { updateQuietTimes(); paintRunningMeters(); updateLiveTimers(); }
+    if (quotaOpen) updateQuota();
+    scheduleClock();
+  }, 1000);
+}
+
+function startPanelTimers() {
+  if (paneDisposed) return;
+  panelStarted = true;
+  document.addEventListener?.('visibilitychange', syncPanelVisibility);
+  window.addEventListener('pagehide', () => { paneUnloaded = true; syncPanelVisibility(); });
+  window.addEventListener('pageshow', () => { paneUnloaded = false; syncPanelVisibility(); });
+  document.getElementById('codex-quota-card')?.addEventListener?.('toggle', scheduleClock);
+  if (typeof IntersectionObserver !== 'undefined') {
+    if (!isWebMode) {
+      paneObserver = new IntersectionObserver(entries => {
+        paneIntersecting = entries[entries.length - 1].isIntersecting;
+        syncPanelVisibility();
+      });
+      paneObserver.observe(document.documentElement);
+    }
+    railObserver = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const el = entry.target as HTMLElement;
+        if (!observedRails.has(el)) continue;
+        if (entry.isIntersecting) el.removeAttribute('data-offscreen');
+        else el.setAttribute('data-offscreen', '');
+      }
+    });
+    syncRailVisibility();
+  }
+  syncPanelVisibility();
+  schedulePoll();
+  scheduleClock();
+}
+
 async function pollNow(): Promise<void> {
   if (demoMode) return;
   const epoch = stateEpoch;
   const localeAtRequest = languageRevision;
-  if (document.hidden || choiceBusy || pollInFlight === epoch) return;
+  if (document.hidden || panelSuspended || paneDisposed || pollInFlight === epoch) return;
+  if (choiceBusy) { schedulePoll(); return; }
   pollInFlight = epoch;
   const pendingId = state.pending_choice?.dispatch_id || '';
   const pendingCheck = choiceChecks.get(pendingId);
   const conversation = hostConversation || viewedConversation || pendingCheck?.conversation;
   const check = pendingCheck?.conversation === conversation ? pendingCheck : undefined;
+  const requestedSession = pinnedTarget?.sessionId || selectedSid || '';
   let sentRefresh = false;
   try {
     let data: unknown;
     if (isWebMode) {
       const params = new URLSearchParams({last_fingerprint: lastFingerprint, query: searchQuery,
-        session_id: pinnedTarget?.sessionId || selectedSid || '', dispatch_id: pinnedTarget?.dispatchId || ''});
+        session_id: requestedSession, dispatch_id: pinnedTarget?.dispatchId || ''});
+      if (selectedSid) params.set('preview', '1');
       const deckConversation = viewedConversation ?? (searchQuery ? state.conversation_id : undefined);
       if (deckConversation != null) params.set('conversation_id', deckConversation);
       const resp = await fetch('/api/state?' + params, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
@@ -2402,9 +2638,10 @@ async function pollNow(): Promise<void> {
         arguments: {
           ...(conversation ? { conversation_id: conversation } : {}),
           ...(hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}),
+          ...(state.supports_history_previews && selectedSid ? {preview_history:true} : {}),
           last_fingerprint: check ? '' : lastFingerprint, all_history: allHistory, query: searchQuery, refresh_executors: sentRefresh,
           limit: allHistory ? 15 : 50, include_conversation_tasks: true,
-          session_id: pinnedTarget?.sessionId || selectedSid || '',
+          session_id: requestedSession,
           dispatch_id: check ? pendingId : pinnedTarget?.dispatchId || '',
         },
       });
@@ -2430,13 +2667,17 @@ async function pollNow(): Promise<void> {
         if (pinnedTarget?.dispatchId === pendingId) pinnedTarget = null;
       }
     }
+    quietPolls = data.changed === false ? Math.min(6, quietPolls + 1) : 0;
     applyIncoming(next, check?.focusOnStart === false);
+    if (selectedSid !== requestedSession && state.sessions?.some(s => s.session_id === selectedSid && s.history_preview)) {
+      window.setTimeout(() => { if (epoch === stateEpoch) void pollNow(); }, 0);
+    }
     setLiveBadge(true, "实时同步");
   } catch {
     if (sentRefresh) refreshExecutors = true;
     if (epoch === stateEpoch) setLiveBadge(false, "重连中");
   } finally {
-    if (pollInFlight === epoch) pollInFlight = null;
+    if (pollInFlight === epoch) { pollInFlight = null; schedulePoll(); }
   }
 }
 
@@ -3304,6 +3545,27 @@ function wireControls(): void {
     const selection = window.getSelection?.();
     if (feedUpdateDeferred && (!selection || selection.isCollapsed || !feed?.contains(selection.anchorNode))) render();
   });
+  function fillDisclosure(detail: HTMLDetailsElement) {
+    if (detail.matches('.step-box')) openDetail(detail);
+    if (detail.matches('.trace-drawer')) detail.querySelectorAll<HTMLDetailsElement>('.step-box[open]').forEach(openDetail);
+  }
+  feed?.addEventListener('click', event => {
+    const detail = (event.target as Element).closest('summary')?.parentElement as HTMLDetailsElement | null;
+    if (detail && !detail.open) fillDisclosure(detail);
+  });
+  feed?.addEventListener('toggle', event => {
+    const detail = event.target as HTMLDetailsElement;
+    if (detail.open && !detail.parentElement?.closest('details:not([open])')) fillDisclosure(detail);
+  }, true);
+  feed?.addEventListener('scroll', event => {
+    const el = event.target as HTMLElement;
+    if (!lastRenderedSid || !el.matches?.('.step-out, .diff-view, .prompt-full') || el.closest('details:not([open])')) return;
+    const key = el.closest<HTMLElement>('details[data-key]')?.dataset.key;
+    if (!key) return;
+    const saved = taskLogDetails.get(lastRenderedSid) || {open:[], inner:new Map<string, number>()};
+    saved.inner.set(scrollKey(el, key), el.scrollTop);
+    taskLogDetails.set(lastRenderedSid, saved);
+  }, true);
   feed?.addEventListener('focusout', event => {
     rememberEditor(event.target as HTMLTextAreaElement);
   });
@@ -3601,7 +3863,17 @@ function bindHost(host: App): void {
     app = newApp();
     bindHost(app);
   };
-  host.onteardown = () => { releasePanel?.cancelWaiting(); return {}; };
+  host.onteardown = () => {
+    if (host === app) {
+      paneDisposed = true;
+      syncPanelVisibility();
+      paneObserver?.disconnect();
+      railObserver?.disconnect();
+      observedRails.clear();
+      releasePanel?.dispose();
+    }
+    return {};
+  };
   host.ontoolinput = input => {
     const args = input.arguments;
     const methods = args?.monitor_upgrade_followup;
@@ -3834,22 +4106,14 @@ async function boot(): Promise<void> {
     if (!state.sessions || !state.sessions.length) {
       await pollNow();
     }
-    setInterval(() => void pollNow(), 800);
   } else if (app) {
     bindHost(app);
     setLiveBadge(false, "连接中");
     await pollNow();
-    setInterval(() => void pollNow(), 800);
   }
 
-  document.addEventListener?.('visibilitychange', () => { if (!document.hidden) { render(); void pollNow(); } });
-  setInterval(() => {
-    if (document.hidden) return;
-    updateQuota();
-    updateQuietTimes();
-    paintRunningMeters();
-    updateLiveTimers();
-  }, 1000);
+  startPanelTimers();
+
 }
 
 void boot();

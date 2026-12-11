@@ -97,9 +97,11 @@ def _state_limit(limit, conversation):
 
 
 def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, session_id="", dispatch_id="",
-                   fingerprint="", opened_at_ms=None, context=None, conversation="", query="", empty=False, deck_conversation="") -> dict:
+                   fingerprint="", opened_at_ms=None, context=None, conversation="", query="", empty=False, deck_conversation="", preview_history=False) -> dict:
     limit = _state_limit(limit, conversation)
     args = {"include_session_id": session_id, "include_dispatch_id": dispatch_id} if session_id or dispatch_id else {}
+    if preview_history:
+        args["preview_history"] = True
     if conversation:
         args["conversation"] = conversation
     if query:
@@ -111,7 +113,10 @@ def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, se
               "codex_quota": dashboard_server_loader.latest_codex_quota()} if empty
              else dashboard_server_loader.build_state(limit=max(0, min(limit, 200)), **args))
     if deck_conversation:
-        dashboard_server_loader.add_conversation_tasks(state, deck_conversation, max(0, min(limit, 200)), session_id, dispatch_id)
+        dashboard_server_loader.add_conversation_tasks(state, deck_conversation, max(0, min(limit, 200)), session_id, dispatch_id, preview_history=preview_history)
+    state["supports_history_previews"] = True
+    if preview_history and not dispatch_id:
+        dashboard_server_loader.history_previews(state, session_id)
     state.update(context or {})
     state["write_sandbox"] = routing.dispatch_sandbox("write")
     state.update(fingerprint=fingerprint or _fingerprint(limit, session_id, dispatch_id, context, conversation), changed=True)
@@ -409,6 +414,7 @@ def get_codex_state(
     include_conversation_tasks: Annotated[
         bool, Field(description="Include current-conversation tasks alongside the search or all-history results.")
     ] = False,
+    preview_history: Annotated[bool, Field(description="Return lightweight closed history items outside the focused session.")] = False,
 ) -> CallToolResult:
     try:
         if refresh_executors:
@@ -424,6 +430,8 @@ def get_codex_state(
         if query:
             context["history_query"] = query
         deck = cid if include_conversation_tasks and (all_history or query) else ""
+        if preview_history:
+            context["supports_history_previews"] = True
         fp = _fingerprint(limit, session_id, dispatch_id, [context, deck] if deck else context, scope)
         if fp == last_fingerprint:
             payload = {"language": preferred_language(), "changed": False, "fingerprint": fp, "server_time_ms": int(time.time() * 1000)}
@@ -431,7 +439,8 @@ def get_codex_state(
                 raise ValueError("Dashboard payload exceeds its byte budget")
             return CallToolResult(content=[TextContent(type="text", text="unchanged")], structuredContent=payload)
         state = _compact_state(limit=limit, session_id=session_id, dispatch_id=dispatch_id, fingerprint=fp, context=context,
-                               conversation=scope, query=query, empty=not cid and not all_history, deck_conversation=deck)
+                               conversation=scope, query=query, empty=not cid and not all_history, deck_conversation=deck,
+                               preview_history=preview_history)
     except Exception as exc:
         return _state_error(exc)
     return CallToolResult(

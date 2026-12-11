@@ -537,7 +537,10 @@ onDispose();
                                        status="running", dsh_model="", dsh_effort="",
                                        dsh_allow_subagents=0)
                         self.assertEqual(dispatch_worker.run_dsh(job_off, trace, diag), "completed")
-                        tools_off = {t["name"] for t in peer.requests[0].get("tools", [])}
+                        # DSH also streams auxiliary requests without tools. Their arrival order varies.
+                        agent_requests = [r for r in peer.requests if r.get("tools")]
+                        self.assertTrue(agent_requests, "DSH did not send a tool-enabled agent request")
+                        tools_off = {t["name"] for r in agent_requests for t in r["tools"]}
                         for forbidden in ("subagent", "subagent_fork", "send_message", "list_agents", "wait_agent", "agent_team", "workflow"):
                             self.assertNotIn(forbidden, tools_off)
 
@@ -547,7 +550,9 @@ onDispose();
                         trace = {"events": []}
                         job_on = dict(job_off, id="real-on", dsh_allow_subagents=1)
                         self.assertEqual(dispatch_worker.run_dsh(job_on, trace, diag), "completed")
-                        tools_on = {t["name"] for t in peer.requests[0].get("tools", [])}
+                        agent_requests = [r for r in peer.requests if r.get("tools")]
+                        self.assertTrue(agent_requests, "DSH did not send a tool-enabled agent request")
+                        tools_on = {t["name"] for r in agent_requests for t in r["tools"]}
                         self.assertIn("subagent", tools_on)
 
                 # 3. Live steer during real DSH tool execution.
@@ -558,7 +563,7 @@ onDispose();
                 peer.requests.clear()
                 steered_sent = threading.Event()
                 def on_stream(srv, req):
-                    if len(srv.requests) == 1 and req.get("tools"):
+                    if req.get("tools") and not steered_sent.is_set():
                         # Trigger a real built-in tool step while we submit a steer!
                         mcp_server.steer_monitor_dispatch("real-steer", "STEER_MARKER_42",
                                                           steer_id="s-real", conversation_id="chat")
@@ -583,8 +588,9 @@ onDispose();
                         status = dispatch_worker.run_dsh(job_row, trace, diag)
                 self.assertEqual(status, "completed")
                 self.assertTrue(steered_sent.is_set())
-                self.assertGreaterEqual(len(peer.requests), 2)
-                last_payload = json.dumps(peer.requests[-1]["messages"], ensure_ascii=False)
+                agent_requests = [r for r in peer.requests if r.get("tools")]
+                self.assertGreaterEqual(len(agent_requests), 2)
+                last_payload = json.dumps(agent_requests[-1]["messages"], ensure_ascii=False)
                 self.assertIn("STEER_MARKER_42", last_payload)
                 with routing.connection() as db:
                     self.assertEqual(db.execute("SELECT state FROM dispatch_steers WHERE steer_id='s-real'").fetchone()[0], "delivered")

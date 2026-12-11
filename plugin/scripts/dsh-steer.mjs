@@ -1,3 +1,4 @@
+import { watch } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -42,11 +43,14 @@ export function apply(ctx) {
   const expectedSession = process.env.AGCM_DSH_SESSION || '';
   let rootAgent = null;
   let timer = null;
+  let watcher = null;
   let draining = false;
+  let queued = false;
   const delivered = new Set();
 
   async function drain() {
-    if (draining || !rootAgent || ctx.get('agents')?.get(rootAgent.id) !== rootAgent) return;
+    if (draining) { queued = true; return; }
+    if (!rootAgent || ctx.get('agents')?.get(rootAgent.id) !== rootAgent) return;
     draining = true;
     try {
       const names = (await readdir(dir)).filter(n => n.startsWith('steer-') && n.endsWith('.json')).sort();
@@ -89,6 +93,7 @@ export function apply(ctx) {
       // Directory may be torn down during shutdown.
     } finally {
       draining = false;
+      if (queued) { queued = false; void drain(); }
     }
   }
 
@@ -97,12 +102,21 @@ export function apply(ctx) {
     if (expectedSession && agent.id !== expectedSession) return;
     if (!rootAgent) {
       rootAgent = agent;
-      timer = setInterval(() => { void drain(); }, 100);
+      try {
+        watcher = watch(dir, {persistent:false}, (_event, name) => {
+          if (!name || (name.startsWith('steer-') && name.endsWith('.json'))) void drain();
+        });
+        watcher.on('error', () => { watcher?.close(); watcher = null; });
+      } catch { /* The interval also covers filesystems without native notifications. */ }
+      void drain();
+      timer = setInterval(() => { void drain(); }, watcher ? 1000 : 100);
       timer.unref?.();
     }
   });
 
   ctx.on('dispose', () => {
+    watcher?.close();
+    rootAgent = null;
     if (timer) {
       clearInterval(timer);
       timer = null;

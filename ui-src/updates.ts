@@ -198,13 +198,15 @@ export function wireUpdates(call: Call) {
     control.hidden = false;
     control.onclick = () => void check(true);
   }
-  window.setInterval(() => void check(), SIX_HOURS);
+  const timer = window.setInterval(() => {
+    if (!document.hidden && document.documentElement?.dataset?.panelSuspended !== 'true') void check();
+  }, SIX_HOURS);
   document.addEventListener('visibilitychange', () => {
     showOffer();
     if (!document.hidden && Date.now() - lastCheck >= SIX_HOURS) void check();
   });
   window.addEventListener('pagehide', cancelWaiting);
-  return {cancelWaiting, redraw() {
+  return {cancelWaiting, dispose() { window.clearInterval(timer); cancelWaiting(); }, redraw() {
     draw();
     if (dialog.open) { offerPending = true; showOffer(); }
   }, opened() { if (Date.now() - lastCheck >= 60000) void check(); }};

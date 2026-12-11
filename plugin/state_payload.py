@@ -53,6 +53,32 @@ def _reply_preview(receipt, budget):
                               "values": [preview(v) for v in first["values"][:1]]}]}
 
 
+def history_previews(state, focus):
+    """Only opt-in panel clients can hydrate a history item when it is selected."""
+    if not focus:
+        return
+    for session in state.get("sessions", ()):
+        if session["session_id"] == focus or session.get("status") == "running":
+            continue
+        turns = session.get("turns", [])
+        if any(t.get("worker_running") or t.get("pending_questions") for t in turns):
+            continue
+        for turn in turns:
+            events = turn.get("events", [])
+            if len(events) < 24 and not any(
+                    len(e.get("output", "")) > 1024 or any(len(c.get("diff", "")) > 1024 for c in e.get("changes", ()))
+                    for e in events):
+                continue
+            # Terminal cards use the command count and latest failed command.
+            # Preserve exact counts even when older sources omit cmd_count.
+            turn.setdefault("cmd_count", sum(e.get("kind") == "command" for e in events))
+            failed = next((e for e in reversed(events) if e.get("kind") == "command" and
+                           (e.get("phase") == "error" or e.get("exit_code") not in (None, 0))), None)
+            turn["events"] = [{**failed, "output": ""}] if failed else []
+            turn["omitted_events"] = turn.get("omitted_events", 0) + len(events) - len(turn["events"])
+            session["history_preview"] = True
+
+
 def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
     if state.get("codex_quota") is None:
         state.pop("codex_quota", None)
@@ -201,7 +227,7 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
         if _payload_size(state) <= max_bytes:
             return state
     # At the smallest budgets preserve the focused turn, its action tokens and the poll fingerprint.
-    for key in ("language", "opened_at_ms", "server_time_ms", "write_sandbox"):
+    for key in ("supports_history_previews", "language", "opened_at_ms", "server_time_ms", "write_sandbox"):
         if key in state:
             state.pop(key)
             if _payload_size(state) <= max_bytes:
