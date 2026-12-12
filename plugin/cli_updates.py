@@ -126,6 +126,26 @@ def _update_directory(binary):
     return folder if _same(folder / binary.name, binary) else None
 
 
+def _installer_home(home, version):
+    # Windows PowerShell's Test-Path can reject a valid staged executable at
+    # MAX_PATH. Use the existing short spelling in the installer process only.
+    if sys.platform != "win32":
+        return home
+    staged = (Path(home) / "packages/standalone/releases" / f".staging.{version}-x86_64-pc-windows-msvc.4294967295"
+              / "codex-resources/codex-windows-sandbox-setup.exe")
+    if len(str(staged).encode("utf-16-le")) < 520:
+        return home
+    import ctypes
+    try:
+        short = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(home), short, len(short))
+        if 0 < length < len(short) and len(short.value) < len(str(home)) and _same(short.value, home):
+            return short.value
+    except (ValueError, OSError):
+        pass
+    return home
+
+
 def _run_update(binary, folder, version):
     # Give the child the same launcher that we verified. In particular, the
     # official installer must not detect npm or Desktop as a competing command.
@@ -133,7 +153,8 @@ def _run_update(binary, folder, version):
     for key in tuple(env):
         if key.startswith(("CODEX_MANAGED_BY_", "CODEX_INSTALL_")) or key == "CODEX_UPDATE_FROM_RELEASE":
             env.pop(key)
-    env.update(CODEX_NON_INTERACTIVE="1", CODEX_RELEASE=version, CODEX_INSTALL_DIR=str(folder),
+    env.update(CODEX_HOME=_installer_home(env["CODEX_HOME"], version),
+               CODEX_NON_INTERACTIVE="1", CODEX_RELEASE=version, CODEX_INSTALL_DIR=str(folder),
                PATH=str(folder) + os.pathsep + env.get("PATH", os.defpath))
     command = [str(binary), "update"]
     if os.name == "nt":

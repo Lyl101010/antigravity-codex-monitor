@@ -241,6 +241,22 @@ class CliUpdateTests(unittest.TestCase):
 
 
 class ReleaseSourceTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows PowerShell installer paths")
+    def test_long_home_may_only_use_an_alias_of_the_same_directory(self):
+        home = "C:\\" + "long-profile\\" * 12 + "codex"
+        short = "C:\\LONG~1\\codex"
+        def alias(path, buf, size):
+            self.assertEqual(path, home)
+            buf.value = short
+            return len(short)
+        with patch("ctypes.windll.kernel32.GetShortPathNameW", side_effect=alias), \
+                patch.object(cli, "_same", return_value=True) as same:
+            self.assertEqual(cli._installer_home(home, "0.177.3"), short)
+            same.assert_called_once_with(short, home)
+            same.return_value = False
+            self.assertEqual(cli._installer_home(home, "0.177.3"), home)
+            self.assertEqual(cli._installer_home("C:\\normal", "0.177.3"), "C:\\normal")
+
     def test_child_installer_is_bound_to_confirmed_version_and_existing_launcher(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory).resolve() / "bin"
