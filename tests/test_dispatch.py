@@ -2101,6 +2101,16 @@ class GitWorkspaceTests(unittest.TestCase):
                 self.assertFalse((docs / "guide").exists())
                 self.assertFalse((docs / "new").exists())
                 self.assertEqual(git(repo, "status", "--porcelain", "-z").stdout, before)
+                if cone and initial == ".":
+                    git(repo, "sparse-checkout", "disable")
+                    (repo / "private/secret").write_bytes(b"full source")
+                    full = dispatch_workspace.working_directory(dict(job, id="full", cwd=str(repo)))
+                    self.assertEqual(full, checkout)
+                    self.assertEqual((full / "private/secret").read_bytes(), b"full source")
+                    self.assertFalse((docs / "guide").exists())
+                    self.assertFalse((docs / "new").exists())
+                    self.assertEqual((full / "app/code").read_bytes(), b"worker")
+                    self.assertEqual(git(full, "show", ":app/code").stdout, b"staged by worker")
 
     def test_sparse_main_repo_create_and_extend_checkout(self):
         git = dispatch_workspace.git

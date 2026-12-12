@@ -603,7 +603,11 @@ def expand_sparse_scope(repo, target, scope):
         return set()
 
     cone = git_bool(target, "core.sparseCheckoutCone")
-    if cone and (not source or git_bool(repo, "core.sparseCheckoutCone")):
+    if not source and scope == Path(".") and git_bool(target, "extensions.worktreeConfig"):
+        # In cone mode adding "." only selects top-level files. Follow a
+        # full source checkout only for root dispatches with private settings.
+        git(target, "sparse-checkout", "disable")
+    elif cone and (not source or git_bool(repo, "core.sparseCheckoutCone")):
         # Feed Git its own quoted directory list. 'add' respects previously
         # selected paths and the worker's staged, modified and deleted files.
         dirs = git(repo, "-c", "core.quotePath=false", "sparse-checkout", "list").stdout if source else b".\n"
