@@ -5,7 +5,9 @@ description: Automated deployment, verification, and uninstallation contract for
 
 # Antigravity Codex Monitor — AI Agent 部署契约
 
-本文件面向执行自动安装的 AI Agent（Antigravity / Claude Code / Codex / Cursor 等）。仓库内已预编译单文件前端 `plugin/ui/app.html`，**最终用户安装全程无需 Node.js / npm**，只需 Python 3.10+（含 `mcp` 包）与至少一个可用的本机执行器（Codex CLI 或 DeepSeek Harness）。
+本指引供 Antigravity、Claude Code、Codex、Cursor 等自动安装插件时使用。面板已预编译为 `plugin/ui/app.html`，安装 Monitor 只需 Python 3.10+（含 `mcp` 包）和至少一个可用的本机执行器（Codex 或 DeepSeek Harness），无需 Node.js 或 npm。
+
+**Windows 已安装微软商店版（Microsoft Store）Codex 时，无需额外安装 Codex CLI。** Monitor v2.7.3 起能自动识别桌面端自带的 CLI。即使终端找不到 `codex` 命令，也应先运行下方的环境检查。
 
 [English installation guide](./INSTALL_SKILL.en.md)。安装提示默认使用中文，添加 `--lang en` 可查看英文提示。面板语言可安装后单独切换。
 
@@ -24,14 +26,22 @@ python install.py doctor --json
 重点检查输出字段：
 1. `python`：探测可用的 Python 解释器及 `mcp` 版本，支持 `mcp` 1.x（`FastMCP`）和 2.x（`MCPServer`）。
    - 若为 `null`：引导用户在目标 Python 环境中在仓库目录执行 `python -m pip install -r requirements.txt`（或指定已装好 `mcp` 的解释器路径 `--python "<path>"`），不要强行写入不可用的解释器。
-若 `major_upgrade` 有值，单独向用户说明当前版本、目标版本以及 DSH 是 2.x 新增的可选执行器。只使用 Codex 的用户可以照常升级。首次安装和 2.x 内的小更新不显示这个跨版提醒。
+   - 若 `major_upgrade` 有值，单独向用户说明当前版本、目标版本以及 DSH 是 2.x 新增的可选执行器。只使用 Codex 的用户可以照常升级。首次安装和 2.x 内的小更新不显示这个跨版提醒。
 
-2. `codex` 和 `dsh` 分别表示检测到的可执行文件路径。安装并配置要使用的执行器。首次派单会直接使用唯一检测到的执行器，两者都可用时才弹出选择框。
-   自定义安装会按系统安装记录和 npm 全局前缀检测。若便携版仍未找到，可在 Monitor MCP 环境中设置对应的 `ANTIGRAVITY_MONITOR_CODEX_PATH` 或 `ANTIGRAVITY_MONITOR_DSH_PATH`，值为 CLI 文件的绝对路径。
-   - **Windows 找不到 `codex` 时提醒**：若 `doctor` 未检测到可用 Codex（例如只安装了桌面端），引导安装独立 Codex CLI（`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` 或 `npm install -g @openai/codex`）；插件复用本机 Codex 登录态，可用 `codex login status` 检查，未登录时引导运行 `codex login`。
+2. 检查 `executors.codex.available` 和 `executors.dsh.available`。只有一个执行器可用时，首次派单直接使用它。两者都可用时，用户可在首次派单时选择。
+   - 若 `executors.codex.available` 为 `true`，直接使用检测到的 CLI，跳过独立版安装。顶层的 `codex` 和 `codex_version` 分别给出实际路径和版本。需要核对登录状态时，用该路径运行 `login status`。未登录时，引导用户用同一路径运行 `login`。
+   - 若用户要使用 Codex 且检测失败，先查看 `executors.codex.reason`，检查 `ANTIGRAVITY_MONITOR_CODEX_PATH` 是否指向已失效的旧商店路径。若路径已失效，提醒用户清除旧设置后再运行 `doctor`。内置 CLI 随桌面应用更新，无需固定带版本号的路径。仍无可用 CLI 时，再提供 [独立版安装指南](https://developers.openai.com/codex/cli/)。
+   - 对于未自动识别的便携版，在 Monitor MCP 环境中将 `ANTIGRAVITY_MONITOR_CODEX_PATH` 或 `ANTIGRAVITY_MONITOR_DSH_PATH` 设为对应可执行文件的绝对路径。
 3. `standalone_skill_conflict` 为 `true` 时，安装器会保留已有的独立 `codex-worker` 并跳过同名兼容入口。Monitor 派单统一使用内置的 `monitor-dispatch`。若用户有自定义派单规则引用旧名称，提示更新该引用。
 
 Python 3.10 至 3.13 读取压缩日志需要 `backports.zstd`。在选定的解释器中执行 `python -m pip install -r requirements.txt` 可安装全部依赖。安装器也会检查压缩日志模块，并在缺少时用同一解释器补装。
+
+在 Windows PowerShell 中，可直接用检测到的路径检查 Codex 登录状态。只使用 DSH 时可跳过。
+
+```powershell
+$report = python install.py doctor --json | ConvertFrom-Json
+if ($report.executors.codex.available) { & $report.codex login status }
+```
 
 ## Step 2：安装插件
 

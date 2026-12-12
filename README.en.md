@@ -22,6 +22,7 @@
 
 During a task, the panel reads local state about every 0.8 seconds. When idle, it gradually backs off to 4.8 seconds. Hiding the panel pauses polling, and reopening it requests fresh state immediately. These reads use **no extra model tokens**. Built as a native **MCP App** with **no `.asar` patching and no CDP injection**, so Antigravity client updates never break your setup.
 
+> **Installed Codex from the Microsoft Store on Windows? You can skip the separate CLI installation.** Monitor v2.7.3 and later automatically detect the CLI bundled with the desktop app.<br>
 > 🤖 **Want your AI agent to install it for you?** See [`INSTALL_SKILL.en.md`](./INSTALL_SKILL.en.md) or jump to [One-Prompt Agent Install](#option-1-let-antigravity-install-it-for-you-recommended).<br>
 > 💡 **Want to click around first?** Try the zero-install [Live Interactive Demo (Light Codex)](https://lyl101010.github.io/antigravity-codex-monitor/?lang=en) / [Dark DSH Theme](https://lyl101010.github.io/antigravity-codex-monitor/?theme=dark&lang=en), or open `plugin/ui/app.html?demo=1&lang=en` locally in any browser.
 
@@ -101,13 +102,15 @@ Panel choices and explicit user instructions take priority. One-off model reques
 ### Prerequisites
 1. **Google Antigravity 2.x** desktop app
 2. **Python 3.10+** (the UI is precompiled into a single `app.html`—**no Node.js required**)
-3. **At least one local executor**: official **Codex CLI** (signed in) or **DeepSeek Harness** (`dsh headless` configured)
+3. Choose a local executor. For **Codex**, sign in to Codex Desktop (Microsoft Store on Windows or the macOS app) or the standalone Codex CLI. For **DeepSeek Harness**, configure `dsh headless`.
 
 > 💡 **Panel Language & Codex Desktop FAQ**:
 > - **Switching the panel to English**: On first launch the panel opens in Simplified Chinese. Click **Language / 语言 → English** in the wide toolbar (or **`⋯` → Language / 语言 → English** in a narrow side pane). Your choice applies across all local chats and persists across upgrades.
-> - **How does Monitor choose a CLI on Windows?** Monitor finds Codex from the Microsoft Store automatically, even after Store updates. Model discovery and dispatch both use the latest stable CLI from the official standalone installation and Codex Desktop. If only a prerelease works, Monitor can use it. An explicit `ANTIGRAVITY_MONITOR_CODEX_PATH` or custom PATH entry takes priority. If you pinned an outdated Store path, clear that setting and restart Monitor MCP. Run `python install.py doctor --lang en` to check the path and version. If no CLI is found, install Codex CLI via `powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` or `npm install -g @openai/codex`.
+> - **Already have Codex from the Microsoft Store?** Go straight to installing Monitor. Monitor can find the bundled CLI even if your terminal cannot find `codex`. Run `python install.py doctor --lang en` in the extracted folder to see the selected path and version.
+> - **Have multiple versions on Windows?** Monitor uses the newest working stable CLI for both model discovery and dispatch. If only a prerelease works, Monitor can use it. An explicit `ANTIGRAVITY_MONITOR_CODEX_PATH` or custom PATH entry takes priority. If you pinned an outdated Store path, clear that setting and restart Monitor MCP.
+> - **Need a separate CLI?** See the [official Codex CLI installation guide](https://developers.openai.com/codex/cli/).
 > - **macOS users**: Official `Codex.app` bundles an internal `codex` binary that Monitor auto-detects.
-> - **Sign-in & Codex Desktop sync**: Monitor never handles credentials itself—it reuses your local `codex login` session. Because sessions run through `codex app-server`, dispatched chats also appear in Codex Desktop under the matching workspace project (or the fallback `Monitor 派单` group for scratch folders).
+> - **Sign-in & Codex Desktop sync**: Monitor reuses your local Codex sign-in. Because sessions run through `codex app-server`, dispatched chats also appear in Codex Desktop under the matching workspace project (or the fallback `Monitor 派单` group for scratch folders).
 
 <details>
 <summary><strong>🔑 Using DeepSeek Harness (DSH)? Click for credentials & portable path setup</strong></summary>
@@ -139,9 +142,9 @@ Pick the case that matches your machine:
 
 Paste this prompt into Antigravity:
 
-> Clone `https://github.com/Lyl101010/antigravity-codex-monitor.git`, read `INSTALL_SKILL.en.md`, and run `python3 -m pip install -r requirements.txt`, `python3 install.py doctor --lang en --json`, `python3 install.py install --lang en --json`, and `python3 install.py verify --lang en --json` to deploy and verify the plugin.
+> Clone `https://github.com/Lyl101010/antigravity-codex-monitor.git`, read `INSTALL_SKILL.en.md`, and run `python3 -m pip install -r requirements.txt`, `python3 install.py doctor --lang en --json`, `python3 install.py install --lang en --json`, and `python3 install.py verify --lang en --json` to deploy and verify the plugin. If `executors.codex.available` is `true`, use the detected CLI and skip the standalone installation.
 
-### Option 2: Manual CLI Install
+### Option 2: Install Monitor Manually
 
 Clone the repo or download and extract the latest `.zip` from [Releases](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest), then run:
 
@@ -175,6 +178,8 @@ After installing, updating, or editing `mcp_config.json`, reload the server in 3
 ## Updating Monitor
 
 **With ChatGPT sign-in, GPT-6.3 Astra requires Codex CLI 0.177.1 or later.** [See OpenAI’s version requirements](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex). The badge at the bottom of the panel shows the CLI version Monitor uses. It changes color and says **Update available** when a newer stable version is available. Click the bottom-left badge to check only the CLI. **Check for updates** in the toolbar or menu checks only Monitor and briefly displays its version if it is up to date.
+
+**If you only use Codex from the Microsoft Store, update the desktop app.** The bundled CLI may differ from the latest standalone release. You can skip the standalone installation even if Monitor shows **Update available**.
 
 Updating Monitor leaves the CLI unchanged by default. For an official standalone installation with its standard launcher, choose **Update Codex CLI** or enable **Auto-update the standalone CLI when idle**. Once enabled, opening the panel and periodic checks run `codex update` when an update is available and no tasks are running. The bundled Desktop CLI stays untouched. For npm, Homebrew, custom paths, or a missing standard launcher, use the original installation method.
 

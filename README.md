@@ -22,6 +22,7 @@
 
 任务运行时，面板约每 0.8 秒从本机刷新状态。长时间空闲时，间隔逐步延长至 4.8 秒。收起面板会暂停查询，重新展开会立即刷新。**面板刷新不额外消耗模型额度**；走原生 MCP App 规范，**不改 `.asar`、不搞 CDP 注入**，Antigravity 客户端怎么升级都照样稳。
 
+> **Windows 上已装微软商店版 Codex？无需额外安装 Codex CLI。** Monitor 从 v2.7.3 起会自动识别桌面端自带的 CLI。<br>
 > 🤖 **想让 AI 直接帮你装？** 看 [`INSTALL_SKILL.md`](./INSTALL_SKILL.md) 或跳到下方 [复制一句话一键安装](#方式一让-antigravity-帮你一键装推荐)。<br>
 > 💡 **还没装也想先点着玩？** 直接点开浏览器 [在线交互面板（浅色 Codex）](https://lyl101010.github.io/antigravity-codex-monitor/) / [深色 DSH 视角](https://lyl101010.github.io/antigravity-codex-monitor/?theme=dark)，或克隆仓库后用浏览器打开 `plugin/ui/app.html?demo=1`。
 
@@ -101,14 +102,15 @@ Monitor 使用内置的 `monitor-dispatch` 技能。安装器会保留独立的 
 ### 装之前确认 3 件事
 1. **Google Antigravity 2.x** 桌面端
 2. **Python 3.10+**（前端已预编译为单文件 `app.html`，**不需要装 Node.js**）
-3. **至少装好一个执行器**：官方 **Codex CLI**（已登录）或 **DeepSeek Harness**（已配置好可运行 `dsh headless`）
+3. 准备一个可用的执行器。使用 **Codex** 时，可选已登录的桌面端（Windows 微软商店版或 macOS 版）或独立版 Codex CLI。使用 **DeepSeek Harness** 时，配置好 `dsh headless` 即可。
 
 > 💡 **语言切换 & Codex 桌面端常见疑问**：
 > - **面板中英切换**：首次打开默认简体中文。宽面板点顶栏 **Language / 语言**，窄侧栏点 **`⋯` → Language / 语言** 即可切英文，本机各对话共用且升级保留。
-> - **Windows 上如何选择 Codex CLI？** Monitor 会自动识别 Microsoft Store 版 Codex，商店更新后无需手动改路径。读取模型和派单时，Monitor 从官方独立版和桌面端自带的 CLI 中选择最新的正式版。只有预发布版可用时，也可以使用它。手动指定的 `ANTIGRAVITY_MONITOR_CODEX_PATH` 和自定义 PATH 入口优先。如果之前手动指定了已失效的商店版本路径，请清除该设置并重启 Monitor MCP。运行 `python install.py doctor` 可查看实际路径和版本。<br>
->   免 Node.js 官方脚本：`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` ｜ 或 `npm install -g @openai/codex`
+> - **Windows 已装 Microsoft Store 版 Codex？** 直接安装 Monitor 即可。即使终端找不到 `codex` 命令，Monitor 也能自动查找桌面端自带的 CLI。在解压目录运行 `python install.py doctor`，可查看实际选用的路径和版本。
+> - **Windows 同时装了多个版本？** 读取模型和派单都优先使用最新的可用正式版。只有预发布版可用时，Monitor 会选用它。手动设置的 `ANTIGRAVITY_MONITOR_CODEX_PATH` 和自定义 PATH 入口优先。若手动指定的商店路径已失效，清除旧设置后重启 Monitor MCP。
+> - **需要单独安装 CLI 时**，可参考 [Codex CLI 官方安装指南](https://developers.openai.com/codex/cli/)。
 > - **macOS 用户**：官方 `Codex.app` 自带内置 CLI，插件会自动探测。
-> - **登录态与桌面端会话同步**：插件**无需单独登录**，直接复用本机 `codex login` 登录态；由于底层通过 `codex app-server` 创建原生会话，派单对话可在 Codex 桌面端同步打开，自动归入对应项目或「Monitor 派单」分组。
+> - **登录态与桌面端会话同步**：Monitor 复用本机 Codex 登录状态。派单通过 `codex app-server` 创建原生会话，可在 Codex 桌面端的对应项目或「Monitor 派单」分组里打开。
 
 <details>
 <summary><strong>🔑 使用 DeepSeek Harness（DSH）？点这里看凭据与便携版路径配置</strong></summary>
@@ -140,7 +142,7 @@ Monitor 使用内置的 `monitor-dispatch` 技能。安装器会保留独立的 
 
 把下面这段话直接发给 Antigravity，它会自动完成克隆、环境体检、安装和真实 MCP 握手验收：
 
-> 请帮我克隆 `https://github.com/Lyl101010/antigravity-codex-monitor.git`，阅读仓库内的 `INSTALL_SKILL.md`，然后依次执行 `python -m pip install -r requirements.txt`、`python install.py doctor --json`、`python install.py install --json` 和 `python install.py verify --json` 完成部署验收。
+> 请帮我克隆 `https://github.com/Lyl101010/antigravity-codex-monitor.git`，阅读仓库内的 `INSTALL_SKILL.md`，然后依次执行 `python -m pip install -r requirements.txt`、`python install.py doctor --json`、`python install.py install --json` 和 `python install.py verify --json` 完成部署验收。如果 `executors.codex.available` 为 `true`，直接使用检测到的 CLI，跳过独立版安装。
 
 ### 方式二：手动命令行安装
 
@@ -183,6 +185,8 @@ python install.py verify
 ## 更新 Monitor
 
 **使用 ChatGPT 登录时，GPT-6.3 Astra 需要 Codex CLI 0.177.1 或更高版本。** [查看 OpenAI 的版本要求](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)。面板底部显示 Monitor 实际使用的 CLI 版本。有新版时，标识会变色并显示「有新版」。点击左下角「Codex CLI」只检查 CLI 更新。右上角「检查更新」只检查 Monitor 插件，插件已是最新版时会短暂显示版本提示。
+
+**只装了微软商店版 Codex 时，更新桌面应用即可。** 桌面应用自带的 CLI 可能与独立版的最新版本不同。面板显示「有新版」时，无需为了这条提示另装 CLI。
 
 升级 Monitor 时，CLI 默认保持原样。对于保留标准启动入口的官方独立版，可点击「更新 Codex CLI」，或勾选「空闲时自动更新 Codex CLI 独立版」。启用后，打开面板及定期检查时会在没有运行中任务的情况下执行 `codex update`。桌面端自带的 CLI 不会被覆盖。使用 npm、Homebrew、自定义路径，或缺少标准启动入口的用户请用原安装方式更新。
 

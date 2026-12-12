@@ -4,6 +4,8 @@
 
 Download the plugin ZIP for the release and extract it. The panel is prebuilt. The separate `monitor-update.json` asset supplies the version, ZIP URL and release notes to the panel when GitHub limits update queries. Manual installation uses the ZIP alone.
 
+**If you installed Codex from the Microsoft Store on Windows, you do not need to install Codex CLI separately.** Monitor v2.7.3 and later detect the CLI bundled with the desktop app even if your terminal cannot find `codex`.
+
 ## Check the environment
 
 Run the following commands in the extracted directory with Python 3.10 or later. On Windows, use `python` or `py -3` in place of `python3`. If your system Python is externally managed, create a virtual environment, use its Python for every command and keep it after installation.
@@ -13,7 +15,20 @@ python3 -m pip install -r requirements.txt
 python3 install.py doctor --lang en --json
 ```
 
-Check that the report lists a Python interpreter with MCP and at least one working executor, Codex CLI or DeepSeek Harness. For a portable CLI, set `ANTIGRAVITY_MONITOR_CODEX_PATH` or `ANTIGRAVITY_MONITOR_DSH_PATH` to its absolute executable path in the Monitor MCP environment. For Codex, check the local sign-in with `codex login status`. Monitor dispatches use the bundled `monitor-dispatch` skill. A standalone `codex-worker` is preserved and the installer omits the legacy alias in that case. Point any custom Monitor delegation rules at `monitor-dispatch`.
+Check that the report lists a Python interpreter with MCP and at least one available executor. Look at `executors.codex.available` and `executors.dsh.available`.
+
+If `executors.codex.available` is `true`, use the detected CLI and skip the standalone installation. The top-level `codex` and `codex_version` fields show the selected path and version. To check sign-in on Windows, use that path in PowerShell. Skip this step if you only use DSH.
+
+```powershell
+$report = python install.py doctor --lang en --json | ConvertFrom-Json
+if ($report.executors.codex.available) { & $report.codex login status }
+```
+
+If sign-in is required, run `login` with that same executable. If Codex is needed but detection fails, read `executors.codex.reason` and check whether `ANTIGRAVITY_MONITOR_CODEX_PATH` points to an outdated Store path. If the path is stale, ask the user to clear that override and run `doctor` again. The bundled CLI updates with the desktop app, so leave its versioned path unpinned. If no usable CLI is available, see the [standalone installation guide](https://developers.openai.com/codex/cli/).
+
+For an undetected portable CLI, set `ANTIGRAVITY_MONITOR_CODEX_PATH` or `ANTIGRAVITY_MONITOR_DSH_PATH` to its absolute executable path in the Monitor MCP environment.
+
+Monitor dispatches use the bundled `monitor-dispatch` skill. The installer preserves an existing standalone `codex-worker` and omits the legacy alias in that case. Point any custom Monitor delegation rules at `monitor-dispatch`.
 
 ## Install or upgrade
 
