@@ -1,5 +1,6 @@
 from monitor_language import active_language, localize, preferred_language, save_language
 import conversation_delete
+import codex_context
 import routing
 import updates
 import cli_updates
@@ -679,7 +680,8 @@ def rollout_lines(stream, summary_only):
         if not summary_only or any(marker in line for marker in (
                 '"turn_context"', '"task_started"', '"task_complete"', '"turn_aborted"',
                 '"thread_settings_applied"', '"UserMessage"', '"AgentMessage"', '"session_meta"',
-                '"user_message"', '"agent_message"', '"message"', '"token_count"')):
+                '"user_message"', '"agent_message"', '"message"', '"token_count"',
+                '"compacted"', '"context_compacted"', '"ContextCompaction"', '"contextCompaction"')):
             yield line
 
 
@@ -861,6 +863,11 @@ def _parse_rollout(path_str, stream, *, summary_only=False, checkpoint=None, reu
         ts = obj.get("timestamp")
         pl = obj["payload"]
 
+        if t == "compacted":
+            if current:
+                codex_context.compaction(current, "replaced", to_epoch_ms(ts))
+            continue
+
         if t == "session_meta":
             paginated = pl.get("history_mode") == "paginated"
             continue
@@ -919,6 +926,9 @@ def _parse_rollout(path_str, stream, *, summary_only=False, checkpoint=None, reu
                 tr = ensure_turn(tid, ts, new=anonymous_turn and not tid and
                                  (current["status"] != "running" or bool(current["prompt"] and current["final_message"])))
                 tr["started_at"] = ts
+                codex_context.record_usage(tr, None, pl.get("model_context_window"), to_epoch_ms(ts))
+            elif sub == "context_compacted" and current:
+                codex_context.compaction(current, "legacy", to_epoch_ms(ts))
             elif sub == "thread_settings_applied":
                 ts_obj = pl.get("thread_settings") or {}
                 model = ts_obj.get("model")
@@ -937,6 +947,11 @@ def _parse_rollout(path_str, stream, *, summary_only=False, checkpoint=None, reu
                     current["effort"] = last_effort
             elif sub in ("item_started", "item_completed"):
                 item = pl.get("item") or {}
+                if item.get("type") in ("ContextCompaction", "contextCompaction"):
+                    if current and (not pl.get("turn_id") or pl.get("turn_id") == current["turn_id"]):
+                        codex_context.compaction(current, "started" if sub == "item_started" else "completed",
+                                                 to_epoch_ms(ts), item.get("id"))
+                    continue
                 if sub == "item_started" and (item.get("type") != "CommandExecution" or not item.get("id")):
                     continue
                 tr = ensure_turn(pl.get("turn_id"), ts)
@@ -1038,14 +1053,18 @@ def _parse_rollout(path_str, stream, *, summary_only=False, checkpoint=None, reu
                     cached = usage.get("cached_input_tokens", 0) or 0
                     out = usage.get("output_tokens", 0) or 0
                     reas = usage.get("reasoning_output_tokens", 0) or 0
-                    tot = usage.get("total_tokens", inp + out) or 0
+                    tot = usage.get("total_tokens")
+                    if tot is None and type(usage.get("input_tokens")) is int and type(out) is int:
+                        tot = inp + out
+                    if info.get("last_token_usage"):
+                        codex_context.record_usage(current, tot, info.get("model_context_window"), to_epoch_ms(ts))
                     current["tokens"] = {
                         "scope": "request" if info.get("last_token_usage") else "session",
                         "input": inp,
                         "cached": cached,
                         "output": out,
                         "reasoning": reas,
-                        "total": tot,
+                        "total": tot if tot is not None else inp + out,
                     }
             elif sub in ("task_complete", "turn_aborted"):
                 tid = (pl.get("turn_attribution") or {}).get("turn_id") or pl.get("turn_id")

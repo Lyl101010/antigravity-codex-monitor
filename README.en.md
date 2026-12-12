@@ -54,6 +54,8 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
   Warm amber for Codex, signature blue for DSH. Pace adapts dynamically from the task description, similar completed runs, and live work. With **Auto-follow** enabled, the progress bar stays pinned above growing command logs and brightens on completion before revealing the summary.
 - **Live Commands, Highlighted Diffs & Token Breakdown**<br>
   Expand live shell/PowerShell output, syntax-highlighted source & Markdown reads, and red/green diffs. Audit the real dispatcher and executor models, reasoning effort, and input/output/cached token totals at a glance—and page through truncated long prompts or replies inline.
+- **Codex context usage**<br>
+  Expand the meter above the task to see tokens used, remaining space, the window size, the last update time and compactions this turn. Monitor uses the latest usage and window size reported by Codex. It highlights 70% and 85% usage. Codex determines when to compact. If the window size is missing, the usual token breakdown stays available.
 - **Conversation-Scoped Focus & Global History Search**<br>
   Opens on the current chat's tasks by default; switch to **All History** to search across projects or inspect standalone Codex runs started in your terminal (even in narrow side panes).
 
@@ -76,6 +78,7 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
 
 - **Parallel Dispatches & Isolated Git Worktrees**<br>
   - **Concurrent Git worktrees**: Split frontend and backend work into parallel dispatches from a single Antigravity chat—new write tasks automatically spin up isolated Git worktrees carrying over your **uncommitted edits/deletions/new files** and **initialized submodules** (Git 2.42+ required before a repo's first commit), or promote seamlessly from a read-only inspection into an isolated writable checkout.
+  - **Sparse checkouts** carry over newly included files when you dispatch to a newly selected directory in the same chat. Existing worktree edits, staged changes and deletions stay in place.
   - **Plain-folder concurrency**: Run concurrent tasks on distinct subdirectories/files in non-Git folders (e.g., `frontend/` vs `backend/`); no-workspace chats share one clean scratch directory across both executors.
 - **Instant Stop, Safe Cleanup & Opt-In In-Panel Updates**<br>
   Stop any running or queued dispatch from its row menu (**`⋮` → Stop task immediately**) or straight from chat (`cancel_monitor_dispatch`), and permanently delete finished dispatch sessions after reviewing a clear scope preview. Opening the panel checks GitHub Releases automatically (and every 6 hours while open), downloading only after you click **Update to v…** and waiting safely for active tasks to finish.

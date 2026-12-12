@@ -990,6 +990,14 @@ ${dshLicense}
         </button>
       </div>
     </header>
+    <details id="codex-context" hidden>
+      <summary>
+        <span class="ctx-label"></span><strong></strong>
+        <meter min="0" max="100" aria-label="上下文占用"></meter>
+        <span class="ctx-size"></span><span class="ctx-hint"></span>
+      </summary>
+      <div class="ctx-details"><div class="ctx-counts"></div><div class="ctx-info"></div></div>
+    </details>
 
     <div id="empty-model-actions" role="group" aria-labelledby="empty-model-label" hidden>
       <span id="empty-model-label">新对话的默认模型</span>

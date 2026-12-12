@@ -203,6 +203,48 @@
 }
 
 /* Usage stays with its executor, including when the compact toolbar hides session metadata. */
+#codex-context {
+  --usage-color: var(--sage);
+  flex: none; min-width: 0; color: var(--ink-2); border-bottom: 1px solid var(--border-soft);
+  font: 12px/1.5 var(--sans); font-variant-numeric: tabular-nums;
+}
+#codex-context[data-tone="warn"] { --usage-color: var(--amber); }
+#codex-context[data-tone="high"] { --usage-color: var(--crimson); }
+#codex-context summary {
+  display: flex; align-items: center; gap: 9px; cursor: pointer; list-style: none;
+  min-height: 32px; padding: 4px 20px; white-space: nowrap;
+}
+#codex-context summary:hover { background: var(--surface-warm); }
+#codex-context summary:focus-visible { outline: 2px solid var(--ag-accent); outline-offset: -2px; }
+#codex-context summary::-webkit-details-marker { display: none; }
+#codex-context summary::after {
+  content: ""; width: 5px; height: 5px; flex: none; margin: -3px 2px 0 1px;
+  border: solid currentColor; border-width: 0 1.4px 1.4px 0; transform: rotate(45deg);
+}
+#codex-context[open] summary::after { transform: translateY(3px) rotate(225deg); }
+#codex-context strong, #codex-context .ctx-hint { color: var(--usage-color); font-weight: 600; }
+#codex-context .ctx-hint:empty, #codex-context .ctx-size:empty { display: none; }
+#codex-context meter {
+  flex: 1; min-width: 16px; height: 5px; appearance: none; border: none;
+  border-radius: 8px; overflow: hidden; background: var(--border);
+}
+#codex-context meter::-webkit-meter-bar { background: var(--border); border: none; }
+#codex-context meter::-webkit-meter-optimum-value { background: var(--usage-color); border-radius: 8px; }
+#codex-context meter::-moz-meter-bar { background: var(--usage-color); border-radius: 8px; }
+#codex-context meter[hidden] + .ctx-size + .ctx-hint { margin-left: auto; }
+#codex-context .ctx-details { padding: 0 20px 9px; overflow-wrap: anywhere; }
+#codex-context .ctx-counts { display: flex; flex-wrap: wrap; gap: 1px 16px; color: var(--ink); }
+#codex-context .ctx-info { margin-top: 3px; font-size: 11.5px; }
+@media (max-width: 780px) {
+  #codex-context summary { gap: 6px; padding-inline: 11px; font-size: 11.5px; }
+  #codex-context .ctx-details { padding-inline: 11px; }
+}
+@media (max-width: 420px) {
+  #codex-context summary:has(.ctx-hint:not(:empty)) .ctx-size { display: none; }
+}
+@media (max-width: 300px) {
+  #codex-context .ctx-size { display: none; }
+}
 .usage-details { font: 11.5px/1.65 var(--sans); color: var(--ink-2); min-width: 0; }
 .usage-details summary { width: fit-content; max-width: 100%; cursor: pointer; font-variant-numeric: tabular-nums; }
 .usage-details summary::marker { color: var(--ink-3); font-size: 9px; }
