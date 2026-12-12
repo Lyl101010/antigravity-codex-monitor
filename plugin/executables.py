@@ -56,10 +56,11 @@ def npm_prefix():
 
 
 def _store_package_version(package):
-    parts = package.split("_")
-    if len(parts) < 2 or not re.fullmatch(r"\d+(?:\.\d+)*", parts[1]):
-        return ()
-    return tuple(int(part) for part in parts[1].split("."))
+    # Match the Desktop package family, excluding resource packs, frameworks
+    # and packages from other publishers with the same display name.
+    match = re.fullmatch(r"OpenAI\.Codex_([0-9]{1,5}(?:\.[0-9]{1,5}){3})_[a-z0-9]+__2p2nqsd0c76g0",
+                         package, re.IGNORECASE)
+    return tuple(map(int, match.group(1).split("."))) if match else ()
 
 
 @lru_cache(maxsize=2)
@@ -73,12 +74,13 @@ def _windows_store_roots(refresh):
             for index in range(winreg.QueryInfoKey(parent)[0]):
                 try:
                     package = winreg.EnumKey(parent, index)
-                    if not package.lower().startswith("openai.codex_"):
+                    version = _store_package_version(package)
+                    if not version:
                         continue
                     with winreg.OpenKey(parent, package, 0, winreg.KEY_READ) as entry:
                         root = absolute(winreg.QueryValueEx(entry, "PackageRootFolder")[0])
-                        if root:
-                            matches.append((_store_package_version(package), root))
+                        if root and root.name.casefold() == package.casefold():
+                            matches.append((version, root))
                 except OSError:
                     continue
     except OSError:
@@ -259,13 +261,23 @@ def _installed_cli(name):
     return _first_cli(name, search_dirs(name, sys.platform), extensions)
 
 
+def _store_runtimes():
+    # Only the registered Store package owns this path. A portable installation
+    # can have an identical app/resources layout.
+    return tuple(root / "app/resources/codex.exe" for root in _windows_store_roots(int(time.monotonic() // 10)))
+
+
 def desktop_codex(path):
-    """An existing Desktop CLI can be on PATH even after more than two Desktop updates."""
+    """Recognize managed Desktop CLIs for both selection and standalone updates."""
     local = absolute(os.environ.get("LOCALAPPDATA"))
-    if not path or sys.platform != "win32" or not local:
+    if not path or sys.platform != "win32":
         return False
     binary = Path(path)
-    return bool(binary.name.lower() == "codex.exe" and binary.parent.parent == local / "OpenAI/Codex/bin"
+    if binary.name.lower() != "codex.exe":
+        return False
+    if binary.parent.name.lower() == "resources" and binary.parent.parent.name.lower() == "app":
+        return binary in _store_runtimes() and binary.is_file()
+    return bool(local and binary.parent.parent == local / "OpenAI/Codex/bin"
                 and re.fullmatch(r"[0-9a-fA-F]{16}", binary.parent.name)
                 and binary.with_name("codex-command-runner.exe").is_file() and binary.is_file())
 
@@ -303,14 +315,10 @@ def cached_codex_version(path):
         return codex_version(entry[2]) if entry else ""
 
 
-def _parse_stable_version(result):
-    match = re.fullmatch(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})", codex_version(result)) if result.get("available") else None
-    return tuple(map(int, match.groups())) if match else ()
-
-
-def _stable_version(path, *, timeout=2, info=None):
+def _managed_version(path, *, timeout=2, info=None):
     # Only called for native executables in the managed install locations.
-    return _parse_stable_version(_probe_path("codex", str(path), timeout=timeout, version_only=True, info=info))
+    result = _probe_path("codex", str(path), timeout=timeout, version_only=True, info=info)
+    return codex_version(result) if result.get("available") else ""
 
 
 def executable(name):
@@ -322,14 +330,12 @@ def executable(name):
         return path
     # Respect portable installations, npm shims and custom PATH entries. Desktop
     # and the standard standalone installer can ship different model catalogs.
-    refresh_tick = int(time.monotonic() // 10)
     standalone = (local / "Programs/OpenAI/Codex/bin/codex.exe", codex_home() / "packages/standalone/current/bin/codex.exe")
-    store = tuple(folder / "codex.exe" for folder in registered_dirs("codex", "win32", refresh_tick)
-                  if isinstance(folder, Path) and folder.name.lower() == "resources" and folder.parent.name.lower() == "app")
     primary = Path(path) if path else None
-    if primary and primary not in standalone and primary not in store and not desktop_codex(primary):
+    if primary and primary not in standalone and not desktop_codex(primary):
         return path
-    desktop = _desktop_runtimes(local / "OpenAI/Codex/bin", refresh_tick)
+    store = _store_runtimes()
+    desktop = _desktop_runtimes(local / "OpenAI/Codex/bin", int(time.monotonic() // 10))
     # The standard launcher and the current release can point to the same
     # executable. Probe a physical binary only once, even when it times out.
     seen = set()
@@ -352,16 +358,21 @@ def executable(name):
     # Leave time for model/list within its eight-second deadline. A failed,
     # malformed or prerelease primary must not hide another working stable CLI.
     version = ()
-    fallback = None
+    best = fallback = None
     for candidate, info in candidates:
-        result = _probe_path("codex", str(candidate), timeout=min(3 if candidate == primary else 2, 6 / len(candidates)),
-                             version_only=True, info=info)
-        other = _parse_stable_version(result)
+        timeout = min(3 if candidate == primary else 2, 6 / len(candidates))
+        label = _managed_version(candidate, info=info, timeout=timeout)
+        if not label:
+            continue
+        if "-" in label:
+            fallback = fallback or str(candidate)
+            continue
+        other = tuple(map(int, label.split(".")))
         if other > version:
-            path, version = str(candidate), other
-        elif fallback is None and result.get("available"):
-            fallback = str(candidate)
-    return path or fallback
+            best, version = str(candidate), other
+    # A path can exist even when its --version probe failed. Preserve that
+    # path for diagnostics only if no valid binary responded.
+    return best or fallback or path
 
 
 def codex_command(path, *, allow_custom=False):

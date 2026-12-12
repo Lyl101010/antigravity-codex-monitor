@@ -61,9 +61,9 @@ class ExecutableTests(unittest.TestCase):
         binary = self.make_cli("codex.exe")
         with patch.object(executables.time, "monotonic", return_value=10) as now, \
                 patch.object(executables, "_probe", return_value={"available": True, "version": "codex-cli 1.2.3"}) as probe:
-            executables._stable_version(binary)
+            executables._managed_version(binary)
             now.return_value = 80
-            self.assertEqual(executables._stable_version(binary), (1, 2, 3))
+            self.assertEqual(executables._managed_version(binary), "1.2.3")
             self.assertEqual(probe.call_count, 1)
             executables._probe_path("codex", str(binary))
             self.assertEqual(probe.call_count, 2)
@@ -71,7 +71,7 @@ class ExecutableTests(unittest.TestCase):
             binary.write_bytes(b"replacement")
             os.utime(binary, ns=(old.st_atime_ns, old.st_mtime_ns))
             probe.return_value = {"available": True, "version": "codex-cli 2.0.0"}
-            self.assertEqual(executables._stable_version(binary), (2, 0, 0))
+            self.assertEqual(executables._managed_version(binary), "2.0.0")
             self.assertEqual(probe.call_count, 3)
 
     @unittest.skipUnless(os.name == "nt", "Windows pnpm shims")
@@ -131,13 +131,13 @@ class ExecutableTests(unittest.TestCase):
         self.make_cli(runtime.parent / "codex-command-runner.exe")
         self.make_cli("OpenAI/Codex/bin/aaaaaaaaaaaaaaaa/codex.exe")  # stale, incomplete
         self.make_cli("OpenAI/Codex/bin/other/codex.exe")
-        portable = self.make_cli("portable/codex.exe")
+        portable = self.make_cli("portable/app/resources/codex.exe")
         versions = {standalone: "0.99.1", runtime: "0.102.0"}
         def probe(name, path, **kwargs):
             self.assertEqual(name, "codex")
             return {"available": True, "path": path, "version": "codex-cli " + versions[Path(path)]}
         with patch.object(sys, "platform", "win32"), patch.dict(os.environ, LOCALAPPDATA=str(self.root),
-                PATH=str(standalone.parent)), patch.object(executables, "registered_dirs", return_value=[]), \
+                PATH=str(standalone.parent)), patch.object(executables, "_windows_store_roots", return_value=()), \
                 patch.object(executables, "_probe", side_effect=probe) as read:
             self.assertEqual(executables.executable("codex"), str(runtime))
             self.assertEqual(executables.executable("codex"), str(runtime))
@@ -171,7 +171,7 @@ class ExecutableTests(unittest.TestCase):
         runtime = self.make_cli("OpenAI/Codex/bin/0123456789abcdef/codex.exe")
         self.make_cli(runtime.parent / "codex-command-runner.exe")
         with patch.object(sys, "platform", "win32"), patch.dict(os.environ, LOCALAPPDATA=str(self.root)), \
-                patch.object(executables, "registered_dirs", return_value=[]):
+                patch.object(executables, "_windows_store_roots", return_value=()):
             for primary, other in [(standalone, runtime), (runtime, standalone)]:
                 for invalid in (None, "bad", "0.180.0-beta.1"):
                     def fake(name, path, **kwargs):
@@ -190,6 +190,7 @@ class ExecutableTests(unittest.TestCase):
         self.make_cli(runtime.parent / "codex-command-runner.exe")
         with patch.object(sys, "platform", "win32"), patch.dict(os.environ, LOCALAPPDATA=str(self.root)), \
                 patch.object(executables, "registered_dirs", return_value=[]), \
+                patch.object(executables, "_windows_store_roots", return_value=()), \
                 patch.object(executables, "_probe", return_value={"available": True, "version": "codex-cli 1.0.0"}):
             self.assertEqual(executables.executable("codex"), str(runtime))
             with patch.dict(os.environ, ANTIGRAVITY_MONITOR_CODEX_PATH=str(self.root / "missing.exe")):
@@ -202,11 +203,14 @@ class ExecutableTests(unittest.TestCase):
         old_cli = self.make_cli(store_old / "app/resources/codex.exe")
         new_cli = self.make_cli(store_new / "app/resources/codex.exe")
         self.make_cli(framework / "app/resources/codex.exe")
+        unrelated = self.root / "WindowsApps/OpenAI.Codex_26.1210.1000.0_x64__othergroup123"
+        self.make_cli(unrelated / "app/resources/codex.exe")
         standalone = self.make_cli("Programs/OpenAI/Codex/bin/codex.exe")
         runtime = self.make_cli("OpenAI/Codex/bin/0123456789abcdef/codex.exe")
         self.make_cli(runtime.parent / "codex-command-runner.exe")
 
         packages = {
+            unrelated.name: str(unrelated),
             "OpenAI.CodexPrimaryRuntime.v26-1130-87-0_26.1130.87.0_x64__3k8sg7r9htsxt": str(framework),
             "OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0": str(store_old),
             "OpenAI.Codex_26.1209.2770.0_x64__2p2nqsd0c76g0": str(store_new),
@@ -271,8 +275,14 @@ class ExecutableTests(unittest.TestCase):
                 patch.object(executables, "_probe", side_effect=probe):
             executables.refresh()
             self.assertEqual(list(executables.windows_install_dirs("codex")), [store_new, store_old])
+            self.assertTrue(executables.desktop_codex(new_cli))
+            self.assertFalse(executables.desktop_codex(unrelated / "app/resources/codex.exe"))
             # Store package beats older standalone and prerelease desktop cache.
             self.assertEqual(executables.executable("codex"), str(new_cli))
+            with patch.dict(os.environ, PATH=str(old_cli.parent)):
+                self.assertEqual(executables.executable("codex"), str(new_cli))
+            with patch.dict(os.environ, ANTIGRAVITY_MONITOR_CODEX_PATH=str(old_cli)):
+                self.assertEqual(executables.executable("codex"), str(old_cli))
             # Newer desktop runtime beats Store package.
             versions[runtime] = "0.178.0"
             executables.refresh()
@@ -287,17 +297,39 @@ class ExecutableTests(unittest.TestCase):
             runtime.unlink()
             executables.refresh()
             self.assertEqual(executables.executable("codex"), str(new_cli))
+            # An automatic Store update can remove the current package.
+            new_cli.unlink()
+            self.assertEqual(executables.executable("codex"), str(old_cli))
+
+    def test_broken_primary_does_not_hide_a_valid_desktop_prerelease(self):
+        primary = self.make_cli("Programs/OpenAI/Codex/bin/codex.exe")
+        runtime = self.make_cli("OpenAI/Codex/bin/0123456789abcdef/codex.exe")
+        self.make_cli(runtime.parent / "codex-command-runner.exe")
+
+        def probe(name, path, **kwargs):
+            return {"path": path, "available": Path(path) == runtime, "version": "codex-cli 0.171.0-alpha.13.2"}
+
+        with patch.object(sys, "platform", "win32"), patch.dict(os.environ, LOCALAPPDATA=str(self.root)), \
+                patch.object(executables, "registered_dirs", return_value=[]), \
+                patch.object(executables, "_windows_store_roots", return_value=()), \
+                patch.object(executables, "_probe", side_effect=probe):
+            self.assertEqual(executables.ready_executable("codex"), str(runtime))
+            with patch.dict(os.environ, ANTIGRAVITY_MONITOR_CODEX_PATH=str(primary)):
+                self.assertIsNone(executables.ready_executable("codex"))
 
     def test_windows_desktop_prerelease_fallback_when_no_stable_cli_exists(self):
         runtime = self.make_cli("OpenAI/Codex/bin/0123456789abcdef/codex.exe")
         self.make_cli(runtime.parent / "codex-command-runner.exe")
         with patch.object(sys, "platform", "win32"), patch.dict(os.environ, LOCALAPPDATA=str(self.root)), \
                 patch.object(executables, "registered_dirs", return_value=[]), \
-                patch.object(executables, "windows_install_dirs", return_value=[]):
+                patch.object(executables, "_windows_store_roots", return_value=()):
             with patch.object(executables, "_probe", return_value={"available": True, "version": "codex-cli 0.171.0-alpha.13.2"}):
                 executables.refresh()
                 self.assertEqual(executables.executable("codex"), str(runtime))
             with patch.object(executables, "_probe", return_value={"available": False, "reason": "broken"}):
+                executables.refresh()
+                self.assertIsNone(executables.executable("codex"))
+            with patch.object(executables, "_probe", return_value={"available": True, "version": "other 1.2"}):
                 executables.refresh()
                 self.assertIsNone(executables.executable("codex"))
 
