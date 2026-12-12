@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -205,6 +206,16 @@ def dsh_command(cwd, env):
                 env["ELECTRON_RUN_AS_NODE"] = "1"
                 entry = archive / "dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js"
                 return [str(electron), "--expose-internals", str(entry)]
+        # npm's global shim routes through cmd.exe, which drops stdin when the
+        # worker has no console. Start its Node entry point directly instead.
+        npm_entry = shim.parent / "node_modules/@deepseek-ai/dsh/lib/bin.js"
+        if npm_entry.is_file():
+            node = shim.parent / "node.exe"
+            if not node.is_file():
+                found = shutil.which("node", path=env.get("PATH") or os.environ.get("PATH"))
+                node = Path(found) if found else None
+            if node:
+                return [str(node), str(npm_entry)]
         if str(cwd).startswith("\\\\"):
             raise ValueError(localize("当前 DSH 批处理启动器无法在 UNC 工作目录运行，请使用原生可执行文件"))
     return [cli]

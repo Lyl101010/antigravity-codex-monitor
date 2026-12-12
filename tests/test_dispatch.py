@@ -2248,3 +2248,58 @@ class GitWorkspaceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     dispatch_workspace.working_directory(
                         dict(id="bad-sub", conversation="bad-sub", executor="codex", cwd=str(bad_parent), mode="write", resume=""))
+
+
+@unittest.skipUnless(os.name == "nt", "Windows batch shims")
+class DshCommandTests(unittest.TestCase):
+    """Start npm's DSH entry point directly so a console-free worker keeps stdin."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.env = {"PATH": ""}
+
+    def make(self, relative):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        return path
+
+    def command(self, cli, cwd=None, env=None):
+        with patch.object(dispatch_worker.routing, "executable", return_value=str(cli)):
+            return dispatch_worker.dsh_command(cwd or self.root, env or self.env)
+
+    def test_windows_npm_shim_uses_colocated_node_and_entry(self):
+        shim = self.make("npm/dsh.cmd")
+        node = self.make("npm/node.exe")
+        entry = self.make("npm/node_modules/@deepseek-ai/dsh/lib/bin.js")
+        with patch.object(dispatch_worker.shutil, "which", side_effect=AssertionError("colocated node must win")):
+            self.assertEqual(self.command(shim), [str(node), str(entry)])
+
+    def test_windows_npm_shim_falls_back_to_path_node(self):
+        shim = self.make("npm/dsh.cmd")
+        entry = self.make("npm/node_modules/@deepseek-ai/dsh/lib/bin.js")
+        node = self.make("nodejs/node.exe")
+        with patch.object(dispatch_worker.shutil, "which", return_value=str(node)) as which:
+            self.assertEqual(self.command(shim, env={"PATH": str(node.parent)}), [str(node), str(entry)])
+        which.assert_called_once_with("node", path=str(node.parent))
+
+    def test_windows_npm_shim_without_entry_or_node_keeps_batch_launcher(self):
+        shim = self.make("npm/dsh.cmd")
+        with patch.object(dispatch_worker.shutil, "which", side_effect=AssertionError("no entry to launch")):
+            self.assertEqual(self.command(shim), [str(shim)])
+        entry = self.make("npm/node_modules/@deepseek-ai/dsh/lib/bin.js")
+        with patch.object(dispatch_worker.shutil, "which", return_value=None):
+            self.assertEqual(self.command(shim), [str(shim)])
+            with self.assertRaises(ValueError):
+                self.command(shim, cwd=Path(r"\\server\share\project"))
+
+    def test_windows_desktop_shim_still_uses_its_electron_entry(self):
+        shim = self.make("DSH/resources/runtime/cli/bin/dsh.cmd")
+        electron = self.make("DSH/DeepSeek Harness.exe")
+        archive = self.make("DSH/resources/app.asar")
+        with patch.object(dispatch_worker.shutil, "which", side_effect=AssertionError("desktop shim must win")):
+            self.assertEqual(self.command(shim), [str(electron), "--expose-internals",
+                                                  str(archive / "dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js")])
+        self.assertEqual(self.env["ELECTRON_RUN_AS_NODE"], "1")
