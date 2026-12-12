@@ -375,6 +375,35 @@ def executable(name):
     return best or fallback or path
 
 
+def npm_dsh_command(path, env):
+    """Identify the generated npm DSH shim before bypassing the batch interpreter."""
+    shim = Path(path)
+    if sys.platform != "win32" or not shim.is_absolute() or shim.name.lower() not in ("dsh.cmd", "dsh.bat"):
+        return None
+    entry = shim.parent / "node_modules/@deepseek-ai/dsh/lib/bin.js"
+    if not entry.is_file():
+        return None
+    with shim.open("rb") as stream:
+        body = stream.read(16385)
+    if len(body) > 16384:
+        return None
+    # Match cmd-shim's own prologue and invocation, not arbitrary wrappers which
+    # may set environment variables, select a profile or forward extra arguments.
+    lines = [line.strip().lower().replace(b"/", b"\\") for line in body.splitlines() if line.strip()]
+    if (lines[:3] != [b"@echo off", b"goto start", b":find_dp0"]
+            or b'call :find_dp0' not in lines
+            or any(line.startswith((b"set ", b"@set ")) and not line.startswith(
+                (b"set dp0=", b'set "_prog=', b"set pathext=")) for line in lines)
+            or not re.search(rb'&\s*"%_prog%"\s+"%dp0%\\node_modules\\@deepseek-ai\\dsh\\lib\\bin\.js"\s+%\*$', lines[-1])):
+        return None
+    # Windows which() can prefer the working directory and accepts .cmd/.bat.
+    # A recognized npm shim must not fall back to that search via cmd.exe either.
+    node = _first_cli("node", [shim.parent, *env.get("PATH", "").split(os.pathsep)], (".exe",))
+    if not node:
+        raise ValueError(localize("找不到与 npm DSH 配套的 node.exe，请检查 PATH"))
+    return [node, str(entry)]
+
+
 def codex_command(path, *, allow_custom=False):
     """Bypass npm's batch interpreter and its implicit current-directory Node lookup."""
     shim = Path(path)
@@ -447,7 +476,7 @@ _version_locks = {name: Lock() for name in ("codex", "dsh")}
 
 def _probe(name, path, *, timeout=8):
     try:
-        command = codex_command(path) if name == "codex" else [path]
+        command = codex_command(path) if name == "codex" else npm_dsh_command(path, os.environ) or [path]
         result = subprocess.run([*command, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
                                 timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
