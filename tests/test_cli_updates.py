@@ -28,7 +28,8 @@ class CliUpdateTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name)
+        # codex_home() canonicalizes the path, including macOS /var → /private/var.
+        self.home = Path(tmp.name).resolve()
         self.mock(patch.dict(os.environ, CODEX_HOME=tmp.name, ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY="",
                                      ANTIGRAVITY_MONITOR_CODEX_PATH=""))
         root = self.home / "monitor"
