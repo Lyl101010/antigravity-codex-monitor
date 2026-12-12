@@ -77,6 +77,7 @@ type Turn = {
   files: FileSummary[];
   cmd_count: number;
   tokens: TokenStats | null;
+  codex_context?: {used?: number; window?: number; updated_ms?: number; compacting?: boolean; compactions?: number};
 };
 type Session = {
   history_preview?: boolean;
@@ -943,6 +944,58 @@ function fmtCompactTok(n: number): string {
   return String(n);
 }
 
+function renderContext(turn?: Turn, executor?: Executor): void {
+  const bar = document.getElementById('codex-context') as HTMLDetailsElement | null;
+  if (!bar) return;
+  const context = executor === 'codex' ? turn?.codex_context : undefined;
+  const {used, window: limit, updated_ms, compactions = 0} = context || {};
+  const compacting = context?.compacting && turn?.status === 'running';
+  const measured = !compacting && typeof used === 'number' && Number.isSafeInteger(used) && used >= 0
+    && typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0;
+  bar.hidden = !measured && !compacting && !compactions;
+  if (bar.hidden) {
+    bar.open = false;
+    return;
+  }
+  const key = turn!.dispatch_id || turn!.turn_id;
+  if (bar.dataset.turn !== key) {
+    bar.open = false;
+    bar.dataset.turn = key;
+    delete bar.dataset.revision;
+  }
+  // Polls and progress redraws often have identical usage. Keep the disclosure
+  // and its contents stable until a new measurement or language change.
+  const revision = JSON.stringify([language, used, limit, updated_ms, compacting, compactions]);
+  if (bar.dataset.revision === revision) return;
+  bar.dataset.revision = revision;
+  const percent = measured ? Math.min(100, 100 * used / limit) : 0;
+  const high = percent >= 85;
+  const warn = percent >= 70;
+  bar.dataset.tone = high ? 'high' : warn ? 'warn' : 'normal';
+  bar.querySelector('.ctx-label')!.textContent = tr("上下文");
+  bar.querySelector('strong')!.textContent = compacting ? tr("正在压缩…") :
+    measured ? Number(percent.toFixed(1)) + '%' : tr("已压缩");
+  const meter = bar.querySelector('meter')!;
+  meter.hidden = !measured;
+  meter.value = percent;
+  bar.querySelector('.ctx-size')!.textContent = measured ? fmtCompactTok(used) + ' / ' + fmtCompactTok(limit) : '';
+  bar.querySelector('.ctx-hint')!.textContent = high ? tr("建议压缩") : warn ? tr("留意余量") :
+    compactions && measured ? tr("已压缩 {0} 次", compactions) : '';
+  const counts = measured ? [
+    tr("已用 {0}", used.toLocaleString('en-US')), tr("剩余 {0}", Math.max(0, limit - used).toLocaleString('en-US')),
+    tr("上限 {0} tokens", limit.toLocaleString('en-US')),
+  ] : [];
+  if (compactions) counts.push(tr("本轮压缩 {0} 次", compactions));
+  if (updated_ms) counts.push(tr("更新于 {0}", new Date(updated_ms).toLocaleTimeString(
+    language === 'en' ? 'en-US' : 'zh-CN', {hour12:false})));
+  bar.querySelector('.ctx-counts')!.innerHTML = counts.map(label => '<span>' + esc(label) + '</span>').join('');
+  const hint = compacting ? tr("Codex 正在整理对话，完成后将更新用量。") :
+    !measured ? tr("等待 Codex 上报压缩后的用量。") :
+    high ? tr("继续同一任务时可以压缩上下文，切换任务时建议新建会话。") :
+    tr("按 Codex 最新上报的用量估算。达到 70% 和 85% 时提醒，自动压缩时机由 Codex 决定。");
+  bar.querySelector('.ctx-info')!.textContent = hint;
+}
+
 function usageSummary(tokens: TokenStats): string {
   const percent = typeof tokens.input === 'number' && tokens.input > 0 && typeof tokens.cached === 'number'
     ? tr(" · 缓存 ") + Math.round(tokens.cached / tokens.input * 100) + '%' : '';
@@ -1798,6 +1851,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     return saved;
   };
   if (sess?.history_preview) {
+    renderContext();
     // Selection triggers an immediate full read. Never render a partial log as complete.
     if (lastRenderedSid !== sess.session_id) {
       if (scroller && lastRenderedSid) taskScrollPositions.set(lastRenderedSid, prevScrollTop);
@@ -1830,6 +1884,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
 
   const currentFollowup = document.getElementById('followup-current');
   if (!sess) {
+    renderContext();
     if (currentFollowup) currentFollowup.textContent = followupLabel(state.pending_choice?.followup_mode ?? (demoMode ? state.followup_mode : undefined));
     for (const key of turnMeters.keys()) if (!retainedMeters.has(key)) turnMeters.delete(key);
     lastRenderedSid = null;
@@ -1855,6 +1910,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   if (currentFollowup) currentFollowup.textContent = followupLabel(activeTurn?.followup_mode ?? sess.followup_mode);
   const activeExecutor = activeTurn?.executor || sess.executor || 'codex';
   syncRouteUi(activeExecutor, activeTurn?.status || sess.status, cohort.length >= 2);
+  renderContext(activeTurn, activeExecutor);
   const tok = activeTurn?.tokens;
 
   if (metaEl) {
@@ -4035,6 +4091,7 @@ async function boot(): Promise<void> {
         ],
         files: [{ path: 'src/auth/token_refresh.ts', kind: 'update' }],
         cmd_count: 1,
+        codex_context: {used: 18320, window: 128000, updated_ms: now},
         tokens: { input: 15200, cached: 12400, output: 3120, reasoning: 640, total: 18320, scope: 'turn' },
       }],
     };

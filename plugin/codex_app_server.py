@@ -10,6 +10,7 @@ import subprocess
 import time
 import uuid
 
+import codex_context
 import codex_sidebar
 import dispatch_log
 import dsh_control
@@ -268,6 +269,12 @@ class Turn:
 
     def item_event(self, method, item):
         kind, key = item["type"], item["id"]
+        if kind == "contextCompaction" and method != "item/updated":
+            codex_context.compaction(self.trace, "started" if method == "item/started" else "completed",
+                                     routing.now_ms(), key)
+            self.dirty = True
+            self.flush(force=True)
+            return
         if kind not in ("commandExecution", "fileChange", "agentMessage"):
             return
         done = method == "item/completed"
@@ -404,10 +411,19 @@ class Turn:
             item = self.items.get(p["itemId"])
             if item:
                 self.item_event("item/updated", dict(item, text=item.get("text", "") + p["delta"]))
+        elif method == "thread/compacted":
+            codex_context.compaction(self.trace, "legacy", routing.now_ms())
+            self.dirty = True
+            self.flush(force=True)
         elif method == "thread/tokenUsage/updated":
-            usage = p["tokenUsage"]["last"]
-            self.trace["tokens"] = dict(scope="request", input=usage["inputTokens"], cached=usage["cachedInputTokens"],
-                output=usage["outputTokens"], reasoning=usage["reasoningOutputTokens"], total=usage["totalTokens"])
+            snapshot = p.get("tokenUsage") or {}
+            usage = snapshot.get("last") or {}
+            total = usage.get("totalTokens")
+            if type(total) is not int or total < 0:
+                return
+            codex_context.record_usage(self.trace, total, snapshot.get("modelContextWindow"), routing.now_ms())
+            self.trace["tokens"] = dict(scope="request", input=usage.get("inputTokens"), cached=usage.get("cachedInputTokens"),
+                output=usage.get("outputTokens"), reasoning=usage.get("reasoningOutputTokens"), total=total)
             self.dirty = True
             self.flush()
         elif method == "turn/completed":

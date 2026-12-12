@@ -15,6 +15,7 @@ from executables import cached_codex_version, executable as discover_executable,
 from codex_paths import codex_home, codex_environment
 from dispatch_log import lease_path, worker_alive
 from interaction_io import answer_items
+import codex_context
 import legacy_dispatch
 import run_models
 
@@ -1947,6 +1948,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                     t.setdefault("codex_speed", row["codex_speed"])
                     if trace.get("tokens"):
                         t["tokens"] = trace["tokens"]
+                    codex_context.merge_snapshot(t, trace)
                     # CLI item IDs cover the full command lifecycle. Rollouts also
                     # report the same completed commands, often with different IDs.
                     commands = [e for e in trace.get("events", []) if e["kind"] == "command"]
@@ -1997,6 +1999,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
             finish_turn(turn, end or updated, format_time)
         if row["executor"] == "codex" and "codex_speed" in row.keys():
             turn["codex_speed"] = row["codex_speed"]
+            codex_context.merge_snapshot(turn, trace)
         turn.update(turn_worker_fields(row, trace))
         turn.update(continuation[did])
         turn.update(run_models.labels(row, trace))
