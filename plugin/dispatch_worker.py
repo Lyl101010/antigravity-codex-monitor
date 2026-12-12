@@ -13,6 +13,7 @@ import time
 
 from question_detect import detect_text_question
 import dsh_control
+from executables import npm_dsh_command
 from dsh_bridge import QuestionBridge, SteerBridge
 from interaction_io import stdout_queue
 import dispatch_log
@@ -205,6 +206,8 @@ def dsh_command(cwd, env):
                 env["ELECTRON_RUN_AS_NODE"] = "1"
                 entry = archive / "dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js"
                 return [str(electron), "--expose-internals", str(entry)]
+        if command := npm_dsh_command(cli, env):
+            return command
         if str(cwd).startswith("\\\\"):
             raise ValueError(localize("当前 DSH 批处理启动器无法在 UNC 工作目录运行，请使用原生可执行文件"))
     return [cli]

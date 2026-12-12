@@ -129,6 +129,7 @@
   "DSH 配置在安装期间发生了变化，请重试：{0}": "DSH configuration changed during installation. Try again: {0}",
   "Codex 启动程序须为绝对路径": "The Codex launcher must be an absolute path.",
   "自定义批处理入口请通过 ANTIGRAVITY_MONITOR_CODEX_PATH 指定": "Set ANTIGRAVITY_MONITOR_CODEX_PATH to use a custom batch launcher.",
+  "找不到与 npm DSH 配套的 node.exe，请检查 PATH": "Could not find node.exe for npm DSH. Check your PATH.",
   "找不到与 npm Codex 配套的安全启动程序": "Could not find a safe launcher for the npm Codex installation.",
   "版本检测失败（{0}）": "Version check failed ({0})",
   "版本检测失败（退出码 {0}）": "Version check failed (exit code {0})",

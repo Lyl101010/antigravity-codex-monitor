@@ -2248,3 +2248,90 @@ class GitWorkspaceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     dispatch_workspace.working_directory(
                         dict(id="bad-sub", conversation="bad-sub", executor="codex", cwd=str(bad_parent), mode="write", resume=""))
+
+
+@unittest.skipUnless(os.name == "nt", "Windows batch shims")
+class DshCommandTests(unittest.TestCase):
+    """Start npm's DSH entry point directly so a console-free worker keeps stdin."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.env = {"PATH": ""}
+
+    def make(self, relative):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        return path
+
+    def command(self, cli, cwd=None, env=None):
+        with patch.object(dispatch_worker.routing, "executable", return_value=str(cli)):
+            return dispatch_worker.dsh_command(cwd or self.root, env or self.env)
+
+    def npm(self):
+        shim = self.make("npm/dsh.cmd")
+        shim.write_text('@ECHO off\nGOTO start\n:find_dp0\nSET dp0=%~dp0\nEXIT /b\n:start\n'
+                        'SETLOCAL\nCALL :find_dp0\n'
+                        r'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  '
+                        r'"%dp0%\node_modules\@deepseek-ai\dsh\lib\bin.js" %*' + '\n', encoding="ascii")
+        return shim, self.make("npm/node_modules/@deepseek-ai/dsh/lib/bin.js")
+
+    def test_windows_npm_shim_uses_colocated_node_and_entry(self):
+        shim, entry = self.npm()
+        node = self.make("npm/node.exe")
+        other = self.make("nodejs/node.exe")
+        self.assertEqual(self.command(shim, env={"PATH": str(other.parent)}), [str(node), str(entry)])
+
+    def test_windows_npm_shim_falls_back_to_absolute_path_node_only(self):
+        shim, entry = self.npm()
+        project = self.make("project/node.exe").parent
+        batch = self.make("other/node.cmd")
+        node = self.make("nodejs/node.exe")
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(project)
+        env = {"PATH": os.pathsep.join((".", str(batch.parent), str(node.parent)))}
+        self.assertEqual(self.command(shim, env=env), [str(node), str(entry)])
+        self.assertEqual(self.command(shim, cwd=Path(r"\\server\share\project"), env=env), [str(node), str(entry)])
+        with self.assertRaisesRegex(ValueError, "node.exe"):
+            self.command(shim, env={"PATH": "."})
+
+    def test_windows_npm_shim_without_entry_and_custom_wrappers(self):
+        shim, entry = self.npm()
+        self.make("npm/node.exe")
+        entry.unlink()
+        self.assertEqual(self.command(shim), [str(shim)])
+        entry.touch()
+        for wrapper in (shim, self.make("npm/my-dsh.bat")):
+            wrapper.write_text(r'@node "%~dp0node_modules\@deepseek-ai\dsh\lib\bin.js" --profile custom %*')
+            with patch.dict(os.environ, ANTIGRAVITY_MONITOR_DSH_PATH=str(wrapper)):
+                self.assertEqual(self.command(wrapper), [str(wrapper)])
+                with self.assertRaises(ValueError):
+                    self.command(wrapper, cwd=Path(r"\\server\share\project"))
+
+    @unittest.skipUnless(shutil.which("node.exe"), "requires Node.js")
+    def test_npm_task_survives_console_free_supervisor(self):
+        shim, entry = self.npm()
+        entry.write_text('const fs = require("node:fs"); process.stdout.write(fs.readFileSync(0));')
+        node = Path(shutil.which("node.exe")).resolve()
+        command = self.command(shim, env={"PATH": str(node.parent)})
+        payload = "任务 & 测试 | %USERPROFILE%\nsecond line 🌱".encode("utf-8")
+        control = dispatch_worker.dsh_control
+        with (patch.dict(os.environ, CODEX_HOME=str(self.root)), control.live_run() as (_, flag),
+              tempfile.TemporaryFile() as task):
+            task.write(payload)
+            task.seek(0)
+            result = subprocess.run(control.command([*command, "headless", "-"], flag),
+                                    cwd=self.root, stdin=task, capture_output=True, timeout=15,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, payload)
+
+    def test_windows_desktop_shim_still_uses_its_electron_entry(self):
+        shim = self.make("DSH/resources/runtime/cli/bin/dsh.cmd")
+        electron = self.make("DSH/DeepSeek Harness.exe")
+        archive = self.make("DSH/resources/app.asar")
+        self.assertEqual(self.command(shim), [str(electron), "--expose-internals",
+                                              str(archive / "dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js")])
+        self.assertEqual(self.env["ELECTRON_RUN_AS_NODE"], "1")
