@@ -51,6 +51,22 @@ class DispatchEffortTests(unittest.TestCase):
 
 
 class ModelCatalogTests(unittest.IsolatedAsyncioTestCase):
+    def test_panel_reuses_selected_cli_only_for_the_current_poll(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CODEX_HOME=folder,
+                ANTIGRAVITY_SCRATCH_DIR=folder), patch.object(model_catalog.executables, "executable",
+                return_value=sys.executable) as discover, patch.object(model_catalog, "_speed_pending", set()), \
+                patch.object(model_catalog._speed_pool, "submit") as submit:
+            with patch.object(routing, "executable", side_effect={"codex": sys.executable, "dsh": None}.get) as ready:
+                context, cli = routing.context_with_cli("room")
+                self.assertTrue(context["executors"]["codex"]["available"])
+                self.assertEqual(cli, sys.executable)
+                self.assertEqual(ready.call_count, len(routing.EXECUTORS))
+            model_catalog.configured_fast("room", folder, cli=cli)
+            discover.assert_not_called()
+            submit.assert_called_once()
+            model_catalog._configuration("room", folder)
+            discover.assert_called_once_with("codex")
+
     async def test_speed_uses_native_project_config_read(self):
         with tempfile.TemporaryDirectory() as folder:
             script = Path(folder) / "codex.py"

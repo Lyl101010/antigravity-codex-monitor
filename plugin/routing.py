@@ -34,15 +34,22 @@ def database():
 
 
 def availability():
+    return _availability_with_cli()[0]
+
+
+def _availability_with_cli():
     result = {}
+    cli = None
     for key in EXECUTORS:
         path = executable(key)
         result[key] = {"available": bool(path)}
         if not path:
             result[key]["reason"] = localize("{0} 未通过启动检测，请检查安装或自定义路径", key)
-        elif key == "codex" and (version := cached_codex_version(path)):
-            result[key]["version"] = version
-    return result
+        elif key == "codex":
+            cli = path
+            if version := cached_codex_version(path):
+                result[key]["version"] = version
+    return result, cli
 
 
 def dispatch_sandbox(mode):
@@ -1627,6 +1634,11 @@ def overview_conversation():
 
 
 def context_state(conversation):
+    return context_with_cli(conversation)[0]
+
+
+def context_with_cli(conversation):
+    """Return the selected binary separately so it never enters the panel payload."""
     if conversation:
         identity(conversation)
     route = pending = None
@@ -1679,7 +1691,7 @@ def context_state(conversation):
             dsh_sub_field = "requested_dsh_allow_subagents" if version >= 15 else "NULL"
             pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, {dsh_model_field} AS requested_dsh_model, {dsh_sub_field} AS requested_dsh_allow_subagents, id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, effort, {speed_field} AS codex_speed, {followup_mode_column(db)} FROM jobs
                  WHERE conversation=? AND status='pending' ORDER BY created,rowid LIMIT 1""", (conversation,)).fetchone()
-    executors = availability()
+    executors, cli = _availability_with_cli()
     available = [key for key, info in executors.items() if info["available"]]
     scope = {"conversation_id": conversation} if conversation else {"new_chat_defaults": True}
     return {**scope, "next_codex_speed": next_speed, "next_codex_effort": next_effort,
@@ -1687,7 +1699,7 @@ def context_state(conversation):
             "dsh_allow_subagents": bool(dsh_allow_subagents),
             "codex_model_policy": policy, "model_policy_managed": POLICY_ENV in os.environ,
             "default_codex_model": default_model, "route_executor": effective_executor(route, available),
-            "pending_choice": dict(pending) if pending else None, "executors": executors}
+            "pending_choice": dict(pending) if pending else None, "executors": executors}, cli
 
 
 def reap_interrupted(conversation=""):

@@ -870,7 +870,8 @@ class MonitorTests(unittest.TestCase):
         with patch.object(server.routing, "executable", return_value=sys.executable):
             opened = server.open_codex_monitor(conversation_id="A", cwd=str(project)).structuredContent
         self.assertEqual(opened["catalog_cwd"], str(project))
-        self.speed.assert_called_with("A", str(project), None)
+        self.speed.assert_called_with("A", str(project), None, cli=sys.executable)
+        self.assertNotIn(sys.executable, str(opened["executors"]))
         async def query(command, cwd, env):
             return {"models": [{"model": cwd.name}]}
         with patch.object(server.model_catalog, "query", query), \

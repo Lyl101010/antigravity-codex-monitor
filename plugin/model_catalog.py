@@ -262,13 +262,15 @@ async def query(command, cwd, env=None, *, read_speed=False):
 _cache = {}
 
 
-def _configuration(conversation, cwd="", *, catalog=True, pending=None):
+def _configuration(conversation, cwd="", *, catalog=True, pending=None, cli=None):
     cwd = project_directory(conversation, cwd)
     if catalog:
         cwd = cwd or Path.cwd()
     else:
         cwd = dispatch_workspace.existing_speed_directory(conversation, cwd, pending)
-    cli = executables.executable("codex")  # Never run a custom batch version probe here.
+    # Reuse the availability check only within this poll. A later poll or a
+    # separate picker request must see external CLI replacements.
+    cli = cli or executables.executable("codex")
     if not cli:
         raise ValueError(localize("未找到 Codex CLI"))
     command = executables.codex_command(cli)
@@ -278,7 +280,7 @@ def _configuration(conversation, cwd="", *, catalog=True, pending=None):
              *(parent / ".codex" / "config.toml" for parent in (cwd, *cwd.parents))]
     if catalog:
         paths.extend((home / "auth.json", home / "models_cache.json"))
-    stamps = tuple(signature(p) for p in paths)
+    stamps = tuple(signature(p) for p in dict.fromkeys(paths))
     digest = hashlib.sha256(repr(sorted(env.items())).encode("utf-8", "surrogatepass")).digest()
     return (cli, tuple(command), cwd, home, stamps, digest), command, cwd, env
 
@@ -303,11 +305,11 @@ def _refresh_speed(key, command, project, env):
         _speed_cache[key] = (time.monotonic() + (300 if value is not None else 15), value)
 
 
-def configured_fast(conversation, cwd="", pending=None):
+def configured_fast(conversation, cwd="", pending=None, *, cli=None):
     if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
         return None
     try:
-        key, command, project, env = _configuration(conversation, cwd, catalog=False, pending=pending)
+        key, command, project, env = _configuration(conversation, cwd, catalog=False, pending=pending, cli=cli)
     except (OSError, ValueError):
         return None
     with _speed_lock:

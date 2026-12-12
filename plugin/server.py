@@ -76,13 +76,14 @@ mcp = _MCPServer(
 
 
 def _panel_context(conversation, cwd=""):
-    context = routing.context_state(conversation)
+    context, cli = routing.context_with_cli(conversation)
     if conversation and context:
         if cwd:
             context["catalog_cwd"] = cwd
         if context["executors"]["codex"]["available"] and (context["pending_choice"] or context["route_executor"] != "dsh"):
             pending = context["pending_choice"]
-            context["configured_fast"] = model_catalog.configured_fast(conversation, pending["cwd"] if pending else cwd, pending)
+            context["configured_fast"] = model_catalog.configured_fast(
+                conversation, pending["cwd"] if pending else cwd, pending, cli=cli)
     return context
 
 

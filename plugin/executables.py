@@ -269,9 +269,9 @@ def cached_codex_version(path):
         return codex_version(entry[2]) if entry else ""
 
 
-def _stable_version(path, *, timeout=2):
+def _stable_version(path, *, timeout=2, info=None):
     # Only called for native executables in the two managed install locations.
-    result = _probe_path("codex", str(path), timeout=timeout, version_only=True)
+    result = _probe_path("codex", str(path), timeout=timeout, version_only=True, info=info)
     match = re.fullmatch(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})", codex_version(result)) if result.get("available") else None
     return tuple(map(int, match.groups())) if match else ()
 
@@ -294,7 +294,7 @@ def executable(name):
     # executable. Probe a physical binary only once, even when it times out.
     seen = set()
     candidates = []
-    for binary in (primary, *standalone, *desktop):
+    for binary in dict.fromkeys((primary, *standalone, *desktop)):
         if not binary:
             continue
         try:
@@ -304,16 +304,16 @@ def executable(name):
         key = (info.st_dev, info.st_ino) if info.st_ino else binary
         if key not in seen and os.access(binary, os.X_OK):
             seen.add(key)
-            candidates.append(binary)
+            candidates.append((binary, info))
     if not candidates:
         return path
-    if len(candidates) == 1 and candidates[0] == primary:
+    if len(candidates) == 1 and candidates[0][0] == primary:
         return path
     # Leave time for model/list within its eight-second deadline. A failed,
     # malformed or prerelease primary must not hide another working stable CLI.
     version = ()
-    for candidate in candidates:
-        other = _stable_version(candidate, timeout=min(3 if candidate == primary else 2, 6 / len(candidates)))
+    for candidate, info in candidates:
+        other = _stable_version(candidate, info=info, timeout=min(3 if candidate == primary else 2, 6 / len(candidates)))
         if other > version:
             path, version = str(candidate), other
     return path
@@ -407,10 +407,10 @@ def probe(name):
     return _probe_path(name, executable(name))
 
 
-def _probe_path(name, path, *, timeout=8, version_only=False):
+def _probe_path(name, path, *, timeout=8, version_only=False, info=None):
     try:
         if path:
-            st = os.stat(path)
+            st = info if info is not None else os.stat(path)
             signature = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
             with _version_locks[name]:
                 cache = _version_cache[name]
