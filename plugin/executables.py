@@ -55,6 +55,40 @@ def npm_prefix():
         return None
 
 
+def _store_package_version(package):
+    # Match the Desktop package family, excluding resource packs, frameworks
+    # and packages from other publishers with the same display name.
+    match = re.fullmatch(r"OpenAI\.Codex_([0-9]{1,5}(?:\.[0-9]{1,5}){3})_[a-z0-9]+__2p2nqsd0c76g0",
+                         package, re.IGNORECASE)
+    return tuple(map(int, match.group(1).split("."))) if match else ()
+
+
+@lru_cache(maxsize=2)
+def _windows_store_roots(refresh):
+    import winreg
+
+    relative = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+    matches = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, relative, 0, winreg.KEY_READ) as parent:
+            for index in range(winreg.QueryInfoKey(parent)[0]):
+                try:
+                    package = winreg.EnumKey(parent, index)
+                    version = _store_package_version(package)
+                    if not version:
+                        continue
+                    with winreg.OpenKey(parent, package, 0, winreg.KEY_READ) as entry:
+                        root = absolute(winreg.QueryValueEx(entry, "PackageRootFolder")[0])
+                        if root and root.name.casefold() == package.casefold():
+                            matches.append((version, root))
+                except OSError:
+                    continue
+    except OSError:
+        return ()
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return tuple(root for _, root in matches)
+
+
 def windows_install_dirs(name):
     import winreg
 
@@ -75,6 +109,8 @@ def windows_install_dirs(name):
                             continue
             except OSError:
                 continue
+    if name == "codex":
+        yield from _windows_store_roots(int(time.monotonic() // 10))
 
 
 def windows_path_dirs(*, system_first=False, system_only=False):
@@ -225,13 +261,23 @@ def _installed_cli(name):
     return _first_cli(name, search_dirs(name, sys.platform), extensions)
 
 
+def _store_runtimes():
+    # Only the registered Store package owns this path. A portable installation
+    # can have an identical app/resources layout.
+    return tuple(root / "app/resources/codex.exe" for root in _windows_store_roots(int(time.monotonic() // 10)))
+
+
 def desktop_codex(path):
-    """An existing Desktop CLI can be on PATH even after more than two Desktop updates."""
+    """Recognize managed Desktop CLIs for both selection and standalone updates."""
     local = absolute(os.environ.get("LOCALAPPDATA"))
-    if not path or sys.platform != "win32" or not local:
+    if not path or sys.platform != "win32":
         return False
     binary = Path(path)
-    return bool(binary.name.lower() == "codex.exe" and binary.parent.parent == local / "OpenAI/Codex/bin"
+    if binary.name.lower() != "codex.exe":
+        return False
+    if binary.parent.name.lower() == "resources" and binary.parent.parent.name.lower() == "app":
+        return binary in _store_runtimes() and binary.is_file()
+    return bool(local and binary.parent.parent == local / "OpenAI/Codex/bin"
                 and re.fullmatch(r"[0-9a-fA-F]{16}", binary.parent.name)
                 and binary.with_name("codex-command-runner.exe").is_file() and binary.is_file())
 
@@ -269,11 +315,10 @@ def cached_codex_version(path):
         return codex_version(entry[2]) if entry else ""
 
 
-def _stable_version(path, *, timeout=2, info=None):
-    # Only called for native executables in the two managed install locations.
+def _managed_version(path, *, timeout=2, info=None):
+    # Only called for native executables in the managed install locations.
     result = _probe_path("codex", str(path), timeout=timeout, version_only=True, info=info)
-    match = re.fullmatch(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})", codex_version(result)) if result.get("available") else None
-    return tuple(map(int, match.groups())) if match else ()
+    return codex_version(result) if result.get("available") else ""
 
 
 def executable(name):
@@ -289,12 +334,13 @@ def executable(name):
     primary = Path(path) if path else None
     if primary and primary not in standalone and not desktop_codex(primary):
         return path
+    store = _store_runtimes()
     desktop = _desktop_runtimes(local / "OpenAI/Codex/bin", int(time.monotonic() // 10))
     # The standard launcher and the current release can point to the same
     # executable. Probe a physical binary only once, even when it times out.
     seen = set()
     candidates = []
-    for binary in dict.fromkeys((primary, *standalone, *desktop)):
+    for binary in dict.fromkeys((primary, *standalone, *store, *desktop)):
         if not binary:
             continue
         try:
@@ -312,11 +358,21 @@ def executable(name):
     # Leave time for model/list within its eight-second deadline. A failed,
     # malformed or prerelease primary must not hide another working stable CLI.
     version = ()
+    best = fallback = None
     for candidate, info in candidates:
-        other = _stable_version(candidate, info=info, timeout=min(3 if candidate == primary else 2, 6 / len(candidates)))
+        timeout = min(3 if candidate == primary else 2, 6 / len(candidates))
+        label = _managed_version(candidate, info=info, timeout=timeout)
+        if not label:
+            continue
+        if "-" in label:
+            fallback = fallback or str(candidate)
+            continue
+        other = tuple(map(int, label.split(".")))
         if other > version:
-            path, version = str(candidate), other
-    return path
+            best, version = str(candidate), other
+    # A path can exist even when its --version probe failed. Preserve that
+    # path for diagnostics only if no valid binary responded.
+    return best or fallback or path
 
 
 def codex_command(path, *, allow_custom=False):
@@ -437,6 +493,7 @@ def refresh():
     for name, lock in _version_locks.items():
         with lock:
             _version_cache[name].clear()
+    _windows_store_roots.cache_clear()
     registered_dirs.cache_clear()
     _desktop_runtimes.cache_clear()
 

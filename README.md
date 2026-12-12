@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md) · [🎮 在线交互试玩（免安装）](https://lyl101010.github.io/antigravity-codex-monitor/)
 
-[![Version](https://img.shields.io/badge/version-2.7.2-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.7.3-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#快速安装新用户)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#快速安装新用户)
 [![Windows、macOS 和 Linux 验证](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -105,7 +105,7 @@ Monitor 使用内置的 `monitor-dispatch` 技能。安装器会保留独立的 
 
 > 💡 **语言切换 & Codex 桌面端常见疑问**：
 > - **面板中英切换**：首次打开默认简体中文。宽面板点顶栏 **Language / 语言**，窄侧栏点 **`⋯` → Language / 语言** 即可切英文，本机各对话共用且升级保留。
-> - **Windows 模型列表与桌面端不同？** 插件会比较标准独立安装和桌面端自带的 Codex CLI，读取模型与派单都使用较新的正式版。手动指定的 `ANTIGRAVITY_MONITOR_CODEX_PATH` 和自定义 PATH 入口优先。运行 `python install.py doctor` 可查看实际路径和版本。若未找到 CLI，可补装独立版。<br>
+> - **Windows 上如何选择 Codex CLI？** Monitor 会自动识别 Microsoft Store 版 Codex，商店更新后无需手动改路径。读取模型和派单时，Monitor 从官方独立版和桌面端自带的 CLI 中选择最新的正式版。只有预发布版可用时，也可以使用它。手动指定的 `ANTIGRAVITY_MONITOR_CODEX_PATH` 和自定义 PATH 入口优先。如果之前手动指定了已失效的商店版本路径，请清除该设置并重启 Monitor MCP。运行 `python install.py doctor` 可查看实际路径和版本。<br>
 >   免 Node.js 官方脚本：`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` ｜ 或 `npm install -g @openai/codex`
 > - **macOS 用户**：官方 `Codex.app` 自带内置 CLI，插件会自动探测。
 > - **登录态与桌面端会话同步**：插件**无需单独登录**，直接复用本机 `codex login` 登录态；由于底层通过 `codex app-server` 创建原生会话，派单对话可在 Codex 桌面端同步打开，自动归入对应项目或「Monitor 派单」分组。

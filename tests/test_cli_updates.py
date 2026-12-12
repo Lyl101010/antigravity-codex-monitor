@@ -150,6 +150,43 @@ class CliUpdateTests(unittest.TestCase):
         self.assertEqual(after["terminal"], after["current"])
         self.assertFalse(after["has_update"])
 
+    def test_store_desktop_keeps_updates_targeted_at_the_official_standalone(self):
+        package = self.home / "WindowsApps/OpenAI.Codex_26.1209.2770.0_x64__2p2nqsd0c76g0"
+        store = package / "app/resources/codex.exe"
+        store.parent.mkdir(parents=True)
+        store.touch(mode=0o755)
+        binary = self.binary.with_name("codex.exe")
+        binary.touch(mode=0o755)
+        manifest = binary.parent.parent / "codex-package.json"
+        manifest.write_text(json.dumps({**json.loads(manifest.read_bytes()), "entrypoint": "bin/codex.exe"}))
+        self.probe.update(path=str(store), version="codex-cli 0.177.3")
+        executables.executable.return_value = str(store)
+        executables.terminal_codex.return_value = str(binary)
+        terminal = {"version": "codex-cli 0.172.0"}
+
+        def install(target, folder, version):
+            self.assertEqual(target, binary)
+            terminal["version"] = "codex-cli " + version
+            return 0
+
+        self.run.side_effect = install
+        with patch.object(sys, "platform", "win32"), patch.dict(os.environ, LOCALAPPDATA=str(self.home)), \
+                patch.object(executables, "_windows_store_roots", return_value=(package,)) as roots, \
+                patch.object(executables, "_probe_path", return_value=terminal):
+            before = cli.status("0.177.3")
+            self.assertEqual((before["current"], before["standalone"]), ("0.177.3", "0.172.0"))
+            self.assertTrue(before["standalone_update"] and before["can_install"])
+            after = cli.manage("install", "0.177.3")["cli"]
+            self.assertFalse(after["has_update"])
+            self.run.assert_called_once_with(binary, self.home / "bin", "0.177.3")
+            with patch.dict(os.environ, ANTIGRAVITY_MONITOR_CODEX_PATH=str(store)):
+                self.assertFalse(cli.status("0.177.3")["supported"])
+            roots.return_value = ()
+            self.assertFalse(cli.status("0.177.3")["supported"])
+            roots.return_value = (package,)
+            binary.unlink()
+            self.assertFalse(cli.status("0.177.3")["can_install"])
+
     def test_custom_terminal_remains_visible_and_does_not_trigger_an_install_loop(self):
         self.probe["version"] = "codex-cli 0.177.3"
         executables.terminal_codex.return_value = str(self.home / "custom/codex.exe")
