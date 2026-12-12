@@ -228,6 +228,8 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(api.call_count, 3)
         self.assertEqual(json.loads((self.target / "mcp_config.json").read_text()), self.config)
         self.assertEqual((self.target / "workspace-names.json").read_bytes(), policy)
+        for name in ("cli_updates.py", "executables.py", "ui/app.html", "skills/monitor-dispatch/SKILL.md"):
+            self.assertEqual((self.target / name).read_bytes(), (ROOT / "plugin" / name).read_bytes(), name)
         reopened = updates.MonitorUpdates(self.target)
         self.assertFalse(reopened.local_state()["reload_required"])
         self.assertTrue(reopened.acknowledge("1.0.0", version)["upgrade_notice"])
@@ -261,16 +263,29 @@ class UpdateTests(unittest.TestCase):
                 port = server.server_port
                 conn = HTTPConnection("127.0.0.1", port, timeout=5)
                 headers = {"Content-Type": "application/json", "X-Monitor-Action": "update"}
-                with patch.object(updates.monitor, "check", return_value={"available_version": "2.1.1"}), \
+                with patch.object(dashboard_server.cli_updates, "check", return_value={"available_version": "2.1.1"}) as check, \
                      patch.object(updates.monitor, "install", return_value={"installed_version": "2.1.1"}) as install:
                     conn.request("GET", "/api/update")
                     response = conn.getresponse()
                     self.assertEqual(json.load(response)["available_version"], "2.1.1")
+                    check.assert_called_once_with(False, "both")
+                    for target in ("monitor", "cli"):
+                        conn.request("GET", "/api/update?manual=1&target=" + target)
+                        response = conn.getresponse()
+                        response.read()
+                        self.assertEqual(response.status, 200)
+                        check.assert_called_with(True, target)
                     conn.request("POST", "/api/update/install", '{"version":"2.1.1"}', headers)
                     response = conn.getresponse()
                     response.read()
                     self.assertEqual(response.status, 403)
                     install.assert_not_called()
+                    with patch.object(dashboard_server.cli_updates, "manage") as manage:
+                        conn.request("POST", "/api/update/cli", '{"action":"enable"}', headers)
+                        denied = conn.getresponse()
+                        denied.read()
+                        self.assertEqual(denied.status, 403)
+                        manage.assert_not_called()
                     headers["Origin"] = f"http://127.0.0.1:{port}"
                     conn.request("POST", "/api/update/install", '{"version":"2.1.1"}', headers)
                     response = conn.getresponse()

@@ -25,6 +25,23 @@ MAX_MODELS = 256
 MAX_EFFORTS = 16
 MAX_BYTES = 64 * 1024
 MAX_CONCURRENT = 4
+ADVANCED_EFFORTS = ("max", "ultra", "persistent")
+
+
+def supported_efforts(item):
+    supported = item.get("supportedReasoningEfforts")
+    if not isinstance(supported, list):
+        return []
+    return [e["reasoningEffort"] for e in supported[:MAX_EFFORTS]
+            if isinstance(e, dict) and isinstance(e.get("reasoningEffort"), str)
+            and 0 < len(e["reasoningEffort"]) <= 64]
+
+
+def check_effort(model, effort, levels):
+    # Some CLIs silently cap a requested effort. Unlisted custom models have
+    # no authoritative constraints here, so their provider remains in charge.
+    if levels and effort not in levels:
+        raise ValueError(localize("模型 {0} 不支持 {1}，请在面板选择以下档位之一：{2}", model, effort, ", ".join(levels)))
 
 
 def project_directory(conversation, cwd=""):
@@ -188,6 +205,21 @@ async def query(command, cwd, env=None, *, read_speed=False):
         cursor = None
         models = {}
         size = len('{"models": []}')
+
+        def catalog():
+            # A configured ID can be absent from this CLI's visible list. Report
+            # it separately so the picker never invents availability or efforts.
+            payload = {"models": list(models.values())}
+            try:
+                missing = routing.normalize_model(configured_model)
+            except ValueError:
+                missing = None
+            if missing and missing not in models:
+                extra = {"unlistedConfiguredModel": missing}
+                if size + len(json.dumps(extra)) <= MAX_BYTES:
+                    payload.update(extra)
+            return payload
+
         for page in range(32):
             result = await request(page + 2, "model/list", dict(cursor=cursor, limit=100, includeHidden=False))
             if not isinstance(result.get("data"), list):
@@ -209,37 +241,36 @@ async def query(command, cwd, env=None, *, read_speed=False):
                     continue
                 if model and model not in models:
                     display = item.get("displayName")
-                    supported = item.get("supportedReasoningEfforts")
-                    supported = supported if isinstance(supported, list) else []
-                    efforts = [e["reasoningEffort"] for e in supported[:MAX_EFFORTS]
-                               if isinstance(e, dict) and isinstance(e.get("reasoningEffort"), str)
-                               and 0 < len(e["reasoningEffort"]) <= 64]
+                    efforts = supported_efforts(item)
                     row = dict(model=model, displayName=display[:160] if isinstance(display, str) else model,
                                efforts=efforts)
                     if model == configured_model or not configured_model and item.get("isDefault") is True:
                         row["configured"] = True
-                    size += len(json.dumps(row)) + (2 if models else 0)
-                    if size > MAX_BYTES:
-                        return list(models.values())
+                    row_size = len(json.dumps(row)) + (2 if models else 0)
+                    if size + row_size > MAX_BYTES:
+                        return catalog()
+                    size += row_size
                     models[model] = row
                     if len(models) >= MAX_MODELS:
-                        return list(models.values())
+                        return catalog()
             cursor = result.get("nextCursor")
             if not cursor:
-                return list(models.values())
+                return catalog()
         raise ValueError(localize("模型目录页数超出限制"))
 
 
 _cache = {}
 
 
-def _configuration(conversation, cwd="", *, catalog=True, pending=None):
+def _configuration(conversation, cwd="", *, catalog=True, pending=None, cli=None):
     cwd = project_directory(conversation, cwd)
     if catalog:
         cwd = cwd or Path.cwd()
     else:
         cwd = dispatch_workspace.existing_speed_directory(conversation, cwd, pending)
-    cli = executables.executable("codex")  # Discovery only. Never run a custom batch version probe here.
+    # Reuse the availability check only within this poll. A later poll or a
+    # separate picker request must see external CLI replacements.
+    cli = cli or executables.executable("codex")
     if not cli:
         raise ValueError(localize("未找到 Codex CLI"))
     command = executables.codex_command(cli)
@@ -249,7 +280,7 @@ def _configuration(conversation, cwd="", *, catalog=True, pending=None):
              *(parent / ".codex" / "config.toml" for parent in (cwd, *cwd.parents))]
     if catalog:
         paths.extend((home / "auth.json", home / "models_cache.json"))
-    stamps = tuple(signature(p) for p in paths)
+    stamps = tuple(signature(p) for p in dict.fromkeys(paths))
     digest = hashlib.sha256(repr(sorted(env.items())).encode("utf-8", "surrogatepass")).digest()
     return (cli, tuple(command), cwd, home, stamps, digest), command, cwd, env
 
@@ -274,11 +305,11 @@ def _refresh_speed(key, command, project, env):
         _speed_cache[key] = (time.monotonic() + (300 if value is not None else 15), value)
 
 
-def configured_fast(conversation, cwd="", pending=None):
+def configured_fast(conversation, cwd="", pending=None, *, cli=None):
     if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
         return None
     try:
-        key, command, project, env = _configuration(conversation, cwd, catalog=False, pending=pending)
+        key, command, project, env = _configuration(conversation, cwd, catalog=False, pending=pending, cli=cli)
     except (OSError, ValueError):
         return None
     with _speed_lock:

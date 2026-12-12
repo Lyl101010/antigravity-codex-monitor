@@ -361,6 +361,17 @@ def run_codex(job, trace, diagnostics):
     if os.environ.get("ANTIGRAVITY_MONITOR_CODEX_TRANSPORT") != "exec":
         import codex_app_server
         return codex_app_server.run(cli, job, trace, diagnostics, sys.modules[__name__])
+    import model_catalog
+    if job["effort"] in model_catalog.ADVANCED_EFFORTS:
+        import asyncio
+        from executables import codex_command
+        model = launch_model(job)
+        catalog = asyncio.run(asyncio.wait_for(model_catalog.query(codex_command(cli), Path(job["cwd"])),
+                                                model_catalog.TIMEOUT))
+        for row in catalog["models"]:
+            if (model and row["model"] == model) or (not model and row.get("configured")):
+                model_catalog.check_effort(row["model"], job["effort"], row["efforts"])
+                break
     windows = os.name == "nt"
     script = routing.ROOT / "scripts" / ("run-codex.ps1" if windows else "run-codex.sh")
     args = (["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]

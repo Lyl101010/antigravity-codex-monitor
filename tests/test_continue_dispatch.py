@@ -63,6 +63,19 @@ class ContinueTests(unittest.TestCase):
         state = dashboard_server.build_state(limit=1, include_dispatch_id=did, conversation="chat")
         return {t["dispatch_id"]: t for s in state["sessions"] for t in s["turns"] if t.get("dispatch_id")}
 
+    def test_change_model_during_continuation_does_not_carry_persistent(self):
+        routing.save_model_settings("chat", policy="allow_override", model="A", effort="persistent")
+        self.parent("first", "codex", "native-a")
+        self.parent("second", "codex", "native-b")
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET effort='persistent', launch_codex_model='A', codex_model_source='panel'")
+        routing.continue_dispatch("chat", "first", "override", "reply", codex_model="B", effort="high")
+        routing.continue_dispatch("chat", "second", "no-tier", "reply", codex_model="B")
+        self.assertEqual(self.job("override")["effort"], "high")
+        self.assertEqual(self.job("no-tier")["effort"], "medium")
+        self.assertTrue(routing.continue_dispatch("chat", "second", "no-tier", "reply", codex_model="B")["replayed"])
+        self.assertEqual(routing.context_state("chat")["next_codex_effort"], "persistent")
+
     def test_panel_effort_persists_for_codex_and_replays_original_request(self):
         self.parent("c", "codex", "native-c")
         self.parent("d", "dsh", "native-d")

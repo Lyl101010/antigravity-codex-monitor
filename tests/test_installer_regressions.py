@@ -84,6 +84,34 @@ class InstallerRegressions(unittest.TestCase):
             install.install(self.args)
             self.assertEqual(json.loads(config.read_bytes()), saved)
 
+    def test_clean_and_legacy_skill_installs_use_identical_monitor_workflow(self):
+        target = self.base / ".gemini/config/plugins" / install.PLUGIN_NAME
+        self.args.target_dir = target
+        self.args.followup_mode = "timer"
+        legacy = self.base / ".gemini/config/skills/codex-worker/SKILL.md"
+        current = target / "skills/monitor-dispatch/SKILL.md"
+        alias = target / "skills/codex-worker/SKILL.md"
+        with (patch.object(install, "DEFAULT_TARGET", target), patch.object(Path, "home", return_value=self.base),
+              patch.object(install, "discover_python", return_value={"path": sys.executable}),
+              patch.object(install, "executor_report", return_value={"codex": {"path": None}, "dsh": {"path": None}})):
+            self.assertFalse(install.install(self.args)["standalone_skill_conflict"])
+            workflow = current.read_bytes()
+            rules = (target / "rules/AGENTS.md").read_bytes()
+            self.assertIn(b"../monitor-dispatch/SKILL.md", alias.read_bytes())
+            self.assertIn(b"monitor-dispatch", rules)
+            for feature in ("antigravity-codex-monitor_monitor", "continue_monitor_dispatch", "event", "timer",
+                            "low", "medium", "high", "xhigh", "max", "ultra", "persistent"):
+                self.assertIn(feature.encode(), workflow)
+            legacy.parent.mkdir(parents=True)
+            original = b"---\nname: codex-worker\n---\nOld personal rule. Use only low or medium."
+            legacy.write_bytes(original)
+            self.assertTrue(install.install(self.args)["standalone_skill_conflict"])
+            self.assertFalse(alias.exists())
+            self.assertNotIn("skills/codex-worker/SKILL.md", json.loads((target / install.PACKAGE_FILES).read_bytes()))
+            self.assertEqual(current.read_bytes(), workflow)
+            self.assertEqual((target / "rules/AGENTS.md").read_bytes(), rules)
+            self.assertEqual(legacy.read_bytes(), original)
+
     def test_upgrade_preserves_nested_interpreter_and_rolls_back_on_failure(self):
         nested = self.target / ".venv"
         venv.EnvBuilder(with_pip=False, system_site_packages=True, symlinks=os.name != "nt").create(nested)

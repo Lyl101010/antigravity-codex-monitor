@@ -23,7 +23,7 @@ while (($#)); do
   esac
 done
 case "$mode" in read-only|write) ;; *) exit 2;; esac
-case "$effort" in low|medium|high|xhigh|max|ultra) ;; *) exit 2;; esac
+case "$effort" in low|medium|high|xhigh|max|ultra|persistent) ;; *) exit 2;; esac
 case "$speed" in inherit|fast|standard) ;; *) printf 'Invalid Codex speed: %s\n' "$speed" >&2; exit 2;; esac
 case "$sandbox" in
   '') sandbox=read-only

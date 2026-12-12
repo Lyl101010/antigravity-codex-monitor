@@ -820,7 +820,7 @@ class MonitorTests(unittest.TestCase):
     def test_mcp_tool_input_schema_metadata(self):
         server = load('monitor_server_schema', ROOT/'plugin/server.py')
         tools = asyncio.run(server.mcp.list_tools())
-        self.assertEqual(len(tools), 26)
+        self.assertEqual(len(tools), 27)
         for tool in tools:
             wire = tool.model_dump(by_alias=True)
             with self.subTest(tool=wire['name']):
@@ -870,9 +870,10 @@ class MonitorTests(unittest.TestCase):
         with patch.object(server.routing, "executable", return_value=sys.executable):
             opened = server.open_codex_monitor(conversation_id="A", cwd=str(project)).structuredContent
         self.assertEqual(opened["catalog_cwd"], str(project))
-        self.speed.assert_called_with("A", str(project), None)
+        self.speed.assert_called_with("A", str(project), None, cli=sys.executable)
+        self.assertNotIn(sys.executable, str(opened["executors"]))
         async def query(command, cwd, env):
-            return [{"model": cwd.name}]
+            return {"models": [{"model": cwd.name}]}
         with patch.object(server.model_catalog, "query", query), \
                 patch.object(server.model_catalog.executables, "executable", return_value=sys.executable):
             reply = asyncio.run(server.list_codex_models("A", cwd=opened["catalog_cwd"]))
@@ -1404,7 +1405,7 @@ if sys.argv[1] != 'child':
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            panel_names = ["save_new_chat_models", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text"]
+            panel_names = ["save_new_chat_models", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text", "manage_codex_cli_update"]
             tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
                      "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "continue_monitor_dispatch", "steer_monitor_dispatch",
@@ -1580,7 +1581,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.7.1')
+        self.assertEqual(manifest['version'],'2.7.2')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -2086,7 +2087,7 @@ function fixture({ web = false, search = '', controls = false } = {}) {
       picks.push({dataset: {routePick:key}, setAttribute() {}}, {dataset:{pick:key}, setAttribute() {}});
     }
     for (const id of ['model-title','model-entry-brand','choice-model','model-settings-btn','model-entry-value','model-entry-effort','model-preset','model-managed',
-                      'model-policy','model-status','model-id','model-picker','model-picker-btn',
+                      'model-policy','model-status','model-id','model-picker','model-picker-btn','model-preset-label',
                       'model-picker-value','model-manual','model-manual-toggle','catalog-status',
                       'model-options','model-settings','model-settings-body','model-confirm']) nodes[id] = element();
     policyButtons.push(...['inherit_only','allow_override'].map(modelPolicy => Object.assign(element(), {dataset:{modelPolicy}})));

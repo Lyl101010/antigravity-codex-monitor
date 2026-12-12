@@ -10,7 +10,7 @@ import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from '
 
 type Executor = 'codex' | 'dsh';
 type CodexSpeed = 'inherit' | 'standard' | 'fast';
-type Availability = Record<Executor, { available: boolean; label?: string; reason?: string }>;
+type Availability = Record<Executor, { available: boolean; label?: string; reason?: string; version?: string }>;
 type FileSummary = { path: string; kind: string; move_path?: string };
 type DiffChange = FileSummary & { diff: string };
 type TurnEvent =
@@ -123,7 +123,7 @@ type DashboardState = {
   model_policy_managed?: boolean;
   next_codex_effort?: string | null;
   default_codex_model?: string | null;
-  pending_choice?: { dispatch_id: string; prompt: string; followup_mode?: FollowupMode; cwd?: string; mode?: string; requested_codex_model?: string | null; codex_speed?: CodexSpeed | null } | null;
+  pending_choice?: { dispatch_id: string; prompt: string; followup_mode?: FollowupMode; cwd?: string; mode?: string; effort?: string; requested_codex_model?: string | null; codex_speed?: CodexSpeed | null } | null;
   executors?: Availability;
   generated_at?: string;
   server_time_ms?: number;
@@ -140,7 +140,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 const isWebMode = window.parent === window;
 let demoMode = false;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.7.1' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.7.2' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -148,15 +148,19 @@ async function updateRequest(action: UpdateAction, args: Record<string, string>)
   let result: UpdateState | undefined;
   if (isWebMode) {
     const read = action === 'check';
-    const response = await fetch(read ? '/api/update' + (args.manual ? '?manual=1' : '') : '/api/update/' + action, read ? {cache: 'no-store'} : {
+    const params = new URLSearchParams();
+    if (args.manual) params.set('manual', '1');
+    if (args.target) params.set('target', args.target);
+    const query = params.toString();
+    const response = await fetch(read ? '/api/update' + (query ? '?' + query : '') : '/api/update/' + action, read ? {cache: 'no-store'} : {
       method: 'POST', headers: {'Content-Type': 'application/json', 'X-Monitor-Action': 'update'},
       body: JSON.stringify(args),
     });
     result = await response.json();
     if (!response.ok && !result?.error) throw Error(tr("Monitor 更新服务暂时不可用"));
   } else if (app && connected) {
-    const names = {check:'check_monitor_update', install:'install_monitor_update', dismiss:'dismiss_monitor_upgrade'};
-    const response = await app.callServerTool({name:names[action], arguments:action === 'check' && args.manual ? {manual:true} : args}, {timeout: 180000});
+    const names = {check:'check_monitor_update', install:'install_monitor_update', dismiss:'dismiss_monitor_upgrade', cli:'manage_codex_cli_update'};
+    const response = await app.callServerTool({name:names[action], arguments:action === 'check' && args.manual ? {...args, manual:true} : args}, {timeout: 180000});
     result = response.structuredContent as UpdateState | undefined;
     if (response.isError && !result?.error) throw Error(tr("Monitor 更新服务暂时不可用"));
   }
@@ -1105,8 +1109,9 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   if (effortButton) {
     effortButton.hidden = !bound || !available.includes('codex') || !state.codex_model_policy;
     effortButton.disabled = choiceBusy;
-    document.getElementById('choice-effort-label')!.textContent = state.next_codex_effort
-      ? tr("Codex 思考强度 ") + state.next_codex_effort : tr("设置 Codex 思考强度");
+    const level = requested ? pending?.effort : state.next_codex_effort;
+    document.getElementById('choice-effort-label')!.textContent = level
+      ? tr("Codex 思考强度 ") + level : tr("设置 Codex 思考强度");
   }
   const dshChoice = document.getElementById('choice-dsh-settings') as HTMLButtonElement | null;
   if (dshChoice) {
@@ -2380,7 +2385,16 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
     if (ordered.length) followedStart = Math.max(followedStart, ordered[0].started);
     observedRounds = new Set(ordered.map((r) => r.key));
   }
+  const cliVersion = next.executors?.codex.version;
+  if (cliVersion !== state.executors?.codex.version && dialogModelExecutor === 'codex') {
+    const dialog = document.getElementById('model-settings') as HTMLDialogElement | null;
+    if (dialog?.open) {
+      catalogRequest++;
+      delete dialog.dataset.queried;
+    }
+  }
   state = next;
+  releasePanel?.localVersion(cliVersion);
   const explicitFocus = !!(next.focus_session_id || next.focus_dispatch_id);
   if (explicitFocus) {
     inspectedSession = null;
@@ -2865,8 +2879,10 @@ function emptyModelExecutors(): Executor[] {
 function settingsFor(executor: Executor) {
   if (executor === 'dsh') return {policy: state.dsh_model_policy, model: state.default_dsh_model,
     effort: state.next_dsh_effort, allow_subagents: state.dsh_allow_subagents ?? true, managed: false, requested: null};
-  return {policy: state.codex_model_policy, model: state.default_codex_model, effort: state.next_codex_effort,
-    allow_subagents: true, managed: !!state.model_policy_managed, requested: state.pending_choice?.requested_codex_model};
+  const requested = state.pending_choice?.requested_codex_model;
+  return {policy: state.codex_model_policy, model: requested || state.default_codex_model,
+    effort: requested ? state.pending_choice?.effort : state.next_codex_effort,
+    allow_subagents: true, managed: !!state.model_policy_managed, requested};
 }
 
 function editedModelSettings() {
@@ -2881,8 +2897,10 @@ function editedModelSettings() {
   const effective = requested || (policy === 'allow_override' && model);
   const row = effective ? catalogModels.find(item => item.model === effective) : configured;
   let effort = modelDraft.effort ?? saved.effort ?? '';
-  if ((policy !== saved.policy || policy === 'allow_override' && model !== (saved.model || ''))
-      && row?.efforts?.length && !row.efforts.includes(effort)) effort = '';
+  const changed = policy !== saved.policy || policy === 'allow_override' && model !== (saved.model || '');
+  const advanced = dialogModelExecutor === 'codex' && ['max', 'ultra', 'persistent'].includes(effort);
+  if ((changed || requested || advanced) && row?.efforts?.length && !row.efforts.includes(effort)) effort = '';
+  if (changed && !row && advanced) effort = '';
   const allow_subagents = dialogModelExecutor === 'dsh' ? (modelDraft.allow_subagents ?? saved.allow_subagents) : true;
   return {policy, model, effort, allow_subagents, row, configured};
 }
@@ -2925,9 +2943,11 @@ function syncModelSettings(available: boolean): void {
   const edit = editedModelSettings();
   document.getElementById('model-title')!.textContent = state.new_chat_defaults
     ? tr("新对话的 {0} 默认模型", executorLabel(dialogModelExecutor)) : tr("{0} 模型", executorLabel(dialogModelExecutor));
+  document.getElementById('model-preset-label')!.textContent = saved.requested ? tr("本单指定模型") : tr("默认模型");
   for (const id of ['model-preset-label', 'effort-title', 'next-effort', 'dsh-subagent-title']) {
     const field = document.getElementById(id);
-    if (field) field.title = state.new_chat_defaults ? tr("新对话的默认模型") : tr("仅当前对话生效");
+    if (field) field.title = saved.requested ? tr("仅本单生效")
+      : state.new_chat_defaults ? tr("新对话的默认模型") : tr("仅当前对话生效");
   }
   const subSection = document.getElementById('dsh-subagent-section');
   const subToggle = document.getElementById('dsh-allow-subagents') as HTMLButtonElement | null;
@@ -2941,12 +2961,12 @@ function syncModelSettings(available: boolean): void {
   const custom = edit.policy === 'allow_override';
   for (const button of dialog.querySelectorAll<HTMLButtonElement>('[data-model-policy]')) {
     button.setAttribute('aria-pressed', String(button.dataset.modelPolicy === edit.policy));
-    button.disabled = !!saved.managed || choiceBusy;
+    button.disabled = !!saved.managed || !!saved.requested || choiceBusy;
     button.setAttribute('aria-disabled', String(button.disabled || choiceBusy));
   }
   document.getElementById('model-managed')!.hidden = !saved.managed;
   const manualToggle = document.getElementById('model-manual-toggle') as HTMLButtonElement;
-  manualToggle.hidden = !custom;
+  manualToggle.hidden = !custom || !!saved.requested;
   manualToggle.disabled = choiceBusy;
   (document.getElementById('model-id') as HTMLInputElement).disabled = choiceBusy;
   if (!custom) {
@@ -2974,18 +2994,19 @@ const demoCatalog: Record<Executor, CatalogModel[]> = {
   ],
 };
 let catalogModels: CatalogModel[] = [];
+let unlistedConfiguredModel = '';
 function syncEffortOptions(): void {
   const {policy, model, effort, row, configured} = editedModelSettings();
   const enabled = policy === 'allow_override';
   const preset = enabled && model;
   const picker = document.getElementById('model-picker-btn') as HTMLButtonElement;
-  picker.disabled = !enabled || choiceBusy || !catalogModels.length;
+  const requested = settingsFor(dialogModelExecutor).requested;
+  picker.disabled = !!requested || !enabled || choiceBusy || !catalogModels.length;
   picker.setAttribute('aria-disabled', String(picker.disabled));
   document.getElementById('model-picker-value')!.textContent = preset
-    || (enabled ? tr("选择模型") : configured?.model || tr("{0} 默认模型", executorLabel(dialogModelExecutor)));
+    || (enabled ? tr("选择模型") : configured?.model || unlistedConfiguredModel || tr("{0} 默认模型", executorLabel(dialogModelExecutor)));
   const trigger = document.getElementById('next-effort') as HTMLButtonElement | null;
   if (!trigger) return;
-  const requested = settingsFor(dialogModelExecutor).requested;
   const options = document.getElementById('effort-options')!;
   let hasLevels = false;
   for (const button of options.querySelectorAll<HTMLButtonElement>('[data-effort]')) {
@@ -2999,7 +3020,9 @@ function syncEffortOptions(): void {
   trigger.setAttribute('aria-disabled', String(trigger.disabled || choiceBusy));
   document.getElementById('effort-value')!.textContent = effort || tr("智能分档");
   const hint = document.getElementById('effort-model')!;
-  if (hasLevels) hint.textContent = requested && requested !== (preset || configured?.model) ? tr("本单指定模型：") + requested : '';
+  if (hasLevels) hint.textContent = requested ? tr("仅本单生效") : '';
+  else if (unlistedConfiguredModel && (requested || preset || unlistedConfiguredModel) === unlistedConfiguredModel)
+    hint.textContent = tr("当前 Codex CLI 未列出此模型，请检查 CLI 版本和路径。");
   else hint.textContent = tr("当前模型的可选档位暂不可用");
 }
 
@@ -3039,6 +3062,7 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
   const conversation = state.conversation_id;
   const status = document.getElementById('catalog-status')!;
   catalogModels = [];
+  unlistedConfiguredModel = '';
   setModelListOpen(false);
   syncEffortOptions();
   document.getElementById('model-options')!.replaceChildren();
@@ -3049,8 +3073,13 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
     const reply = !demoMode && app ? await app.callServerTool({name: dialogModelExecutor === 'dsh' ? 'list_dsh_models' : 'list_codex_models',
       arguments: {conversation_id: conversation || '', ...(cwd ? {cwd} : {})}}) : undefined;
     if (!current()) return;
-    const models = demoMode ? demoCatalog[dialogModelExecutor] : (reply?.structuredContent as {models?: unknown} | undefined)?.models;
+    const catalog = reply?.structuredContent as {models?: unknown; unlistedConfiguredModel?: unknown} | undefined;
+    const models = demoMode ? demoCatalog[dialogModelExecutor] : catalog?.models;
     const rows = Array.isArray(models) ? models.filter((row): row is CatalogModel => typeof row?.model === 'string' && !!row.model) : [];
+    if (!reply?.isError && dialogModelExecutor === 'codex' && typeof catalog?.unlistedConfiguredModel === 'string') {
+      unlistedConfiguredModel = catalog.unlistedConfiguredModel;
+      syncEffortOptions();
+    }
     if (reply?.isError || !rows.length) throw new Error();
     if (dialogModelExecutor === 'dsh') {
       const levels = document.getElementById('effort-options')!;
@@ -3072,7 +3101,7 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
   } catch {
     if (!current()) return;
     status.textContent = tr("模型目录暂不可用");
-    if (editedModelSettings().policy === 'allow_override') toggleManualModel(true);
+    if (!settingsFor(dialogModelExecutor).requested && editedModelSettings().policy === 'allow_override') toggleManualModel(true);
   }
 }
 
@@ -3140,8 +3169,10 @@ function wireModelSettings(): void {
     dialog.dataset.empty = String(empty);
     dialogModelExecutor = executor;
     dialog.dataset.executor = executor;
-    dialog.dataset.pending = pending;
+    dialog.dataset.pending = pending || (executor === 'codex' && state.pending_choice?.requested_codex_model
+      ? state.pending_choice.dispatch_id : '');
     catalogModels = [];
+    unlistedConfiguredModel = '';
     const levels = document.getElementById('effort-options');
     levels?.querySelectorAll('[data-native-effort]').forEach(button => button.remove());
     modelDraft = {};
@@ -3282,7 +3313,8 @@ function wireModelSettings(): void {
     const draft = modelDraft;
     const tool = state.new_chat_defaults ? 'save_new_chat_models'
       : dialogModelExecutor === 'dsh' ? 'save_dsh_model_settings' : 'save_codex_model_settings';
-    const args = state.new_chat_defaults ? {...changes, executor: dialogModelExecutor} : changes;
+    const args = saved.requested ? {dispatch_id: dialog.dataset.pending, effort}
+      : state.new_chat_defaults ? {...changes, executor: dialogModelExecutor} : changes;
     if (!Object.keys(changes).length || await submitSetting(tool, args)) {
       if (dialog.open && draft === modelDraft) dialog.close();
     }

@@ -1,4 +1,7 @@
 {
+  "模型 {0} 不支持 {1}，请在面板选择以下档位之一：{2}": "Model {0} does not support {1}. Choose one of these levels in the panel: {2}.",
+  "无效的更新目标": "Invalid update target",
+  "请通过原安装方式更新 Codex CLI。": "Update Codex CLI using the original installation method.",
   "Codex 剩余额度": "Codex remaining quota",
   "Codex 剩余额度：{0}": "Codex remaining quota: {0}",
   "关闭额度详情": "Close quota details",
@@ -272,7 +275,7 @@
   "工作目录": "Working directory",
   "不支持的界面语言": "Unsupported panel language",
   "保存语言失败，请重试。": "Could not save the language. Try again.",
-  "检测到独立的 codex-worker 技能，将保留现有文件。": "Standalone codex-worker skill exists; it will not be overwritten.",
+  "将保留独立的 codex-worker 技能。Monitor 使用内置的 monitor-dispatch 技能。": "Your standalone codex-worker skill is preserved. Monitor uses its bundled monitor-dispatch skill.",
   "目标目录不适合安装插件": "Unsafe target directory",
   "目标目录缺少 {0} 插件清单，无法修改": "Refusing to modify a directory without an owned {0} manifest",
   "插件目录中存在意外的链接路径：{0}": "Unexpected linked plugin path: {0}",

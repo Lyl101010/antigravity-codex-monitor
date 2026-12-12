@@ -11,7 +11,7 @@ import time
 import uuid
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
-from executables import executable as discover_executable, ready_executable as executable
+from executables import cached_codex_version, executable as discover_executable, ready_executable as executable
 from codex_paths import codex_home, codex_environment
 from dispatch_log import lease_path, worker_alive
 from interaction_io import answer_items
@@ -20,7 +20,7 @@ import run_models
 
 ROOT = pathlib.Path(__file__).resolve().parent
 EXECUTORS = ("codex", "dsh")
-EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
 SCHEMA_VERSION = 15
 
@@ -34,9 +34,22 @@ def database():
 
 
 def availability():
-    return {key: ({"available": True} if executable(key) else
-                  {"available": False, "reason": localize("{0} 未通过启动检测，请检查安装或自定义路径", key)})
-            for key in EXECUTORS}
+    return _availability_with_cli()[0]
+
+
+def _availability_with_cli():
+    result = {}
+    cli = None
+    for key in EXECUTORS:
+        path = executable(key)
+        result[key] = {"available": bool(path)}
+        if not path:
+            result[key]["reason"] = localize("{0} 未通过启动检测，请检查安装或自定义路径", key)
+        elif key == "codex":
+            cli = path
+            if version := cached_codex_version(path):
+                result[key]["version"] = version
+    return result, cli
 
 
 def dispatch_sandbox(mode):
@@ -597,7 +610,9 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
             VALUES (?,?,?,?)""", (job_id, launch_model, launch_effort, launch_allow))
     if executor == "codex" and not retry:
         db.execute("UPDATE jobs SET codex_speed=? WHERE id=?", (job["requested_speed"] or speed, job_id))
-        if effort:
+        # A one-off model owns its submitted effort. Never apply the chat's
+        # preset (e.g. persistent) to a different model or overwrite the preset.
+        if effort and not job["requested_codex_model"]:
             # Keep the submitted effort for idempotent retries. The worker and history use the actual choice.
             db.execute("""INSERT INTO dispatch_inputs(id,effort) VALUES (?,?)
                           ON CONFLICT(id) DO UPDATE SET effort=excluded.effort""", (job_id, job["effort"]))
@@ -726,6 +741,12 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
                         (parent_dispatch_id, conversation)).fetchone()
     if not parent:
         raise ValueError(localize("当前对话找不到该父派单"))
+    if (effort is None and parent["executor"] == "codex" and parent["effort"] in ("max", "ultra", "persistent")
+            and (codex_model != parent["requested_codex_model"] or
+                 (not codex_model and parent["codex_model_source"] == "panel"))):
+        # A fresh target starts at the normal task default. start_job will apply
+        # the saved chat choice again for an ordinary, non-overridden reply.
+        effort = "medium"
     effort = effort or parent["effort"]
     spec_rest = (conversation, reply, origin, effort, codex_speed, codex_model, dsh_model, dsh_allow_flag)
     old = db.execute("""SELECT conversation,prompt,origin,
@@ -1533,7 +1554,27 @@ def _write_speed(db, conversation, speed):
     db.execute("UPDATE conversation_settings SET speed=? WHERE conversation=?", (speed, conversation))
 
 
-def save_model_settings(conversation, *, policy=None, model=None, effort=None):
+def save_model_settings(conversation, *, policy=None, model=None, effort=None, dispatch_id=""):
+    if dispatch_id:
+        # Keep the original input for retries even after several edits in the
+        # first-dispatch dialog. The selected effort belongs only to this job.
+        identity(conversation)
+        identity(dispatch_id)
+        if policy is not None or model is not None or effort not in ("", *EFFORTS):
+            raise ValueError(localize("无效的推理档位"))
+        with connection(True) as db:
+            pending = db.execute("""SELECT effort FROM jobs WHERE id=? AND conversation=?
+                                 AND status='pending' AND requested_codex_model<>''""",
+                                 (dispatch_id, conversation)).fetchone()
+            if not pending:
+                raise ValueError(localize("这笔任务已经派出或不属于当前对话"))
+            require_override(conversation_settings(db, conversation)[0])
+            db.execute("""INSERT INTO dispatch_inputs(id,effort) VALUES (?,?)
+                          ON CONFLICT(id) DO UPDATE SET effort=coalesce(dispatch_inputs.effort,excluded.effort)""",
+                       (dispatch_id, pending["effort"]))
+            db.execute("""UPDATE jobs SET effort=coalesce(nullif(?,''), (SELECT effort FROM dispatch_inputs WHERE id=?))
+                          WHERE id=?""", (effort, dispatch_id, dispatch_id))
+        return
     _save_model_settings("codex", identity(conversation), policy, model, effort)
 
 
@@ -1593,6 +1634,11 @@ def overview_conversation():
 
 
 def context_state(conversation):
+    return context_with_cli(conversation)[0]
+
+
+def context_with_cli(conversation):
+    """Return the selected binary separately so it never enters the panel payload."""
     if conversation:
         identity(conversation)
     route = pending = None
@@ -1643,9 +1689,9 @@ def context_state(conversation):
                             policy = previous[0]
             dsh_model_field = "requested_dsh_model" if version >= 15 else "NULL"
             dsh_sub_field = "requested_dsh_allow_subagents" if version >= 15 else "NULL"
-            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, {dsh_model_field} AS requested_dsh_model, {dsh_sub_field} AS requested_dsh_allow_subagents, id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, {speed_field} AS codex_speed, {followup_mode_column(db)} FROM jobs
+            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, {dsh_model_field} AS requested_dsh_model, {dsh_sub_field} AS requested_dsh_allow_subagents, id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, effort, {speed_field} AS codex_speed, {followup_mode_column(db)} FROM jobs
                  WHERE conversation=? AND status='pending' ORDER BY created,rowid LIMIT 1""", (conversation,)).fetchone()
-    executors = availability()
+    executors, cli = _availability_with_cli()
     available = [key for key, info in executors.items() if info["available"]]
     scope = {"conversation_id": conversation} if conversation else {"new_chat_defaults": True}
     return {**scope, "next_codex_speed": next_speed, "next_codex_effort": next_effort,
@@ -1653,7 +1699,7 @@ def context_state(conversation):
             "dsh_allow_subagents": bool(dsh_allow_subagents),
             "codex_model_policy": policy, "model_policy_managed": POLICY_ENV in os.environ,
             "default_codex_model": default_model, "route_executor": effective_executor(route, available),
-            "pending_choice": dict(pending) if pending else None, "executors": executors}
+            "pending_choice": dict(pending) if pending else None, "executors": executors}, cli
 
 
 def reap_interrupted(conversation=""):

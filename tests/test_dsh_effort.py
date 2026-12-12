@@ -68,7 +68,8 @@ class DshEffortTests(unittest.TestCase):
             try:
                 with patch.dict(os.environ, settings), patch.object(dispatch_worker, "save"):
                     session = ""
-                    for tier, expected in [("low", "low"), ("xhigh", "max"), ("max", "max"), ("ultra", "max"), ("medium", "high"), ("high", "high")]:
+                    for tier, expected in [("low", "low"), ("xhigh", "max"), ("max", "max"), ("ultra", "max"),
+                                           ("persistent", "max"), ("medium", "high"), ("high", "high")]:
                         with self.subTest(tier=tier), tempfile.TemporaryFile() as diagnostics:
                             trace = {"events": []}
                             job = dict(conversation="test-chat", cwd=str(project), mode="read-only", resume=session, prompt="Reply OK.", effort=tier,

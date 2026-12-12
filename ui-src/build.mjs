@@ -221,6 +221,29 @@ const css = `
 .release-later:hover { color: var(--ink); background: var(--surface-warm); }
 .release-buttons .release-install { background: var(--ink); color: var(--surface); border-color: var(--ink); }
 .release-install:hover { opacity: .88; }
+.cli-footer { display: flex; align-items: center; justify-content: space-between; flex: none; gap: 4px; padding: 4px 12px; border-top: 1px solid var(--border-soft); color: var(--ink-2); font: 11px/1.4 var(--sans); }
+.cli-badge { min-width: 0; display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px 7px; padding: 4px 9px; min-height: 25px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--ink-2); cursor: pointer; font: 600 12px/1.4 var(--sans); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.cli-badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.cli-badge[data-tone="new"] { color: var(--sage); background: var(--sage-soft); border-color: transparent; }
+.cli-badge[data-tone="old"] { color: var(--crimson); background: var(--crimson-soft); border-color: transparent; }
+.cli-badge:hover, .cli-badge:focus-visible { border-color: currentColor; }
+.cli-badge strong:not(:empty) { padding-inline-start: 7px; border-inline-start: 1px solid currentColor; }
+.cli-footer small { flex: none; font: inherit; }
+.release-cli { margin: 0 0 16px; font: 13px/1.55 var(--sans); overflow-wrap: anywhere; }
+.cli-requirement { padding: 10px 12px; background: var(--crimson-soft); border-inline-start: 3px solid var(--crimson); border-radius: 3px 10px 10px 3px; }
+.cli-requirement strong { display: block; font: 700 14px/1.55 var(--sans); color: #ac302b; }
+[data-theme="dark"] .cli-requirement strong { color: #ff948c; }
+.cli-requirement em { display: block; color: var(--ink); font-style: normal; font-weight: 600; margin-top: 4px; }
+.cli-detail, .cli-auto { margin-top: 10px; }
+.cli-detail { color: var(--ink-2); }
+.cli-update-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; margin-top: 12px; font-weight: 600; }
+#cli-versions { display: grid; gap: 4px; font-variant-numeric: tabular-nums; }
+#cli-terminal { font-size: 12px; color: var(--ink-2); }
+.cli-update-row button { border: 1px solid var(--border); background: var(--surface); color: var(--ink); padding: 6px 10px; border-radius: 9px; font: 600 12px/1.5 var(--sans); cursor: pointer; }
+.cli-update-row button:hover:enabled { background: var(--surface-warm); }
+.cli-auto { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+.cli-auto input { margin: 0; width: 16px; height: 16px; accent-color: var(--sage); flex-shrink: 0; }
+.cli-result:not(:empty) { margin-top: 8px; font-weight: 600; color: var(--ink); }
 .mixed-route { color: var(--accent-text,var(--clay)); background: var(--clay-soft); }
 .retry-detect { text-decoration: underline; color: var(--ink); }
 :focus-visible { outline: 2px solid var(--accent-text,var(--clay)) !important; outline-offset: 2px; }
@@ -945,10 +968,10 @@ ${dshLicense}
           <div class="quota-source"><time class="quota-updated" hidden></time><span>基于本机最新 Codex 日志</span></div>
         </section>
         <span class="update-anchor">
-          <button id="check-update-btn" class="icon-btn" type="button" hidden>检查更新</button>
+          <button id="check-update-btn" class="icon-btn" type="button" title="检查插件更新" hidden>检查更新</button>
           <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
             <span id="more-menu" role="menu" aria-label="更多操作" hidden>
-              <button role="menuitem" id="menu-check-update" hidden>检查更新</button>
+              <button role="menuitem" id="menu-check-update" title="检查插件更新" hidden>检查更新</button>
               <button role="menuitem" id="menu-detect" hidden>重新检测执行器</button>
               <button role="menuitem" id="menu-reset" hidden>随配置</button>
               <button role="menuitem" data-target="language-btn" aria-haspopup="dialog" aria-controls="language-dialog">${languageIcon}Language / 语言</button>
@@ -999,7 +1022,17 @@ ${dshLicense}
     <dialog id="release-dialog" class="choice release-dialog" aria-labelledby="release-label release-title">
       <div class="release-edition"><span id="release-label">Monitor 有新版本</span><small id="release-current"></small></div>
       <h2 id="release-title" tabindex="-1" autofocus></h2>
-      <div class="release-section"><span>本次更新</span><a id="release-link" target="_blank" rel="noopener noreferrer">完整发布说明 ↗</a></div>
+      <div class="release-cli" id="release-cli" hidden>
+        <div class="cli-requirement" id="cli-requirement-box" hidden><strong id="cli-requirement"></strong><em id="cli-warning"></em></div>
+        <div class="cli-update-row">
+          <div id="cli-versions"><span id="cli-active"></span><span id="cli-terminal"></span></div>
+          <button type="button" id="cli-install" hidden></button>
+        </div>
+        <div id="cli-detail" class="cli-detail"></div>
+        <label class="cli-auto" id="cli-auto-label" hidden><input id="cli-auto" type="checkbox">空闲时自动更新 Codex CLI 独立版</label>
+        <div class="cli-result" id="cli-result" role="status"></div>
+      </div>
+      <div class="release-section" id="release-section"><span>本次更新</span><a id="release-link" target="_blank" rel="noopener noreferrer">完整发布说明 ↗</a></div>
       <ul id="release-notes" class="release-notes"></ul>
       <p id="release-empty" class="choice-note" hidden>此版本的摘要暂缺，可查看完整发布说明。</p>
       <p id="release-major" class="choice-note" hidden></p>
@@ -1069,7 +1102,7 @@ ${dshLicense}
             </button>
           </div>
           <div id="effort-options" popover="manual" role="group" aria-labelledby="effort-title" hidden>
-            ${['', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].map(level =>
+            ${['', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'].map(level =>
               `<button type="button" data-effort="${level}" aria-pressed="${!level}">${level || '智能分档'}</button>`).join('')}
           </div>
           <small id="effort-model" class="model-note"></small>
@@ -1118,6 +1151,12 @@ ${dshLicense}
     </div>
     <div id="chat-scroll" class="chat-scroll">
       <div id="chat-feed" class="chat-feed"></div>
+    </div>
+    <div id="cli-footer" class="cli-footer" hidden>
+      <button class="cli-badge" id="cli-badge" type="button" aria-haspopup="dialog">
+        <span id="cli-version"></span><strong id="cli-new"></strong>
+      </button>
+      <small id="monitor-version"></small>
     </div>
   </section>
 </div>

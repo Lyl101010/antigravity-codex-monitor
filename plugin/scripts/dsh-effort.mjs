@@ -6,6 +6,7 @@ const tiers = {
   xhigh: ['xhigh', 'max', 'high', 'medium'],
   max: ['max', 'xhigh', 'high', 'medium'],
   ultra: ['ultra', 'max', 'xhigh', 'high', 'medium'],
+  persistent: ['persistent', 'ultra', 'max', 'xhigh', 'high', 'medium'],
 };
 
 export function resolveModelTarget(ctx, rawOverride, fallbackProvider, fallbackModel) {

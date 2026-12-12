@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md) · [🎮 在线交互试玩（免安装）](https://lyl101010.github.io/antigravity-codex-monitor/)
 
-[![Version](https://img.shields.io/badge/version-2.7.1-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.7.2-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#快速安装新用户)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#快速安装新用户)
 [![Windows、macOS 和 Linux 验证](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -81,7 +81,9 @@
 
 ### 按任务难度自动匹配思考强度
 
-内置的 `codex-worker` 调度策略会按任务复杂度自动匹配思考档位（面板手动锁定或你在对话中指定时优先听你的；DSH 会自动映射为所选模型支持的档位）：
+Monitor 使用内置的 `monitor-dispatch` 技能。安装器会保留独立的 `codex-worker`，只在没有同名技能时提供旧名称入口。自定义派单规则若指定了旧名称，请改用 `monitor-dispatch`。
+
+面板选择和对话中的明确指令优先。单次指定模型时使用该模型支持的档位，后续普通派单沿用本对话的选择。DSH 会将档位映射到所选模型支持的范围。
 
 | 思考档位 | 适合做什么 | 体验效果 |
 | :--- | :--- | :--- |
@@ -89,7 +91,8 @@
 | `medium`（默认） | 日常脚本、补单测、单模块修 Bug | 速度与一次通过率平衡 |
 | `high` | 多文件重构、疑难排错、训练/评测流水线 | 少走弯路、少返工 |
 | `xhigh` | 核心算法、安全鉴权、复杂并发 | 深度推理把关 |
-| `max`、`ultra` | 超高复杂度推理任务 | 取决于所选 Codex 模型支持 |
+| `max`、`ultra` | 超高复杂度推理任务 | 仅显示所选 Codex 模型支持的档位 |
+| `persistent` | 需要持续处理的长任务 | 仅在所选模型支持时显示，由 Codex 管理执行过程 |
 
 ---
 
@@ -102,7 +105,7 @@
 
 > 💡 **语言切换 & Codex 桌面端常见疑问**：
 > - **面板中英切换**：首次打开默认简体中文。宽面板点顶栏 **Language / 语言**，窄侧栏点 **`⋯` → Language / 语言** 即可切英文，本机各对话共用且升级保留。
-> - **Windows 找不到 Codex CLI？** 先跑 `python install.py doctor`；若只装了 Codex 桌面端未扫到 CLI，补装一份独立 CLI（二选一）：<br>
+> - **Windows 模型列表与桌面端不同？** 插件会比较标准独立安装和桌面端自带的 Codex CLI，读取模型与派单都使用较新的正式版。手动指定的 `ANTIGRAVITY_MONITOR_CODEX_PATH` 和自定义 PATH 入口优先。运行 `python install.py doctor` 可查看实际路径和版本。若未找到 CLI，可补装独立版。<br>
 >   免 Node.js 官方脚本：`powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` ｜ 或 `npm install -g @openai/codex`
 > - **macOS 用户**：官方 `Codex.app` 自带内置 CLI，插件会自动探测。
 > - **登录态与桌面端会话同步**：插件**无需单独登录**，直接复用本机 `codex login` 登录态；由于底层通过 `codex app-server` 创建原生会话，派单对话可在 Codex 桌面端同步打开，自动归入对应项目或「Monitor 派单」分组。
@@ -179,8 +182,14 @@ python install.py verify
 
 ## 更新 Monitor
 
+**使用 ChatGPT 登录时，GPT-6.3 Astra 需要 Codex CLI 0.177.1 或更高版本。** [查看 OpenAI 的版本要求](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)。面板底部显示 Monitor 实际使用的 CLI 版本。有新版时，标识会变色并显示「有新版」。点击左下角「Codex CLI」只检查 CLI 更新。右上角「检查更新」只检查 Monitor 插件，插件已是最新版时会短暂显示版本提示。
+
+升级 Monitor 时，CLI 默认保持原样。对于保留标准启动入口的官方独立版，可点击「更新 Codex CLI」，或勾选「空闲时自动更新 Codex CLI 独立版」。启用后，打开面板及定期检查时会在没有运行中任务的情况下执行 `codex update`。桌面端自带的 CLI 不会被覆盖。使用 npm、Homebrew、自定义路径，或缺少标准启动入口的用户请用原安装方式更新。
+
+弹窗会分别显示 Monitor 和终端默认的版本。Windows 用户 PATH 中，如果旧的桌面端 CLI 排在独立版前面，可点击「更新并同步终端」将独立版移到前面。独立版已是最新版时，按钮显示「同步终端」。自动更新保留 PATH 顺序。更新后请新开终端运行 `codex --version`。若仍显示旧版，用 `where.exe codex`（macOS 或 Linux 用 `type -a codex`）检查命令优先级。
+
 ### 已在 `v2.1.1+`：面板内一键更新
-- **自动与手动检查**：打开面板自动查一次最新正式版（常开每 6 小时复查；宽屏点顶栏「**检查更新**」，窄栏点 **`⋯` → 检查版本更新** 可随时手查），弹窗展示至多 4 条更新要点与 Release 链接。
+- **自动与手动检查**：打开面板自动查一次最新正式版（常开每 6 小时复查；宽屏点顶栏「**检查更新**」，窄栏点 **`⋯` → 检查更新** 可随时手查），弹窗展示至多 4 条更新要点与 Release 链接。
 - **安全就地替换**：只有点击「**更新到 v…**」才会下载安装，有任务运行时会自动排队等待（可随时取消等待）；装完按[上方 3 步重启 Monitor MCP](#在-antigravity-中重启-monitor-mcp)，已打开的对话无需重建即可直接派单。
 
 ### 从 `v1.x` 或 `v2.0.0–v2.1.0` 首次升级（最后一次手动升）
@@ -265,7 +274,7 @@ antigravity-codex-monitor/
 │   ├── updates.py                   # 面板内版本检查与安全就地升级
 │   ├── sidecars/followup/           # Antigravity App 事件通知 Sidecar 清单
 │   ├── rules/AGENTS.md              # 随插件自动加载的默认主动协作规则
-│   ├── skills/codex-worker/SKILL.md # 内嵌跨平台派单与跟进 Skill
+│   ├── skills/monitor-dispatch/SKILL.md # 内嵌跨平台派单与跟进 Skill
 │   ├── scripts/                     # 跨平台启动与 DSH 辅助脚本 (ps1 / sh / py / mjs)
 │   └── ui/app.html                  # 预编译单文件前端（用户安装无需 Node.js）
 ├── ui-src/                          # 前端源码 (TypeScript + esbuild，含双语词典与离线 Demo)
