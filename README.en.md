@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English** · [🎮 Live Interactive Demo (No Install)](https://lyl101010.github.io/antigravity-codex-monitor/?lang=en)
 
-[![Version](https://img.shields.io/badge/version-2.7.2-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.7.3-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#quick-install-new-users)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#quick-install-new-users)
 [![Windows, macOS, and Linux verification](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -105,7 +105,7 @@ Panel choices and explicit user instructions take priority. One-off model reques
 
 > 💡 **Panel Language & Codex Desktop FAQ**:
 > - **Switching the panel to English**: On first launch the panel opens in Simplified Chinese. Click **Language / 语言 → English** in the wide toolbar (or **`⋯` → Language / 语言 → English** in a narrow side pane). Your choice applies across all local chats and persists across upgrades.
-> - **Windows model list differs from Desktop?** Monitor uses the newer stable CLI from the standard standalone installation and Codex Desktop for both model discovery and dispatch. An explicit `ANTIGRAVITY_MONITOR_CODEX_PATH` or custom PATH entry takes priority. Run `python install.py doctor --lang en` to check the path and version. If no CLI is found, install Codex CLI via `powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` or `npm install -g @openai/codex`.
+> - **How does Monitor choose a CLI on Windows?** Monitor finds Codex from the Microsoft Store automatically, even after Store updates. Model discovery and dispatch both use the latest stable CLI from the official standalone installation and Codex Desktop. If only a prerelease works, Monitor can use it. An explicit `ANTIGRAVITY_MONITOR_CODEX_PATH` or custom PATH entry takes priority. If you pinned an outdated Store path, clear that setting and restart Monitor MCP. Run `python install.py doctor --lang en` to check the path and version. If no CLI is found, install Codex CLI via `powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` or `npm install -g @openai/codex`.
 > - **macOS users**: Official `Codex.app` bundles an internal `codex` binary that Monitor auto-detects.
 > - **Sign-in & Codex Desktop sync**: Monitor never handles credentials itself—it reuses your local `codex login` session. Because sessions run through `codex app-server`, dispatched chats also appear in Codex Desktop under the matching workspace project (or the fallback `Monitor 派单` group for scratch folders).
 
