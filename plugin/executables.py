@@ -55,6 +55,38 @@ def npm_prefix():
         return None
 
 
+def _store_package_version(package):
+    parts = package.split("_")
+    if len(parts) < 2 or not re.fullmatch(r"\d+(?:\.\d+)*", parts[1]):
+        return ()
+    return tuple(int(part) for part in parts[1].split("."))
+
+
+@lru_cache(maxsize=2)
+def _windows_store_roots(refresh):
+    import winreg
+
+    relative = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+    matches = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, relative, 0, winreg.KEY_READ) as parent:
+            for index in range(winreg.QueryInfoKey(parent)[0]):
+                try:
+                    package = winreg.EnumKey(parent, index)
+                    if not package.lower().startswith("openai.codex_"):
+                        continue
+                    with winreg.OpenKey(parent, package, 0, winreg.KEY_READ) as entry:
+                        root = absolute(winreg.QueryValueEx(entry, "PackageRootFolder")[0])
+                        if root:
+                            matches.append((_store_package_version(package), root))
+                except OSError:
+                    continue
+    except OSError:
+        return ()
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return tuple(root for _, root in matches)
+
+
 def windows_install_dirs(name):
     import winreg
 
@@ -75,6 +107,8 @@ def windows_install_dirs(name):
                             continue
             except OSError:
                 continue
+    if name == "codex":
+        yield from _windows_store_roots(int(time.monotonic() // 10))
 
 
 def windows_path_dirs(*, system_first=False, system_only=False):
@@ -269,11 +303,14 @@ def cached_codex_version(path):
         return codex_version(entry[2]) if entry else ""
 
 
-def _stable_version(path, *, timeout=2, info=None):
-    # Only called for native executables in the two managed install locations.
-    result = _probe_path("codex", str(path), timeout=timeout, version_only=True, info=info)
+def _parse_stable_version(result):
     match = re.fullmatch(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})", codex_version(result)) if result.get("available") else None
     return tuple(map(int, match.groups())) if match else ()
+
+
+def _stable_version(path, *, timeout=2, info=None):
+    # Only called for native executables in the managed install locations.
+    return _parse_stable_version(_probe_path("codex", str(path), timeout=timeout, version_only=True, info=info))
 
 
 def executable(name):
@@ -285,16 +322,19 @@ def executable(name):
         return path
     # Respect portable installations, npm shims and custom PATH entries. Desktop
     # and the standard standalone installer can ship different model catalogs.
+    refresh_tick = int(time.monotonic() // 10)
     standalone = (local / "Programs/OpenAI/Codex/bin/codex.exe", codex_home() / "packages/standalone/current/bin/codex.exe")
+    store = tuple(folder / "codex.exe" for folder in registered_dirs("codex", "win32", refresh_tick)
+                  if isinstance(folder, Path) and folder.name.lower() == "resources" and folder.parent.name.lower() == "app")
     primary = Path(path) if path else None
-    if primary and primary not in standalone and not desktop_codex(primary):
+    if primary and primary not in standalone and primary not in store and not desktop_codex(primary):
         return path
-    desktop = _desktop_runtimes(local / "OpenAI/Codex/bin", int(time.monotonic() // 10))
+    desktop = _desktop_runtimes(local / "OpenAI/Codex/bin", refresh_tick)
     # The standard launcher and the current release can point to the same
     # executable. Probe a physical binary only once, even when it times out.
     seen = set()
     candidates = []
-    for binary in dict.fromkeys((primary, *standalone, *desktop)):
+    for binary in dict.fromkeys((primary, *standalone, *store, *desktop)):
         if not binary:
             continue
         try:
@@ -312,11 +352,16 @@ def executable(name):
     # Leave time for model/list within its eight-second deadline. A failed,
     # malformed or prerelease primary must not hide another working stable CLI.
     version = ()
+    fallback = None
     for candidate, info in candidates:
-        other = _stable_version(candidate, info=info, timeout=min(3 if candidate == primary else 2, 6 / len(candidates)))
+        result = _probe_path("codex", str(candidate), timeout=min(3 if candidate == primary else 2, 6 / len(candidates)),
+                             version_only=True, info=info)
+        other = _parse_stable_version(result)
         if other > version:
             path, version = str(candidate), other
-    return path
+        elif fallback is None and result.get("available"):
+            fallback = str(candidate)
+    return path or fallback
 
 
 def codex_command(path, *, allow_custom=False):
@@ -437,6 +482,7 @@ def refresh():
     for name, lock in _version_locks.items():
         with lock:
             _version_cache[name].clear()
+    _windows_store_roots.cache_clear()
     registered_dirs.cache_clear()
     _desktop_runtimes.cache_clear()
 
