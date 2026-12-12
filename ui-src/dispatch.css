@@ -603,7 +603,7 @@
   padding: 5px 8px; min-height: 30px; border: 1px solid transparent; border-radius: 9px;
   color: var(--ink-2); background: var(--surface-subtle); font: 550 12px/1.4 var(--sans); cursor: pointer;
 }
-#effort-options button[data-effort=""] { grid-column: 1 / -1; text-align: start; }
+#effort-options button[data-effort=""], #effort-options button[data-effort="persistent"] { grid-column: 1 / -1; text-align: start; }
 #effort-options button:hover { color: var(--ink); background: var(--surface-warm); }
 #effort-options button:focus-visible { outline-offset: -3px; }
 #effort-options button[aria-pressed="true"] { background: var(--clay-soft); color: var(--clay); border-color: color-mix(in srgb, var(--clay) 35%, var(--border)); }

@@ -2,7 +2,7 @@
 param(
     [string]$TargetPath='',
     [ValidateSet('read-only','write')][string]$Mode='write',
-    [ValidateSet('low','medium','high','xhigh','max','ultra')][string]$Effort='medium',
+    [ValidateSet('low','medium','high','xhigh','max','ultra','persistent')][string]$Effort='medium',
     [ValidateSet('inherit','fast','standard')][string]$Speed='inherit',
     [string]$Model='', [string]$Prompt='', [string]$PromptFile='',
     [string]$ResumeSessionId='', [switch]$InPlace, [string]$DispatchId='',

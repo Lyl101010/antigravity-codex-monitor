@@ -17,7 +17,7 @@ from executables import codex_command
 from interaction_io import APPROVAL_OPTIONS, answer_values, approval_decision, stdout_queue
 from question_detect import detect_text_question
 import routing
-from model_catalog import effective_setting, service_tier
+from model_catalog import ADVANCED_EFFORTS, check_effort, effective_setting, service_tier, supported_efforts
 
 
 def text_input(value):
@@ -52,6 +52,24 @@ class RpcError(ValueError):
             return True
         return ("projectid" in message and any(reason in message for reason in
                 ("requires experimentalapi capability", "unknown field", "unrecognized field", "unsupported parameter")))
+
+
+def check_advanced_effort(job, model, rpc):
+    """Use the already running CLI, before creating a thread or sending any user input."""
+    if job["effort"] not in ADVANCED_EFFORTS:
+        return
+    if not model:
+        config = rpc("config/read", {"cwd": job["cwd"], "includeLayers": False})["config"]
+        model = effective_setting(config, "model")
+    cursor = None
+    for _ in range(32):
+        page = rpc("model/list", {"cursor": cursor, "limit": 100, "includeHidden": False})
+        for item in page["data"]:
+            if (model and item.get("model") == model) or (not model and item.get("isDefault")):
+                return check_effort(item["model"], job["effort"], supported_efforts(item))
+        cursor = page.get("nextCursor")
+        if not cursor:
+            break
 
 
 def open_thread(job, model, rpc, project_api):
@@ -421,7 +439,9 @@ class Turn:
             init["capabilities"]["experimentalApi"] = False
             self.startup("initialize", init)
         self.send(dict(method="initialized"))
-        thread = open_thread(job, self.worker.launch_model(job), self.startup, init["capabilities"]["experimentalApi"])
+        model = self.worker.launch_model(job)
+        check_advanced_effort(job, model, self.startup)
+        thread = open_thread(job, model, self.startup, init["capabilities"]["experimentalApi"])
         if job["resume"] and thread["id"] != job["resume"]:
             raise ValueError(localize("Codex 返回的会话与续跑请求不符"))
         self.thread = thread["id"]

@@ -2,6 +2,7 @@ from monitor_language import active_language, localize, preferred_language, save
 import conversation_delete
 import routing
 import updates
+import cli_updates
 import dispatch_workspace
 import dispatch_log
 import dsh_control
@@ -1880,7 +1881,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         action = {"/api/language": "language", "/api/conversation/delete": "delete", "/api/dispatch/stop": "stop",
                   "/api/dispatch/continue": "continue", "/api/dispatch/steer": "steer",
                   "/api/dispatch/question/reply": "question_reply",
-                  "/api/update/install": "update", "/api/update/dismiss": "update"}.get(self.path)
+                  "/api/update/install": "update", "/api/update/cli": "update", "/api/update/dismiss": "update"}.get(self.path)
         reply_action = action in ("continue", "question_reply", "steer")
         if not action:
             self.send_error(404)
@@ -1941,6 +1942,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             elif action == "delete":
                 result = conversation_delete.result(session_id=data.get("session_id"), dispatch_id=data.get("dispatch_id"),
                                                     all_history=True, confirmation=data.get("confirmation", ""))
+            elif self.path == "/api/update/cli":
+                result = updates.update_result(cli_updates.manage, data.get("action"), data.get("version", ""))
             elif self.path.endswith("/install"):
                 result = updates.update_result(updates.monitor.install, data.get("version"))
             else:
@@ -1954,7 +1957,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path == "/api/update":
-            self.update_json(updates.update_result(updates.monitor.check, parse_qs(url.query).get('manual') == ['1']))
+            query = parse_qs(url.query)
+            self.update_json(updates.update_result(cli_updates.check, query.get('manual') == ['1'],
+                                                   query.get('target', ['both'])[0]))
             return
         if url.path in ("/api/state", "/api/history", "/api/text"):
             opts = parse_qs(url.query, keep_blank_values=True)

@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import uuid
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field
 
@@ -21,6 +21,7 @@ import model_catalog
 import conversation_delete
 import routing
 import updates
+import cli_updates
 from state_payload import _fit_state, _payload_size, event_page, turn_text_page, MAX_PAYLOAD_BYTES
 import dashboard_server as dashboard_server_loader
 from mcp.types import CallToolResult, TextContent
@@ -151,8 +152,9 @@ def _state_error(exc):
         "Pass the current conversation_id and include cwd when available. Choose effort for the work: low for "
         "mechanical tasks, medium for routine tasks, high for difficult work, xhigh for critical algorithms or "
         "concurrency. Use max or ultra only when supported by the Codex model. "
+        "Use persistent only for explicitly requested long-running tasks on a supported Codex model. "
         "Supply an exact model ID only when authorized and overrides are enabled. Pass followup_mode with "
-        "dispatch_id and no prompt to switch an existing dispatch. Follow the receipt and codex-worker skill: "
+        "dispatch_id and no prompt to switch an existing dispatch. Follow the receipt and bundled monitor-dispatch skill: "
         "event uses the Monitor sidecar, timer uses a host one-shot schedule."
     ),
     meta=PANE_META,
@@ -477,9 +479,9 @@ async def _update_call(action, *args):
 
 @mcp.tool(
     name="check_monitor_update",
-    title="检查 Monitor 正式版 / Check for Monitor releases",
+    title="检查 Monitor 和 Codex CLI 更新 / Check Monitor and Codex CLI releases",
     description=(
-        "Panel-UI-only tool (visibility=['app']). Query GitHub Releases metadata and read local Monitor migration "
+        "Panel-UI-only tool (visibility=['app']). Check Monitor and Codex CLI versions and read local Monitor migration "
         "notices. Returns the available release and highlights without downloading or installing a package."
     ),
     meta=APP_ONLY_META,
@@ -489,8 +491,28 @@ async def check_monitor_update(
     manual: Annotated[
         bool, Field(description="Whether the user explicitly requested a release check. A manual check can retry a cached error.")
     ] = False,
+    target: Annotated[
+        Literal["monitor", "cli", "both"], Field(description="Release source to query. Use both for the automatic panel check.")
+    ] = "both",
 ) -> CallToolResult:
-    return await _update_call(updates.monitor.check, manual)
+    return await _update_call(cli_updates.check, manual, target)
+
+
+@mcp.tool(
+    name="manage_codex_cli_update",
+    title="管理 Codex CLI 更新 / Manage Codex CLI updates",
+    description=(
+        "Panel-UI-only tool (visibility=['app']). Manage the local opt-in for automatic standalone CLI updates "
+        "or run the standalone updater while Monitor is idle. Never updates a bundled Desktop binary."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+)
+async def manage_codex_cli_update(
+    action: Annotated[str, Field(description="enable, disable, install, sync or auto. Sync can prioritize a managed standalone entry in the user PATH. Auto requires a saved opt-in.")],
+    version: Annotated[str, Field(description="Latest stable CLI version shown for an install or auto request.")] = "",
+) -> CallToolResult:
+    return await _update_call(cli_updates.manage, action, version)
 
 
 @mcp.tool(
@@ -754,7 +776,7 @@ def set_default_codex_model(
         "Panel-UI-only tool (visibility=['app']); LLM agents must use open_codex_monitor instead for authorized "
         "per-dispatch settings. "
         "Atomically persist the current conversation's Codex policy, default model, and effort from the dialog. "
-        "The single-field actions change only policy, model, or effort. Use save_dsh_model_settings for DSH and "
+        "With dispatch_id set, change only the effort of a pending one-off Codex model. Use save_dsh_model_settings for DSH and "
         "save_new_chat_models for future conversations."
     ),
     meta=APP_ONLY_META,
@@ -772,8 +794,9 @@ def save_codex_model_settings(
         str | None, Field(description="Codex reasoning effort to save. Empty restores automatic selection. Null preserves the saved value.")
     ] = None,
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+    dispatch_id: Annotated[str, Field(description="Pending dispatch with a one-off Codex model. Empty saves the chat settings.")] = "",
 ) -> CallToolResult:
-    return _route_result(lambda: routing.save_model_settings(conversation_id, policy=policy, model=model, effort=effort),
+    return _route_result(lambda: routing.save_model_settings(conversation_id, policy=policy, model=model, effort=effort, dispatch_id=dispatch_id),
                          conversation_id, cwd=cwd)
 
 
@@ -886,9 +909,9 @@ async def list_codex_models(
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:
     try:
-        models = await model_catalog.available_models(conversation_id, cwd)
-        return CallToolResult(content=[TextContent(type="text", text=json.dumps({"models": models}, ensure_ascii=False))],
-                              structuredContent={"models": models})
+        catalog = await model_catalog.available_models(conversation_id, cwd)
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps(catalog, ensure_ascii=False))],
+                              structuredContent=catalog)
     except (ValueError, OSError, asyncio.TimeoutError):
         message = localize("模型目录暂不可用，可跟随配置或手动输入模型 ID。")
         return CallToolResult(content=[TextContent(type="text", text=message)],

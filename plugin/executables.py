@@ -1,4 +1,4 @@
-"""Locate executor CLIs without changing PATH or executing candidate programs."""
+"""Locate executor CLIs without changing PATH or running arbitrary PATH candidates."""
 import configparser
 from functools import lru_cache
 import os
@@ -19,13 +19,22 @@ else:
     from codex_paths import codex_home
 
 
+@lru_cache(maxsize=384)
+def _absolute_path(value):
+    path = Path(value)
+    return path if path.is_absolute() else None
+
+
 def absolute(value):
-    """Ignore missing/relative entries instead of searching the active project."""
-    if value:
-        path = Path(os.path.expanduser(os.path.expandvars(str(value).strip().strip('"'))))
-        if path.is_absolute():
-            return path
-    return None
+    """Cache parsed names only. Re-evaluate variables and file existence on each lookup."""
+    if not value:
+        return None
+    raw = str(value).strip().strip('"')
+    if "$" in raw or "%" in raw:
+        raw = os.path.expandvars(raw)
+    if raw.startswith("~"):
+        raw = os.path.expanduser(raw)
+    return _absolute_path(raw)
 
 
 def npm_prefix():
@@ -68,11 +77,14 @@ def windows_install_dirs(name):
                 continue
 
 
-def windows_path_dirs():
+def windows_path_dirs(*, system_first=False, system_only=False):
     import winreg
 
-    for hive, key in ((winreg.HKEY_CURRENT_USER, "Environment"),
-                      (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")):
+    keys = ((winreg.HKEY_CURRENT_USER, "Environment"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"))
+    if system_only:
+        keys = keys[1:]
+    for hive, key in (reversed(keys) if system_first else keys):
         try:
             with winreg.OpenKey(hive, key) as entry:
                 yield from winreg.QueryValueEx(entry, "Path")[0].split(";")
@@ -170,7 +182,36 @@ def search_dirs(name, platform):
     yield from registered_dirs(name, platform, int(time.monotonic() // 10))
 
 
-def executable(name):
+def _first_cli(name, folders, extensions):
+    seen = set()
+    for value in folders:
+        folder = absolute(value)
+        if not folder or folder in seen:
+            continue
+        seen.add(folder)
+        base = os.path.join(str(folder), name)
+        for extension in extensions:
+            path = base + extension
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
+
+
+def terminal_codex(*, system_only=False):
+    """Resolve the ordinary terminal command without Monitor overrides or discovery fallbacks."""
+    folders = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    if sys.platform != "win32":
+        return _first_cli("codex", folders, ("",))
+    # Desktop/MCP may prepend its own runtime or have inherited a stale PATH.
+    # A new Windows login constructs PATH from machine entries followed by user entries.
+    folders = (list(windows_path_dirs(system_only=True)) if system_only
+               else list(windows_path_dirs(system_first=True)) or folders)
+    extensions = tuple(ext for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").lower().split(";")
+                       if ext in (".com", ".exe", ".bat", ".cmd"))
+    return _first_cli("codex", folders, extensions)
+
+
+def _installed_cli(name):
     if name not in ("codex", "dsh"):
         raise ValueError(f"Unknown executor: {name}")
     windows = sys.platform == "win32"
@@ -181,17 +222,102 @@ def executable(name):
         if path and (not windows or path.suffix.lower() in extensions) and path.is_file() and os.access(path, os.X_OK):
             return str(path)
         return None
+    return _first_cli(name, search_dirs(name, sys.platform), extensions)
+
+
+def desktop_codex(path):
+    """An existing Desktop CLI can be on PATH even after more than two Desktop updates."""
+    local = absolute(os.environ.get("LOCALAPPDATA"))
+    if not path or sys.platform != "win32" or not local:
+        return False
+    binary = Path(path)
+    return bool(binary.name.lower() == "codex.exe" and binary.parent.parent == local / "OpenAI/Codex/bin"
+                and re.fullmatch(r"[0-9a-fA-F]{16}", binary.parent.name)
+                and binary.with_name("codex-command-runner.exe").is_file() and binary.is_file())
+
+
+@lru_cache(maxsize=4)
+def _desktop_runtimes(root, refresh):
+    """Only consider complete Windows Desktop bundles, not stale loose binaries."""
+    candidates = []
+    try:
+        for folder in root.iterdir():
+            if not re.fullmatch(r"[0-9a-fA-F]{16}", folder.name):
+                continue
+            try:
+                cli = folder / "codex.exe"
+                if (folder / "codex-command-runner.exe").is_file() and cli.is_file():
+                    candidates.append((cli.stat().st_mtime_ns, cli))
+            except OSError:
+                continue  # Desktop can remove an old bundle while updating.
+    except OSError:
+        return ()
+    # Bound cold probes even after many Desktop updates. Compare actual versions below.
+    return tuple(cli for _, cli in sorted(candidates, reverse=True)[:2])
+
+
+def codex_version(probe):
+    match = re.fullmatch(r"(?:codex-cli )?(\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[\w.-]+)?)", probe.get("version", ""))
+    return match.group(1) if match else ""
+
+
+def cached_codex_version(path):
+    # ready_executable has just probed this path. Do not start a second CLI or
+    # read release metadata to display the installed version in a live panel.
+    with _version_locks["codex"]:
+        entry = _version_cache["codex"].get(path)
+        return codex_version(entry[2]) if entry else ""
+
+
+def _stable_version(path, *, timeout=2):
+    # Only called for native executables in the two managed install locations.
+    result = _probe_path("codex", str(path), timeout=timeout, version_only=True)
+    match = re.fullmatch(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})", codex_version(result)) if result.get("available") else None
+    return tuple(map(int, match.groups())) if match else ()
+
+
+def executable(name):
+    path = _installed_cli(name)
+    if name != "codex" or sys.platform != "win32" or os.environ.get("ANTIGRAVITY_MONITOR_CODEX_PATH"):
+        return path
+    local = absolute(os.environ.get("LOCALAPPDATA"))
+    if not local:
+        return path
+    # Respect portable installations, npm shims and custom PATH entries. Desktop
+    # and the standard standalone installer can ship different model catalogs.
+    standalone = (local / "Programs/OpenAI/Codex/bin/codex.exe", codex_home() / "packages/standalone/current/bin/codex.exe")
+    primary = Path(path) if path else None
+    if primary and primary not in standalone and not desktop_codex(primary):
+        return path
+    desktop = _desktop_runtimes(local / "OpenAI/Codex/bin", int(time.monotonic() // 10))
+    # The standard launcher and the current release can point to the same
+    # executable. Probe a physical binary only once, even when it times out.
     seen = set()
-    for value in search_dirs(name, sys.platform):
-        folder = absolute(value)
-        if not folder or folder in seen:
+    candidates = []
+    for binary in (primary, *standalone, *desktop):
+        if not binary:
             continue
-        seen.add(folder)
-        for extension in extensions:
-            path = folder / (name + extension)
-            if path.is_file() and os.access(path, os.X_OK):
-                return str(path)
-    return None
+        try:
+            info = binary.stat()
+        except OSError:
+            continue
+        key = (info.st_dev, info.st_ino) if info.st_ino else binary
+        if key not in seen and os.access(binary, os.X_OK):
+            seen.add(key)
+            candidates.append(binary)
+    if not candidates:
+        return path
+    if len(candidates) == 1 and candidates[0] == primary:
+        return path
+    # Leave time for model/list within its eight-second deadline. A failed,
+    # malformed or prerelease primary must not hide another working stable CLI.
+    version = ()
+    for candidate in candidates:
+        other = _stable_version(candidate, timeout=min(3 if candidate == primary else 2, 6 / len(candidates)))
+        if other > version:
+            path, version = str(candidate), other
+    return path
+
 
 def codex_command(path, *, allow_custom=False):
     """Bypass npm's batch interpreter and its implicit current-directory Node lookup."""
@@ -259,15 +385,15 @@ def codex_command(path, *, allow_custom=False):
     raise ValueError(localize("找不到与 npm Codex 配套的安全启动程序"))
 
 
-_version_cache = {}
+_version_cache = {name: {} for name in ("codex", "dsh")}
 _version_locks = {name: Lock() for name in ("codex", "dsh")}
 
 
-def _probe(name, path):
+def _probe(name, path, *, timeout=8):
     try:
         command = codex_command(path) if name == "codex" else [path]
         result = subprocess.run([*command, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
-                                timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return {"available": False, "path": path, "reason": localize("版本检测失败（{0}）", type(exc).__name__)}
     output = (result.stdout + b"\n" + result.stderr).decode("utf-8", "replace")
@@ -278,17 +404,29 @@ def _probe(name, path):
 
 
 def probe(name):
-    path = executable(name)
+    return _probe_path(name, executable(name))
+
+
+def _probe_path(name, path, *, timeout=8, version_only=False):
     try:
         if path:
-            signature = (path, os.stat(path).st_mtime_ns, active_language())
+            st = os.stat(path)
+            signature = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
             with _version_locks[name]:
-                cached = _version_cache.get(name)
-                if cached and cached[0] == signature and time.monotonic() < cached[1]:
-                    return cached[2]
-                result = _probe(name, path)
+                cache = _version_cache[name]
+                cached = cache.get(path)
+                if cached and cached[0] == signature:
+                    # Only the chosen CLI needs recurring health probes. A
+                    # second unchanged Desktop bundle needs no periodic launch.
+                    if cached[2]["available"] and (version_only or time.monotonic() < cached[1]):
+                        return cached[2]
+                    if time.monotonic() < cached[1] and cached[3] == active_language():
+                        return cached[2]
+                result = _probe(name, path, timeout=timeout)
                 ttl = 60 if result["available"] else 3
-                _version_cache[name] = (signature, time.monotonic() + ttl, result)
+                if len(cache) >= 8 and path not in cache:
+                    cache.pop(next(iter(cache)))
+                cache[path] = (signature, time.monotonic() + ttl, result, None if result["available"] else active_language())
                 return result
     except OSError:
         pass
@@ -298,8 +436,9 @@ def probe(name):
 def refresh():
     for name, lock in _version_locks.items():
         with lock:
-            _version_cache.pop(name, None)
+            _version_cache[name].clear()
     registered_dirs.cache_clear()
+    _desktop_runtimes.cache_clear()
 
 
 def ready_executable(name):

@@ -34,8 +34,24 @@ def exercise_panel(panel, page=None):
 
 @unittest.skipUnless(chromium(), "requires Chromium")
 class BrowserAudit(unittest.TestCase):
+    def test_cli_version_does_not_restart_idle_polls_or_check_for_updates_each_poll(self):
+        panel = Path(__file__).resolve().parents[1]/"plugin/ui/app.html"
+        prefix = PAGE.split("async function run(){", 1)[0].replace("  const name=data.params?.name;", """
+  const name=data.params?.name;
+  if(name==='check_monitor_update'){
+    checks++;
+    return reply(data.id,{installed_version:'2.7.2',cli:{current:'0.177.3',terminal:'0.177.3',latest:'0.177.3'}});
+  }
+  if(name==='list_codex_models') catalogs++;
+""")
+        self.assertEqual(exercise_panel(panel, prefix + POLLING), "passed")
+
     def test_audit_scenarios_in_packaged_panel(self):
         self.assertEqual(exercise_panel(Path(__file__).resolve().parents[1]/"plugin/ui/app.html"), "passed")
+
+    def test_configured_model_picker_and_older_catalog(self):
+        panel = Path(__file__).resolve().parents[1]/"plugin/ui/app.html"
+        self.assertEqual(exercise_panel(panel, PAGE.split("async function run(){", 1)[0] + MODEL_PICKER), "passed")
 
     def test_choose_model_before_first_dispatch(self):
         panel = Path(__file__).resolve().parents[1]/"plugin/ui/app.html"
@@ -77,7 +93,7 @@ window.addEventListener('message',({source,data})=>{
   if(name==='get_codex_state'){
     polls++;
     if(failPoll)return post({id:data.id,result:{isError:true,content:[]}});
-    return reply(data.id,unchanged?{changed:false}:state);
+    return reply(data.id,unchanged?{changed:false,fingerprint:'stable'}:state);
   }
   if(name==='set_codex_dispatch_speed'){held=data.id;return;}
   if(name==='save_new_chat_models'){
@@ -91,6 +107,10 @@ window.addEventListener('message',({source,data})=>{
   if(name==='save_codex_model_settings'){
     const args=data.params.arguments;modelWrites.push(args);
     if(failSave)return post({id:data.id,result:{isError:true,content:[],structuredContent:{error:'保存失败，请重试'}}});
+    if(args.dispatch_id&&args.dispatch_id===state.pending_choice?.dispatch_id){
+      state.pending_choice.effort=args.effort;
+      return reply(data.id,state);
+    }
     if('policy' in args)state.codex_model_policy=args.policy;
     if('model' in args)state.default_codex_model=args.model;
     if('effort' in args)state.next_codex_effort=args.effort;
@@ -98,7 +118,7 @@ window.addEventListener('message',({source,data})=>{
   }
   if(['set_codex_model_policy','set_default_codex_model','set_next_codex_effort'].includes(name))modelWrites.push(name);
   if(name==='cancel_monitor_dispatch'){cancelId=data.id;return;}
-  if(name==='list_codex_models')return reply(data.id,{models:[{model:'one',displayName:'One',configured:true,efforts:['medium','max','ultra']},{model:'two',efforts:['medium','max']}]});
+  if(name==='list_codex_models')return reply(data.id,window.catalog || {models:[{model:'one',displayName:'One',configured:true,efforts:['medium','max','ultra']},{model:'two',efforts:['medium','max']}]});
   if(['set_monitor_executor','list_dsh_models','save_dsh_model_settings'].includes(name))return;
   reply(data.id,{installed_version:'2.3.5'});
 });
@@ -310,6 +330,89 @@ async function run(){
 }
 run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
 </script>"""
+
+POLLING = r'''
+let checks=0,catalogs=0;
+async function run(){
+  state.executors.codex.version='0.177.3';
+  frame.src='panel.html';
+  await until(()=>q('#chat-feed .round-pair'),'initial panel');
+  push();await wait(180);unchanged=true;
+  let start=polls;await wait(6500);
+  check(polls-start>=7 && polls-start<=9,'active refresh cadence');
+  first.status=t.status='completed';t.final_message='done';push();await wait(40);
+  start=polls;await wait(23300);
+  check(polls-start>=4 && polls-start<=6,'idle refresh cadence');
+  start=polls;Object.defineProperty(doc(),'hidden',{value:true,configurable:true});
+  doc().dispatchEvent(new Event('visibilitychange'));await wait(5900);
+  check(polls===start,'hidden refresh');
+  Object.defineProperty(doc(),'hidden',{value:false,configurable:true});
+  doc().dispatchEvent(new Event('visibilitychange'));await wait(100);
+  check(polls===start+1 && checks===1 && catalogs===0,'resume or repeated CLI check');
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>'''
+
+MODEL_PICKER = r'''
+async function run(){
+  const model='gpt-6.3-astra', levels=['low','medium','high','xhigh','max','ultra','persistent'];
+  const older={model:'previous',efforts:['medium','high']};
+  const hit=async s=>{
+    const b=q(s); b.scrollIntoView({block:'nearest'});await wait(25);
+    const r=b.getBoundingClientRect();
+    check(!b.disabled && r.width>0 && r.left>=0 && r.right<=frame.clientWidth+.5 &&
+      b.contains(doc().elementFromPoint(r.left+r.width/2,r.top+r.height/2)), 'not clickable '+s);
+    b.click();
+  };
+  state.codex_model_policy='inherit_only';
+  frame.src='panel.html';
+  await until(()=>q('#chat-feed .round-pair'),'initial panel');
+  for(const language of ['zh-CN','en']) for(const width of [360,960]){
+    frame.style.width=width+'px';
+    Object.assign(state,{language,codex_model_policy:'inherit_only',default_codex_model:null,next_codex_effort:null});
+    window.catalog={models:[{model,configured:true,efforts:levels},older]};
+    push();await until(()=>doc().documentElement.lang===language && q('#model-settings-btn').classList.contains('follows-config'),'locale and policy');
+    await hit('#model-settings-btn');
+    await until(()=>q('#model-picker-value').textContent===model && !q('#next-effort').disabled,'configured model');
+    check(!q('#effort-model').textContent,'unexpected missing tier notice');
+    await hit('[data-model-policy="allow_override"]');await hit('#model-picker-btn');
+    await hit('[data-model="'+model+'"]');await hit('#next-effort');
+    check(levels.every(level=>!q('[data-effort="'+level+'"]').hidden),'full tier list');
+    await hit('[data-effort="persistent"]');await hit('#model-confirm');
+    await until(()=>!q('#model-settings').open && state.default_codex_model===model && state.next_codex_effort==='persistent','save model and effort');
+    await hit('#model-settings-btn');await until(()=>!q('#model-picker-btn').disabled,'reopen');
+    check(q('#effort-value').textContent==='persistent','saved tier');
+    await hit('#model-picker-btn');await hit('[data-model="previous"]');
+    check(q('[data-effort="persistent"]').hidden && q('#effort-value').textContent!=='persistent','unsupported tier cleared');
+    await hit('#model-settings .choice-later');
+    state.pending_choice={dispatch_id:'override-'+language+width,requested_codex_model:'previous',effort:'high',prompt:'review'};
+    push();await until(()=>q('#first-choice').open,'one-off model choice');
+    check(q('#choice-effort-label').textContent.includes('high'),'task level on pending button');
+    await hit('#choice-effort');
+    await until(()=>q('#model-settings').open && q('[data-model="previous"]'),'one-off catalog');
+    check(q('#model-picker-value').textContent==='previous'&&q('#model-picker-btn').disabled,'one-off model locked');
+    check(q('#effort-model').textContent===(language==='en'?'This task only':'仅本单生效'),'task scope');
+    check(q('#effort-value').textContent==='high'&&q('[data-effort="persistent"]').hidden,'pending task inherited persistent');
+    await hit('#next-effort');await hit('[data-effort="medium"]');await hit('#model-confirm');
+    await until(()=>!q('#model-settings').open&&state.pending_choice.effort==='medium','one-off effort edit');
+    check(modelWrites.at(-1).dispatch_id===state.pending_choice.dispatch_id&&state.next_codex_effort==='persistent'
+      && state.default_codex_model===model,'one-off edit changed the chat preset');
+    delete state.pending_choice;push();await until(()=>!q('#first-choice').open,'clear pending choice');
+    window.catalog={models:[older],unlistedConfiguredModel:model};
+    Object.assign(state,{codex_model_policy:'inherit_only',default_codex_model:null,next_codex_effort:null});push();
+    await until(()=>q('#model-settings-btn').classList.contains('follows-config'),'old config');
+    await hit('#model-settings-btn');
+    await until(()=>q('#effort-model').textContent.includes('CLI'),'old CLI notice');
+    check(q('#model-picker-value').textContent===model && q('#next-effort').disabled && !q('[data-model="'+model+'"]'),'no invented option');
+    window.catalog={models:[{model,configured:true,efforts:levels},older]};
+    state.executors.codex.version='0.177.'+width+language.length;push();
+    await until(()=>!q('#next-effort').disabled && !q('[data-effort="persistent"]').hidden,'catalog refresh after CLI change');
+    check(!q('#effort-model').textContent && q('#model-settings').open,'old catalog warning remained');
+    await hit('#model-settings .choice-later');
+  }
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>'''
 
 EMPTY_PANEL = r'''
 Object.assign(state,{sessions:[],new_chat_defaults:true,codex_model_policy:'inherit_only',dsh_model_policy:'inherit_only'});

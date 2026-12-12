@@ -89,11 +89,12 @@ def doctor(args):
     if not python and not args.python and entry.get('command'):
         python = discover_python()
     report = executor_report(args.target_dir, entry, ROOT / 'plugin/executables.py', sys.executable)
-    conflict = Path.home()/'.gemini/config/skills/codex-worker'
+    conflict = (Path.home()/'.gemini/config/skills/codex-worker').exists()
     previous = updates.installed_version(args.target_dir)
     package = updates.installed_version(ROOT / 'plugin')
     return {'installed_version': previous, 'package_version': package,
-            'major_upgrade': updates.major_notice(previous, package), 'python':python, 'codex':report['codex']['path'], 'codex_version':report['codex'].get('version'), 'dsh':report['dsh']['path'], 'executors':report, 'installed':(args.target_dir/'plugin.json').is_file(), 'source_ui_exists':(ROOT/'plugin/ui/app.html').is_file(), 'installed_ui_exists':(args.target_dir/'ui/app.html').is_file(), 'standalone_skill_conflict':conflict.exists(), 'warning':localize('检测到独立的 codex-worker 技能，将保留现有文件。') if conflict.exists() else None}
+            'major_upgrade': updates.major_notice(previous, package), 'python':python, 'codex':report['codex']['path'], 'codex_version':report['codex'].get('version'), 'dsh':report['dsh']['path'], 'executors':report, 'installed':(args.target_dir/'plugin.json').is_file(), 'source_ui_exists':(ROOT/'plugin/ui/app.html').is_file(), 'installed_ui_exists':(args.target_dir/'ui/app.html').is_file(),
+            'standalone_skill_conflict':conflict, 'warning':localize('将保留独立的 codex-worker 技能。Monitor 使用内置的 monitor-dispatch 技能。') if conflict else None}
 
 
 def check_target(target):
@@ -386,9 +387,15 @@ def install_locked(args, target, config=None, *, protected=()):
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=f'.{target.name}-') as staging:
         staged = Path(staging)/'plugin'
         shutil.copytree(ROOT/'plugin', staged, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        # Keep the legacy name available only if it isn't already registered by
+        # the user. The real Monitor workflow always has its own stable name.
+        if info['standalone_skill_conflict']:
+            alias = staged/'skills/codex-worker/SKILL.md'
+            alias.unlink()
+            alias.parent.rmdir()
         if app_install:
             owner = PLUGIN_NAME + '_' + connection
-            for instructions in (staged/'rules/AGENTS.md', staged/'skills/codex-worker/SKILL.md'):
+            for instructions in (staged/'rules/AGENTS.md', staged/'skills/monitor-dispatch/SKILL.md'):
                 with instructions.open('a', encoding='utf-8') as stream:
                     stream.write(f'\nFor this installation, call Monitor tools on MCP server `{owner}`. '
                                  'Use this registered server when continuing a chat opened before an upgrade.\n')
@@ -501,7 +508,7 @@ def verify(args):
         listed = {tool['name']: tool for tool in tools['tools']}
         names = set(listed)
         panel_tools = {'save_new_chat_models', 'save_dsh_model_settings', 'save_codex_model_settings', 'set_codex_model_policy', 'set_default_codex_model', 'set_next_codex_effort',
-                       'cancel_pending_dispatch', 'get_monitor_text'}
+                       'cancel_pending_dispatch', 'get_monitor_text', 'manage_codex_cli_update'}
         required = {'open_codex_monitor', 'get_codex_state', 'get_dispatch_status', 'get_monitor_events', 'cancel_monitor_dispatch', 'delete_monitor_chat',
                     'confirm_monitor_dispatch', 'continue_monitor_dispatch', 'steer_monitor_dispatch', 'reply_to_monitor_question', 'set_monitor_executor', 'set_codex_dispatch_speed',
                     'list_dsh_models', 'list_codex_models', 'check_monitor_update', 'install_monitor_update', 'dismiss_monitor_upgrade'} | panel_tools

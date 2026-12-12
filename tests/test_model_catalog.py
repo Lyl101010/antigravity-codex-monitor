@@ -14,6 +14,42 @@ import model_catalog
 import routing
 
 
+class DispatchEffortTests(unittest.TestCase):
+    def test_advanced_levels_checked_before_prompt_without_a_second_cli(self):
+        from codex_app_server import check_advanced_effort
+        calls = []
+        def rpc(method, params):
+            calls.append(method)
+            if method == "config/read":
+                return {"config": {"model": "old"}}
+            if not params["cursor"]:
+                return {"data": [{"model": "new", "supportedReasoningEfforts": [
+                    {"reasoningEffort": "ultra"}, {"reasoningEffort": "persistent"}]}], "nextCursor": "page"}
+            return {"data": [{"model": "old", "supportedReasoningEfforts": [{"reasoningEffort": "max"}]}]}
+        job = {"cwd": "/project", "effort": "medium"}
+        check_advanced_effort(job, None, rpc)
+        self.assertFalse(calls)
+        for effort in ("ultra", "persistent"):
+            job["effort"] = effort
+            with self.assertRaisesRegex(ValueError, "old.*" + effort + ".*max"):
+                check_advanced_effort(job, None, rpc)
+            self.assertEqual(calls[-3:], ["config/read", "model/list", "model/list"])
+            check_advanced_effort(job, "new", rpc)
+            check_advanced_effort(job, "unlisted/custom", rpc)
+        self.assertNotIn("turn/start", calls)
+
+    def test_exec_mode_checks_the_same_catalog_contract(self):
+        import dispatch_worker
+        job = {"effort": "persistent", "cwd": str(Path.cwd()), "codex_model_source": "request",
+               "launch_codex_model": "old"}
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_CODEX_TRANSPORT="exec"), \
+                patch.object(routing, "executable", return_value=sys.executable), \
+                patch.object(model_catalog, "query", new_callable=AsyncMock, return_value={
+                    "models": [{"model": "old", "efforts": ["medium"]}]}):
+            with self.assertRaisesRegex(ValueError, "old.*persistent.*medium"):
+                dispatch_worker.run_codex(job, {}, None)
+
+
 class ModelCatalogTests(unittest.IsolatedAsyncioTestCase):
     async def test_speed_uses_native_project_config_read(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -121,10 +157,17 @@ for cursor in (None, "page-2"):
                   "displayName": "Example", "supportedReasoningEfforts": [{"reasoningEffort":"low"}]},
                  {"model":"private", "hidden":True}, {"model":"-bad"}]})
 ''', encoding="utf-8")
-            models = await asyncio.wait_for(model_catalog.query([sys.executable, str(script)], folder), 5)
+            catalog = await asyncio.wait_for(model_catalog.query([sys.executable, str(script)], folder), 5)
+            self.assertNotIn("unlistedConfiguredModel", catalog)
+            models = catalog["models"]
             self.assertEqual([m["model"] for m in models], ["vendor/A", "vendor/B"])
             self.assertEqual(models[0]["efforts"], ["low"])
             self.assertTrue(models[1]["configured"])
+            with patch.dict(os.environ, ANTIGRAVITY_MONITOR_CODEX_MODEL="vendor/new"):
+                missing = await model_catalog.query([sys.executable, str(script)], folder)
+            self.assertEqual(missing["unlistedConfiguredModel"], "vendor/new")
+            self.assertEqual([m["model"] for m in missing["models"]], ["vendor/A", "vendor/B"])
+            self.assertFalse(any(m.get("configured") for m in missing["models"]))
             script.write_text("print('invalid protocol', flush=True)", encoding="utf-8")
             with self.assertRaises((ValueError, OSError)):
                 await model_catalog.query([sys.executable, str(script)], folder)
@@ -228,10 +271,11 @@ print(json.dumps({"id": req["id"], "result": {"data": [dict(row, model=str(i)) f
 ''', encoding="utf-8")
             for cap, budget in ((3, 64 * 1024), (256, 3000)):
                 with patch.object(model_catalog, "MAX_MODELS", cap), patch.object(model_catalog, "MAX_BYTES", budget):
-                    rows = await model_catalog.query([sys.executable, str(script)], folder)
+                    catalog = await model_catalog.query([sys.executable, str(script)], folder)
+                    rows = catalog["models"]
                     self.assertGreater(len(rows), 0)
                     self.assertEqual(len(rows[0]["efforts"]), model_catalog.MAX_EFFORTS)
-                    self.assertLessEqual(len(json.dumps({"models": rows}).encode()), budget)
+                    self.assertLessEqual(len(json.dumps(catalog).encode()), budget)
                     if cap == 3:
                         self.assertEqual(len(rows), 3)
                     else:
@@ -284,7 +328,7 @@ if mode != "leader-exits":
                                 await asyncio.wait_for(entered.wait(), 4)
                                 before = loop.time()
                                 if mode == "leader-exits":
-                                    self.assertEqual(await asyncio.wait_for(query, 3), [])
+                                    self.assertEqual(await asyncio.wait_for(query, 3), {"models": []})
                                 else:
                                     if mode == "twice":
                                         loop.call_later(.10, query.cancel)

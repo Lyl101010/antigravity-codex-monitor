@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English** · [🎮 Live Interactive Demo (No Install)](https://lyl101010.github.io/antigravity-codex-monitor/?lang=en)
 
-[![Version](https://img.shields.io/badge/version-2.7.1-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.7.2-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#quick-install-new-users)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#quick-install-new-users)
 [![Windows, macOS, and Linux verification](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -81,7 +81,9 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
 
 ### Automatic Reasoning Effort Matching
 
-The bundled `codex-worker` skill matches reasoning effort to each task's complexity (honoring your panel lock or explicit prompt override first, and mapping tiers automatically for DSH models):
+Monitor uses its bundled `monitor-dispatch` skill. The installer preserves a standalone `codex-worker` and provides the legacy alias only when the name is free. Update custom Monitor rules that reference the old skill to use `monitor-dispatch`.
+
+Panel choices and explicit user instructions take priority. One-off model requests use an effort supported by that model. Subsequent ordinary dispatches keep the chat defaults. DSH maps the requested effort to a level its selected model supports.
 
 | Effort Tier | Best For | Behavior |
 | :--- | :--- | :--- |
@@ -89,7 +91,8 @@ The bundled `codex-worker` skill matches reasoning effort to each task's complex
 | `medium` (default) | Everyday scripts, unit tests, single-module bug fixes | Balanced speed and first-pass accuracy |
 | `high` | Multi-file refactors, tricky debugging, training/eval pipelines | Fewer detours and reworks |
 | `xhigh` | Core algorithms, auth/security logic, complex concurrency | Deep reasoning verification |
-| `max`, `ultra` | Maximum-depth reasoning tasks | Available when supported by the selected Codex model |
+| `max`, `ultra` | Maximum-depth reasoning tasks | Shown only when supported by the selected Codex model |
+| `persistent` | Long-running tasks | Managed by Codex and shown only for supported models |
 
 ---
 
@@ -102,7 +105,7 @@ The bundled `codex-worker` skill matches reasoning effort to each task's complex
 
 > 💡 **Panel Language & Codex Desktop FAQ**:
 > - **Switching the panel to English**: On first launch the panel opens in Simplified Chinese. Click **Language / 语言 → English** in the wide toolbar (or **`⋯` → Language / 语言 → English** in a narrow side pane). Your choice applies across all local chats and persists across upgrades.
-> - **Windows users**: Run `python install.py doctor --lang en` first. If you only installed Codex Desktop and no standalone CLI binary is detected, install Codex CLI via `powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` or `npm install -g @openai/codex`.
+> - **Windows model list differs from Desktop?** Monitor uses the newer stable CLI from the standard standalone installation and Codex Desktop for both model discovery and dispatch. An explicit `ANTIGRAVITY_MONITOR_CODEX_PATH` or custom PATH entry takes priority. Run `python install.py doctor --lang en` to check the path and version. If no CLI is found, install Codex CLI via `powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"` or `npm install -g @openai/codex`.
 > - **macOS users**: Official `Codex.app` bundles an internal `codex` binary that Monitor auto-detects.
 > - **Sign-in & Codex Desktop sync**: Monitor never handles credentials itself—it reuses your local `codex login` session. Because sessions run through `codex app-server`, dispatched chats also appear in Codex Desktop under the matching workspace project (or the fallback `Monitor 派单` group for scratch folders).
 
@@ -170,6 +173,12 @@ After installing, updating, or editing `mcp_config.json`, reload the server in 3
 ---
 
 ## Updating Monitor
+
+**With ChatGPT sign-in, GPT-6.3 Astra requires Codex CLI 0.177.1 or later.** [See OpenAI’s version requirements](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex). The badge at the bottom of the panel shows the CLI version Monitor uses. It changes color and says **Update available** when a newer stable version is available. Click the bottom-left badge to check only the CLI. **Check for updates** in the toolbar or menu checks only Monitor and briefly displays its version if it is up to date.
+
+Updating Monitor leaves the CLI unchanged by default. For an official standalone installation with its standard launcher, choose **Update Codex CLI** or enable **Auto-update the standalone CLI when idle**. Once enabled, opening the panel and periodic checks run `codex update` when an update is available and no tasks are running. The bundled Desktop CLI stays untouched. For npm, Homebrew, custom paths, or a missing standard launcher, use the original installation method.
+
+The dialog shows the Monitor and terminal versions separately. If an older Desktop CLI precedes the standalone CLI in your Windows user PATH, choose **Update and sync terminal** to move the standalone entry ahead of it. If the standalone CLI is already current, choose **Sync terminal**. Automatic updates preserve PATH order. Open a new terminal and run `codex --version`. If the old version still appears, check command precedence with `where.exe codex` on Windows or `type -a codex` on macOS and Linux.
 
 ### Already on `v2.1.1+`: One-Click In-Panel Update
 - **Auto & manual check**: The panel checks GitHub's latest stable release on open (and every 6 hours while open), or whenever you click **Check for updates** in the wide toolbar (**`⋯` → Check for updates** in narrow panes), displaying up to four release highlights and a link to the GitHub Release.
@@ -257,7 +266,7 @@ antigravity-codex-monitor/
 │   ├── updates.py                   # Opt-in release check & safe in-place updater
 │   ├── sidecars/followup/           # Antigravity App event-notification sidecar manifest
 │   ├── rules/AGENTS.md              # Bundled default proactive collaboration rules
-│   ├── skills/codex-worker/SKILL.md # Bundled cross-platform delegation & follow-up skill
+│   ├── skills/monitor-dispatch/SKILL.md # Bundled cross-platform delegation & follow-up skill
 │   ├── scripts/                     # Cross-platform runner & DSH helper scripts (ps1 / sh / py / mjs)
 │   └── ui/app.html                  # Precompiled single-file UI (no Node.js required for users)
 ├── ui-src/                          # Frontend source (TypeScript + esbuild, i18n & offline demo)

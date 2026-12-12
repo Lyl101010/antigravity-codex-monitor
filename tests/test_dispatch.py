@@ -24,6 +24,51 @@ import run_models
 
 
 class DispatchTests(unittest.TestCase):
+    def test_one_off_model_uses_task_effort_and_leaves_chat_preset_intact(self):
+        routing.save_model_settings("chat", policy="allow_override", model="gpt-6.3-astra", effort="persistent")
+        def submit():
+            return routing.prepare("chat", "one", "review", self.cwd, "read-only", effort="high", codex_model="gpt-6.2-sol")
+        submit()
+        self.assertEqual(routing.context_state("chat")["pending_choice"]["effort"], "high")
+        with self.assertRaises(ValueError):
+            routing.save_model_settings("other", dispatch_id="one", effort="low")
+        routing.save_model_settings("chat", dispatch_id="one", effort="low")
+        self.assertEqual(routing.context_state("chat")["pending_choice"]["effort"], "low")
+        routing.save_model_settings("chat", dispatch_id="one", effort="")
+        self.assertEqual(routing.context_state("chat")["pending_choice"]["effort"], "high")
+        routing.choose("chat", "codex", "one")
+        self.assertTrue(submit()["replayed"])
+        with self.assertRaises(ValueError):
+            routing.save_model_settings("chat", dispatch_id="one", effort="low")
+        routing.prepare("chat", "two", "reply", self.cwd, "read-only", effort="low", codex_model="gpt-6.2-sol")
+        self.prepare("chat", "ordinary")
+        with routing.connection() as db:
+            jobs = [tuple(r) for r in db.execute("SELECT launch_codex_model,effort FROM jobs ORDER BY rowid")]
+        self.assertEqual(jobs, [("gpt-6.2-sol", "high"), ("gpt-6.2-sol", "low"), ("gpt-6.3-astra", "persistent")])
+
+    def test_pending_effort_edit_replays_original_submission(self):
+        routing.save_model_settings("chat", policy="allow_override", model="A", effort="persistent")
+        def submit():
+            return routing.prepare("chat", "custom", "review", self.cwd, "read-only", effort="high", codex_model="B")
+        submit()
+        routing.save_model_settings("chat", dispatch_id="custom", effort="low")
+        routing.save_model_settings("chat", dispatch_id="custom", effort="xhigh")
+        self.assertTrue(submit()["replayed"])
+        routing.choose("chat", "codex", "custom")
+        self.assertTrue(submit()["replayed"])
+        self.assertEqual(self.spawn.call_count, 1)
+        with routing.connection() as db:
+            self.assertEqual(db.execute("SELECT effort FROM jobs WHERE id='custom'").fetchone()[0], "xhigh")
+        self.assertEqual(routing.context_state("chat")["next_codex_effort"], "persistent")
+
+    def test_configured_model_and_persistent_tier_survive_dispatch(self):
+        self.prepare("chat", "new-model")
+        routing.save_model_settings("chat", policy="allow_override", model="gpt-6.3-astra", effort="persistent")
+        routing.choose("chat", "codex", "new-model")
+        with routing.connection() as db:
+            actual = db.execute("SELECT launch_codex_model,effort FROM jobs WHERE id='new-model'").fetchone()
+        self.assertEqual(tuple(actual), ("gpt-6.3-astra", "persistent"))
+
     def test_first_dispatch_snapshots_both_new_chat_model_presets(self):
         routing.save_new_chat_models("codex", policy="allow_override", model="local/one", effort="high")
         routing.save_new_chat_models("dsh", policy="allow_override", model="deepseek-flash", effort="off")
