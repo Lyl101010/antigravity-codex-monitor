@@ -26,7 +26,7 @@ DEFAULT_EXECUTORS = ("ask", "codex", "dsh")
 WORKSPACE_MODES = ("auto", "in-place", "worktree")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 
 def now_ms():
@@ -315,6 +315,12 @@ def _ensure_schema(db):
         db.execute("CREATE INDEX IF NOT EXISTS project_writes ON jobs(conversation,workspace_source,started) WHERE mode='write'")
         db.execute("CREATE INDEX IF NOT EXISTS checkout_source ON jobs(workspace_checkout,started) WHERE workspace_checkout IS NOT NULL")
         db.execute("PRAGMA user_version=18")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 19:
+        # A switch must survive the gap between MCP calls. Historical routes
+        # (including old panel previews) are not explicit launch requests.
+        db.execute("""CREATE TABLE IF NOT EXISTS executor_requests (
+            conversation TEXT PRIMARY KEY, executor TEXT NOT NULL, confirmed INTEGER NOT NULL)""")
+        db.execute("PRAGMA user_version=19")
     db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
 
 
@@ -570,6 +576,12 @@ def global_defaults(db):
     executor = row[0] if row[0] in DEFAULT_EXECUTORS else "ask"
     ws_mode = row[1] if row[1] in WORKSPACE_MODES else "worktree"
     return executor, ws_mode
+
+
+def conversation_default_executor(db, conversation):
+    row = db.execute("SELECT default_executor FROM conversation_settings WHERE conversation=?",
+                     (conversation,)).fetchone()
+    return row[0] if row and row[0] in EXECUTORS else "ask"
 
 
 def conversation_workspace_mode(db, conversation):
@@ -1523,7 +1535,17 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
             db.execute("INSERT INTO dispatch_inputs(id,speed) VALUES (?,?)", (job_id, codex_speed))
             if event_followup.requested_mode(followup_mode) in ("auto", "event"):
                 event_followup.register_in_transaction(db, conversation, job_id)
-        route = saved_executor(db, conversation)
+        request = executor_request(db, conversation)
+        if request:
+            target, confirmed = request
+            if not confirmed:
+                raise ValueError(localize("切换到 {0} 失败，已暂停新派单。请重新选择执行器。", target))
+            if target not in available:
+                raise ValueError(localize("对话已选 {0}，该执行器暂时不可用，请重新检测或在面板切换执行器。", target))
+            start_selected(db, conversation, target, job_id)
+            db.execute("DELETE FROM executor_requests WHERE conversation=?", (conversation,))
+            return _dispatch_receipt(db, conversation, job_id, replayed=False)
+        route = previous_executor(db, conversation)
         if route in unhealthy:
             raise ValueError(localize("对话已选 {0}，该执行器暂时不可用，请重新检测或在面板切换执行器。", route))
         if not available:
@@ -1534,10 +1556,7 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
             if dsh_model:
                 require_dsh_override(dsh_conversation_settings(db, conversation)[0])
             return _dispatch_receipt(db, conversation, job_id, replayed=True)
-        preset = db.execute("SELECT default_executor FROM conversation_settings WHERE conversation=?",
-                            (conversation,)).fetchone()
-        default_exec = preset[0] if preset else "ask"
-        effective = effective_executor(route, available, default_exec)
+        effective = effective_executor(route, available, conversation_default_executor(db, conversation))
         if effective and effective == route:
             start_job(db, job_id, route)
         elif effective:
@@ -1562,7 +1581,20 @@ def has_dispatched(db, conversation):
     return bool(legacy_dispatch.conversation_launches(conversation))
 
 
+def executor_request(db, conversation):
+    if db is None or db.execute("PRAGMA user_version").fetchone()[0] < 19:
+        return None
+    return db.execute("SELECT executor,confirmed FROM executor_requests WHERE conversation=?", (conversation,)).fetchone()
+
+
 def saved_executor(db, conversation):
+    request = executor_request(db, conversation)
+    if request and request["confirmed"]:
+        return request["executor"]
+    return previous_executor(db, conversation)
+
+
+def previous_executor(db, conversation):
     route = db.execute("SELECT executor FROM routes WHERE conversation=?", (conversation,)).fetchone() if db is not None else None
     if route and has_dispatched(db, conversation):
         return route[0]
@@ -1623,17 +1655,24 @@ def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_
         elif db.execute("SELECT 1 FROM jobs WHERE conversation=? AND status='pending'", (conversation,)).fetchone():
             raise ValueError(localize("请在待派任务上选择执行器"))
         elif not has_dispatched(db, conversation):
-            raise ValueError(localize("首次派单时，请在弹窗中选择执行器"))
-        if not available:
-            raise ValueError(localize("未找到 {0} 命令，请安装后重试检测", executor))
+            snapshot_model_settings(db, conversation)
+            if conversation_default_executor(db, conversation) == "ask":
+                raise ValueError(localize("首次派单时，请在弹窗中选择执行器"))
         if job_id:
+            if not available:
+                raise ValueError(localize("未找到 {0} 命令，请安装后重试检测", executor))
             if codex_speed is not None:
                 db.execute("UPDATE jobs SET requested_speed=? WHERE id=?", (codex_speed, job_id))
             if conversation_speed is not None:
                 _write_speed(db, conversation, conversation_speed)
             start_selected(db, conversation, executor, job_id)
             return _dispatch_receipt(db, conversation, job_id, replayed=False)
-        db.execute("INSERT OR REPLACE INTO routes VALUES (?,?)", (conversation, executor))
+        # Commit a failed switch before reporting it. A caller ignoring the
+        # error must not send its next task to the previous or default executor.
+        db.execute("INSERT OR REPLACE INTO executor_requests VALUES (?,?,?)",
+                   (conversation, executor, int(bool(available))))
+    if not available:
+        raise ValueError(localize("切换到 {0} 失败，已暂停新派单。请重新选择执行器。", executor))
 
 
 def set_speed(conversation, speed, job_id=""):
