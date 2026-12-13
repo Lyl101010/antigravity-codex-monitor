@@ -57,6 +57,27 @@ class BrowserAudit(unittest.TestCase):
         panel = Path(__file__).resolve().parents[1]/"plugin/ui/app.html"
         self.assertEqual(exercise_panel(panel, PAGE.split("async function run(){", 1)[0] + EMPTY_PANEL), "passed")
 
+    def test_global_defaults_and_bound_chat_have_distinct_scopes(self):
+        panel = Path(__file__).resolve().parents[1]/"plugin/ui/app.html"
+        prefix = PAGE.split("async function run(){", 1)[0].replace("  const name=data.params?.name;", """
+  const name=data.params?.name;
+  const args=data.params?.arguments;
+  if(name==='save_global_defaults'||name==='save_workspace_mode'){
+    writes.push({name,args});
+    if(name==='save_global_defaults'){
+      Object.assign(state.global_defaults,{default_executor:args.default_executor,workspace_mode:args.workspace_mode});
+      state.global_defaults.codex.speed=args.codex_speed;
+      state.workspace_mode=args.chat_workspace_mode||state.workspace_mode;
+    }else state.workspace_mode=args.workspace_mode;
+    return reply(data.id,state);
+  }
+  if(name==='save_new_chat_models'&&args.conversation_id){
+    Object.assign(state.global_defaults[args.executor],args);
+    modelWrites.push(args);return reply(data.id,state);
+  }
+""")
+        self.assertEqual(exercise_panel(panel, prefix + DEFAULTS_PANEL), "passed")
+
     def test_dsh_model_picker_and_route_slider(self):
         panel = Path(__file__).resolve().parents[1]/"plugin/ui/app.html"
         self.assertEqual(exercise_panel(panel, PAGE.split("async function run(){", 1)[0] + DSH_PAGE), "passed")
@@ -413,6 +434,73 @@ async function run(){
 }
 run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
 </script>'''
+
+DEFAULTS_PANEL = r'''
+let writes=[];
+async function run(){
+  frame.src='panel.html';
+  await until(()=>q('#chat-feed .round-pair'),'initial panel');
+  const hit=async selector=>{
+    const el=q(selector);
+    el.scrollIntoView({block:'nearest'});await wait(35);
+    const r=el.getBoundingClientRect();
+    check(!el.disabled && r.width && r.left>=0 && r.right<=frame.clientWidth+.5 &&
+      el.contains(doc().elementFromPoint(r.left+r.width/2,r.top+r.height/2)),
+      'not clickable at '+frame.clientWidth+' '+selector);
+    el.click();
+  };
+  const open=async()=>{
+    if(frame.clientWidth<=780){await hit('#more-btn');await hit('[data-target="defaults-btn"]');}
+    else await hit('#defaults-btn');
+    check(q('#defaults-dialog').open,'defaults closed');
+  };
+  for(const language of ['zh-CN','en']) for(const width of [320,360,780,781,1100]){
+    frame.style.width=width+'px';
+    t.workspace_kind=width<=780?'in-place':'worktree';t.cwd='/repo';
+    Object.assign(state,{language,workspace_mode:'worktree',global_defaults:{
+      default_executor:'ask',workspace_mode:'worktree',
+      codex:{policy:'inherit_only',speed:'inherit'},dsh:{policy:'inherit_only',allow_subagents:true}}});
+    push();await wait(80);
+    await until(()=>doc().documentElement.lang===language,'language '+language+' at '+width);
+    for(const selector of ['#model-settings-btn','#route-fast .fast-switch','[data-route-pick=codex]','[data-route-pick=dsh]']){
+      const btn=q(selector),r=btn.getBoundingClientRect();
+      check(!btn.disabled && r.width>0 && r.left>=0 && r.right<=frame.clientWidth+.5,
+        'lost quick control '+selector+' at '+width);
+    }
+    const label=width<=780?(language==='en'?'In-place':'原地'):'Worktree';
+    check(q('.speaker-line .ws-tag')?.textContent===label,'turn label '+width);
+    check(q(width<=780?'#task-trigger .ws-tag':'#side-list .ws-tag')?.textContent===label,'history label '+width);
+    await open();
+    check(q('#defaults-title').textContent===(language==='en'?'New chat defaults':'新对话默认配置'),'title');
+    check(q('#defaults-body').scrollWidth<=q('#defaults-body').clientWidth+1,'defaults overflow '+width);
+    await hit('[data-default-exec=dsh]');await hit('[data-default-ws=auto]');await hit('[data-default-speed=fast]');
+    await hit('[data-chat-ws="in-place"]');
+    await hit('[data-open-global-model=codex]');
+    await until(()=>q('#model-settings').open&&q('[data-model="two"]'),'model dialog');
+    await hit('[data-model-policy="allow_override"]');await hit('#model-picker-btn');
+    await hit('[data-model="two"]');await hit('#model-confirm');
+    await until(()=>!q('#model-settings').open,'save model');
+    check(q('#defaults-dialog').open&&q('#defaults-codex-summary').textContent.includes('two'),'return to draft');
+    check(q('[data-default-exec=dsh]').getAttribute('aria-pressed')==='true'&&
+      q('[data-chat-ws="in-place"]').getAttribute('aria-pressed')==='true','draft lost');
+    await hit('#defaults-confirm');await until(()=>!q('#defaults-dialog').open,'save');
+    const {name,args}=writes.at(-1);
+    check(name==='save_global_defaults' && args.default_executor==='dsh' && args.workspace_mode==='auto' &&
+      args.codex_speed==='fast'&&args.chat_workspace_mode==='in-place'&&args.conversation_id==='chat','combined save');
+    check(modelWrites.at(-1).conversation_id==='chat' && !state.default_codex_model,'chat model changed');
+  }
+  await open();await hit('[data-chat-ws=worktree]');await hit('#defaults-confirm');
+  await until(()=>!q('#defaults-dialog').open,'separate save');
+  check(writes.at(-1).name==='save_workspace_mode'&&state.global_defaults.workspace_mode==='auto','changed global mode');
+  await open();await hit('[data-chat-ws="in-place"]');await hit('[data-open-global-model=codex]');
+  const count=writes.length;
+  state.conversation_id='another';state.sessions=[];push();
+  await until(()=>!q('#defaults-dialog').open&&!q('#model-settings').open,'stale dialog');
+  check(count===writes.length,'draft leaked');
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>'''
+
 
 EMPTY_PANEL = r'''
 Object.assign(state,{sessions:[],new_chat_defaults:true,codex_model_policy:'inherit_only',dsh_model_policy:'inherit_only'});

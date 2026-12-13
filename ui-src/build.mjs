@@ -974,6 +974,7 @@ ${dshLicense}
               <button role="menuitem" id="menu-check-update" title="检查插件更新" hidden>检查更新</button>
               <button role="menuitem" id="menu-detect" hidden>重新检测执行器</button>
               <button role="menuitem" id="menu-reset" hidden>随配置</button>
+              <button role="menuitem" data-target="defaults-btn" aria-haspopup="dialog" aria-controls="defaults-dialog">${slidersIcon}新对话默认配置</button>
               <button role="menuitem" data-target="language-btn" aria-haspopup="dialog" aria-controls="language-dialog">${languageIcon}Language / 语言</button>
               <button role="menuitem" data-target="theme-btn">切换浅色 / 深色主题</button>
               <button role="menuitem" data-target="refresh-btn">刷新</button>
@@ -981,6 +982,7 @@ ${dshLicense}
           </span>
           <span id="release-toast" role="status" aria-atomic="true"></span>
         </span>
+        <button id="defaults-btn" type="button" class="icon-btn" title="新对话默认配置与工作区" aria-label="新对话默认配置与工作区" aria-haspopup="dialog" aria-controls="defaults-dialog">${slidersIcon}</button>
         <button id="language-btn" type="button" class="language-pill" aria-haspopup="dialog" aria-controls="language-dialog" data-open-language>${languageIcon}Language / 语言</button>
         <button id="theme-btn" class="icon-btn" type="button" title="切换浅色 / 深色主题">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.2 12.1A6.5 6.5 0 0 1 7.9 3.8a6.5 6.5 0 1 0 8.3 8.3z"/></svg>
@@ -1139,13 +1141,68 @@ ${dshLicense}
         <button id="model-confirm" type="button">确认</button>
       </div>
     </dialog>
+    <dialog id="defaults-dialog" class="choice" aria-labelledby="defaults-title">
+      <div class="choice-head"><h2 id="defaults-title" tabindex="-1" autofocus>新对话默认配置</h2>
+        <form method="dialog"><button class="choice-later">关闭</button></form></div>
+      <div id="defaults-body">
+        <section class="model-section" aria-labelledby="defaults-exec-label">
+          <div class="model-field-heading"><span id="defaults-exec-label">默认执行器</span></div>
+          <div class="defaults-seg" role="group" aria-labelledby="defaults-exec-label">
+            <button type="button" data-default-exec="ask" aria-pressed="true">首单询问</button>
+            <button type="button" data-default-exec="codex" aria-pressed="false">Codex</button>
+            <button type="button" data-default-exec="dsh" aria-pressed="false">DSH</button>
+          </div>
+          <small class="model-note">选定执行器后，新对话首单直接启动。只有一个可用时会自动使用它。</small>
+        </section>
+        <section class="model-section" aria-labelledby="defaults-ws-label">
+          <div class="model-field-heading"><span id="defaults-ws-label">默认工作区（Git 仓库）</span></div>
+          <div class="defaults-seg" role="group" aria-labelledby="defaults-ws-label">
+            <button type="button" data-default-ws="auto" aria-pressed="false">智能决定</button>
+            <button type="button" data-default-ws="in-place" aria-pressed="false">始终原地</button>
+            <button type="button" data-default-ws="worktree" aria-pressed="true">始终 Worktree</button>
+          </div>
+          <small class="model-note">原地编辑会直接改动项目文件。智能模式下，项目空闲时可原地编辑，并发写入时使用 Worktree。</small>
+        </section>
+        <section class="model-section" aria-labelledby="defaults-speed-label">
+          <div class="model-field-heading"><span id="defaults-speed-label">Codex 默认速度</span></div>
+          <div class="defaults-seg" role="group" aria-labelledby="defaults-speed-label">
+            <button type="button" data-default-speed="inherit" aria-pressed="true">随配置</button>
+            <button type="button" data-default-speed="standard" aria-pressed="false">标准</button>
+            <button type="button" data-default-speed="fast" aria-pressed="false">Fast</button>
+          </div>
+        </section>
+        <section class="model-section" aria-labelledby="defaults-models-label">
+          <div class="model-field-heading"><span id="defaults-models-label">默认模型与思考强度</span></div>
+          <div class="defaults-model-links">
+            <button type="button" class="defaults-model-btn" data-open-global-model="codex" aria-haspopup="dialog" aria-controls="model-settings">
+              <span>Codex 默认模型 / 强度</span><small id="defaults-codex-summary">跟随配置 · 智能分档</small>
+            </button>
+            <button type="button" class="defaults-model-btn" data-open-global-model="dsh" aria-haspopup="dialog" aria-controls="model-settings">
+              <span>DSH 默认模型 / 强度</span><small id="defaults-dsh-summary">跟随配置 · 智能分档</small>
+            </button>
+          </div>
+        </section>
+        <section id="defaults-chat-ws-section" class="model-section" aria-labelledby="defaults-chat-ws-label" hidden>
+          <div class="model-field-heading"><span id="defaults-chat-ws-label">仅当前对话的工作区</span></div>
+          <div class="defaults-seg" role="group" aria-labelledby="defaults-chat-ws-label">
+            <button type="button" data-chat-ws="auto" aria-pressed="false">智能决定</button>
+            <button type="button" data-chat-ws="in-place" aria-pressed="false">始终原地</button>
+            <button type="button" data-chat-ws="worktree" aria-pressed="true">始终 Worktree</button>
+          </div>
+        </section>
+      </div>
+      <div class="model-settings-footer">
+        <p id="defaults-status" class="choice-notice" role="status" hidden></p>
+        <button id="defaults-confirm" type="button">保存</button>
+      </div>
+    </dialog>
     <dialog id="first-choice" class="choice" aria-labelledby="choice-title" aria-describedby="choice-summary">
       <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span><button type="button" class="language-pill" aria-haspopup="dialog" aria-controls="language-dialog" data-open-language>${languageIcon}Language / 语言</button></div>
       <h2 id="choice-title" tabindex="-1" autofocus>这次任务派给谁？</h2>
       <p id="choice-summary" class="choice-summary"></p>
       <div id="choice-followup"></div>
       <p id="choice-model" class="choice-note" hidden></p>
-      <p id="choice-worktree" class="choice-note" hidden>Git 项目首次派写会带上所选目录的本地改动，后续使用同一份工作副本。</p>
+      <p id="choice-worktree" class="choice-note" hidden></p>
       <div class="choice-actions">
         <button type="button" data-pick="codex" class="choice-pick" aria-label="派给 Codex"><span class="pick-medal" id="choice-codex" aria-hidden="true"></span><span class="pick-name">派给 Codex<small>Codex CLI</small></span><span class="pick-arrow">${arrow}</span></button>
         <button type="button" data-pick="dsh" class="choice-pick" aria-label="派给 DSH"><span class="pick-medal" id="choice-dsh" aria-hidden="true"></span><span class="pick-name">派给 DSH<small>DeepSeek Harness</small></span><span class="pick-arrow">${arrow}</span></button>

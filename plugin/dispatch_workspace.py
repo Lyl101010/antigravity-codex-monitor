@@ -85,7 +85,8 @@ def legacy_codex_directory(session, *, include_missing=False):
 def previous_directory(job, root, requested=None):
     resume = job["resume"]
     with routing.connection() as db:
-        rows = db.execute("""SELECT id, executor, cwd, trace FROM jobs
+        native_col = "native_session_id" if db and db.execute("PRAGMA user_version").fetchone()[0] >= 9 else "NULL"
+        rows = db.execute(f"""SELECT id, executor, cwd, trace, {native_col} AS native_id FROM jobs
                              WHERE conversation=? AND id!=? AND started IS NOT NULL
                              ORDER BY started DESC, rowid DESC""", (job["conversation"], job["id"])).fetchall() if db else []
     legacy = None
@@ -96,7 +97,7 @@ def previous_directory(job, root, requested=None):
     for row in rows:
         trace = json.loads(row["trace"])
         path = trace.get("workdir")
-        session = trace.get("session_id") or trace.get("resume_session_id")
+        session = row["native_id"] or trace.get("session_id") or trace.get("resume_session_id")
         if row["executor"] == "codex" and (not path or resume):
             if legacy is None:
                 legacy = {d.get("dispatch_id"): d for d in load_codex_dispatches(routing.database().with_name("codex-worker-dispatches.json"))}
@@ -160,9 +161,14 @@ def existing_speed_directory(conversation, project, pending=None):
         job = dict(id=pending["dispatch_id"], conversation=conversation, executor="codex",
                    resume=pending.get("resume", ""), cwd=pending.get("cwd") or "", mode=pending["mode"])
         with routing.connection() as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0] if db else 0
             busy = [row[0] for row in db.execute("""SELECT resource_path FROM resource_leases
-                WHERE kind='workspace' AND (access_mode='exclusive' OR ?='write')""", (job["mode"],))] if db and db.execute("PRAGMA user_version").fetchone()[0] >= 7 else []
-        plan = plan_working_directory(job, busy_worktrees=busy, parallel_write=True)
+                WHERE kind='workspace' AND (access_mode='exclusive' OR ?='write')""", (job["mode"],))] if version >= 7 else []
+            job["workspace_mode"] = routing.conversation_workspace_mode(db, conversation)
+            if job["workspace_mode"] == "auto" and pending.get("requested_workspace_mode") == "worktree":
+                job["workspace_mode"] = "worktree"
+            sources = active_sources(db) if version >= 18 and job["workspace_mode"] == "auto" else ()
+            plan = plan_working_directory(job, busy_worktrees=busy, busy_sources=sources, parallel_write=True, db=db)
         return plan.directory if not plan.target or plan.directory.is_dir() else plan.repo / plan.relative
     if project == root:
         project = previous_directory({"id": "", "resume": "", "conversation": conversation, "executor": "codex"}, root) or scratch
@@ -171,8 +177,22 @@ def existing_speed_directory(conversation, project, pending=None):
     for repo in (project, *project.parents):
         if (repo / ".git").exists():
             directory = checkout_path(root, conversation, repo) / project.relative_to(repo)
-            return directory if directory.is_dir() else project
+            if not directory.is_dir():
+                return project
+            with routing.connection() as db:
+                mode = routing.conversation_workspace_mode(db, conversation)
+                if mode == "in-place" or (mode == "auto" and not any(
+                        paths_overlap(repo, source) for source in active_sources(db))):
+                    return project
+            return directory
     return project
+
+
+def active_sources(db):
+    if not db or db.execute("PRAGMA user_version").fetchone()[0] < 18:
+        return ()
+    return [row[0] for row in db.execute("""SELECT workspace_source FROM jobs
+        WHERE status='running' AND mode='write' AND workspace_source IS NOT NULL""")]
 
 
 def require_plain_workspace(cwd):
@@ -509,7 +529,7 @@ def snapshot_patch(repo, revision, scope, *, cached=False):
                "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", revision, "--", scope).stdout
 
 
-def create_checkout(repo, target, scope=Path(".")):
+def create_checkout(repo, target, scope=Path("."), *, committed_only=False):
     head = git(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", check=False)
     if head.returncode == 0:
         revision = head.stdout.decode("ascii").strip()
@@ -523,22 +543,32 @@ def create_checkout(repo, target, scope=Path(".")):
                 if sparse:
                     inherit_sparse_checkout(repo, stage, linked_worktree=True)
                     populate_sparse_index(stage, revision, checkout=True)
-                changes = snapshot_patch(repo, revision, scope)
-                if changes:
-                    applied = subprocess.run(["git", "-C", str(stage), "apply", "--whitespace=nowarn", "-"],
-                                             input=changes, capture_output=True)
-                    if applied.returncode:
-                        raise ValueError(applied.stderr.decode("utf-8", "replace").strip())
                 selected = stage / scope
+                if committed_only:
+                    # A running in-place worker owns the index, tracked edits and
+                    # untracked files. Use this single immutable commit or stop.
+                    if not selected.is_dir() or any(value.startswith("160000 ") and Path(name).is_relative_to(scope)
+                                                    for name, value in module_entries(repo, revision).items()):
+                        raise ValueError(localize("原仓库正在写入，无法仅用已提交的内容准备该目录。请等原地任务结束后重试。"))
+                else:
+                    changes = snapshot_patch(repo, revision, scope)
+                    if changes:
+                        applied = subprocess.run(["git", "-C", str(stage), "apply", "--whitespace=nowarn", "-"],
+                                                 input=changes, capture_output=True)
+                        if applied.returncode:
+                            raise ValueError(applied.stderr.decode("utf-8", "replace").strip())
                 if selected.resolve() != selected:
                     raise ValueError(localize("无效的工作副本目录：{0}", scope))
                 selected.mkdir(parents=True, exist_ok=True)
-                copy_project_files(repo, selected, scope, untracked_only=True)
+                if not committed_only:
+                    copy_project_files(repo, selected, scope, untracked_only=True)
                 git(repo, "worktree", "move", "--force", stage, target)
             finally:
                 if stage.exists():
                     git(repo, "worktree", "remove", "--force", stage)
         return
+    if committed_only:
+        raise ValueError(localize("原仓库正在写入，无法仅用已提交的内容准备该目录。请等原地任务结束后重试。"))
     ref = git(repo, "symbolic-ref", "--quiet", "HEAD").stdout.decode("utf-8").strip()
     if git(repo, "show-ref", "--verify", "--quiet", ref, check=False).returncode != 1:
         raise ValueError(localize("Git HEAD 无法解析，请检查仓库引用。"))
@@ -690,6 +720,7 @@ class WorkspacePlan:
     resume_source: Path | None = None
     parallel_source: Path | None = None
     plain_folder: bool = False
+    committed_only: bool = False
 
     @property
     def resource_path(self):
@@ -704,7 +735,8 @@ class WorkspacePlan:
         return cls(**{key: Path(value) if isinstance(value, str) else value for key, value in record.items()})
 
 
-def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), parallel_write=False):
+def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), parallel_write=False,
+                           busy_sources=(), db=None):
     root = scratch_root()
     conversation = job["conversation"]
     cwd = physical_path(job["cwd"]) if job["cwd"] else None
@@ -755,6 +787,20 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), par
             return WorkspacePlan(cwd, repo=repo, resume_source=native)
     elif job["resume"] and not writing:
         return WorkspacePlan(cwd, resume_source=native)
+    workspace_mode = job["workspace_mode"] if "workspace_mode" in job.keys() else None
+    if writing and not managed:
+        # Preserve the directory of a real in-place write on native resume.
+        # A prior read-only inspection still needs normal write isolation.
+        if (job["resume"] and db is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 18
+                and db.execute("""SELECT 1 FROM jobs
+                WHERE conversation=? AND executor=? AND mode='write' AND workspace_checkout=?
+                AND workspace_source=workspace_checkout AND id!=?
+                AND (native_session_id=? OR json_extract(trace,'$.session_id')=? OR resume=?) LIMIT 1""",
+                (conversation, job["executor"], str(repo), job["id"], job["resume"], job["resume"], job["resume"])).fetchone()):
+            return WorkspacePlan(cwd, repo=repo, resume_source=native)
+        if workspace_mode == "in-place" or (workspace_mode == "auto" and
+                not any(paths_overlap(repo, path) for path in (*busy_worktrees, *busy_sources))):
+            return WorkspacePlan(cwd, repo=repo, resume_source=native)
     # A user may explicitly select a Codex Desktop worktree as their project. Only reuse a
     # legacy CLI checkout when the launch record shows that it was isolated from its target.
     if job["resume"] and job["executor"] == "codex" and repo.is_relative_to(routing.database().parent / "worktrees"):
@@ -763,6 +809,19 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), par
                and not workspace_path(row["target_root"]).resolve().is_relative_to(repo) for row in launches):
             return WorkspacePlan(cwd, repo=repo, resume_source=native)
     target = checkout_path(root, conversation, repo)
+    if not writing and not managed and db is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 18:
+        # A fresh read of this project should inspect the last actual edit,
+        # even if Auto isolated it or the user has since changed the mode.
+        previous = db.execute("""SELECT workspace_checkout FROM jobs WHERE conversation=? AND mode='write'
+            AND workspace_source=? AND workspace_checkout IS NOT NULL AND id!=?
+            AND json_extract(trace,'$.workdir') IS NOT NULL ORDER BY started DESC,rowid DESC LIMIT 1""",
+            (conversation, str(repo), job["id"])).fetchone()
+        if previous:
+            last = workspace_path(previous[0])
+            if last == repo:
+                return WorkspacePlan(cwd)
+            if last.parent == parent:
+                target = last
     parallel_source = None
     if (parallel_write and writing and job["executor"] == "codex" and not job["resume"]
             and (not managed or not job["cwd"] or physical_path(job["cwd"]) == root)
@@ -805,7 +864,10 @@ def working_directory(job, resume_directory=None, *, plan=None):
         lock.execute("CREATE TABLE IF NOT EXISTS submodule_layouts (target TEXT PRIMARY KEY, layout TEXT NOT NULL)")
         fresh = not target.exists()
         if fresh:
-            create_checkout(repo, target, relative)
+            if plan.committed_only:
+                create_checkout(repo, target, relative, committed_only=True)
+            else:
+                create_checkout(repo, target, relative)
             lock.execute("DELETE FROM coverage WHERE target=?", (str(target),))
             lock.execute("DELETE FROM submodule_scopes WHERE target=?", (str(target),))
             lock.execute("DELETE FROM submodule_layouts WHERE target=?", (str(target),))
@@ -824,6 +886,19 @@ def working_directory(job, resume_directory=None, *, plan=None):
                 covered = prior_scopes(target, job["conversation"])
         if not base:
             covered.add(Path("."))  # An unborn checkout is seeded from the full working tree.
+        if plan.committed_only:
+            # Never extend a partial checkout or seed submodules from live files.
+            if not fresh:
+                ready = lock.execute("SELECT scope FROM submodule_scopes WHERE target=?", (str(target),))
+                if not workdir.is_dir() or not any(relative.is_relative_to(Path(row[0])) for row in ready):
+                    raise ValueError(localize("原仓库正在写入，无法仅用已提交的内容准备该目录。请等原地任务结束后重试。"))
+            else:
+                lock.execute("INSERT INTO coverage VALUES (?,?,?)", (str(target), str(relative), base))
+                lock.execute("INSERT INTO submodule_scopes VALUES (?,?)", (str(target), str(relative)))
+                layout = {"index": module_entries(target, base), "manifest": module_manifest(target)}
+                lock.execute("INSERT INTO submodule_layouts VALUES (?,?)", (str(target), json.dumps(layout)))
+            lock.commit()
+            return workdir
         newly_visible = set()
         if not fresh and not plan.managed and base:
             newly_visible = expand_sparse_scope(repo, target, relative)
