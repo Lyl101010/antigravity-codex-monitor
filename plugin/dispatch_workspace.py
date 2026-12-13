@@ -755,6 +755,12 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), par
             return WorkspacePlan(cwd, repo=repo, resume_source=native)
     elif job["resume"] and not writing:
         return WorkspacePlan(cwd, resume_source=native)
+    workspace_mode = job["workspace_mode"] if "workspace_mode" in job.keys() else None
+    if not managed:
+        if workspace_mode == "in-place":
+            return WorkspacePlan(cwd, repo=repo, resume_source=native)
+        if workspace_mode == "auto" and not any(paths_overlap(repo, path) for path in busy_worktrees):
+            return WorkspacePlan(cwd, repo=repo, resume_source=native)
     # A user may explicitly select a Codex Desktop worktree as their project. Only reuse a
     # legacy CLI checkout when the launch record shows that it was isolated from its target.
     if job["resume"] and job["executor"] == "codex" and repo.is_relative_to(routing.database().parent / "worktrees"):

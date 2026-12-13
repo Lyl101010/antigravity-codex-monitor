@@ -532,6 +532,8 @@ def main(job_id, attempt=None):
             check_cancel()
             if Path(workdir).is_relative_to(dispatch_workspace.scratch_root() / "worktrees"):
                 trace["workspace_kind"] = "worktree"
+            elif plan.repo is not None and job["mode"] == "write":
+                trace["workspace_kind"] = "in-place"
             if native_dir and native_dir != Path(workdir):
                 trace["source_workdir"] = str(native_dir)
                 if job["executor"] == "dsh":
