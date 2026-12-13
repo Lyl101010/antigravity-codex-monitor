@@ -41,7 +41,9 @@ if (!dshSilhouette) throw new Error('Missing DSH routing icon');
 const arrow = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4"/></svg>';
 const pickerChevron = '<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>';
 const languageIcon = '<svg class="language-globe" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45" aria-hidden="true"><circle cx="10" cy="10" r="7.4"/><ellipse cx="10" cy="10" rx="3.3" ry="7.4"/><path d="M2.6 10h14.8"/></svg>';
-const slidersIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h3m4 0h7M3 14h7m4 0h3"/><circle cx="8" cy="6" r="2"/><circle cx="12" cy="14" r="2"/></svg>';
+const toolbarIcon = path => `<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
+const workspaceIcon = toolbarIcon('M2.5 5A1.5 1.5 0 0 1 4 3.5h4l2 2H16A1.5 1.5 0 0 1 17.5 7v8a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 15Z');
+const slidersIcon = '<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h3m4 0h7M3 14h7m4 0h3"/><circle cx="8" cy="6" r="2"/><circle cx="12" cy="14" r="2"/></svg>';
 const trashIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5h13M7.5 5.5V4A1 1 0 0 1 8.5 3h3a1 1 0 0 1 1 1v1.5M5.5 5.5l.7 10.4A1.3 1.3 0 0 0 7.5 17h5a1.3 1.3 0 0 0 1.3-1.1l.7-10.4M8.5 8.5v5M11.5 8.5v5"/></svg>';
 const fastTrack = (icon = '') => `<span class="fast-track" aria-hidden="true"><span class="fast-particles"><i></i><i></i><i></i><i></i><i></i><i></i></span><span class="fast-thumb">${icon}</span></span>`;
 const fastControl = (label) => `<span class="fast-group">
@@ -806,15 +808,14 @@ div.trace-summary { cursor: default; }
 .empty-chat { text-align: center; padding: 64px 20px; color: var(--ink-2); }
 .empty-emblem { font-size: 26px; color: var(--clay); margin-bottom: 10px; }
 .empty-title { font-family: var(--sans); font-size: 16px; color: var(--ink); font-weight: 600; }
-.dispatch-followup { width: fit-content; }
-.dispatch-followup:has(#followup-current:empty) { display: none; }
-.followup-caption { display: inline-flex; align-items: center; min-height: 34px; color: var(--ink-2); font: 600 12px/1.45 var(--sans); }
-#followup-help { display: inline-grid; place-items: center; align-self: flex-start; width: 24px; height: 24px; padding: 0; border: none; border-radius: 50%; background: transparent; color: var(--ink-2); cursor: help; }
-#followup-help svg { display: block; width: 12px; height: 12px; }
-@media (pointer: coarse) { #followup-help { width: 44px; height: 44px; justify-items: start; padding-inline-start: 5px; } }
-#followup-help:hover, #followup-help[aria-expanded="true"] { color: var(--ink); }
+.dispatch-followup { flex: none; }
+#followup-help { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--ink-2); cursor: pointer; }
+#followup-help svg { width: 16px; height: 16px; }
+#dispatch-followup[data-mode="event"] svg:last-child, #dispatch-followup[data-mode="timer"] svg:first-child { display: none; }
+#followup-help:hover, #followup-help[aria-expanded="true"] { color: var(--ink); background: var(--surface-warm); }
 #followup-help:focus-visible { outline: 2px solid var(--ag-accent); outline-offset: -2px; }
-#followup-tip { position: fixed; inset: auto; width: max-content; max-width: min(36ch, calc(100vw - 24px)); max-height: calc(100vh - 16px); overflow: auto; box-sizing: border-box; margin: 0; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--ink-2); box-shadow: 0 4px 16px rgb(0 0 0 / .12); font: 12px/1.6 var(--sans); }
+#followup-tip { position: fixed; inset: auto; width: max-content; max-width: min(235px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto; margin: 0; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--ink-2); box-shadow: 0 4px 16px rgb(0 0 0 / .12); font: 12px/1.45 var(--sans); }
+#followup-current { color: var(--ink); margin-inline-end: 6px; font-weight: 600; }
 .followup-method { color: var(--ink-2); font: 11px/1.5 var(--sans); }
 #choice-followup:not(:empty) { margin: -10px 0 16px; color: var(--ink-2); font: 12px/1.5 var(--sans); }
 #empty-model-actions:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 12px; font: 13px var(--sans); color: var(--ink-2); }
@@ -926,18 +927,26 @@ ${dshLicense}
             <span class="fast-word">Fast</span>${fastTrack()}
           </button><button type="button" class="speed-reset" data-reset-speed hidden title="随配置">随配置</button>
         </span></span>
-        <button id="model-settings-btn" type="button" aria-haspopup="dialog" aria-controls="model-settings" hidden>
-          <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="m10 2 7 4v8l-7 4-7-4V6Zm-7 4 7 4 7-4m-7 4v8"/></svg>
-          <span class="model-entry-label"><span class="model-entry-brand" id="model-entry-brand">Codex </span>模型</span><span id="model-entry-value">跟随配置</span>
-          <span id="model-entry-effort">智能分档</span>
-        </button>
+        <div class="route-settings">
+          <button id="model-settings-btn" type="button" aria-haspopup="dialog" aria-controls="model-settings" hidden>
+            <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="m10 2 7 4v8l-7 4-7-4V6Zm-7 4 7 4 7-4m-7 4v8"/></svg>
+            <span class="model-entry-label"><span class="model-entry-brand" id="model-entry-brand">Codex </span>模型</span><span id="model-entry-value">跟随配置</span>
+            <span id="model-entry-effort">智能分档</span>
+          </button>
+          <button id="workspace-btn" type="button" aria-haspopup="dialog" aria-controls="workspace-dialog" hidden>
+            ${workspaceIcon}<span id="workspace-current"></span>${pickerChevron}
+          </button>
+        </div>
       </div>
       <div id="thread-meta" class="thread-meta"></div>
-      <div class="dispatch-followup" id="dispatch-followup">
-        <div class="followup-caption"><span id="followup-current"></span><button type="button" id="followup-help" aria-label="跟进方式说明" aria-describedby="followup-tip" aria-controls="followup-tip" aria-expanded="false"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6.6"/><path d="M6.15 6.1a1.86 1.86 0 0 1 3.7.3c0 1.35-1.85 1.55-1.85 3"/><circle cx="8" cy="11.3" r=".75" fill="currentColor" stroke="none"/></svg></button></div>
-        <p id="followup-tip" role="tooltip" popover="manual" hidden>派单时优先使用事件通知，任务有结果或需要你回答时，会通知原对话。事件通知不可用时，改用定时跟进。</p>
-      </div>
       <div class="header-controls">
+        <div class="dispatch-followup" id="dispatch-followup" hidden>
+          <button type="button" id="followup-help" aria-labelledby="followup-current" aria-describedby="followup-detail" aria-controls="followup-tip" aria-expanded="false">
+            ${toolbarIcon('M4.5 8a5.5 5.5 0 0 1 11 0c0 3.5.8 4.6 1.8 5.9H2.7C3.7 12.6 4.5 11.5 4.5 8ZM8 16a2.2 2.2 0 0 0 4 0')}
+            ${toolbarIcon('M17.5 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM10 5.5V10l3 2')}
+          </button>
+          <p id="followup-tip" role="tooltip" popover="manual" hidden><strong id="followup-current"></strong><span id="followup-detail"></span></p>
+        </div>
         <button aria-label="自动跟随" id="follow-btn" class="follow-toggle" type="button" aria-pressed="true" title="新派单出现时自动切换并滚动到底部">
           <svg class="follow-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
             <path opacity=".7" d="m4.75 4.75 5.25 5 5.25-5"/><path d="m4.75 10.25 5.25 5 5.25-5"/>
@@ -971,19 +980,20 @@ ${dshLicense}
           <button id="check-update-btn" class="icon-btn" type="button" title="检查插件更新" hidden>检查更新</button>
           <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
             <span id="more-menu" role="menu" aria-label="更多操作" hidden>
-              <button role="menuitem" id="menu-check-update" title="检查插件更新" hidden>检查更新</button>
-              <button role="menuitem" id="menu-detect" hidden>重新检测执行器</button>
-              <button role="menuitem" id="menu-reset" hidden>随配置</button>
+              <button role="menuitem" id="menu-check-update" title="检查插件更新" hidden>${toolbarIcon('M10 2.5v10m-4-4 4 4 4-4M3 13v3.5h14V13')}检查更新</button>
+              <button role="menuitem" data-target="workspace-btn" aria-haspopup="dialog" aria-controls="workspace-dialog" hidden>${workspaceIcon}当前工作区<span id="menu-workspace-value"></span></button>
               <button role="menuitem" data-target="defaults-btn" aria-haspopup="dialog" aria-controls="defaults-dialog">${slidersIcon}新对话默认配置</button>
+              <button role="menuitem" id="menu-reset" hidden>${bolt}随配置</button>
               <button role="menuitem" data-target="language-btn" aria-haspopup="dialog" aria-controls="language-dialog">${languageIcon}Language / 语言</button>
-              <button role="menuitem" data-target="theme-btn">切换浅色 / 深色主题</button>
-              <button role="menuitem" data-target="refresh-btn">刷新</button>
+              <button role="menuitem" data-target="theme-btn">${toolbarIcon('M16.2 12.1A6.5 6.5 0 0 1 7.9 3.8a6.5 6.5 0 1 0 8.3 8.3z')}切换浅色 / 深色主题</button>
+              <button role="menuitem" data-target="refresh-btn">${toolbarIcon('M16.5 10a6.5 6.5 0 1 1-1.6-4.25M16.5 3.5v3.2h-3.2')}刷新</button>
+              <button role="menuitem" id="menu-detect" hidden>${toolbarIcon('M14 8.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 1 1 11 0Zm-1.5 4 4.5 4.5')}重新检测执行器</button>
             </span>
           </span>
           <span id="release-toast" role="status" aria-atomic="true"></span>
         </span>
-        <button id="defaults-btn" type="button" class="icon-btn" title="新对话默认配置与工作区" aria-label="新对话默认配置与工作区" aria-haspopup="dialog" aria-controls="defaults-dialog">${slidersIcon}</button>
-        <button id="language-btn" type="button" class="language-pill" aria-haspopup="dialog" aria-controls="language-dialog" data-open-language>${languageIcon}Language / 语言</button>
+        <button id="defaults-btn" type="button" class="icon-btn" title="新对话默认配置" aria-label="新对话默认配置" aria-haspopup="dialog" aria-controls="defaults-dialog">${slidersIcon}</button>
+        <button id="language-btn" type="button" class="language-pill" aria-label="Language / 语言" title="Language / 语言" aria-haspopup="dialog" aria-controls="language-dialog" data-open-language>${languageIcon}Language / 语言</button>
         <button id="theme-btn" class="icon-btn" type="button" title="切换浅色 / 深色主题">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.2 12.1A6.5 6.5 0 0 1 7.9 3.8a6.5 6.5 0 1 0 8.3 8.3z"/></svg>
         </button>
@@ -1141,6 +1151,23 @@ ${dshLicense}
         <button id="model-confirm" type="button">确认</button>
       </div>
     </dialog>
+    <dialog id="workspace-dialog" class="choice" aria-labelledby="workspace-title" aria-describedby="workspace-note">
+      <div class="choice-head"><h2 id="workspace-title" tabindex="-1" autofocus>当前对话的工作区</h2>
+        <form method="dialog"><button class="choice-later">关闭</button></form></div>
+      <p id="workspace-note">仅影响本对话新派的 Git 任务。运行中和续跑的任务沿用原目录。</p>
+      <div class="workspace-options">
+        <button type="button" data-chat-ws="auto" aria-pressed="false">
+          <span>智能决定</span><small>项目空闲时可原地编辑，并发写入时使用 Worktree。</small>
+        </button>
+        <button type="button" data-chat-ws="in-place" aria-pressed="false">
+          <span>始终原地</span><small>直接修改当前项目的文件。</small>
+        </button>
+        <button type="button" data-chat-ws="worktree" aria-pressed="false">
+          <span>始终 Worktree</span><small>在独立的 Git 工作副本中编辑。</small>
+        </button>
+      </div>
+      <p id="workspace-status" class="choice-notice" role="status" hidden></p>
+    </dialog>
     <dialog id="defaults-dialog" class="choice" aria-labelledby="defaults-title">
       <div class="choice-head"><h2 id="defaults-title" tabindex="-1" autofocus>新对话默认配置</h2>
         <form method="dialog"><button class="choice-later">关闭</button></form></div>
@@ -1180,14 +1207,6 @@ ${dshLicense}
             <button type="button" class="defaults-model-btn" data-open-global-model="dsh" aria-haspopup="dialog" aria-controls="model-settings">
               <span>DSH 默认模型 / 强度</span><small id="defaults-dsh-summary">跟随配置 · 智能分档</small>
             </button>
-          </div>
-        </section>
-        <section id="defaults-chat-ws-section" class="model-section" aria-labelledby="defaults-chat-ws-label" hidden>
-          <div class="model-field-heading"><span id="defaults-chat-ws-label">仅当前对话的工作区</span></div>
-          <div class="defaults-seg" role="group" aria-labelledby="defaults-chat-ws-label">
-            <button type="button" data-chat-ws="auto" aria-pressed="false">智能决定</button>
-            <button type="button" data-chat-ws="in-place" aria-pressed="false">始终原地</button>
-            <button type="button" data-chat-ws="worktree" aria-pressed="true">始终 Worktree</button>
           </div>
         </section>
       </div>

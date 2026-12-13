@@ -153,7 +153,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 const isWebMode = window.parent === window;
 let demoMode = false;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.1' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.2' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -276,6 +276,7 @@ function executorLabel(executor?: Executor): string {
 
 let lastSessionTurnKey = '';
 let lastRenderedSid: string | null = null;
+let syncFollowup: ReturnType<typeof wireFollowupHint>;
 function followupLabel(mode?: FollowupMode): string {
   if (mode === 'event') return tr("事件通知");
   if (mode === 'timer') return tr("定时跟进");
@@ -1240,8 +1241,10 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   }
   const showModels = bound && (!modelActions || modelActions.hidden)
     && available.includes(toolbarModelExecutor) && !!settingsFor(toolbarModelExecutor).policy;
-  control.hidden = !showRoute && !showModels;
-  control.classList.toggle('model-only', !showRoute && showModels);
+  const showWorkspace = bound && !!state.conversation_id && !!state.workspace_mode;
+  control.hidden = !showRoute && !showModels && !showWorkspace;
+  control.classList.toggle('model-only', !showRoute && (showModels || showWorkspace));
+  syncWorkspace(showWorkspace);
   const showCodexSpeed = showRoute && route === 'codex';
   document.getElementById('route-fast')!.hidden = !showCodexSpeed;
   const effortButton = document.getElementById('choice-effort') as HTMLButtonElement | null;
@@ -1414,6 +1417,9 @@ async function submitSetting(name: string, args: Record<string, unknown>): Promi
       case 'set_monitor_executor':
         state.route_executor = args.executor as Executor;
         break;
+      case 'save_workspace_mode':
+        state.workspace_mode = args.workspace_mode as WorkspaceMode;
+        break;
       case 'set_codex_dispatch_speed':
         state.next_codex_speed = args.speed as CodexSpeed;
         break;
@@ -1441,7 +1447,8 @@ async function submitSetting(name: string, args: Record<string, unknown>): Promi
     if (request !== settingRequest || conversation !== state.conversation_id) return false;
     const data = defaults && !conversation && res.structuredContent?.new_chat_defaults === true
       ? {...state, ...res.structuredContent} : res.structuredContent;
-    if (res.isError || !isDashboardState(data)) {
+    if (res.isError || !isDashboardState(data) || (name === 'save_workspace_mode'
+        && (data.conversation_id !== conversation || data.workspace_mode !== args.workspace_mode))) {
       throw new Error(String((res.structuredContent as {error?: string} | undefined)?.error || tr("保存失败，请重试")));
     }
     if (epoch === stateEpoch) applyIncoming(data);
@@ -1988,10 +1995,9 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const now = displayTime();
   renderMultiTaskDeck(cohort, retainedMeters, now);
 
-  const currentFollowup = document.getElementById('followup-current');
   if (!sess) {
     renderContext();
-    if (currentFollowup) currentFollowup.textContent = followupLabel(state.pending_choice?.followup_mode ?? (demoMode ? state.followup_mode : undefined));
+    syncFollowup?.(state.pending_choice?.followup_mode ?? (demoMode ? state.followup_mode : undefined));
     for (const key of turnMeters.keys()) if (!retainedMeters.has(key)) turnMeters.delete(key);
     lastRenderedSid = null;
     lastRoundMarkup = [];
@@ -2013,7 +2019,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const latest = sess.turns[sess.turns.length - 1];
   const dispatchId = pinnedTarget?.dispatchId;
   const activeTurn = focusedTurn || (pinned === sess ? findPinnedTurn(sess, dispatchId) : undefined) || latest;
-  if (currentFollowup) currentFollowup.textContent = followupLabel(activeTurn?.followup_mode ?? sess.followup_mode);
+  syncFollowup?.(activeTurn?.followup_mode ?? sess.followup_mode);
   const activeExecutor = activeTurn?.executor || sess.executor || 'codex';
   syncRouteUi(activeExecutor, activeTurn?.status || sess.status, cohort.length >= 2);
   renderContext(activeTurn, activeExecutor);
@@ -2505,8 +2511,8 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
   if (reset) {
     deckExpanded = false;
     deckFolded = undefined;
-    // Both dialogs edit a specific scope. Never move a draft to another chat.
-    for (const id of ['model-settings', 'defaults-dialog']) {
+    // Never carry an open settings dialog to another chat.
+    for (const id of ['model-settings', 'defaults-dialog', 'workspace-dialog']) {
       const dialog = document.getElementById(id) as HTMLDialogElement | null;
       if (dialog?.open) dialog.close();
     }
@@ -3047,7 +3053,7 @@ let toolbarModelExecutor: Executor = 'codex';
 let dialogModelExecutor: Executor = 'codex';
 let dialogGlobalDefaults = false;
 let openModelSettingsFn: ((executor: Executor, pending?: string, empty?: boolean, globalDefaults?: boolean) => void) | null = null;
-type DefaultsDraft = { default_executor?: 'ask' | Executor; workspace_mode?: WorkspaceMode; codex_speed?: CodexSpeed; chat_ws?: WorkspaceMode };
+type DefaultsDraft = { default_executor?: 'ask' | Executor; workspace_mode?: WorkspaceMode; codex_speed?: CodexSpeed };
 let defaultsDraft: DefaultsDraft = {};
 
 function emptyModelExecutors(): Executor[] {
@@ -3515,6 +3521,53 @@ function wireModelSettings(): void {
   };
 }
 
+function syncWorkspace(visible: boolean): void {
+  const trigger = document.getElementById('workspace-btn') as HTMLButtonElement | null;
+  const menu = document.querySelector<HTMLButtonElement>('[data-target="workspace-btn"]');
+  const dialog = document.getElementById('workspace-dialog') as HTMLDialogElement | null;
+  if (!trigger || !dialog || !menu) return;
+  trigger.hidden = menu.hidden = !visible;
+  if (!visible) {
+    if (dialog.open) dialog.close();
+    return;
+  }
+  const mode = state.workspace_mode;
+  const label = mode === 'auto' ? tr("智能决定") : mode === 'in-place' ? tr("原地") : 'Worktree';
+  trigger.disabled = menu.disabled = choiceBusy;
+  trigger.title = tr("当前对话的工作区 · {0}", label);
+  trigger.setAttribute('aria-label', trigger.title);
+  document.getElementById('workspace-current')!.textContent = label;
+  document.getElementById('menu-workspace-value')!.textContent = label;
+  if (!dialog.open) return;
+  for (const btn of dialog.querySelectorAll<HTMLButtonElement>('[data-chat-ws]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.chatWs === mode));
+    btn.disabled = choiceBusy;
+  }
+  const status = document.getElementById('workspace-status')!;
+  status.textContent = choiceBusy ? tr("正在保存…") : modelError;
+  status.hidden = !status.textContent;
+}
+
+function wireWorkspaceDialog(): void {
+  const trigger = document.getElementById('workspace-btn');
+  const dialog = document.getElementById('workspace-dialog') as HTMLDialogElement | null;
+  if (!trigger || !dialog) return;
+  trigger.onclick = () => {
+    if (trigger.hidden || choiceBusy || !state.conversation_id || !state.workspace_mode) return;
+    modelError = '';
+    dialog.dataset.conversation = state.conversation_id;
+    dialog.showModal();
+    syncWorkspace(true);
+  };
+  dialog.addEventListener('click', async event => {
+    const mode = (event.target as Element).closest<HTMLButtonElement>('[data-chat-ws]')?.dataset.chatWs;
+    if (!mode || choiceBusy || !dialog.open || dialog.dataset.conversation !== state.conversation_id) return;
+    if (mode === state.workspace_mode || await submitSetting('save_workspace_mode', {workspace_mode: mode})) {
+      if (dialog.open && dialog.dataset.conversation === state.conversation_id) dialog.close();
+    }
+  });
+}
+
 function syncDefaultsDialog(): void {
   const dialog = document.getElementById('defaults-dialog') as HTMLDialogElement | null;
   if (!dialog || !dialog.open) return;
@@ -3522,7 +3575,6 @@ function syncDefaultsDialog(): void {
   const curExec = defaultsDraft.default_executor ?? g?.default_executor ?? state.default_executor ?? 'ask';
   const curWs = defaultsDraft.workspace_mode ?? g?.workspace_mode ?? state.default_workspace_mode ?? 'worktree';
   const curSpeed = defaultsDraft.codex_speed ?? g?.codex?.speed ?? 'inherit';
-  const curChatWs = defaultsDraft.chat_ws ?? state.workspace_mode ?? curWs;
   for (const btn of dialog.querySelectorAll<HTMLButtonElement>('[data-default-exec]')) {
     const val = btn.dataset.defaultExec!;
     btn.setAttribute('aria-pressed', String(val === curExec));
@@ -3535,14 +3587,6 @@ function syncDefaultsDialog(): void {
   for (const btn of dialog.querySelectorAll<HTMLButtonElement>('[data-default-speed]')) {
     btn.setAttribute('aria-pressed', String(btn.dataset.defaultSpeed === curSpeed));
     btn.disabled = choiceBusy;
-  }
-  const chatWsSection = document.getElementById('defaults-chat-ws-section');
-  if (chatWsSection) {
-    chatWsSection.hidden = !state.conversation_id;
-    for (const btn of chatWsSection.querySelectorAll<HTMLButtonElement>('[data-chat-ws]')) {
-      btn.setAttribute('aria-pressed', String(btn.dataset.chatWs === curChatWs));
-      btn.disabled = choiceBusy;
-    }
   }
   const formatSummary = (exec: Executor) => {
     const s = settingsFor(exec, true);
@@ -3600,12 +3644,6 @@ function wireDefaultsDialog(): void {
       syncDefaultsDialog();
       return;
     }
-    const chatWsBtn = target.closest<HTMLButtonElement>('[data-chat-ws]');
-    if (chatWsBtn && !chatWsBtn.disabled) {
-      defaultsDraft.chat_ws = chatWsBtn.dataset.chatWs as WorkspaceMode;
-      syncDefaultsDialog();
-      return;
-    }
     const modelBtn = target.closest<HTMLButtonElement>('[data-open-global-model]');
     if (modelBtn && !modelBtn.disabled && openModelSettingsFn) {
       const ex = modelBtn.dataset.openGlobalModel as Executor;
@@ -3623,7 +3661,6 @@ function wireDefaultsDialog(): void {
       const savedExec = g?.default_executor ?? state.default_executor ?? 'ask';
       const savedWs = g?.workspace_mode ?? state.default_workspace_mode ?? 'worktree';
       const savedSpeed = g?.codex?.speed ?? 'inherit';
-      const savedChatWs = state.workspace_mode ?? savedWs;
       const globalChanges: Record<string, unknown> = {};
       if (defaultsDraft.default_executor && defaultsDraft.default_executor !== savedExec) {
         globalChanges.default_executor = defaultsDraft.default_executor;
@@ -3634,15 +3671,8 @@ function wireDefaultsDialog(): void {
       if (defaultsDraft.codex_speed && defaultsDraft.codex_speed !== savedSpeed) {
         globalChanges.codex_speed = defaultsDraft.codex_speed;
       }
-      const chatMode = state.conversation_id && defaultsDraft.chat_ws !== savedChatWs ? defaultsDraft.chat_ws : undefined;
       const draft = defaultsDraft;
-      let ok = true;
-      if (Object.keys(globalChanges).length) {
-        if (chatMode) globalChanges.chat_workspace_mode = chatMode;
-        ok = await submitSetting('save_global_defaults', globalChanges);
-      } else if (chatMode) {
-        ok = await submitSetting('save_workspace_mode', { workspace_mode: chatMode });
-      }
+      const ok = !Object.keys(globalChanges).length || await submitSetting('save_global_defaults', globalChanges);
       if (ok && draft === defaultsDraft && dialog.open) dialog.close();
       else syncDefaultsDialog();
     };
@@ -3864,7 +3894,7 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
   }
 }
 
-function wireFollowupHint(): void {
+function wireFollowupHint() {
   const bar = document.getElementById('dispatch-followup');
   const button = document.getElementById('followup-help');
   const tip = document.getElementById('followup-tip');
@@ -3872,9 +3902,9 @@ function wireFollowupHint(): void {
   let pinned = false;
   const position = () => {
     if (tip.hidden) return;
-    const anchor = button.parentElement!.getBoundingClientRect();
+    const anchor = button.getBoundingClientRect();
     const left = Math.min(anchor.left, window.innerWidth - tip.offsetWidth - 8);
-    const below = anchor.bottom - 3;
+    const below = anchor.bottom + 3;
     const top = below + tip.offsetHeight <= window.innerHeight - 8 ? below : anchor.top - tip.offsetHeight;
     tip.style.left = Math.max(8, left) + 'px';
     tip.style.top = Math.max(8, top) + 'px';
@@ -3901,10 +3931,22 @@ function wireFollowupHint(): void {
   });
   document.addEventListener('pointerdown', event => { if (!tip.hidden && !bar.contains(event.target as Node)) show(false); });
   document.addEventListener('keydown', event => { if (event.key === 'Escape' && !tip.hidden) show(false); });
+  const current = document.getElementById('followup-current')!;
+  const detail = document.getElementById('followup-detail')!;
+  return (mode?: FollowupMode) => {
+    const label = followupLabel(mode);
+    if (current.textContent === label) return;
+    if (!tip.hidden && bar.dataset.mode !== mode) show(false);
+    bar.hidden = !label;
+    bar.dataset.mode = mode || '';
+    current.textContent = label;
+    detail.textContent = mode === 'event' ? tr("有结果或问题时通知原对话。") : tr("原对话会定时检查进展。");
+    if (!tip.hidden) position();
+  };
 }
 
 function wireControls(): void {
-  wireFollowupHint();
+  syncFollowup = wireFollowupHint();
   const feed = document.getElementById('chat-feed');
   document.addEventListener?.('selectionchange', () => {
     const selection = window.getSelection?.();
@@ -4007,6 +4049,7 @@ function wireControls(): void {
     if (card?.dataset.sid) selectSession(card.dataset.sid);
   };
   wireModelSettings();
+  wireWorkspaceDialog();
   wireDefaultsDialog();
   wireOverflowMenu();
   refreshConversationMenu = wireConversationMenu(sid => {
@@ -4436,6 +4479,7 @@ async function boot(): Promise<void> {
     state = {
       conversation_id: context.conversation_id,
       followup_mode: context.followup_mode,
+      workspace_mode: 'worktree',
       route_executor: 'codex',
       executors: { codex: { available: true, label: 'Codex' }, dsh: { available: true, label: 'DSH' } },
       configured_fast: false,
