@@ -218,6 +218,7 @@
   "该任务已经派出": "This task has already been dispatched.",
   "请在待派任务上选择执行器": "Choose an executor for the pending task.",
   "首次派单时，请在弹窗中选择执行器": "Choose an executor in the first-dispatch dialog.",
+  "切换到 {0} 失败，已暂停新派单。请重新选择执行器。": "Switch to {0} failed. New dispatches are paused for this conversation. Select an executor again.",
   "未找到 {0} 命令，请安装后重试检测": "Could not find {0}. Install it and detect executors again.",
   "这笔任务已经派出或不属于当前对话": "The task has already been dispatched or belongs to another conversation.",
   "无效的 Codex 模型策略": "Invalid Codex model policy",

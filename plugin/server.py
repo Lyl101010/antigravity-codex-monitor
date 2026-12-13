@@ -147,8 +147,9 @@ def _state_error(exc):
         "Open or restore this conversation's Monitor, submit a new Codex or DSH dispatch, or switch its follow-up "
         "mode. "
         "Submit prompt with a fresh dispatch_id for each new run. Reuse that ID only to recover the original "
-        "receipt, which identifies the actual executor and status. When both executors are available, the first "
-        "dispatch waits for the user's choice in the panel. "
+        "receipt, which identifies the actual executor and status. The first dispatch uses the chat's default "
+        "or the sole available executor. Ask mode with both available requires a panel choice. "
+        "For an explicit change, call set_monitor_executor first. Stop if it fails. "
         "Use continue_monitor_dispatch for a reply to a finished dispatch, steer_monitor_dispatch for a running "
         "turn, and reply_to_monitor_question for a pending question. "
         "Pass the current conversation_id and include cwd when available. Choose effort for the work: low for "
@@ -1106,9 +1107,10 @@ def confirm_monitor_dispatch(
     name="set_monitor_executor",
     title="更改后续执行器 / Change the next executor",
     description=(
-        "Set the executor for future new dispatches after the first launch in this conversation. An active "
-        "dispatch or continued native session keeps its executor. A pending first dispatch requires the user's "
-        "panel choice."
+        "Select Codex or DSH for new dispatches in this conversation, including before the first launch "
+        "when the chat has a fixed default. Ask mode requires the first choice in the panel, as does any "
+        "pending dispatch. Active tasks and native continuations keep their executor. If the switch fails, "
+        "stop and report the error. Do not submit the task to the default executor."
     ),
     meta={"ui": {"visibility": ["model", "app"]}},
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},

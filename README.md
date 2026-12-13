@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md) · [🎮 在线交互试玩（免安装）](https://lyl101010.github.io/antigravity-codex-monitor/)
 
-[![Version](https://img.shields.io/badge/version-2.8.2-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.3-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#快速安装新用户)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#快速安装新用户)
 [![Windows、macOS 和 Linux 验证](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -65,7 +65,7 @@
 ### 2. 面板与主对话双向操控（v2.6 全面增强）
 
 - **Codex & DSH 双执行器，按对话记忆、随时换挡**<br>
-  只有一个执行器可用时，新对话首单直接启动。两个都可用时，默认在首单询问一次，也可以预选 Codex 或 DSH。顶栏仍可随时切换下一单的执行器。写任务默认以完全访问运行（可改为工作区内沙盒），只读审阅保持只读。
+  只有一个执行器可用时，新对话首单直接启动。两个都可用时，默认在首单询问一次，也可以预选 Codex 或 DSH。预选后仍可在首单前告诉主对话“这次派给 DSH”或“这次派给 Codex”。切换只影响当前对话，后续新任务沿用该选择，直到再次切换。写任务默认以完全访问运行（可改为工作区内沙盒），只读审阅保持只读。
 - **新对话默认配置**<br>
   点击宽面板顶栏的滑杆按钮，或在窄侧栏打开 **⋯ → 新对话默认配置**。可预设执行器、Git 工作区、Codex 速度、两种执行器的模型与思考强度，以及 DSH 子代理开关。首单或首次编辑时会为该对话保存一份设置，之后修改默认配置会保留已有对话的选择。
 - **当前对话的工作区**<br>

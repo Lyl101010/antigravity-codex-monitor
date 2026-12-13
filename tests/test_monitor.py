@@ -739,6 +739,27 @@ class MonitorTests(unittest.TestCase):
         with patch.dict(sys.modules, self.server_modules()):
             return load('monitor_server', ROOT/'plugin/server.py')
 
+    def test_mcp_first_switch_and_failed_switch_do_not_dispatch_to_default(self):
+        import dispatch_workspace
+        server = self.load_server()
+        spec = dict(conversation_id='chat', prompt='Review', cwd=str(self.path), mode='read-only',
+                    followup_mode='timer', dispatch_id='first')
+        with patch.object(server.routing, 'executable', return_value='available'), \
+             patch.object(server.routing, 'discover_executable', return_value=None), \
+             patch.object(dispatch_workspace, 'git_root', return_value=None), \
+             patch.object(subprocess, 'Popen') as worker:
+            worker.return_value.pid = os.getpid()
+            server.save_global_defaults(default_executor='codex')
+            with patch.object(server.routing, 'executable', side_effect=lambda name: name == 'codex'):
+                self.assertTrue(server.set_monitor_executor('dsh', 'chat').isError)
+            self.assertTrue(server.open_codex_monitor(**spec).isError)
+            choice = server.set_monitor_executor('dsh', 'chat')
+            self.assertEqual(choice.structuredContent['route_executor'], 'dsh')
+            worker.assert_not_called()
+            receipt = server.open_codex_monitor(**spec).structuredContent['dispatch_receipt']
+            self.assertEqual((receipt['executor'], receipt['status']), ('dsh', 'running'))
+            worker.assert_called_once()
+
     def test_dispatch_receipt_after_panel_switch_and_replay(self):
         import dispatch_workspace
         server = self.load_server()
@@ -1601,7 +1622,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.8.2')
+        self.assertEqual(manifest['version'],'2.8.3')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)

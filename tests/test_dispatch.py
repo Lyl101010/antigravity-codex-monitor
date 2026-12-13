@@ -874,6 +874,72 @@ class DispatchTests(unittest.TestCase):
         with routing.connection() as db:
             self.assertEqual(db.execute("SELECT status FROM jobs WHERE id='one'").fetchone()[0], "completed")
 
+    def test_first_executor_override_uses_the_chat_snapshot_in_both_directions(self):
+        for default, target in (("codex", "dsh"), ("dsh", "codex")):
+            with self.subTest(default=default):
+                routing.save_global_defaults(default_executor=default, codex_speed="fast")
+                chat = "new-" + default
+                routing.choose(chat, target)
+                self.assertEqual(routing.context_state(chat)["route_executor"], target)
+                self.assertEqual(self.prepare("other-" + default, "ordinary-" + default)["executor"], default)
+                routing.save_global_defaults(default_executor="ask", codex_speed="standard")
+                self.assertEqual(routing.context_state(chat)["next_codex_speed"], "fast")
+                with routing.connection() as db:
+                    self.assertEqual(routing.saved_executor(db, chat), target)
+                    self.assertFalse(routing.has_dispatched(db, chat))
+                first = self.prepare(chat, "first-" + default)
+                self.assertEqual((first["status"], first["executor"]), ("running", target))
+                self.assertTrue(self.prepare(chat, "first-" + default)["replayed"])
+                self.assertEqual(self.prepare(chat, "later-" + default)["executor"], target)
+        self.assertEqual(self.spawn.call_count, 6)
+
+    def test_first_choice_follows_prior_edits_and_does_not_bypass_a_pending_dialog(self):
+        routing.set_speed("ask", "fast")
+        routing.save_global_defaults(default_executor="codex")
+        routing.set_speed("fixed", "standard")
+        with self.assertRaisesRegex(ValueError, "弹窗"):
+            routing.choose("ask", "dsh")
+        self.assertEqual(self.prepare("ask", "waiting")["status"], "pending")
+        with self.assertRaisesRegex(ValueError, "待派任务"):
+            routing.choose("ask", "codex")
+        self.spawn.assert_not_called()
+        routing.save_global_defaults(default_executor="ask")
+        routing.choose("fixed", "dsh")
+        routing.choose("fixed", "codex")
+        self.assertEqual(self.prepare("fixed", "first")["executor"], "codex")
+        self.assertEqual(routing.choose("ask", "dsh", "waiting")["executor"], "dsh")
+
+    def test_explicit_executor_cannot_silently_fall_back_before_launch(self):
+        routing.save_global_defaults(default_executor="codex")
+        routing.choose("selected", "dsh")
+        with patch.object(routing, "executable", side_effect=lambda key: key == "codex"):
+            with self.assertRaisesRegex(ValueError, "dsh"):
+                routing.choose("failed", "dsh")
+            for chat in ("selected", "failed"):
+                with self.assertRaisesRegex(ValueError, "dsh"):
+                    self.prepare(chat, chat + "-job")
+                self.assertIsNone(routing.context_state(chat)["pending_choice"])
+            self.spawn.assert_not_called()
+            routing.choose("failed", "codex")
+            self.assertEqual(self.prepare("failed", "failed-job")["executor"], "codex")
+        self.assertEqual(self.prepare("selected", "selected-job")["executor"], "dsh")
+
+    def test_v18_preview_is_not_a_switch_and_launch_failure_keeps_the_new_choice(self):
+        routing.save_global_defaults(default_executor="codex")
+        with routing.connection(True) as db:
+            db.execute("INSERT INTO routes VALUES ('old','dsh')")
+            db.execute("DROP TABLE executor_requests")
+            db.execute("PRAGMA user_version=18")
+        self.assertIsNone(routing.context_state("old")["route_executor"])
+        routing.migrate_existing_database()
+        self.assertEqual(self.prepare("old", "ordinary")["executor"], "codex")
+        routing.choose("new", "dsh")
+        self.spawn.side_effect = OSError("start failed")
+        with self.assertRaises(OSError):
+            self.prepare("new", "retry")
+        self.spawn.side_effect = None
+        self.assertEqual(self.prepare("new", "retry")["executor"], "dsh")
+
     def test_first_choice_is_dispatch_scoped_and_recovered_without_a_chat_picker(self):
         self.assertEqual(routing.overview_conversation(), "")
         with self.assertRaises(ValueError):
