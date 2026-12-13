@@ -1148,11 +1148,11 @@ ${dshLicense}
         <section class="model-section" aria-labelledby="defaults-exec-label">
           <div class="model-field-heading"><span id="defaults-exec-label">默认执行器</span></div>
           <div class="defaults-seg" role="group" aria-labelledby="defaults-exec-label">
-            <button type="button" data-default-exec="ask" aria-pressed="true">每次询问</button>
+            <button type="button" data-default-exec="ask" aria-pressed="true">首单询问</button>
             <button type="button" data-default-exec="codex" aria-pressed="false">Codex</button>
             <button type="button" data-default-exec="dsh" aria-pressed="false">DSH</button>
           </div>
-          <small class="model-note">设为 Codex 或 DSH 后，新对话首单将直接按默认执行器启动，无需弹窗手选。</small>
+          <small class="model-note">选定执行器后，新对话首单直接启动。只有一个可用时会自动使用它。</small>
         </section>
         <section class="model-section" aria-labelledby="defaults-ws-label">
           <div class="model-field-heading"><span id="defaults-ws-label">默认工作区（Git 仓库）</span></div>
@@ -1161,7 +1161,7 @@ ${dshLicense}
             <button type="button" data-default-ws="in-place" aria-pressed="false">始终原地</button>
             <button type="button" data-default-ws="worktree" aria-pressed="true">始终 Worktree</button>
           </div>
-          <small class="model-note">智能决定：由模型按任务自动选择原地或 Worktree（空闲默认原地，并发写自动隔离）。</small>
+          <small class="model-note">原地编辑会直接改动项目文件。智能模式下，项目空闲时可原地编辑，并发写入时使用 Worktree。</small>
         </section>
         <section class="model-section" aria-labelledby="defaults-speed-label">
           <div class="model-field-heading"><span id="defaults-speed-label">Codex 默认速度</span></div>
@@ -1183,16 +1183,16 @@ ${dshLicense}
           </div>
         </section>
         <section id="defaults-chat-ws-section" class="model-section" aria-labelledby="defaults-chat-ws-label" hidden>
-          <div class="model-field-heading"><span id="defaults-chat-ws-label">当前对话工作区覆盖</span></div>
+          <div class="model-field-heading"><span id="defaults-chat-ws-label">仅当前对话的工作区</span></div>
           <div class="defaults-seg" role="group" aria-labelledby="defaults-chat-ws-label">
             <button type="button" data-chat-ws="auto" aria-pressed="false">智能决定</button>
             <button type="button" data-chat-ws="in-place" aria-pressed="false">始终原地</button>
             <button type="button" data-chat-ws="worktree" aria-pressed="true">始终 Worktree</button>
           </div>
         </section>
-        <p id="defaults-status" class="choice-notice" role="status" hidden></p>
       </div>
       <div class="model-settings-footer">
+        <p id="defaults-status" class="choice-notice" role="status" hidden></p>
         <button id="defaults-confirm" type="button">保存</button>
       </div>
     </dialog>
@@ -1202,7 +1202,7 @@ ${dshLicense}
       <p id="choice-summary" class="choice-summary"></p>
       <div id="choice-followup"></div>
       <p id="choice-model" class="choice-note" hidden></p>
-      <p id="choice-worktree" class="choice-note" hidden>Git 项目首次派写会带上所选目录的本地改动，后续使用同一份工作副本。</p>
+      <p id="choice-worktree" class="choice-note" hidden></p>
       <div class="choice-actions">
         <button type="button" data-pick="codex" class="choice-pick" aria-label="派给 Codex"><span class="pick-medal" id="choice-codex" aria-hidden="true"></span><span class="pick-name">派给 Codex<small>Codex CLI</small></span><span class="pick-arrow">${arrow}</span></button>
         <button type="button" data-pick="dsh" class="choice-pick" aria-label="派给 DSH"><span class="pick-medal" id="choice-dsh" aria-hidden="true"></span><span class="pick-name">派给 DSH<small>DeepSeek Harness</small></span><span class="pick-arrow">${arrow}</span></button>

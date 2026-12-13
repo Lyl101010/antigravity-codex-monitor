@@ -10,6 +10,7 @@ import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from '
 
 type Executor = 'codex' | 'dsh';
 type CodexSpeed = 'inherit' | 'standard' | 'fast';
+type WorkspaceMode = 'auto' | 'in-place' | 'worktree';
 type Availability = Record<Executor, { available: boolean; label?: string; reason?: string; version?: string }>;
 type FileSummary = { path: string; kind: string; move_path?: string };
 type DiffChange = FileSummary & { diff: string };
@@ -127,11 +128,11 @@ type DashboardState = {
   next_codex_effort?: string | null;
   default_codex_model?: string | null;
   default_executor?: 'ask' | Executor;
-  workspace_mode?: 'auto' | 'worktree' | 'in-place';
-  default_workspace_mode?: 'auto' | 'worktree' | 'in-place';
+  workspace_mode?: WorkspaceMode;
+  default_workspace_mode?: WorkspaceMode;
   global_defaults?: {
     default_executor: 'ask' | Executor;
-    workspace_mode: 'auto' | 'worktree' | 'in-place';
+    workspace_mode: WorkspaceMode;
     codex: { policy: 'inherit_only' | 'allow_override'; model: string | null; effort: string | null; speed: CodexSpeed };
     dsh: { policy: 'inherit_only' | 'allow_override'; model: string | null; effort: string | null; allow_subagents: boolean };
   };
@@ -1259,6 +1260,9 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   if (document.getElementById('model-settings-btn')) {
     syncModelSettings(showModels);
   }
+  for (const entry of document.querySelectorAll<HTMLElement>('#defaults-btn, [data-target="defaults-btn"]')) {
+    entry.hidden = !app || !state.global_defaults;
+  }
   syncDefaultsDialog();
   const fast = pending?.codex_speed || state.next_codex_speed || 'inherit';
   const speedGroup = document.getElementById('choice-speed');
@@ -1315,7 +1319,12 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const choiceFollowup = document.getElementById('choice-followup');
   if (choiceFollowup) choiceFollowup.textContent = pending?.followup_mode ? tr("本单跟进 · {0}", followupLabel(pending.followup_mode)) : '';
   const workspaceHint = document.getElementById('choice-worktree');
-  if (workspaceHint) workspaceHint.hidden = pending?.mode !== 'write';
+  if (workspaceHint) {
+    workspaceHint.hidden = pending?.mode !== 'write';
+    workspaceHint.textContent = state.workspace_mode === 'in-place' ? tr("此对话会直接修改 Git 项目中的文件。")
+      : state.workspace_mode === 'auto' ? tr("智能决定会在项目空闲时原地编辑，并发写入时使用 Worktree。")
+      : tr("Git 写任务默认使用隔离的工作副本。");
+  }
   document.querySelectorAll<HTMLButtonElement>('[data-route-pick], [data-pick]').forEach((btn) => {
     const key = (btn.dataset.pick || btn.dataset.routePick) as Executor;
     const info = state.executors?.[key];
@@ -1426,12 +1435,11 @@ async function submitSetting(name: string, args: Record<string, unknown>): Promi
   choiceError = '';
   render();
   try {
-    const callArgs = defaults
-      ? { ...args, ...(conversation ? { conversation_id: conversation } : {}), ...(conversation === hostConversation && hostCatalogCwd ? { cwd: hostCatalogCwd } : {}) }
-      : { ...args, conversation_id: conversation, ...(conversation === hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}) };
+    const callArgs = { ...args, ...(conversation ? {conversation_id: conversation} : {}),
+      ...(conversation && conversation === hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}) };
     const res = await app.callServerTool({ name, arguments: callArgs });
     if (request !== settingRequest || conversation !== state.conversation_id) return false;
-    const data = defaults && res.structuredContent?.new_chat_defaults === true
+    const data = defaults && !conversation && res.structuredContent?.new_chat_defaults === true
       ? {...state, ...res.structuredContent} : res.structuredContent;
     if (res.isError || !isDashboardState(data)) {
       throw new Error(String((res.structuredContent as {error?: string} | undefined)?.error || tr("保存失败，请重试")));
@@ -1786,6 +1794,12 @@ function openDetail(detail: HTMLDetailsElement) {
   }
 }
 
+function workspaceTag(kind?: string): string {
+  if (kind === 'worktree') return `<span class="ws-tag ws-worktree" title="${tr("本对话的 Git 工作副本")}">Worktree</span>`;
+  if (kind === 'in-place') return `<span class="ws-tag ws-inplace" title="${tr("原地编辑工作目录")}">${tr("原地")}</span>`;
+  return '';
+}
+
 function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessions || []), migrated = false): void {
   if (document.hidden || document.documentElement?.dataset?.panelSuspended === 'true') return;
   detailBodies.clear();
@@ -1843,7 +1857,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const sideEl = document.getElementById('side-list');
   const menusKey = (picker || sideEl) && JSON.stringify([language, new Date().toDateString(), selectedSid, state.history_session_ids,
     [...userToggledGroups], list.map(s => [s.session_id, s.project_key, s.project, s.project_root, s.cwd,
-      s.executor, s.direction, s.status, taskTitle(s), s.turns.length, s.turns[0]?.started_ms,
+      s.executor, s.direction, s.status, taskTitle(s), s.turns.length, s.turns[0]?.started_ms, s.turns.at(-1)?.workspace_kind,
       s.turns.length ? turnModel(s.turns[s.turns.length - 1]) : s.model, !!s.dispatch_ids?.length, waitingBadge(s)]),
     list.length === sessions.length ? [] : sessions.map(s => [s.session_id, s.project_key || s.cwd || s.project, taskTitle(s), s.turns[0]?.started_ms])]);
   const menusChanged = !!menusKey && menusKey !== previousMenusKey;
@@ -1853,11 +1867,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   if (menusChanged && picker) {
     const active = list.find(s => s.session_id === selectedSid);
     const avatar = (s: Session) => s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG;
-    const sessionWsTag = (s: Session) => {
-      const kind = [...s.turns].reverse().find(turn => turn.workspace_kind)?.workspace_kind;
-      return kind === 'worktree' ? `<span class="ws-tag ws-worktree" title="${tr("本对话的 Git 工作副本")}">Worktree</span>`
-        : kind === 'in-place' ? `<span class="ws-tag ws-inplace" title="${tr("原地编辑工作目录")}">${tr("原地")}</span>` : '';
-    };
+    const sessionWsTag = (s: Session) => workspaceTag(s.turns.at(-1)?.workspace_kind);
     const trigger = document.getElementById('task-trigger')!;
     trigger.innerHTML = active ? `${avatar(active)}<span class="task-trigger-title">${esc(taskTitle(active))}</span>${sessionWsTag(active)}${waitingBadge(active) || `<span class="task-count">${tr("{0}轮", active.turns.length)}</span>`}`
       : `<span class="task-trigger-title">${tr("暂无历史任务")}</span>`;
@@ -1893,9 +1903,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               .map((s) => {
                 const firstPrompt = taskTitle(s);
                 const dirIcons = s.direction === 'local_codex' ? `<span class="dir-icons" title="${tr("独立 Codex")}">` + MINI_OPENAI_SVG + '</span>' : `<span class="dir-icons" title="Antigravity → ${executorLabel(s.executor)}">${MINI_GEMINI_SVG}${MINI_ARROW_SVG}${s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}</span>`;
-                const wsKind = [...s.turns].reverse().find(turn => turn.workspace_kind)?.workspace_kind;
-                const wsTag = wsKind === 'worktree' ? `<span class="ws-tag ws-worktree" title="${tr("本对话的 Git 工作副本")}">Worktree</span>`
-                  : wsKind === 'in-place' ? `<span class="ws-tag ws-inplace" title="${tr("原地编辑工作目录")}">${tr("原地")}</span>` : '';
+                const wsTag = workspaceTag(s.turns.at(-1)?.workspace_kind);
                 return conversationRow(s, 'side-list', `
                   <button class="side-item ${s.session_id === selectedSid ? 'active' : ''}" data-executor="${s.executor || 'codex'}" data-sid="${esc(s.session_id)}">
                     <div class="side-item-head">
@@ -2278,11 +2286,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
         | { kind: 'commentary'; text: string }
         | undefined;
 
-      const turnWsTag = t.workspace_kind === 'worktree'
-        ? `<span class="ws-tag ws-worktree" title="${tr("本对话的 Git 工作副本")}">Worktree</span>`
-        : t.workspace_kind === 'in-place'
-        ? `<span class="ws-tag ws-inplace" title="${tr("原地编辑工作目录")}">${tr("原地")}</span>`
-        : '';
+      const turnWsTag = workspaceTag(t.workspace_kind);
       const execSpeaker = executorOnRight
         ? `<div class="speaker-line right">
              ${isRun ? `<span class="live-chip">${finishing ? tr("✓ 已完成") : `<span class="pulse-dot"></span>${tr("执行中")}`}</span>` : ''}
@@ -2498,7 +2502,17 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
   }
   const conversation = next.conversation_id || '';
   const reset = conversation !== (state.conversation_id || '');
-  if (reset) { deckExpanded = false; deckFolded = undefined; }
+  if (reset) {
+    deckExpanded = false;
+    deckFolded = undefined;
+    // Both dialogs edit a specific scope. Never move a draft to another chat.
+    for (const id of ['model-settings', 'defaults-dialog']) {
+      const dialog = document.getElementById(id) as HTMLDialogElement | null;
+      if (dialog?.open) dialog.close();
+    }
+    defaultsDraft = {};
+    modelError = '';
+  }
   const cohort = computeMultiTaskCohort(sessions, conversation);
   let migrated = false;
   if (!reset) {
@@ -3033,9 +3047,8 @@ let toolbarModelExecutor: Executor = 'codex';
 let dialogModelExecutor: Executor = 'codex';
 let dialogGlobalDefaults = false;
 let openModelSettingsFn: ((executor: Executor, pending?: string, empty?: boolean, globalDefaults?: boolean) => void) | null = null;
-type DefaultsDraft = { default_executor?: 'ask' | Executor; workspace_mode?: 'auto' | 'worktree' | 'in-place'; codex_speed?: CodexSpeed; chat_ws?: 'auto' | 'worktree' | 'in-place' };
+type DefaultsDraft = { default_executor?: 'ask' | Executor; workspace_mode?: WorkspaceMode; codex_speed?: CodexSpeed; chat_ws?: WorkspaceMode };
 let defaultsDraft: DefaultsDraft = {};
-let defaultsError = '';
 
 function emptyModelExecutors(): Executor[] {
   if (!app || state.pending_choice) return [];
@@ -3116,7 +3129,7 @@ function syncModelSettings(available: boolean): void {
     : fromChoice ? fromChoice === state.pending_choice?.dispatch_id && state.executors?.[dialogModelExecutor].available
     : dialog.dataset.empty === 'true' ? emptyModelExecutors().includes(dialogModelExecutor)
     : available && dialogModelExecutor === toolbarModelExecutor;
-  if (!valid || (!dialogGlobalDefaults && dialog.dataset.conversation !== (state.conversation_id || ''))) { dialog.close(); return; }
+  if (!valid || dialog.dataset.conversation !== (state.conversation_id || '')) { dialog.close(); return; }
   const saved = settingsFor(dialogModelExecutor, dialogGlobalDefaults);
   const edit = editedModelSettings();
   document.getElementById('model-title')!.textContent = isGlobal
@@ -3178,7 +3191,7 @@ function syncEffortOptions(): void {
   const enabled = policy === 'allow_override';
   const preset = enabled && model;
   const picker = document.getElementById('model-picker-btn') as HTMLButtonElement;
-  const requested = settingsFor(dialogModelExecutor).requested;
+  const requested = settingsFor(dialogModelExecutor, dialogGlobalDefaults).requested;
   picker.disabled = !!requested || !enabled || choiceBusy || !catalogModels.length;
   picker.setAttribute('aria-disabled', String(picker.disabled));
   document.getElementById('model-picker-value')!.textContent = preset
@@ -3279,7 +3292,7 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
   } catch {
     if (!current()) return;
     status.textContent = tr("模型目录暂不可用");
-    if (!settingsFor(dialogModelExecutor).requested && editedModelSettings().policy === 'allow_override') toggleManualModel(true);
+    if (!settingsFor(dialogModelExecutor, dialogGlobalDefaults).requested && editedModelSettings().policy === 'allow_override') toggleManualModel(true);
   }
 }
 
@@ -3550,7 +3563,7 @@ function syncDefaultsDialog(): void {
   if (confirmBtn) confirmBtn.disabled = choiceBusy;
   const status = document.getElementById('defaults-status');
   if (status) {
-    status.textContent = choiceBusy ? tr("正在保存…") : (defaultsError || modelError);
+    status.textContent = choiceBusy ? tr("正在保存…") : modelError;
     status.hidden = !status.textContent;
   }
 }
@@ -3560,8 +3573,10 @@ function wireDefaultsDialog(): void {
   const dialog = document.getElementById('defaults-dialog') as HTMLDialogElement | null;
   if (!trigger || !dialog) return;
   trigger.onclick = () => {
+    if (choiceBusy || !app || !state.global_defaults) return;
     defaultsDraft = {};
-    defaultsError = '';
+    modelError = '';
+    dialog.dataset.conversation = state.conversation_id || '';
     dialog.showModal();
     syncDefaultsDialog();
   };
@@ -3575,7 +3590,7 @@ function wireDefaultsDialog(): void {
     }
     const wsBtn = target.closest<HTMLButtonElement>('[data-default-ws]');
     if (wsBtn && !wsBtn.disabled) {
-      defaultsDraft.workspace_mode = wsBtn.dataset.defaultWs as 'auto' | 'worktree' | 'in-place';
+      defaultsDraft.workspace_mode = wsBtn.dataset.defaultWs as WorkspaceMode;
       syncDefaultsDialog();
       return;
     }
@@ -3587,22 +3602,23 @@ function wireDefaultsDialog(): void {
     }
     const chatWsBtn = target.closest<HTMLButtonElement>('[data-chat-ws]');
     if (chatWsBtn && !chatWsBtn.disabled) {
-      defaultsDraft.chat_ws = chatWsBtn.dataset.chatWs as 'auto' | 'worktree' | 'in-place';
+      defaultsDraft.chat_ws = chatWsBtn.dataset.chatWs as WorkspaceMode;
       syncDefaultsDialog();
       return;
     }
     const modelBtn = target.closest<HTMLButtonElement>('[data-open-global-model]');
     if (modelBtn && !modelBtn.disabled && openModelSettingsFn) {
       const ex = modelBtn.dataset.openGlobalModel as Executor;
-      dialog.close();
+      // The model dialog stacks above the defaults form. Closing it restores
+      // focus and preserves the executor, workspace and speed edits below.
       openModelSettingsFn(ex, '', false, true);
     }
   });
   const confirmBtn = document.getElementById('defaults-confirm');
   if (confirmBtn) {
     confirmBtn.onclick = async () => {
-      if (choiceBusy) return;
-      defaultsError = '';
+      if (choiceBusy || !dialog.open || dialog.dataset.conversation !== (state.conversation_id || '')) return;
+      modelError = '';
       const g = state.global_defaults;
       const savedExec = g?.default_executor ?? state.default_executor ?? 'ask';
       const savedWs = g?.workspace_mode ?? state.default_workspace_mode ?? 'worktree';
@@ -3618,14 +3634,16 @@ function wireDefaultsDialog(): void {
       if (defaultsDraft.codex_speed && defaultsDraft.codex_speed !== savedSpeed) {
         globalChanges.codex_speed = defaultsDraft.codex_speed;
       }
+      const chatMode = state.conversation_id && defaultsDraft.chat_ws !== savedChatWs ? defaultsDraft.chat_ws : undefined;
+      const draft = defaultsDraft;
       let ok = true;
       if (Object.keys(globalChanges).length) {
+        if (chatMode) globalChanges.chat_workspace_mode = chatMode;
         ok = await submitSetting('save_global_defaults', globalChanges);
+      } else if (chatMode) {
+        ok = await submitSetting('save_workspace_mode', { workspace_mode: chatMode });
       }
-      if (ok && state.conversation_id && defaultsDraft.chat_ws && defaultsDraft.chat_ws !== savedChatWs) {
-        ok = await submitSetting('save_workspace_mode', { workspace_mode: defaultsDraft.chat_ws });
-      }
-      if (ok && dialog.open) dialog.close();
+      if (ok && draft === defaultsDraft && dialog.open) dialog.close();
       else syncDefaultsDialog();
     };
   }

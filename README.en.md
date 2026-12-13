@@ -65,13 +65,15 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
 ### 2. Two-Way Control & Fine-Grained Model Routing (Expanded in v2.6)
 
 - **Codex & DSH in One Panel**<br>
-  Only have one executor installed? Your first task in a new chat launches immediately with zero extra prompts. Have both? Pick once per chat and switch anytime from the header or by telling Antigravity *"route future tasks to DSH / Codex"*. Write dispatches run with full access by default (configurable to workspace-only sandboxing), while read-only reviews stay strictly read-only.
+  If only one executor is available, the first task starts immediately. With both installed, choose once per chat or set a default. The header still lets you switch executors at any time. Write tasks use full access by default, with optional workspace-only sandboxing. Reviews keep read-only access.
+- **New chat defaults**<br>
+  Select the sliders in the wide header or **⋯ → New chat defaults** in a narrow pane. Set the executor, Git workspace, Codex speed, models, reasoning effort and DSH subagent permission. Each chat keeps its own settings from the first dispatch or settings edit. The bottom of the dialog also lets you choose a workspace for the current chat only.
 - **Mid-Turn Steer, In-Card Question Replies & Multi-Turn Recovery**<br>
   - **Course-correct without restarting**: Inject guidance into a running Codex or DSH task from the panel's **Steer** composer or directly from chat via `steer_monitor_dispatch` (if the turn just finished, it automatically continues in a child run with your overrides preserved).
   - **Answer questions inline**: Jump from the top banner straight to open executor questions, pick options or type free-text answers (or pre-draft while the task runs), and track delivery confirmation persistently.
   - **Multi-turn continuation & failed-run recovery**: Click **Reply and continue** (or call `continue_monitor_dispatch`) across multiple rounds in the same native session and workdir—even recovering from a failed or timed-out child turn while switching `dsh_model` or subagent permissions on retry.
 - **Two-Mode Model Control, Codex Fast & DSH Subagent Toggle**<br>
-  Defaults to **Follow configuration** (honoring local CLI config or env vars while blocking unapproved AI model overrides). Switch **Codex model** or **DSH model** in the toolbar to **Customize** to pick conversation defaults (or unbound new-chat defaults) from your live local catalog, or pass per-dispatch `codex_model` / cross-provider `dsh_model` (`provider/model`). Includes a per-chat **Codex Fast** toggle and a per-chat / per-dispatch **Allow subagent calls** (`dsh_allow_subagents`) toggle for DSH.
+  Defaults to **Follow configuration** (honoring local CLI config or env vars while blocking unapproved AI model overrides). Switch **Codex model** or **DSH model** in the toolbar to **Customize** to pick conversation defaults from your live local catalog, or pass per-dispatch `codex_model` / cross-provider `dsh_model` (`provider/model`). Includes a per-chat **Codex Fast** toggle and a per-chat / per-dispatch **Allow subagent calls** (`dsh_allow_subagents`) toggle for DSH.
 - **Event-Driven Automatic Follow-Up**<br>
   Installing or upgrading in the standard Antigravity App plugin directory automatically enables Monitor's **Followup Sidecar**: completions, errors, stops, and pending questions arrive back in the originating chat once idle—even if you switch chats or close the panel—with **zero model polling and no 20-check cap** while waiting ([Sidecar docs](https://antigravity.google/docs/sidecars/#user-configuration-configjson)). Automatically falls back to host timer follow-up (up to 20 checks) when the sidecar is unavailable.
 - **Built-In Proactive Delegation Rules**<br>
@@ -80,7 +82,10 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
 ### 3. Safe Concurrency & Effortless Maintenance
 
 - **Parallel Dispatches & Isolated Git Worktrees**<br>
-  - **Concurrent Git worktrees**: Split frontend and backend work into parallel dispatches from a single Antigravity chat—new write tasks automatically spin up isolated Git worktrees carrying over your **uncommitted edits/deletions/new files** and **initialized submodules** (Git 2.42+ required before a repo's first commit), or promote seamlessly from a read-only inspection into an isolated writable checkout.
+  - **Worktree** remains the default after installing or upgrading. A new worktree carries over uncommitted changes, deletions, new files and initialized submodules in the selected scope. Repositories without a first commit require Git 2.42 or later.
+  - **In-place** edits the open project directly, so your IDE, local dependencies and dev server see changes immediately. Monitor asks you to wait if another task has a conflicting reservation.
+  - **Auto** can edit in place when idle and uses a worktree for concurrent writes or when the model requests isolation. Fixed choices take precedence. During an in-place write, a new worktree starts from committed files only. Wait for that task to finish if you need uncommitted files or submodules.
+  - Look for **In-place / Worktree** in the task header and history. Expand the workspace details to check the path. Continuing an existing task keeps its directory.
   - **Sparse checkouts** carry over newly included files when you dispatch to a newly selected directory in the same chat. Existing worktree edits, staged changes and deletions stay in place.
   - **Plain-folder concurrency**: Run concurrent tasks on distinct subdirectories/files in non-Git folders (e.g., `frontend/` vs `backend/`); no-workspace chats share one clean scratch directory across both executors.
 - **Instant Stop, Safe Cleanup & Opt-In In-Panel Updates**<br>

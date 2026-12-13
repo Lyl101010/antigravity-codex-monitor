@@ -333,5 +333,7 @@
   "该 DSH 会话正被 DeepSeek Harness 桌面端占用写锁，CLI 无法并发续写。请先关闭 DeepSeek Harness 桌面端后重试续跑，或直接在 DSH 桌面端内继续。": "This DSH session is write-locked by the DeepSeek Harness desktop app. Close DeepSeek Harness Desktop and retry, or continue inside the desktop app.",
   "无效的工作区模式，请选择 auto、in-place 或 worktree": "Invalid workspace mode. Choose auto, in-place, or worktree.",
   "默认执行器须为 ask、codex 或 dsh": "Default executor must be ask, codex, or dsh.",
-  "仅 Codex 支持速度设置": "Only Codex supports speed settings."
+  "仅 Codex 支持速度设置": "Only Codex supports speed settings.",
+  "原仓库正在写入，无法仅用已提交的内容准备该目录。请等原地任务结束后重试。": "A task is editing the original repository. This directory cannot be prepared from committed files alone. Retry after the in-place task finishes.",
+  "原仓库有任务正在写入。本单使用独立工作副本，未复制正在编辑的文件。": "A task is editing the original repository. This task uses a separate worktree without copying those edits."
 }

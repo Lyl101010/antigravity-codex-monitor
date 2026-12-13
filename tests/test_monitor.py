@@ -809,7 +809,7 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(title, 'Poll Codex State')
                 self.assertTrue(description)
                 self.assertEqual(meta, {'ui': {'visibility': ['app']}})
-                for name in ("save_new_chat_models", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text", "compact_codex_context"):
+                for name in ("save_new_chat_models", "save_global_defaults", "save_workspace_mode", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text", "compact_codex_context"):
                     self.assertEqual(server.mcp.tools[name][2], {"ui": {"visibility": ["app"]}})
                 for name in ("continue_monitor_dispatch", "steer_monitor_dispatch", "cancel_monitor_dispatch", "list_dsh_models", "list_codex_models"):
                     self.assertEqual(server.mcp.tools[name][2], {"ui": {"visibility": ["model", "app"]}})
@@ -820,7 +820,7 @@ class MonitorTests(unittest.TestCase):
     def test_mcp_tool_input_schema_metadata(self):
         server = load('monitor_server_schema', ROOT/'plugin/server.py')
         tools = asyncio.run(server.mcp.list_tools())
-        self.assertEqual(len(tools), 28)
+        self.assertEqual(len(tools), 30)
         for tool in tools:
             wire = tool.model_dump(by_alias=True)
             with self.subTest(tool=wire['name']):
@@ -849,6 +849,26 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(result["followup_artifact"], server.receipt_filename(did))
             child, = [t for s in result["sessions"] for t in s["turns"] if t.get("dispatch_id") == did]
             self.assertEqual((child["parent_dispatch_id"], child["origin"], child["can_continue"]), ("parent", "agent", False))
+
+    def test_bound_default_settings_return_the_full_panel_and_preserve_chat_scope(self):
+        server = self.load_server()
+        with patch.object(server.routing, "executable", return_value=sys.executable):
+            saved = server.save_global_defaults(default_executor="dsh", workspace_mode="auto",
+                codex_speed="fast", conversation_id="room", chat_workspace_mode="in-place")
+            self.assertFalse(getattr(saved, "isError", False))
+            settings = saved.structuredContent
+            self.assertEqual(settings["conversation_id"], "room")
+            self.assertIsInstance(settings["sessions"], list)
+            self.assertEqual(settings["workspace_mode"], "in-place")
+            self.assertEqual(settings["default_workspace_mode"], "auto")
+            saved = server.save_new_chat_models("codex", policy="allow_override", model="local/global",
+                                                conversation_id="room")
+            self.assertFalse(getattr(saved, "isError", False))
+            self.assertIsInstance(saved.structuredContent["sessions"], list)
+            self.assertIsNone(saved.structuredContent["default_codex_model"])
+            self.assertEqual(saved.structuredContent["global_defaults"]["codex"]["model"], "local/global")
+            self.assertTrue(server.save_global_defaults(chat_workspace_mode="in-place").isError)
+            self.assertEqual(server.open_codex_monitor(conversation_id="other").structuredContent["workspace_mode"], "auto")
 
     def test_unbound_panel_opens_polls_and_saves_without_a_job(self):
         server = self.load_server()
@@ -1405,7 +1425,7 @@ if sys.argv[1] != 'child':
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            panel_names = ["save_new_chat_models", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text", "manage_codex_cli_update", "compact_codex_context"]
+            panel_names = ["save_new_chat_models", "save_global_defaults", "save_workspace_mode", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text", "manage_codex_cli_update", "compact_codex_context"]
             tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
                      "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "continue_monitor_dispatch", "steer_monitor_dispatch",

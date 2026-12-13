@@ -11,6 +11,7 @@ import time
 import uuid
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
+from dataclasses import replace
 from executables import cached_codex_version, executable as discover_executable, ready_executable as executable
 from codex_paths import codex_home, codex_environment
 from dispatch_log import lease_path, worker_alive
@@ -25,7 +26,7 @@ DEFAULT_EXECUTORS = ("ask", "codex", "dsh")
 WORKSPACE_MODES = ("auto", "in-place", "worktree")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 
 def now_ms():
@@ -304,6 +305,16 @@ def _ensure_schema(db):
         if "requested_workspace_mode" not in {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}:
             db.execute("ALTER TABLE jobs ADD COLUMN requested_workspace_mode TEXT")
         db.execute("PRAGMA user_version=17")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 18:
+        # Keep v17 preview databases usable as well as stable v16 installations.
+        for name in ("workspace_source", "workspace_checkout"):
+            if name not in {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}:
+                db.execute(f"ALTER TABLE jobs ADD COLUMN {name} TEXT")
+        if "default_executor" not in {row["name"] for row in db.execute("PRAGMA table_info(conversation_settings)")}:
+            db.execute("ALTER TABLE conversation_settings ADD COLUMN default_executor TEXT NOT NULL DEFAULT 'ask'")
+        db.execute("CREATE INDEX IF NOT EXISTS project_writes ON jobs(conversation,workspace_source,started) WHERE mode='write'")
+        db.execute("CREATE INDEX IF NOT EXISTS checkout_source ON jobs(workspace_checkout,started) WHERE workspace_checkout IS NOT NULL")
+        db.execute("PRAGMA user_version=18")
     db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
 
 
@@ -405,7 +416,7 @@ def insert_lease(db, job, key, kind, access, path):
 
 def active_leases(db, kind, job_id, handing_off=""):
     return db.execute("""SELECT l.resource_key,l.dispatch_id,l.conversation AS conversation_id,
-        j.executor,l.kind,l.access_mode,l.resource_path AS path FROM resource_leases l
+        j.executor,l.kind,l.access_mode,l.resource_path AS path,j.workspace_source FROM resource_leases l
         JOIN jobs j ON j.id=l.dispatch_id WHERE l.kind=? AND l.dispatch_id NOT IN (?,?)
         ORDER BY l.acquired,l.dispatch_id""", (kind, job_id, handing_off))
 
@@ -462,11 +473,21 @@ def claim_job_resources(db, job, plan=None, *, handing_off="", parallel_write=Fa
     leases = list(active_leases(db, "workspace", job["id"], handing_off))
     access = workspace_access(job)
     busy = [row["path"] for row in leases if access == "exclusive" or row["access_mode"] == "exclusive"]
+    # A checkout reserves its original project before the worker starts copying it.
+    # Different checkout paths alone cannot tell Auto that the same project is busy.
+    sources = [row["workspace_source"] for row in leases
+               if row["workspace_source"] and row["access_mode"] == "exclusive"]
     if plan is None:
-        plan = workspace.plan_working_directory(job, busy_worktrees=busy, parallel_write=parallel_write)
+        plan = workspace.plan_working_directory(job, busy_worktrees=busy, parallel_write=parallel_write,
+                                                busy_sources=sources, db=db)
     path = plan.resource_path
     if job["executor"] == "codex" and job["mode"] == "write" and plan.plain_folder:
         access = "in-place-write"
+    # Once an in-place writer owns the lease, a later isolated checkout may
+    # reference its source without displacing the owner at worker startup.
+    reclaimed = db.execute("""SELECT 1 FROM resource_leases WHERE kind='workspace'
+        AND dispatch_id=? AND attempt_id IS ? AND resource_path=?""",
+        (job["id"], job["attempt_id"], str(path))).fetchone()
     conflicts = []
     for row in leases:
         modes = (access, row["access_mode"])
@@ -474,10 +495,28 @@ def claim_job_resources(db, job, plan=None, *, handing_off="", parallel_write=Fa
         # A Git checkout, a legacy exclusive lease or a DSH writer keeps its original protection.
         exclusive = "exclusive" in modes or ("in-place-write" in modes
                     and (job["executor"] != "codex" or row["executor"] != "codex"))
-        if exclusive and workspace.paths_overlap(path, row["path"]):
+        if exclusive and (workspace.paths_overlap(path, row["path"]) or
+                          (not reclaimed and access == "exclusive" and row["workspace_source"] and
+                           workspace.paths_overlap(path, row["workspace_source"]))):
             conflicts.append(dict(row))
     if conflicts:
         raise ResourceConflictError(conflicts)
+    if plan.repo:
+        if plan.target and not reclaimed:
+            live = any(row["access_mode"] == "exclusive" and
+                       workspace.paths_overlap(plan.repo, row["path"]) for row in leases)
+            plan = replace(plan, committed_only=live)
+        # Continuations point at the physical checkout. Retain the original project
+        # for cross-chat arbitration even after the launching trace is replaced.
+        source = plan.repo
+        if not plan.target and path.is_relative_to(workspace.scratch_root() / "worktrees"):
+            previous = db.execute("""SELECT workspace_source FROM jobs WHERE workspace_checkout=?
+                AND workspace_source IS NOT NULL AND id!=? ORDER BY started DESC,rowid DESC LIMIT 1""",
+                (str(path), job["id"])).fetchone()
+            if previous:
+                source = previous[0]
+        db.execute("UPDATE jobs SET workspace_source=?,workspace_checkout=? WHERE id=?",
+                   (str(source), str(path), job["id"]))
     key = "workspace:" + workspace.canonical_key(path)
     db.execute("""DELETE FROM resource_leases WHERE dispatch_id=? AND attempt_id IS ?
         AND kind='workspace' AND resource_key!=?""", (job["id"], job["attempt_id"], key))
@@ -546,10 +585,10 @@ def conversation_workspace_mode(db, conversation):
 
 def snapshot_model_settings(db, conversation):
     # A chat keeps both executor presets from its first dispatch or settings edit.
-    _, default_ws_mode = global_defaults(db)
-    db.execute("""INSERT OR IGNORE INTO conversation_settings(conversation,policy,model,effort,speed,workspace_mode)
-        SELECT ?,coalesce(p.policy,'inherit_only'),p.model,p.effort,coalesce(p.speed,'inherit'),? FROM (SELECT 1)
-        LEFT JOIN new_chat_model_settings p ON p.executor='codex'""", (conversation, default_ws_mode))
+    default_executor, default_ws_mode = global_defaults(db)
+    db.execute("""INSERT OR IGNORE INTO conversation_settings(conversation,policy,model,effort,speed,workspace_mode,default_executor)
+        SELECT ?,coalesce(p.policy,'inherit_only'),p.model,p.effort,coalesce(p.speed,'inherit'),?,? FROM (SELECT 1)
+        LEFT JOIN new_chat_model_settings p ON p.executor='codex'""", (conversation, default_ws_mode, default_executor))
     db.execute("""INSERT OR IGNORE INTO dsh_settings(conversation,policy,model,effort,allow_subagents)
         SELECT ?,coalesce(p.policy,'inherit_only'),p.model,p.effort,coalesce(p.allow_subagents,1) FROM (SELECT 1)
         LEFT JOIN new_chat_model_settings p ON p.executor='dsh'""", (conversation,))
@@ -675,7 +714,11 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
         from dispatch_workspace import WorkspacePlan
         previous_plan = WorkspacePlan.from_record(previous_plan)
     requested_ws_mode = job["requested_workspace_mode"] if "requested_workspace_mode" in job.keys() else None
-    effective_ws_mode = requested_ws_mode if requested_ws_mode in WORKSPACE_MODES else conversation_workspace_mode(db, job["conversation"])
+    # Only Auto accepts a model suggestion. Even an in-place suggestion still
+    # needs the atomic busy check. The two fixed choices belong to the user.
+    effective_ws_mode = conversation_workspace_mode(db, job["conversation"])
+    if effective_ws_mode == "auto" and requested_ws_mode == "worktree":
+        effective_ws_mode = "worktree"
     plan = claim_job_resources(db, dict(job, executor=executor, attempt_id=attempt, workspace_mode=effective_ws_mode),
                                previous_plan, handing_off=handing_off, parallel_write=True)
     # The worker obtains its row after this write transaction commits.
@@ -1491,7 +1534,9 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
             if dsh_model:
                 require_dsh_override(dsh_conversation_settings(db, conversation)[0])
             return _dispatch_receipt(db, conversation, job_id, replayed=True)
-        default_exec, _ = global_defaults(db)
+        preset = db.execute("SELECT default_executor FROM conversation_settings WHERE conversation=?",
+                            (conversation,)).fetchone()
+        default_exec = preset[0] if preset else "ask"
         effective = effective_executor(route, available, default_exec)
         if effective and effective == route:
             start_job(db, job_id, route)
@@ -1644,23 +1689,26 @@ def save_new_chat_models(executor, *, policy=None, model=None, effort=None, allo
 
 
 def save_workspace_mode(conversation, workspace_mode):
-    identity(conversation)
-    if workspace_mode not in WORKSPACE_MODES:
-        raise ValueError(localize("无效的工作区模式，请选择 auto、in-place 或 worktree"))
-    with connection(True) as db:
-        snapshot_model_settings(db, conversation)
-        db.execute("UPDATE conversation_settings SET workspace_mode=? WHERE conversation=?",
-                   (workspace_mode, conversation))
+    save_global_defaults(conversation=conversation, chat_workspace_mode=workspace_mode)
 
 
-def save_global_defaults(*, default_executor=None, workspace_mode=None, codex_speed=None):
+def save_global_defaults(*, default_executor=None, workspace_mode=None, codex_speed=None,
+                         conversation="", chat_workspace_mode=None):
+    if conversation or chat_workspace_mode is not None:
+        identity(conversation)
     if default_executor is not None and default_executor not in DEFAULT_EXECUTORS:
         raise ValueError(localize("默认执行器须为 ask、codex 或 dsh"))
-    if workspace_mode is not None and workspace_mode not in WORKSPACE_MODES:
+    if any(mode is not None and mode not in WORKSPACE_MODES for mode in (workspace_mode, chat_workspace_mode)):
         raise ValueError(localize("无效的工作区模式，请选择 auto、in-place 或 worktree"))
     if codex_speed is not None and codex_speed not in CODEX_SPEEDS:
         raise ValueError(localize("请选择随配置、标准或 Fast"))
     with connection(True) as db:
+        # Capture the bound chat's old defaults before updating the machine-wide
+        # values. Both parts of one Save click commit or roll back together.
+        if chat_workspace_mode is not None:
+            snapshot_model_settings(db, conversation)
+            db.execute("UPDATE conversation_settings SET workspace_mode=? WHERE conversation=?",
+                       (chat_workspace_mode, conversation))
         db.execute("INSERT OR IGNORE INTO global_defaults(id) VALUES (1)")
         if default_executor is not None:
             db.execute("UPDATE global_defaults SET default_executor=? WHERE id=1", (default_executor,))
@@ -1747,8 +1795,9 @@ def context_with_cli(conversation):
             # No settings row yet: preview exactly what the first dispatch will snapshot.
             allow_col = ",allow_subagents" if version >= 15 else ",1"
             speed_col = ",speed" if version >= 17 else ",'inherit'"
-            for executor, preset_policy, model, effort, allow_sub, preset_speed in db.execute(
-                    f"SELECT executor,policy,model,effort{allow_col}{speed_col} FROM new_chat_model_settings"):
+            presets = db.execute(f"""SELECT executor,policy,model,effort{allow_col}{speed_col}
+                FROM new_chat_model_settings""")
+            for executor, preset_policy, model, effort, allow_sub, preset_speed in presets:
                 if executor == "codex":
                     global_codex = {
                         "policy": ("allow_override" if os.environ[POLICY_ENV] == "allow_override" else "inherit_only")
@@ -1757,19 +1806,14 @@ def context_with_cli(conversation):
                     }
                 elif executor == "dsh":
                     global_dsh = {"policy": preset_policy, "model": model, "effort": effort, "allow_subagents": bool(allow_sub)}
-            presets = db.execute(f"""SELECT executor,policy,model,effort{allow_col}{speed_col} FROM new_chat_model_settings
-                WHERE (executor='codex' AND NOT EXISTS (SELECT 1 FROM conversation_settings WHERE conversation=?))
-                   OR (executor='dsh' AND NOT EXISTS (SELECT 1 FROM dsh_settings WHERE conversation=?))""",
-                                 (conversation, conversation))
-            for executor, preset_policy, model, effort, allow_sub, preset_speed in presets:
-                if executor == "codex":
-                    if POLICY_ENV not in os.environ:
-                        policy = preset_policy
-                    default_model, next_effort = model, effort
-                    if preset_speed in CODEX_SPEEDS:
-                        next_speed = preset_speed
-                else:
-                    dsh_policy, dsh_model, dsh_effort, dsh_allow_subagents = preset_policy, model, effort, allow_sub
+            if POLICY_ENV in os.environ:
+                global_codex["policy"] = policy
+            if not db.execute("SELECT 1 FROM conversation_settings WHERE conversation=?", (conversation,)).fetchone():
+                policy, default_model = global_codex["policy"], global_codex["model"]
+                next_effort, next_speed = global_codex["effort"], global_codex["speed"]
+            if not dsh:
+                dsh_policy, dsh_model = global_dsh["policy"], global_dsh["model"]
+                dsh_effort, dsh_allow_subagents = global_dsh["effort"], global_dsh["allow_subagents"]
         if conversation and db is not None:
             # A read-only open must also work before the first write migrates an older database.
             if version == 11:
@@ -1795,7 +1839,10 @@ def context_with_cli(conversation):
                             policy = previous[0]
             dsh_model_field = "requested_dsh_model" if version >= 15 else "NULL"
             dsh_sub_field = "requested_dsh_allow_subagents" if version >= 15 else "NULL"
-            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, {dsh_model_field} AS requested_dsh_model, {dsh_sub_field} AS requested_dsh_allow_subagents, id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, effort, {speed_field} AS codex_speed, {followup_mode_column(db)} FROM jobs
+            workspace_field = "requested_workspace_mode" if version >= 17 else "NULL"
+            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, {dsh_model_field} AS requested_dsh_model,
+                 {dsh_sub_field} AS requested_dsh_allow_subagents, {workspace_field} AS requested_workspace_mode,
+                 id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, effort, {speed_field} AS codex_speed, {followup_mode_column(db)} FROM jobs
                  WHERE conversation=? AND status='pending' ORDER BY created,rowid LIMIT 1""", (conversation,)).fetchone()
     executors, cli = _availability_with_cli()
     available = [key for key, info in executors.items() if info["available"]]
@@ -1804,7 +1851,7 @@ def context_with_cli(conversation):
             "dsh_model_policy": dsh_policy, "default_dsh_model": dsh_model, "next_dsh_effort": dsh_effort,
             "dsh_allow_subagents": bool(dsh_allow_subagents),
             "codex_model_policy": policy, "model_policy_managed": POLICY_ENV in os.environ,
-            "default_codex_model": default_model, "route_executor": effective_executor(route, available, default_exec),
+            "default_codex_model": default_model, "route_executor": effective_executor(route, available),
             "default_executor": default_exec, "workspace_mode": ws_mode, "default_workspace_mode": default_ws_mode,
             "global_defaults": {"default_executor": default_exec, "workspace_mode": default_ws_mode,
                                 "codex": global_codex, "dsh": global_dsh},
@@ -1964,20 +2011,16 @@ def _turn_workspace_kind(row, trace):
     kind = trace.get("workspace_kind")
     if kind:
         return kind
-    plan = trace.get("workspace_plan")
-    if isinstance(plan, dict) and row["mode"] == "write":
-        if plan.get("target"):
+    if "workspace_checkout" in row.keys() and row["workspace_checkout"] and row["workspace_source"]:
+        if row["workspace_checkout"] != row["workspace_source"]:
             return "worktree"
-        if plan.get("repo"):
+        if row["mode"] == "write":
             return "in-place"
-    if row["mode"] == "write":
-        workdir = trace.get("workdir") or row["cwd"]
-        if workdir:
-            p = pathlib.Path(workdir)
-            if "worktrees" in p.parts:
-                return "worktree"
-            if (p / ".git").exists():
-                return "in-place"
+    plan = trace.get("workspace_plan") or {}
+    if plan.get("target"):
+        return "worktree"
+    if plan.get("repo") and row["mode"] == "write":
+        return "in-place"
     return None
 
 
@@ -2008,6 +2051,8 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                 columns += ",native_session_id,native_turn_id"
             if version >= 16:
                 columns += ",context_action"
+            if version >= 18:
+                columns += ",workspace_source,workspace_checkout"
             columns += "," + lineage_columns(version)
         # Opening history is read-only. Before the first post-upgrade write,
         # registered turns are already actionable but have no compaction state.
@@ -2122,7 +2167,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
         if did in ids:
             continue
         trace = traces[row["id"]]
-        cwd = trace.get("workdir") or row["cwd"]
+        cwd = trace.get("workdir") or (trace.get("workspace_plan") or {}).get("directory") or row["cwd"]
         project_key, project_root, project, _ = repo_identity(cwd)
         started, updated, status = row["started"], row["updated"], row["status"]
         events = trace.get("events", [])

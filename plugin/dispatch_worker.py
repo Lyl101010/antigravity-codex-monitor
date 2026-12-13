@@ -532,6 +532,9 @@ def main(job_id, attempt=None):
             check_cancel()
             if Path(workdir).is_relative_to(dispatch_workspace.scratch_root() / "worktrees"):
                 trace["workspace_kind"] = "worktree"
+                if plan.committed_only:
+                    trace["events"].append(dict(kind="commentary", ts="", text=localize(
+                        "原仓库有任务正在写入。本单使用独立工作副本，未复制正在编辑的文件。")))
             elif plan.repo is not None and job["mode"] == "write":
                 trace["workspace_kind"] = "in-place"
             if native_dir and native_dir != Path(workdir):

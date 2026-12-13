@@ -155,10 +155,9 @@ def _state_error(exc):
         "mechanical tasks, medium for routine tasks, high for difficult work, xhigh for critical algorithms or "
         "concurrency. Use max or ultra only when supported by the Codex model. "
         "Use persistent only for explicitly requested long-running tasks on a supported Codex model. "
-        "Supply an exact model ID only when authorized and overrides are enabled. Choose workspace_mode for Git write "
-        "tasks: 'in-place' for routine sequential edits directly in the repository, 'worktree' for parallel writes to "
-        "the same repo or high-risk isolated refactors, or omit/null to use the saved setting ('auto' edits in-place "
-        "when idle and isolates on concurrent writes). Pass followup_mode with "
+        "Supply an exact model ID only when authorized and overrides are enabled. For Git writes, suggest "
+        "workspace_mode='worktree' for parallel or risky edits. Only Auto accepts suggestions and isolates "
+        "concurrent writes. Fixed panel choices take precedence. Pass followup_mode with "
         "dispatch_id and no prompt to switch an existing dispatch. Follow the receipt and bundled monitor-dispatch skill: "
         "event uses the Monitor sidecar, timer uses a host one-shot schedule."
     ),
@@ -194,7 +193,7 @@ def open_codex_monitor(
         bool | None, Field(description="DSH subagent permission for this dispatch. Null uses the saved setting.")
     ] = None,
     workspace_mode: Annotated[
-        str | None, Field(description="Workspace isolation mode for Git writes: 'in-place' (routine single-task edits), 'worktree' (parallel writes or risky isolated refactors), or 'auto'. Null uses the saved setting.")
+        str | None, Field(description="Suggestion for Git writes in Auto only. Use 'worktree' for parallel or risky work. 'in-place', 'auto' or null allow in-place edits only when idle. Fixed workspace settings are respected.")
     ] = None,
 ) -> CallToolResult:
     if followup_mode not in ("", "auto", "timer", "event"):
@@ -866,15 +865,26 @@ def save_dsh_model_settings(
                          conversation_id, cwd=cwd)
 
 
+def _defaults_result(action, conversation_id, cwd):
+    # Bound panels need a full dashboard, including sessions and pending choices.
+    if conversation_id:
+        return _route_result(action, conversation_id, cwd=cwd)
+    try:
+        action()
+        return CallToolResult(content=[], structuredContent=_panel_context("", cwd))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))],
+                              structuredContent={"error": str(exc)}, isError=True)
+
+
 @mcp.tool(
     name="save_new_chat_models",
     title="新对话默认模型 / New chat model defaults",
     description=(
         "Panel-UI-only tool (visibility=['app']); LLM agents must use open_codex_monitor instead for authorized "
         "per-dispatch settings. "
-        "From the unbound panel, persist defaults for one executor in future conversations. Existing "
-        "conversations retain their settings. The bound panel uses save_codex_model_settings or "
-        "save_dsh_model_settings."
+        "Persist one executor's model defaults for future conversations from either panel. "
+        "Use save_codex_model_settings or save_dsh_model_settings for the current chat."
     ),
     meta=APP_ONLY_META,
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
@@ -899,14 +909,9 @@ def save_new_chat_models(
     conversation_id: Annotated[str, Field(description="Optional current Antigravity conversation ID to refresh panel context.")] = "",
     cwd: Annotated[str, Field(description="Optional workspace path for model discovery.")] = "",
 ) -> CallToolResult:
-    try:
-        routing.save_new_chat_models(executor, policy=policy, model=model, effort=effort,
-                                     allow_subagents=allow_subagents, speed=speed)
-        state = _panel_context(conversation_id, cwd)
-    except (ValueError, OSError, sqlite3.Error) as exc:
-        return CallToolResult(content=[TextContent(type="text", text=str(exc))],
-                              structuredContent={"error": str(exc)}, isError=True)
-    return CallToolResult(content=[], structuredContent=state)
+    return _defaults_result(lambda: routing.save_new_chat_models(
+        executor, policy=policy, model=model, effort=effort, allow_subagents=allow_subagents, speed=speed),
+        conversation_id, cwd)
 
 
 @mcp.tool(
@@ -914,7 +919,7 @@ def save_new_chat_models(
     title="保存新对话全局默认配置 / Save new chat global defaults",
     description=(
         "Panel-UI-only tool (visibility=['app']). Persist machine-wide defaults for future conversations: "
-        "default_executor (ask, codex, dsh), workspace_mode (worktree, in-place), and codex_speed (inherit, standard, fast)."
+        "default_executor (ask, codex, dsh), workspace_mode (auto, worktree, in-place), and codex_speed (inherit, standard, fast)."
     ),
     meta=APP_ONLY_META,
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
@@ -924,7 +929,10 @@ def save_global_defaults(
         str | None, Field(description="Default executor for new chats: ask, codex, or dsh. Null preserves the saved value.")
     ] = None,
     workspace_mode: Annotated[
-        str | None, Field(description="Default workspace mode for new chats: worktree or in-place. Null preserves the saved value.")
+        str | None, Field(description="Default workspace mode for new chats: auto, worktree or in-place. Null preserves the saved value.")
+    ] = None,
+    chat_workspace_mode: Annotated[
+        str | None, Field(description="Optional workspace choice for the current conversation only, saved in the same transaction.")
     ] = None,
     codex_speed: Annotated[
         str | None, Field(description="Default Codex speed for new chats: inherit, standard, or fast. Null preserves the saved value.")
@@ -932,27 +940,23 @@ def save_global_defaults(
     conversation_id: Annotated[str, Field(description="Optional current Antigravity conversation ID to refresh panel context.")] = "",
     cwd: Annotated[str, Field(description="Optional workspace path for model discovery.")] = "",
 ) -> CallToolResult:
-    try:
-        routing.save_global_defaults(default_executor=default_executor, workspace_mode=workspace_mode, codex_speed=codex_speed)
-        state = _panel_context(conversation_id, cwd)
-    except (ValueError, OSError, sqlite3.Error) as exc:
-        return CallToolResult(content=[TextContent(type="text", text=str(exc))],
-                              structuredContent={"error": str(exc)}, isError=True)
-    return CallToolResult(content=[], structuredContent=state)
+    return _defaults_result(lambda: routing.save_global_defaults(
+        default_executor=default_executor, workspace_mode=workspace_mode, codex_speed=codex_speed,
+        conversation=conversation_id, chat_workspace_mode=chat_workspace_mode), conversation_id, cwd)
 
 
 @mcp.tool(
     name="save_workspace_mode",
     title="设置当前对话工作区模式 / Set conversation workspace mode",
     description=(
-        "Panel-UI-only tool (visibility=['app']). Persist the current conversation's workspace mode: worktree or in-place."
+        "Panel-UI-only tool (visibility=['app']). Persist the current conversation's workspace mode: auto, worktree or in-place."
     ),
     meta=APP_ONLY_META,
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def save_workspace_mode(
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
-    workspace_mode: Annotated[str, Field(description="Workspace mode for this conversation: worktree or in-place.")],
+    workspace_mode: Annotated[str, Field(description="Workspace mode for this conversation: auto, worktree or in-place.")],
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:
     return _route_result(lambda: routing.save_workspace_mode(conversation_id, workspace_mode),
