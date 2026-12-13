@@ -64,10 +64,10 @@ class BrowserAudit(unittest.TestCase):
   const args=data.params?.arguments;
   if(name==='save_global_defaults'||name==='save_workspace_mode'){
     writes.push({name,args});
+    if(failSave)return post({id:data.id,result:{isError:true,content:[],structuredContent:{error:'Retry workspace'}}});
     if(name==='save_global_defaults'){
       Object.assign(state.global_defaults,{default_executor:args.default_executor,workspace_mode:args.workspace_mode});
       state.global_defaults.codex.speed=args.codex_speed;
-      state.workspace_mode=args.chat_workspace_mode||state.workspace_mode;
     }else state.workspace_mode=args.workspace_mode;
     return reply(data.id,state);
   }
@@ -450,31 +450,43 @@ async function run(){
     el.click();
   };
   const open=async()=>{
-    if(frame.clientWidth<=780){await hit('#more-btn');await hit('[data-target="defaults-btn"]');}
+    if(frame.clientWidth<=780){
+      await hit('#more-btn');
+      const items=[...doc().querySelectorAll('#more-menu button:not([hidden])')];
+      check(items.at(-1).id==='menu-detect','detection must be last');
+      for(const item of items){
+        const icon=item.querySelector('svg').getBoundingClientRect();
+        check(icon.width===14&&icon.height===14&&item.clientHeight<=44&&item.scrollWidth<=item.clientWidth+1,
+          'oversize menu item '+item.textContent);
+      }
+      await hit('[data-target="defaults-btn"]');
+    }
     else await hit('#defaults-btn');
     check(q('#defaults-dialog').open,'defaults closed');
   };
-  for(const language of ['zh-CN','en']) for(const width of [320,360,780,781,1100]){
+  for(const language of ['zh-CN','en']) for(const width of [320,360,480,481,780,781,1100,1240]){
     frame.style.width=width+'px';
-    t.workspace_kind=width<=780?'in-place':'worktree';t.cwd='/repo';
+    t.workspace_kind=width<=780?'in-place':'worktree';t.cwd='/repo';t.followup_mode='event';
     Object.assign(state,{language,workspace_mode:'worktree',global_defaults:{
       default_executor:'ask',workspace_mode:'worktree',
       codex:{policy:'inherit_only',speed:'inherit'},dsh:{policy:'inherit_only',allow_subagents:true}}});
     push();await wait(80);
     await until(()=>doc().documentElement.lang===language,'language '+language+' at '+width);
-    for(const selector of ['#model-settings-btn','#route-fast .fast-switch','[data-route-pick=codex]','[data-route-pick=dsh]']){
+    for(const selector of ['#model-settings-btn','#workspace-btn','#followup-help','#route-fast .fast-switch','[data-route-pick=codex]','[data-route-pick=dsh]']){
       const btn=q(selector),r=btn.getBoundingClientRect();
-      check(!btn.disabled && r.width>0 && r.left>=0 && r.right<=frame.clientWidth+.5,
+      check(!btn.disabled && r.width>0 && r.left>=0 && r.right<=frame.clientWidth+.5 &&
+        btn.contains(doc().elementFromPoint(r.left+r.width/2,r.top+r.height/2)),
         'lost quick control '+selector+' at '+width);
     }
+    if(width<=780)check(q('.chat-header').offsetHeight<100,'extra toolbar row '+width);
     const label=width<=780?(language==='en'?'In-place':'原地'):'Worktree';
     check(q('.speaker-line .ws-tag')?.textContent===label,'turn label '+width);
     check(q(width<=780?'#task-trigger .ws-tag':'#side-list .ws-tag')?.textContent===label,'history label '+width);
     await open();
+    check(!q('#defaults-dialog [data-chat-ws]'),'chat workspace in defaults');
     check(q('#defaults-title').textContent===(language==='en'?'New chat defaults':'新对话默认配置'),'title');
     check(q('#defaults-body').scrollWidth<=q('#defaults-body').clientWidth+1,'defaults overflow '+width);
     await hit('[data-default-exec=dsh]');await hit('[data-default-ws=auto]');await hit('[data-default-speed=fast]');
-    await hit('[data-chat-ws="in-place"]');
     await hit('[data-open-global-model=codex]');
     await until(()=>q('#model-settings').open&&q('[data-model="two"]'),'model dialog');
     await hit('[data-model-policy="allow_override"]');await hit('#model-picker-btn');
@@ -482,20 +494,49 @@ async function run(){
     await until(()=>!q('#model-settings').open,'save model');
     check(q('#defaults-dialog').open&&q('#defaults-codex-summary').textContent.includes('two'),'return to draft');
     check(q('[data-default-exec=dsh]').getAttribute('aria-pressed')==='true'&&
-      q('[data-chat-ws="in-place"]').getAttribute('aria-pressed')==='true','draft lost');
+      q('[data-default-ws=auto]').getAttribute('aria-pressed')==='true','draft lost');
     await hit('#defaults-confirm');await until(()=>!q('#defaults-dialog').open,'save');
     const {name,args}=writes.at(-1);
     check(name==='save_global_defaults' && args.default_executor==='dsh' && args.workspace_mode==='auto' &&
-      args.codex_speed==='fast'&&args.chat_workspace_mode==='in-place'&&args.conversation_id==='chat','combined save');
+      args.codex_speed==='fast'&&!('chat_workspace_mode' in args)&&args.conversation_id==='chat','defaults only');
     check(modelWrites.at(-1).conversation_id==='chat' && !state.default_codex_model,'chat model changed');
+    check(q('#workspace-current').textContent==='Worktree','defaults changed chat');
+    await hit('#workspace-btn');
+    check(q('#workspace-title').textContent===(language==='en'?'Workspace for this chat':'当前对话的工作区'),'workspace title');
+    check(q('[data-chat-ws=worktree]').getAttribute('aria-pressed')==='true','current workspace');
+    check(q('#workspace-dialog').scrollWidth<=q('#workspace-dialog').clientWidth+1,'workspace dialog overflow');
+    await hit('[data-chat-ws="in-place"]');
+    await until(()=>!q('#workspace-dialog').open,'save workspace');
+    const write=writes.at(-1);
+    check(write.name==='save_workspace_mode'&&write.args.workspace_mode==='in-place'&&write.args.conversation_id==='chat'&&
+      state.global_defaults.workspace_mode==='auto','workspace changed defaults');
+    check(q('.speaker-line .ws-tag').textContent===label,'changed running task');
+    const selected=language==='en'?'In-place':'原地';
+    check(q('#workspace-current').textContent===selected,'toolbar workspace after save');
+    if(width<=780){
+      await hit('#more-btn');
+      check(q('#menu-workspace-value').textContent===selected,'menu workspace after save');
+      await hit('[data-target="workspace-btn"]');
+      check(q('#workspace-dialog').open&&q('#more-menu').hidden,'open workspace from menu');
+      const count=writes.length;
+      await hit('[data-chat-ws="in-place"]');
+      check(!q('#workspace-dialog').open&&writes.length===count,'unchanged workspace should not save');
+    }
   }
-  await open();await hit('[data-chat-ws=worktree]');await hit('#defaults-confirm');
-  await until(()=>!q('#defaults-dialog').open,'separate save');
-  check(writes.at(-1).name==='save_workspace_mode'&&state.global_defaults.workspace_mode==='auto','changed global mode');
-  await open();await hit('[data-chat-ws="in-place"]');await hit('[data-open-global-model=codex]');
+  failSave=true;
+  await hit('#workspace-btn');await hit('[data-chat-ws=auto]');
+  await until(()=>q('#workspace-status').textContent==='Retry workspace','workspace error');
+  check(q('#workspace-dialog').open&&q('#workspace-current').textContent==='In-place','failed save changed workspace');
+  failSave=false;await hit('[data-chat-ws=auto]');
+  await until(()=>!q('#workspace-dialog').open&&q('#workspace-current').textContent==='Auto','retry');
+  await hit('#workspace-btn');
   const count=writes.length;
   state.conversation_id='another';state.sessions=[];push();
+  await until(()=>!q('#workspace-dialog').open,'stale workspace picker');
+  await open();await hit('[data-default-ws=worktree]');await hit('[data-open-global-model=codex]');
+  state.conversation_id='';state.new_chat_defaults=true;push();
   await until(()=>!q('#defaults-dialog').open&&!q('#model-settings').open,'stale dialog');
+  check(q('#workspace-btn').hidden&&q('[data-target="workspace-btn"]').hidden,'workspace without chat');
   check(count===writes.length,'draft leaked');
 }
 run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
