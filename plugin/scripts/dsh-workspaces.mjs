@@ -1,7 +1,7 @@
-import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { mkdir, readdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 
 async function rememberTitle(pending, workspace) {
   const names = join(dirname(pending), 'names');
@@ -15,6 +15,71 @@ async function rememberTitle(pending, workspace) {
   }
 }
 
+async function readOptional(path) {
+  try { return await readFile(path, 'utf8'); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
+async function saveOrigin(origin, record) {
+  await mkdir(dirname(origin), {recursive:true});
+  const tmp = join(dirname(origin), randomUUID()+'.tmp');
+  try {
+    await writeFile(tmp, JSON.stringify(record), {mode:0o600, flag:'wx'});
+    await rename(tmp,origin);
+  } finally { await unlink(tmp).catch(()=>{}); }
+}
+
+async function projectTarget(registry, source) {
+  return (await registry.resolveByPath(source) ||
+    await registry.create(source, basename(source))).id;
+}
+
+// Historical rows are presentation-only. Never attach, detach, rename, resume
+// or emit session-added for an old session. Recheck after a possibly offline wait.
+async function regroup(registry, pending, items, summaries) {
+  const byId = new Map(summaries.map(s => [s.sessionId,s]));
+  const native = new Map();
+  for (const workspace of registry.list()) {
+    for (const sid of workspace.sessionIds) native.set(sid, workspace);
+  }
+  const projects = new Map();
+  async function groupSession(item) {
+    const {session,source,cwd,conversation,dispatch} = item;
+    const summary = byId.get(session);
+    if (!/^session-[\w-]{1,128}$/.test(session) || !summary?.cwd || summary.blank ||
+        summary.running || !isAbsolute(source) || !isAbsolute(cwd)) return;
+    const name = session + '.json';
+    const origin = join(dirname(pending), 'origins', name);
+    const prior = await readOptional(origin);
+    const saved = JSON.parse(prior ?? '{}');
+    if (saved.target || saved.label || (saved.conversation && saved.conversation !== conversation)) return;
+    if (await readOptional(join(pending,name)) || await readOptional(join(pending,'removed-'+name))) return;
+    const actual = await realpath(summary.cwd).catch(()=>null);
+    if (!actual || actual !== await realpath(cwd).catch(()=>null)) return;
+    const workspace = native.get(session);
+    if (workspace) {
+      if ((await registry.resolveByPath(cwd))?.id !== workspace.id) return;
+      const remembered = await readOptional(join(dirname(pending),'names',workspace.id+'.json'));
+      if (remembered && JSON.parse(remembered).title !== workspace.title) return;
+    }
+    if (!projects.has(source)) {
+      const dir = await realpath(source).catch(()=>null);
+      projects.set(source, dir ? await projectTarget(registry,dir) : null);
+    }
+    const target = projects.get(source);
+    if (!target || !registry.get(target) || await readOptional(origin) !== prior) return;
+    await saveOrigin(origin, {conversation,dispatch,...saved,target});
+  }
+  // A transient error for one workspace must not prevent processing other
+  // projects. A retry skips sessions that already acquired a target.
+  let failure;
+  for (const item of items) {
+    try { await groupSession(item); }
+    catch (error) { failure ??= error; }
+  }
+  if (failure) throw failure;
+}
+
 // WorkspaceRegistry belongs to the desktop host. Its mutations also notify the live sidebar.
 async function drain(ctx, pending, failures) {
   const names = await readdir(pending).catch(error => {
@@ -22,15 +87,27 @@ async function drain(ctx, pending, failures) {
     throw error;
   });
   let summaries;
+  const history = /^history-[a-f0-9]{64}\.json$/;
+  // Apply ordinary registrations and removals before considering earlier history.
+  names.sort((a,b) => Number(history.test(a)) - Number(history.test(b)));
   for (const name of names) {
     const renameRequest = /^name-([\da-f-]{36})-[\da-f]{16}\.json$/i.exec(name);
     const removed = /^removed-(session-[\w-]+)\.json$/.exec(name);
-    if (!removed && !renameRequest && !/^session-[\w-]+\.json$/.test(name)) continue;
+    if (!history.test(name) && !removed && !renameRequest && !/^session-[\w-]+\.json$/.test(name)) continue;
     const failed = failures.get(name);
     if (failed && Date.now() < failed.next) continue;
     const file = join(pending, name);
     try {
-      const { session, cwd, title, workspace: id, previous } = JSON.parse(await readFile(file, 'utf8'));
+      const req = JSON.parse(await readFile(file, 'utf8'));
+      if (history.test(name)) {
+        summaries ??= (await ctx.sessionController.list({}, new AbortController().signal)).items;
+        await regroup(ctx.workspaceRegistry, pending, req, summaries);
+        await unlink(file);
+        failures.delete(name);
+        continue;
+      }
+      const { session, cwd, title, workspace: id, previous } = req;
+      const origin = join(dirname(pending),'origins',name);
       if (removed) {
         if (session !== removed[1]) throw new Error('Session ID mismatch');
         for (const workspace of ctx.workspaceRegistry.list()) {
@@ -38,6 +115,7 @@ async function drain(ctx, pending, failures) {
         }
         if (ctx.workspaceRegistry.pinnedSessionIds.includes(session)) await ctx.workspaceRegistry.unpinSession(session);
         if (ctx.workspaceRegistry.archivedSessionIds.includes(session)) await ctx.workspaceRegistry.unarchiveSession(session);
+        await unlink(join(dirname(pending),'origins',session+'.json')).catch(e=>{if(e.code!=='ENOENT')throw e});
         ctx.emit('api-session/removed', session);
         await unlink(file);
         failures.delete(name);
@@ -60,10 +138,32 @@ async function drain(ctx, pending, failures) {
       summaries ??= (await ctx.sessionController.list({}, new AbortController().signal)).items;
       const summary = summaries.find(item => item.sessionId === session);
       if (!summary || summary.blank) throw new Error('Waiting for the DSH session list');
-      const existing = await ctx.workspaceRegistry.resolveByPath(cwd);
-      const workspace = existing || await ctx.workspaceRegistry.create(cwd, title);
-      if (!existing && workspace.title === title) await rememberTitle(pending, workspace);
-      await workspace.attachSession(session);
+      const registry = ctx.workspaceRegistry;
+      let saved = {};
+      try { saved = JSON.parse(await readFile(origin,'utf8')) } catch(e) { if(e.code!=='ENOENT')throw e }
+      let target, label;
+      if (req.resume && saved.target) {
+        target = saved.target; label = saved.label;
+      } else if (req.group === 'existing') {
+        target = registry.get(req.target)?.id;
+      } else if (req.group === 'named' && req.name?.trim()) {
+        label = req.name.trim().slice(0,80);
+        target = 'monitor-' + createHash('sha256').update(label).digest('hex').slice(0,24);
+      } else if (req.group === 'project' && req.source) {
+        try {
+          target = await projectTarget(registry, req.source);
+        } catch (e) { console.warn('Monitor project unavailable:', String(e)) }
+      }
+      if(target && !label && !registry.get(target)) target = undefined;
+      // Keep membership separate from presentation. No registration of a worktree
+      // as a new workspace when its session already has a display destination.
+      if (!target) {
+        const existing = await registry.resolveByPath(cwd);
+        const workspace = existing || await registry.create(cwd, title);
+        if (!existing && workspace.title === title) await rememberTitle(pending, workspace);
+        await workspace.attachSession(session);
+      }
+      await saveOrigin(origin, {target,label,conversation:req.conversation,dispatch:req.dispatch,chat:req.chat});
       ctx.emit('api-session/added', summary);
       await unlink(file);
       failures.delete(name);

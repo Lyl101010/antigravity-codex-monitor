@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md) · [🎮 在线交互试玩（免安装）](https://lyl101010.github.io/antigravity-codex-monitor/)
 
-[![Version](https://img.shields.io/badge/version-2.8.3-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.4-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#快速安装新用户)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#快速安装新用户)
 [![Windows、macOS 和 Linux 验证](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -46,7 +46,7 @@
 
 ---
 
-## 2.6 核心功能亮点
+## 核心功能
 
 ### 1. 实时可观测（零额外额度）
 
@@ -75,7 +75,7 @@
   - **卡片内直接拍板**：执行器提问时点顶部提醒直达题卡，点选或手填答案后实时显示「已送达」，重开面板随时回看（执行中也可提前写好草稿）。
   - **同会话多轮追问与失败换模重试**：任务结束后点「回复并继续」（或由主对话调用 `continue_monitor_dispatch`）即可在原会话与原目录连续追问多轮；子单超时或报错后还能自动回溯原生会话，并在重试时直接切换模型或子代理开关。
 - **双模式选模、Codex Fast 与 DSH 子代理控制**<br>
-  默认「**跟随配置**」走本机 CLI 默认模型或环境变量，从服务端拦住 AI 擅自换模。在顶栏点「**Codex 模型**」或「**DSH 模型**」切到「**自定义**」后，可从本机实时模型目录为当前对话指定模型与思考档位，也支持按单传入 `codex_model` 或跨供应商 `dsh_model`（`provider/model`）。Codex 顶栏配有独立 **Fast 速度开关**；DSH 模型弹层内置对话级 **「允许调用子代理」** 开关（亦支持按单 `dsh_allow_subagents` 覆盖）。
+  默认「**跟随配置**」走本机 CLI 默认模型或环境变量，从服务端拦住 AI 擅自换模。在顶栏点「**Codex 模型**」或「**DSH 模型**」切到「**自定义**」后，可从本机实时模型目录为当前对话指定模型与思考档位，也支持按单传入 `codex_model` 或跨供应商 `dsh_model`（`provider/model`）。切换顶栏的 **Fast** 开关可调整当前对话的速度。手动调整后，点开关旁的回转箭头可恢复跟随 Codex 配置。DSH 模型弹层内置对话级 **「允许调用子代理」** 开关（亦支持按单 `dsh_allow_subagents` 覆盖）。
 - **事件驱动的原对话自动跟进**<br>
   在 Antigravity 标准插件目录安装或升级时，默认启用内置 **Followup Sidecar**：任务完成、失败、中止或等待回答时，等原聊天空闲后自动回传回执；切去别的聊天或关掉面板都不影响投递，等待期间**零模型轮询、无 20 次上限**（详见 [Sidecar 配置说明](https://antigravity.google/docs/sidecars/#user-configuration-configjson)）。若当前环境暂不支持 Sidecar，会自动降级为宿主 `schedule` 定时跟进（每单最多检查 20 次）。
 - **开箱即用的主动派单分工规则**<br>
@@ -92,6 +92,20 @@
   - **普通文件夹分模块并行**：未用 Git 的目录可按不同子目录/文件分派多单同时写入（如 A 改 `frontend/`、B 改 `backend/`）；未选项目时双执行器共用同一临时目录。
 - **随时叫停、安全清理与面板内一键更新**<br>
   既可在任务行末 `⋮ → 立即终止本单` 叫停，也可直接在主对话让 AI 中止运行中或待派任务；已结束派单可在 `⋮` 菜单预览影响范围后一键永久清理。面板打开自动检查 GitHub 最新正式版（常开每 6 小时复查），只有你主动点击「**更新到 v…**」才会在当前任务跑完后下载安装。
+
+### 4. 会话复盘和 DSH 长期目标（v2.8.4）
+
+在历史列表里点击会话右侧的 **⋮**，可以 **复制 Session ID** 或 **导出完整子会话**。导出包含这段对话中同一执行器、同一原生 Session ID 的全部派单和续派。要把主对话和全部 Codex、DSH 派单打成一个 ZIP，点击面板顶部 **⋯ → 导出整个 Antigravity 对话**。
+
+打开包内的 `README.md` 查看各单摘要，`manifest.json` 记录父子关系和原生会话 ID。勾选附带原生日志后，Monitor 会按轮次提取日志，并在包内列出缺失的记录。文件保存在本机 `~/Downloads/Antigravity Monitor`，分享前请检查其中的代码和敏感信息。
+
+多任务列表收起时保留一行，优先显示运行中的任务。上下拖动分隔条调整展开高度，宽面板与窄侧栏分别记忆。双击分隔条恢复自动高度。
+
+打开 **当前工作区 → DSH 分组与长期目标**，或进入 **新对话默认配置** 预设后续对话。默认按实际工作目录分组，不同工作副本分开显示。也可以选择按项目聚合、选择已有工作区或新建并命名分组。命名分组可通过相同名称复用。项目视图只调整 DSH 侧栏显示，各单继续使用各自的工作副本。无法确定唯一来源的临时目录按实际工作目录分组。
+
+同一项目经常开多个对话时，推荐 **按项目聚合**。如需整理旧派单，勾选 **同时整理历史派单** 后保存。当前对话设置会整理相关项目在各对话中的历史 DSH 派单，新对话默认配置会整理所有对话，按各自项目归组。勾选仅对本次保存生效。DSH 桌面端运行时更新侧栏，保留手动分组，跳过运行中或项目来源不明的会话。侧栏底部可切回原始工作区使用搜索和归档。派单会话在列表显示 **AG**，打开后可在标题栏查看来源。升级后请重启 Monitor MCP 和 DSH 桌面端。
+
+普通任务默认执行一轮。要自动推进，可选择 **长期目标** 或在单笔 DSH 派单开头写 `/goal ` 加目标。需要支持原生目标服务的 DSH。默认最多 10 轮，定期回报默认关闭。设置分钟数后，事件模式会在原对话空闲时回报轮数和期间变更的文件，计时器模式在下一次检查时读取。若跨过多个周期，回执会合并尚未送达的文件变更，结束时补上剩余变更。达到上限会阻塞，恢复时可追加本对话配置的轮数。暂停和清除会停止后续轮次。最终回执包含目标状态和累计轮数。
 
 ### 按任务难度自动匹配思考强度
 
@@ -120,9 +134,9 @@ Monitor 使用内置的 `monitor-dispatch` 技能。安装器会保留独立的 
 > 💡 **语言切换 & Codex 桌面端常见疑问**：
 > - **面板中英切换**：首次打开默认简体中文。宽面板点顶栏 **Language / 语言**，窄侧栏点 **`⋯` → Language / 语言** 即可切英文，本机各对话共用且升级保留。
 > - **Windows 已装 Microsoft Store 版 Codex？** 直接安装 Monitor 即可。即使终端找不到 `codex` 命令，Monitor 也能自动查找桌面端自带的 CLI。在解压目录运行 `python install.py doctor`，可查看实际选用的路径和版本。
-> - **Windows 同时装了多个版本？** 读取模型和派单都优先使用最新的可用正式版。只有预发布版可用时，Monitor 会选用它。手动设置的 `ANTIGRAVITY_MONITOR_CODEX_PATH` 和自定义 PATH 入口优先。若手动指定的商店路径已失效，清除旧设置后重启 Monitor MCP。
+> - **同时装了多个版本？** 在 Windows、macOS 和 Linux 上，Monitor 会比较检测到的桌面端内置 CLI 和官方独立版。读取模型和派单都优先使用最新的可用正式版。只有预发布版可用时，Monitor 会选用它。手动设置的 `ANTIGRAVITY_MONITOR_CODEX_PATH` 和自定义 PATH 入口优先。若手动指定的商店路径已失效，清除旧设置后重启 Monitor MCP。
 > - **需要单独安装 CLI 时**，可参考 [Codex CLI 官方安装指南](https://developers.openai.com/codex/cli/)。
-> - **macOS 用户**：官方 `Codex.app` 自带内置 CLI，插件会自动探测。
+> - **macOS 和 Linux 用户**可运行 `python3 install.py doctor` 查看实际选用的 CLI。Monitor 会查找 `Codex.app` 内的 CLI，也能通过 Linux 的 `codex-desktop.desktop` 等启动项定位桌面端。
 > - **登录态与桌面端会话同步**：Monitor 复用本机 Codex 登录状态。派单通过 `codex app-server` 创建原生会话，可在 Codex 桌面端的对应项目或「Monitor 派单」分组里打开。
 
 <details>

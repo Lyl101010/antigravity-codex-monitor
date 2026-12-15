@@ -32,12 +32,12 @@ def atomic_write(path, content):
         tmp.unlink(missing_ok=True)
 
 
-def enqueue(session_id, cwd, title):
+def enqueue(session_id, cwd, title, **options):
     if not re.fullmatch(r"session-[A-Za-z0-9_-]{1,128}", session_id or ""):
         return
     pending = home() / "antigravity-monitor" / "pending"
     pending.mkdir(parents=True, exist_ok=True)
-    payload = dict(session=session_id, cwd=str(cwd), title=title)
+    payload = dict(session=session_id, cwd=str(cwd), title=title, **options)
     atomic_write(pending / (session_id + ".json"), json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
 
@@ -65,7 +65,7 @@ def insert_desktop_group(text, plugin, newline):
     # Locate only the root collection. Keep the user's YAML entries, comments,
     # quoting and encoding intact, even when upgrading an older installation
     # whose Python environment has no YAML parser.
-    path = (plugin / "scripts/dsh-workspaces.mjs").resolve().as_posix()
+    path = (plugin / "scripts/monitor-view/host.mjs").resolve().as_posix()
     offset = 0
     for line in text.splitlines(keepends=True):
         content = line.lstrip(" \t")

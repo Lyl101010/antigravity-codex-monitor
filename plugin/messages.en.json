@@ -336,5 +336,18 @@
   "默认执行器须为 ask、codex 或 dsh": "Default executor must be ask, codex, or dsh.",
   "仅 Codex 支持速度设置": "Only Codex supports speed settings.",
   "原仓库正在写入，无法仅用已提交的内容准备该目录。请等原地任务结束后重试。": "A task is editing the original repository. This directory cannot be prepared from committed files alone. Retry after the in-place task finishes.",
-  "原仓库有任务正在写入。本单使用独立工作副本，未复制正在编辑的文件。": "A task is editing the original repository. This task uses a separate worktree without copying those edits."
+  "原仓库有任务正在写入。本单使用独立工作副本，未复制正在编辑的文件。": "A task is editing the original repository. This task uses a separate worktree without copying those edits.",
+  "此对话暂时没有可导出的记录": "No records to export for this conversation.",
+  "请选择普通任务或长期目标": "Select a single task or a long-term goal.",
+  "目标轮数应在 1 到 1000 之间": "Set the round limit from 1 to 1000.",
+  "回报间隔应为 0 到 1440 分钟": "Set a report interval from 0 to 1440 minutes.",
+  "找不到所选 DSH 工作区，请重新选择": "Choose an available DSH workspace.",
+  "请填写 1 到 80 个字符的分组名称": "Enter a group name of 1–80 characters.",
+  "长期目标仅适用于 DSH，请先切换执行器": "Goals require DSH. Switch executors first.",
+  "原目标不可恢复，请刷新后重试": "Cannot resume this goal. Refresh and try again.",
+  "请填写目标内容": "Enter an objective.",
+  "目标状态已改变，请刷新后重试": "Goal state changed. Refresh and try again.",
+  "请先选择按项目聚合，再整理历史派单。": "Select Group by project before organizing past tasks.",
+  "设置已保存，历史派单整理请求未写入，请重试。": "Settings saved. Could not queue past tasks for grouping. Please retry.",
+  "此派单 ID 的目标设置不同，请使用新编号": "The goal settings differ. Use a new dispatch ID."
 }

@@ -21,6 +21,7 @@ import dsh_file_changes
 import dispatch_workspace
 import workspace_names
 import dsh_groups
+import dsh_options
 import routing
 import run_models
 
@@ -59,7 +60,7 @@ def edit_event(events, index):
 
 def save(job, trace, status="running", *, native_session=None):
     events = trace.get("events")
-    data = {k: v for k, v in trace.items() if k not in ("_text_question", "_ack_forwarded")}
+    data = {k: v for k, v in trace.items() if k not in ("_text_question", "_ack_forwarded", "_report_due")}
     attempt = job["attempt_id"]
     stamp = routing.now_ms()
     compact = None
@@ -86,6 +87,10 @@ def save(job, trace, status="running", *, native_session=None):
             db.execute("UPDATE jobs SET native_session_id=? WHERE id=?", (native_session, job["id"]))
         if trace.pop('_ack_forwarded', False):
             routing.update_forwarded_answer(db, job, delivered=True)
+        if trace.pop("_report_due", False) and status == "running":
+            import event_followup
+            if event_followup.watched(db, job["id"]):
+                db.execute("UPDATE event_watches SET dirty=1 WHERE dispatch=? AND owner=?", (job["id"], job["conversation"]))
         if status != "running":
             routing.release_resources(db, job["id"], attempt)
             candidate = trace.get("_text_question")
@@ -174,6 +179,11 @@ def project_event(trace, record, stamp, *, detect_final=True):
             if changes:
                 trace["events"].append({"kind": "file_change", "ts": "", "changes": changes})
                 trace.setdefault("files", []).extend({"path": row["path"], "kind": row["kind"]} for row in changes)
+    elif kind == "monitor_goal" and record.get("sessionId") == trace.get("session_id"):
+        goal = trace.setdefault("goal", {})
+        goal.update({k: record.get(k) for k in ("id","phase","rounds","limit","reason")})
+        if goal["reason"]:
+            trace["events"].append(dict(kind="commentary", ts="", text=goal["reason"]))
     elif kind == "text" and record.get("text"):
         trace["events"].append(dict(kind="commentary", ts="", text=str(record["text"])))
     elif kind == "final":
@@ -243,6 +253,15 @@ def run_dsh(job, trace, diagnostics, control=None):
         steer_bridge = SteerBridge(private, job)
         env.update(AGCM_DSH_QDIR=private, AGCM_DSH_STEER_DIR=private, AGCM_DSH_ATTEMPT=job.get("attempt_id") or "",
                    AGCM_DSH_SESSION=job["resume"] or "")
+        options = job.get("dsh_options") or {}
+        goal_mode = options.get("mode") == "goal"
+        if goal_mode:
+            pos = args.index("--json")
+            args[pos:pos] = ["--patch", str(routing.ROOT / "dsh-goal.yml")]
+            env["AGCM_GOAL"] = json.dumps(dict(rounds=options["rounds"], dir=private, resume_goal=options.get("resume_goal")))
+            interval = options.get("minutes", 0) * 60
+            next_report = time.monotonic() + interval
+            control_sent = False
         trace["transport_kind"] = "dsh_headless_bridge"
         save(job, trace)
         task.write(job["prompt"].encode("utf-8"))
@@ -261,6 +280,17 @@ def run_dsh(job, trace, diagnostics, control=None):
             cancelled = False
             while True:
                 now = time.monotonic()
+                goal = trace.get("goal")
+                if goal_mode and goal and goal["phase"] == "active":
+                    if interval and now >= next_report:
+                        changes = trace.get("files", [])
+                        # Snapshot for direct status queries. Delivery reads the durable file
+                        # events relative to the last successful report, not the last tick.
+                        paths = list(dict.fromkeys(f["path"] for f in changes))
+                        goal.update(report_ms=routing.now_ms(), changed_files=paths[:30], changed_count=len(paths))
+                        trace["_report_due"] = True
+                        save(job, trace)
+                        next_report = now + interval
                 if now >= next_poll:
                     next_poll = now + .12
                     session = trace.get("session_id")
@@ -273,6 +303,14 @@ def run_dsh(job, trace, diagnostics, control=None):
                             cancelled = True
                             dsh_control.stop_tree(child)
                             break
+                        if goal_mode and not control_sent and goal and goal["phase"] == "active" and job.get("id"):
+                            with routing.connection() as db:
+                                request = db.execute("""SELECT control FROM dsh_tasks JOIN jobs USING(id)
+                                    WHERE id=? AND attempt_id=?""",(job["id"],job["attempt_id"])).fetchone() if db else None
+                            if request and request[0]:
+                                dsh_groups.atomic_write(Path(private) / "goal-control.json",
+                                    json.dumps(dict(id=goal["id"],action=request[0])).encode())
+                                control_sent = True
                         bridge.poll(session)
                         if steer_bridge.poll(session, trace):
                             save(job, trace)
@@ -308,13 +346,19 @@ def run_dsh(job, trace, diagnostics, control=None):
                         try:
                             names = workspace_names.WorkspaceNames([job["conversation"]])
                             title = names.for_dispatch(job["conversation"], cwd, job["prompt"])
-                            dsh_groups.enqueue(trace["session_id"], cwd, title)
-                            names.sync_title(cwd, title)
+                            group = options.get("group", "original")
+                            source = dsh_options.source_project(job["conversation"], cwd, job.get("workspace_source")) if group == "project" else None
+                            dsh_groups.enqueue(session, cwd, title, group=group, source=str(source or ""),
+                                target=options.get("target",""), name=options.get("name",""),
+                                conversation=job["conversation"], dispatch=job.get("id",""), resume=bool(job.get("resume")),
+                                chat=str(names.titles.get(job["conversation"]) or "")[:100])
+                            if group == "original":
+                                names.sync_title(cwd, title)
                         except OSError as error:
                             trace["events"].append(dict(kind="commentary", ts="", text=localize("DSH 工作区登记失败：{0}", error)))
                 elif record.get("type") == "final" and not current_assistant_message(trace, record):
                     continue
-                elif project_event(trace, record, routing.now_ms()):
+                elif project_event(trace, record, routing.now_ms(), detect_final=not goal_mode):
                     if record.get("type") in ("text", "tool_call", "final") and not trace.get("prompt_received"):
                         trace.update(prompt_received=True, _ack_forwarded=True)
                     save(job, trace)
@@ -331,6 +375,12 @@ def run_dsh(job, trace, diagnostics, control=None):
                         kind="text_question", source="text", source_event_key="final-text", reply_route="continue_session",
                         questions=[question], native_session_id=trace.get("session_id"))
                 routing.close_open_questions_for_attempt(job["id"], job["attempt_id"], keep_text_for_continue=True)
+    if goal_mode:
+        phase = trace.get("goal", {}).get("phase")
+        if phase in ("paused", "cleared"):
+            return "aborted"
+        if not cancelled and not stopped.is_set() and phase != "complete":
+            return "failed"
     if cancelled or stopped.is_set() or trace.get("reason") in ("aborted", "cancelled"):
         return "aborted"
     return "completed" if code == 0 and trace.get("reason") == "completed" else "failed"
@@ -494,6 +544,7 @@ def main(job_id, attempt=None):
                 or json.loads(job["trace"]).get("launch_pid") not in launch_pids):
             return
         attempt = job["attempt_id"]
+        config = db.execute("SELECT config FROM dsh_tasks WHERE id=?", (job_id,)).fetchone() if version>=20 else None
         launch = json.loads(job["trace"])
         planned = launch.get("workspace_plan")
         parent = launch.get("wait_for_parent")
@@ -546,6 +597,10 @@ def main(job_id, attempt=None):
             if job["executor"] == "codex" and not job["resume"]:
                 job["project_cwd"] = str(plan.repo / plan.relative) if plan.target else job["cwd"] or workdir
             job["cwd"] = workdir
+            if config and config[0]:
+                if plan.repo and not job.get("workspace_source"):
+                    job["workspace_source"] = str(plan.repo)
+                job["dsh_options"] = json.loads(config[0])
             check_cancel()
             if job["executor"] == "dsh":
                 status = run_dsh(job, trace, diagnostics, control)
@@ -583,6 +638,8 @@ def main(job_id, attempt=None):
                     row = db.execute("SELECT cancel_reason FROM jobs WHERE id=?", (job_id,)).fetchone()
                     if row and row[0]:
                         trace["events"].append(dict(kind="commentary", ts="", text=localize("中止原因：{0}", row[0])))
+        if trace.get("goal", {}).get("phase") == "active":
+            trace["goal"]["phase"] = "interrupted"
         trace.pop("dsh_control", None)
         try:
             trace.update(run_models.labels(job, trace))

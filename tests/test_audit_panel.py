@@ -62,6 +62,7 @@ class BrowserAudit(unittest.TestCase):
         prefix = PAGE.split("async function run(){", 1)[0].replace("  const name=data.params?.name;", """
   const name=data.params?.name;
   const args=data.params?.arguments;
+  if(name==='list_dsh_workspaces')return reply(data.id,{workspaces:[{id:'w',title:'Demo',path:'/test/repo'}]});
   if(name==='save_global_defaults'||name==='save_workspace_mode'){
     writes.push({name,args});
     if(failSave)return post({id:data.id,result:{isError:true,content:[],structuredContent:{error:'Retry workspace'}}});
@@ -467,6 +468,7 @@ async function run(){
   for(const language of ['zh-CN','en']) for(const width of [320,360,480,481,780,781,1100,1240]){
     frame.style.width=width+'px';
     t.workspace_kind=width<=780?'in-place':'worktree';t.cwd='/repo';t.followup_mode='event';
+    state.dsh_defaults={group:'original',mode:'normal',target:'',name:'',rounds:10,minutes:0};
     Object.assign(state,{language,workspace_mode:'worktree',global_defaults:{
       default_executor:'ask',workspace_mode:'worktree',
       codex:{policy:'inherit_only',speed:'inherit'},dsh:{policy:'inherit_only',allow_subagents:true}}});
@@ -486,6 +488,36 @@ async function run(){
     check(!q('#defaults-dialog [data-chat-ws]'),'chat workspace in defaults');
     check(q('#defaults-title').textContent===(language==='en'?'New chat defaults':'新对话默认配置'),'title');
     check(q('#defaults-body').scrollWidth<=q('#defaults-body').clientWidth+1,'defaults overflow '+width);
+    if(width===320 || width===1100){
+      await hit('[data-dsh-options=global]');
+      const pick=async(key,value)=>{
+        const trigger='#dsh-'+key;
+        await hit(trigger);
+        const menu=q(trigger+'-options'), box=menu.getBoundingClientRect();
+        check(menu.matches(':popover-open') && box.top>=0 && box.bottom<=frame.clientHeight &&
+          box.left>=0 && box.right<=frame.clientWidth+.5,'picker outside viewport '+key);
+        await hit(trigger+'-options [data-value="'+value+'"]');
+        check(menu.hidden && q(trigger).value===value,'selection '+key);
+      };
+      check(q('#dsh-group').textContent===(language==='en'?'Group by working directory':'按实际工作目录分组'),'working directory label');
+      const note=q('#group-hint').textContent;
+      check(q('#history-action').hidden,'only offer history with project grouping');
+      await pick('group','project');
+      check(q('#group-hint').textContent!==note,'project explanation');
+      const tag=q('#dsh-group .picker-badge');
+      check(tag.textContent===(language==='en'?'Recommended':'推荐') && tag.parentElement.scrollWidth<=tag.parentElement.clientWidth+1,'recommended badge');
+      check(!q('#history-action').hidden&&!q('#regroup-history').checked,'opt in to history');
+      await hit('#regroup-history');
+      await pick('group','existing');
+      check(q('#history-action').hidden&&!q('#regroup-history').checked,'clear history choice on switching');
+      await until(()=>!q('#dsh-target').disabled,'load existing workspaces');
+      check(q('#tools-body .primary').disabled,'choose a workspace before saving');
+      await pick('target','w');
+      await pick('mode','goal');
+      check(q('#dsh-target small').textContent==='/test/repo' && !q('.goal-fields').hidden,'path and goal');
+      check(!q('#tools-body .primary').disabled,'ready to save');
+      await hit('#dispatch-tools .choice-later');
+    }
     await hit('[data-default-exec=dsh]');await hit('[data-default-ws=auto]');await hit('[data-default-speed=fast]');
     await hit('[data-open-global-model=codex]');
     await until(()=>q('#model-settings').open&&q('[data-model="two"]'),'model dialog');
