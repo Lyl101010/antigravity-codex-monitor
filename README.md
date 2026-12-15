@@ -134,9 +134,9 @@ Monitor 使用内置的 `monitor-dispatch` 技能。安装器会保留独立的 
 > 💡 **语言切换 & Codex 桌面端常见疑问**：
 > - **面板中英切换**：首次打开默认简体中文。宽面板点顶栏 **Language / 语言**，窄侧栏点 **`⋯` → Language / 语言** 即可切英文，本机各对话共用且升级保留。
 > - **Windows 已装 Microsoft Store 版 Codex？** 直接安装 Monitor 即可。即使终端找不到 `codex` 命令，Monitor 也能自动查找桌面端自带的 CLI。在解压目录运行 `python install.py doctor`，可查看实际选用的路径和版本。
-> - **Windows 同时装了多个版本？** 读取模型和派单都优先使用最新的可用正式版。只有预发布版可用时，Monitor 会选用它。手动设置的 `ANTIGRAVITY_MONITOR_CODEX_PATH` 和自定义 PATH 入口优先。若手动指定的商店路径已失效，清除旧设置后重启 Monitor MCP。
+> - **同时装了多个版本？** 在 Windows、macOS 和 Linux 上，Monitor 会比较检测到的桌面端内置 CLI 和官方独立版。读取模型和派单都优先使用最新的可用正式版。只有预发布版可用时，Monitor 会选用它。手动设置的 `ANTIGRAVITY_MONITOR_CODEX_PATH` 和自定义 PATH 入口优先。若手动指定的商店路径已失效，清除旧设置后重启 Monitor MCP。
 > - **需要单独安装 CLI 时**，可参考 [Codex CLI 官方安装指南](https://developers.openai.com/codex/cli/)。
-> - **macOS 用户**：官方 `Codex.app` 自带内置 CLI，插件会自动探测。
+> - **macOS 和 Linux 用户**可运行 `python3 install.py doctor` 查看实际选用的 CLI。Monitor 会查找 `Codex.app` 内的 CLI，也能通过 Linux 的 `codex-desktop.desktop` 等启动项定位桌面端。
 > - **登录态与桌面端会话同步**：Monitor 复用本机 Codex 登录状态。派单通过 `codex app-server` 创建原生会话，可在 Codex 桌面端的对应项目或「Monitor 派单」分组里打开。
 
 <details>

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import platform
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -348,7 +349,7 @@ def _pick_newest_codex(primary, raw_candidates, fallback_path):
         except OSError:
             continue
         key = (info.st_dev, info.st_ino) if info.st_ino else binary
-        if key not in seen and os.access(binary, os.X_OK):
+        if key not in seen and stat.S_ISREG(info.st_mode) and os.access(binary, os.X_OK):
             seen.add(key)
             candidates.append((binary, info))
     if not candidates:
@@ -359,8 +360,12 @@ def _pick_newest_codex(primary, raw_candidates, fallback_path):
     # malformed or prerelease primary must not hide another working stable CLI.
     version = ()
     best = fallback = None
+    deadline = time.monotonic() + 6
     for candidate, info in candidates:
-        timeout = min(3 if candidate == primary else 2, 6 / len(candidates))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        timeout = min(3 if candidate == primary else 2, 6 / len(candidates), remaining)
         label = _managed_version(candidate, info=info, timeout=timeout)
         if not label:
             continue
@@ -382,13 +387,12 @@ def executable(name):
     primary = Path(path) if path else None
     if sys.platform != "win32":
         # Respect npm shims, Homebrew, portable binaries and custom PATH entries.
-        # Compare only the official standalone installer against a Desktop bundle.
+        # A registered user bundle may be older than the system installation.
         standalone = codex_home() / "packages/standalone/current/bin/codex"
         if primary and not _same_file(primary, standalone) and not desktop_codex(primary):
             return path
-        desktop_path = _first_cli("codex", _posix_desktop_codex_dirs(), ("",))
-        desktop = Path(desktop_path) if desktop_path else None
-        return _pick_newest_codex(primary, (primary, standalone, desktop), path)
+        desktops = (folder / "codex" for folder in _posix_desktop_codex_dirs())
+        return _pick_newest_codex(primary, (primary, standalone, *desktops), path)
     local = absolute(os.environ.get("LOCALAPPDATA"))
     if not local:
         return path
