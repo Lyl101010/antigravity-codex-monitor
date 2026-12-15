@@ -143,7 +143,7 @@ def mac_app(bundle):
 
 def linux_app_dirs(name):
     ids = (("com.deepseek.dsh", "deepseek-harness", "DeepSeek Harness") if name == "dsh"
-           else ("com.openai.codex", "codex", "Codex"))
+           else ("com.openai.codex", "codex-desktop", "codex", "Codex"))
     data_dirs = [os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share",
                  *os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":")]
     for data in data_dirs:
@@ -267,12 +267,26 @@ def _store_runtimes():
     return tuple(root / "app/resources/codex.exe" for root in _windows_store_roots(int(time.monotonic() // 10)))
 
 
+def _posix_desktop_codex_dirs():
+    return registered_dirs("codex", sys.platform, int(time.monotonic() // 10))
+
+
+def _same_file(left, right):
+    try:
+        return bool(left and right and Path(left).samefile(right))
+    except OSError:
+        return False
+
+
 def desktop_codex(path):
     """Recognize managed Desktop CLIs for both selection and standalone updates."""
-    local = absolute(os.environ.get("LOCALAPPDATA"))
-    if not path or sys.platform != "win32":
+    if not path:
         return False
     binary = Path(path)
+    if sys.platform != "win32":
+        return bool(binary.name == "codex" and binary.is_file()
+                    and any(binary.parent == folder for folder in _posix_desktop_codex_dirs()))
+    local = absolute(os.environ.get("LOCALAPPDATA"))
     if binary.name.lower() != "codex.exe":
         return False
     if binary.parent.name.lower() == "resources" and binary.parent.parent.name.lower() == "app":
@@ -321,26 +335,12 @@ def _managed_version(path, *, timeout=2, info=None):
     return codex_version(result) if result.get("available") else ""
 
 
-def executable(name):
-    path = _installed_cli(name)
-    if name != "codex" or sys.platform != "win32" or os.environ.get("ANTIGRAVITY_MONITOR_CODEX_PATH"):
-        return path
-    local = absolute(os.environ.get("LOCALAPPDATA"))
-    if not local:
-        return path
-    # Respect portable installations, npm shims and custom PATH entries. Desktop
-    # and the standard standalone installer can ship different model catalogs.
-    standalone = (local / "Programs/OpenAI/Codex/bin/codex.exe", codex_home() / "packages/standalone/current/bin/codex.exe")
-    primary = Path(path) if path else None
-    if primary and primary not in standalone and not desktop_codex(primary):
-        return path
-    store = _store_runtimes()
-    desktop = _desktop_runtimes(local / "OpenAI/Codex/bin", int(time.monotonic() // 10))
+def _pick_newest_codex(primary, raw_candidates, fallback_path):
     # The standard launcher and the current release can point to the same
     # executable. Probe a physical binary only once, even when it times out.
     seen = set()
     candidates = []
-    for binary in dict.fromkeys((primary, *standalone, *store, *desktop)):
+    for binary in dict.fromkeys(raw_candidates):
         if not binary:
             continue
         try:
@@ -352,9 +352,9 @@ def executable(name):
             seen.add(key)
             candidates.append((binary, info))
     if not candidates:
-        return path
+        return fallback_path
     if len(candidates) == 1 and candidates[0][0] == primary:
-        return path
+        return fallback_path
     # Leave time for model/list within its eight-second deadline. A failed,
     # malformed or prerelease primary must not hide another working stable CLI.
     version = ()
@@ -372,7 +372,34 @@ def executable(name):
             best, version = str(candidate), other
     # A path can exist even when its --version probe failed. Preserve that
     # path for diagnostics only if no valid binary responded.
-    return best or fallback or path
+    return best or fallback or fallback_path
+
+
+def executable(name):
+    path = _installed_cli(name)
+    if name != "codex" or os.environ.get("ANTIGRAVITY_MONITOR_CODEX_PATH"):
+        return path
+    primary = Path(path) if path else None
+    if sys.platform != "win32":
+        # Respect npm shims, Homebrew, portable binaries and custom PATH entries.
+        # Compare only the official standalone installer against a Desktop bundle.
+        standalone = codex_home() / "packages/standalone/current/bin/codex"
+        if primary and not _same_file(primary, standalone) and not desktop_codex(primary):
+            return path
+        desktop_path = _first_cli("codex", _posix_desktop_codex_dirs(), ("",))
+        desktop = Path(desktop_path) if desktop_path else None
+        return _pick_newest_codex(primary, (primary, standalone, desktop), path)
+    local = absolute(os.environ.get("LOCALAPPDATA"))
+    if not local:
+        return path
+    # Respect portable installations, npm shims and custom PATH entries. Desktop
+    # and the standard standalone installer can ship different model catalogs.
+    standalone = (local / "Programs/OpenAI/Codex/bin/codex.exe", codex_home() / "packages/standalone/current/bin/codex.exe")
+    if primary and primary not in standalone and not desktop_codex(primary):
+        return path
+    store = _store_runtimes()
+    desktop = _desktop_runtimes(local / "OpenAI/Codex/bin", int(time.monotonic() // 10))
+    return _pick_newest_codex(primary, (primary, *standalone, *store, *desktop), path)
 
 
 def npm_dsh_command(path, env):
