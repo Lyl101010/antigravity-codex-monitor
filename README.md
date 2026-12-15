@@ -146,6 +146,7 @@ Monitor 使用内置的 `monitor-dispatch` 技能。安装器会保留独立的 
   > `请帮我在 ~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json 内启动 server.py 的 MCP 服务的 env 中添加 "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"（保留其他已有字段），改完告诉我。`
 <br>
   密钥全程由 DSH 自己的凭据服务读取，不用填进插件；后续升级自动保留。
+  如果 DSH 桌面端里还配置了自定义模型提供商，可在同一 `env` 中再加上 `"ANTIGRAVITY_MONITOR_DSH_DESKTOP_PROVIDERS": "1"`。开启后，模型目录与 `dsh headless` 派单会继承 `<DSH_HOME>/profiles/desktop/cordis.patch.yml` 里的 `llm-pi-ai.config.providers`（不会加载桌面端的 `ui-*`、默认模型或工作区插件）；默认关闭。
 - **情况 C：便携版 / 非默认安装路径未扫到 DSH**<br>
   跑 `python install.py doctor` 查看探测结果；便携版可在同一 `env` 中加 `"ANTIGRAVITY_MONITOR_DSH_PATH": "你的 dsh 可执行文件绝对路径"`，重启 Monitor MCP 生效。
 
@@ -240,6 +241,7 @@ python install.py verify
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY` | 覆盖面板 Codex 选模策略：`inherit_only` 或 `allow_override` | 默认跟随配置，面板可切换 |
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL` | 仅为监控派单固定某个 Codex 模型 | 跟随本机 Codex CLI 默认配置 |
 | `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1` | 允许复用 DSH Desktop 已保存的登录凭据 | 默认关闭，按需开启 |
+| `ANTIGRAVITY_MONITOR_DSH_DESKTOP_PROVIDERS=1` | 允许复用 DSH Desktop 配置中的自定义 `llm-pi-ai` 提供商（仅读取 `profiles/desktop/cordis.patch.yml` 的 `llm-pi-ai.config.providers`） | 默认关闭，按需开启 |
 | `ANTIGRAVITY_MONITOR_WRITE_SANDBOX` | 控制写任务沙盒；设为 `workspace-write` 可限制在工作区内（升级保留） | `full-access`（只读派单固定 `read-only`） |
 | `ANTIGRAVITY_MONITOR_FOLLOWUP_MODE` | 覆盖自动跟进方式：`auto`、`event` 或 `timer` | `auto`（优先事件通知，自动降级定时） |
 

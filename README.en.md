@@ -146,6 +146,7 @@ Pick the case that matches your machine:
   > `Please add "ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1" to the env of the MCP service that launches server.py in ~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json (keeping all existing fields) and let me know when done.`
 <br>
   DSH reads the key through its own credential service—you never enter API keys into Monitor, and upgrades preserve this setting.
+  If you also configured custom model providers in DSH Desktop, add `"ANTIGRAVITY_MONITOR_DSH_DESKTOP_PROVIDERS": "1"` under the same `env`. When enabled, model discovery and `dsh headless` dispatches inherit `llm-pi-ai.config.providers` from `<DSH_HOME>/profiles/desktop/cordis.patch.yml` (the desktop profile's `ui-*`, default-model, and workspace plugin entries are not loaded). Disabled by default.
 - **Case C: Portable / custom DSH binary path not detected**<br>
   Run `python3 install.py doctor --lang en` to check detected paths. Add `"ANTIGRAVITY_MONITOR_DSH_PATH": "/absolute/path/to/dsh"` under the same `env` block and restart Monitor MCP.
 
@@ -233,6 +234,7 @@ Add any of these under `env` in the MCP entry launching `server.py` inside `~/.g
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY` | Override panel Codex policy (`inherit_only` or `allow_override`) | Follow configuration (editable in panel) |
 | `ANTIGRAVITY_MONITOR_CODEX_MODEL` | Pin a specific Codex model for Monitor dispatches | Uses local Codex CLI config |
 | `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1` | Opt in to credentials saved in DSH Desktop | Disabled |
+| `ANTIGRAVITY_MONITOR_DSH_DESKTOP_PROVIDERS=1` | Opt in to custom `llm-pi-ai` providers from the DSH Desktop profile (reads only `llm-pi-ai.config.providers` from `profiles/desktop/cordis.patch.yml`) | Disabled |
 | `ANTIGRAVITY_MONITOR_WRITE_SANDBOX` | Set `workspace-write` to restrict write tasks to the workspace (preserved across upgrades) | `full-access` (read-only tasks always use `read-only`) |
 | `ANTIGRAVITY_MONITOR_FOLLOWUP_MODE` | Override follow-up delivery (`auto`, `event`, or `timer`) | `auto` (prefers event sidecar, falls back to timer) |
 

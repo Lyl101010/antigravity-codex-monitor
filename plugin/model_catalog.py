@@ -16,6 +16,7 @@ from threading import Lock
 
 import dispatch_workspace
 import dsh_control
+import dsh_desktop_providers
 import executables
 import routing
 from run_models import signature
@@ -172,14 +173,17 @@ def dsh_models(conversation, cwd=""):
     import dispatch_worker
     directory = project_directory(conversation, cwd) or Path.cwd()
     env = routing.codex_environment()
-    args = dispatch_worker.dsh_command(directory, env) + ["headless"]
-    if env.get("ANTIGRAVITY_MONITOR_DSH_STORED_AUTH") == "1":
-        args += ["--patch", str(routing.ROOT / "dsh-stored-auth.yml")]
-    args += ["--patch", str(routing.ROOT / "dsh-catalog.yml")]
-    if os.name == "nt":
-        args = [sys._base_executable, "-I", str(routing.ROOT / "windows_job.py"), *args]
-    result = subprocess.run(args, cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    with dsh_desktop_providers.overlay_patch(env) as providers_patch:
+        args = dispatch_worker.dsh_command(directory, env) + ["headless"]
+        if env.get("ANTIGRAVITY_MONITOR_DSH_STORED_AUTH") == "1":
+            args += ["--patch", str(routing.ROOT / "dsh-stored-auth.yml")]
+        if providers_patch:
+            args += ["--patch", providers_patch]
+        args += ["--patch", str(routing.ROOT / "dsh-catalog.yml")]
+        if os.name == "nt":
+            args = [sys._base_executable, "-I", str(routing.ROOT / "windows_job.py"), *args]
+        result = subprocess.run(args, cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode or len(result.stdout) > MAX_BYTES:
         raise ValueError(localize("模型目录暂不可用"))
     return json.loads(result.stdout)
