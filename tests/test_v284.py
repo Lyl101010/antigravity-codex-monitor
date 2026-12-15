@@ -3,6 +3,7 @@
 import io
 import json
 import re
+import secrets
 import os
 from pathlib import Path
 import shutil
@@ -621,7 +622,7 @@ class NativeGoals(unittest.TestCase):
         self.addCleanup(peer.server_close)
         with patch.dict(
             os.environ,
-            DEEPSEEK_API_KEY="offline-test",
+            DEEPSEEK_API_KEY=secrets.token_hex(16),
             DEEPSEEK_BASE_URL=f"http://127.0.0.1:{peer.server_port}",
             NO_PROXY="127.0.0.1,localhost",
         ):
