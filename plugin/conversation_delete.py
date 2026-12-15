@@ -170,6 +170,7 @@ def delete_dsh(sid):
         with dsh_lease(directory):
             shutil.rmtree(directory)
     cache.unlink(missing_ok=True)
+    safe_child(home, home / "antigravity-monitor/origins" / (sid + ".json")).unlink(missing_ok=True)
     (pending / (sid + ".json")).unlink(missing_ok=True)
     # WorkspaceRegistry is owned by the desktop process. Consume this even after an offline deletion.
     dsh_groups.atomic_write(pending / ("removed-" + sid + ".json"), json.dumps({"session": sid}).encode())

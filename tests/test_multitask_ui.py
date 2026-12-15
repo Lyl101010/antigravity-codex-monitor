@@ -290,13 +290,21 @@ async function run(){
   const reading=()=>check(feed.firstElementChild===first && scroll.scrollTop===170 && out.scrollTop===48 &&
     card(codex.session_id).getAttribute('aria-pressed')==='true',['Codex node, selection and scroll',feed.firstElementChild===first,scroll.scrollTop,out.scrollTop,card(codex.session_id).getAttribute('aria-pressed')].join(' '));
   reading();
-  check(lastLimit===50 && q('#mt-expand-btn').hidden,'current limit and two-card controls');
+  check(lastLimit===50 && !q('#mt-expand-btn').hidden && qa('.mt-card').filter(c=>c.offsetHeight).length===1,'one compact card');
+  q('#mt-expand-btn').click();
   const deckTop=q('#multi-task-deck').getBoundingClientRect().top;
   scroll.scrollTop=400; check(q('#multi-task-deck').getBoundingClientRect().top===deckTop,'deck pinned'); scroll.scrollTop=170;
   check(q('.compact-switcher').offsetHeight===0,'collapsed compact switcher');
   q('#mt-history-btn').click();
   check(q('#task-picker').open && q('.task-options').offsetHeight>0,'history opens');
   check(q('.task-options').getBoundingClientRect().top>=q('.mt-deck-head').getBoundingClientRect().bottom-1,'history placement');
+  check(q('#mt-history-btn svg') && !q('#mt-history-btn').textContent.includes('▾'),'history chevron');
+  q('#compact-scope').click();
+  check(q('#compact-scope-options').matches(':popover-open'),'history scope in top layer');
+  const current=q('#compact-scope-options [aria-selected="true"]');
+  check(current.dataset.value==='current','current conversation selected');
+  current.dispatchEvent(new panel.contentWindow.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+  check(q('#compact-scope-options').hidden && q('#task-picker').open,'Escape closes inner menu only');
   q('#mt-history-btn').click(); check(!q('#task-picker').open,'history closes');
   dt.events.push({kind:'commentary',text:'DSH 正在分析'}); await refresh();
   check(card(dsh.session_id).textContent.includes('DSH 正在分析'),'live DSH activity'); reading();
@@ -323,6 +331,29 @@ async function run(){
   card(dsh.session_id).click();
   check(feed.textContent.includes('日志 work-dsh') && card(codex.session_id).dataset.status==='running','inspect DSH');
   check(q('#mixed-route').textContent.includes('下次派发给 Codex'),'inspection route label');
+  const savedDsh = {...dt};
+  dsh.status='running';
+  Object.assign(dt,{status:'running',conversation_id:'ag',native_session_id:'session-dsh',goal_attempt:'running-id',
+    goal:{id:'goal-id',phase:'active',rounds:2,limit:5}});
+  await refresh();
+  check(q('[data-tools-id="work-dsh"] [data-goal-action="pause"]'),'DSH actions');
+  check(q('.goal-label').textContent.includes('2 / 5'),'goal progress');
+  check(!q('.round-pair [data-copy-session],.round-pair [data-export-session],.round-pair [data-export-all],.turn-tools'),'no session actions in turns');
+  check(q('#more-menu [data-export-all]') && !q('#menu-export-all').hidden,'global export menu');
+  q('#mt-history-btn').click();
+  q('#task-options [data-more-session="'+dsh.session_id+'"]').click();
+  check(!q('#conversation-menu [data-copy-session]').hidden && !q('#conversation-menu [role=separator]').hidden,'history actions');
+  q('#conversation-menu [data-export-session]').click();
+  check(q('#dispatch-tools').open && q('#include-native') && !q('#include-native').checked,'export options');
+  check(q('#tools-body').textContent.includes('session-dsh') && q('#conversation-menu').hidden,'session and menu scope');
+  q('#dispatch-tools').close();
+  delete dt.goal;
+  delete dt.native_session_id;
+  delete dt.conversation_id;
+  delete dt.goal_attempt;
+  Object.assign(dt,savedDsh);
+  dsh.status=dt.status;
+  await refresh();
   card(codex.session_id).click(); check(scroll.scrollTop===250 && q('.step-out').scrollTop===48,'restore Codex scroll');
   check(doc().documentElement.dataset.route==='codex' && !calls.includes('set_monitor_executor'),'route untouched');
 
@@ -351,7 +382,11 @@ async function run(){
   const cards=qa('.mt-card').map(el=>el.getBoundingClientRect());
   check(cards[0].top===cards[1].top && cards[0].right<cards[1].left,'wide two-column deck');
   const scope=q('.sidebar [data-history-scope]');
-  scope.value='all'; scope.dispatchEvent(new Event('change'));
+  scope.click();
+  const scopeMenu=q('#side-scope-options');
+  check(scopeMenu.matches(':popover-open') && parseFloat(panel.contentWindow.getComputedStyle(scopeMenu).borderRadius)>8,'rounded history menu');
+  scopeMenu.querySelector('[data-value=all]').click();
+  check(qa('[data-history-scope]').every(el=>el.value==='all' && el.textContent==='全部历史'),'sync both history pickers');
   snapshot.sessions.push(foreign); snapshot.history_session_ids=[foreign.session_id]; await refresh();
   check(!q('.side-item[data-sid="work-dsh"]') && card(dsh.session_id),'cards survive a disjoint history page');
   check(q('.side-item[data-sid="foreign"]') && !card('foreign'),'all-history scope only changes history');
@@ -374,7 +409,7 @@ async function run(){
   const solo=job('later','codex',baseline+90000); snapshot.sessions.unshift(solo); await refresh();
   const selected=()=>q('.mt-card.is-selected')?.dataset.sid;
   check(lastLimit===15 && !card('foreign'),'history limit and isolation');
-  check(qa('.mt-card').length===3 && qa('.mt-card')[0]===card('later') && q('#mt-expand-btn').hidden,'three including sequential');
+  check(qa('.mt-card').length===3 && qa('.mt-card')[0]===card('later') && !q('#mt-expand-btn').hidden,'three including sequential');
   check(selected()===codex.session_id && scroll.scrollTop===250 && q('.step-out').scrollTop===48,'completed log stays selected');
   panel.style.width='340px';
   delete snapshot.history_session_ids;
@@ -391,7 +426,7 @@ async function run(){
   }
   check(card('later')===list.firstElementChild && card('older-31')===list.lastElementChild,'large deck order');
   check(q('#multi-deck-summary').textContent==='共 32 笔 · 1 运行中 · 30 已完成 · 1 已中止','status summary');
-  check(list.clientHeight<=214 && list.scrollHeight>list.clientHeight,'collapsed scrolling list');
+  check(list.clientHeight<=36 && qa('.mt-card').filter(c=>c.offsetHeight).length===1,'compact list');
   expand.click();
   check(deck.classList.contains('is-deck-expanded') && expand.getAttribute('aria-expanded')==='true' &&
     expand.textContent==='收起' && list.clientHeight>212,'expand');
@@ -399,7 +434,7 @@ async function run(){
   check(deck.classList.contains('is-deck-expanded'),'expanded across polls');
   expand.click();
   check(!deck.classList.contains('is-deck-expanded') && expand.getAttribute('aria-expanded')==='false' &&
-    expand.textContent==='展开全部' && list.clientHeight<=214,'collapse');
+    expand.textContent==='展开全部' && list.clientHeight<=36,'collapse');
 
   const menu=q('#conversation-menu'), stop=q('[data-menu-stop]'), del=q('[data-menu-delete]');
   const menuFor=(id,container)=>q('#'+container+' [data-more-session="'+id+'"]').click();

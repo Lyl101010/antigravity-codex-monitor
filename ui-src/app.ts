@@ -2,6 +2,9 @@ import {
   App,
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
+import { bindPicker, positionPicker, togglePicker } from './picker';
+import { wireDeckSize } from './deck-size';
+import { wireTaskTools, goalTools, type DshOptions, type Goal } from './task-tools';
 import { bindShell, language, tr, type Language } from './language';
 import { wireConversationMenu, type DeleteReply, type StopTarget } from './conversation-menu';
 import { wireUpdates, type UpdateAction, type UpdateState } from './updates';
@@ -79,6 +82,8 @@ type Turn = {
   cmd_count: number;
   tokens: TokenStats | null;
   native_session_id?: string;
+  goal?: Goal;
+  goal_attempt?: string;
   compact_action?: {state: 'idle' | 'queued' | 'running' | 'completed' | 'failed'; turn_id: string; error?: string};
   codex_context?: {used?: number; window?: number; updated_ms?: number; compacting?: boolean; compactions?: number};
 };
@@ -105,6 +110,7 @@ type Session = {
   turns: Turn[];
 };
 type DashboardState = {
+  history_queued?: number;
   supports_history_previews?: boolean;
   new_chat_defaults?: boolean;
   language?: Language;
@@ -130,6 +136,8 @@ type DashboardState = {
   default_executor?: 'ask' | Executor;
   workspace_mode?: WorkspaceMode;
   default_workspace_mode?: WorkspaceMode;
+  dsh_defaults?: DshOptions;
+  dsh_options?: DshOptions;
   global_defaults?: {
     default_executor: 'ask' | Executor;
     workspace_mode: WorkspaceMode;
@@ -153,7 +161,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 const isWebMode = window.parent === window;
 let demoMode = false;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.3' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.4' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -186,6 +194,7 @@ let connecting = false;
 let retryAfter = 0;
 let retryDelay = 500;
 let allHistory = isWebMode;
+let syncHistoryScopes = () => {};
 let refreshExecutors = false;
 let searchTimer = 0;
 type EventPage = { start: number; end: number; events: TurnEvent[] };
@@ -1290,19 +1299,14 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     btn.title = `Codex Fast · ${unknown ? tr("待确认") : enabled ? tr("开") : tr("关")}${tr('（{0}）', speedDescription)}`;
   });
   document.querySelectorAll<HTMLButtonElement>('[data-reset-speed]').forEach((btn) => {
-    btn.hidden = fast === 'inherit';
-    btn.disabled = choiceBusy;
+    btn.hidden = !showCodexSpeed || fast === 'inherit';
+    btn.disabled = choiceBusy || !bound || state.executors?.codex.available === false;
   });
   const toolbarFast = control.querySelector?.<HTMLButtonElement>('#route-fast [data-fast]');
   if (toolbarFast) {
     toolbarFast.dataset.source = fast;
     toolbarFast.title = unknown ? tr("跟随项目配置，当前速度待确认。点击开启 Fast。") : speedHint(fast, enabled);
     toolbarFast.setAttribute('aria-label', toolbarFast.title);
-  }
-  const menuReset = document.getElementById('menu-reset') as HTMLButtonElement | null;
-  if (menuReset) {
-    menuReset.hidden = !showCodexSpeed || fast === 'inherit';
-    menuReset.disabled = choiceBusy || !bound || state.executors?.codex.available === false;
   }
   const hideAccess = !app || state.write_sandbox !== 'full-access';
   const fullAccess = document.getElementById('full-access-note');
@@ -1345,6 +1349,8 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const reason = missing.length === 2 ? missing.map(e => e.reason).filter(Boolean).join(' · ') : '';
   const detect = document.getElementById('menu-detect');
   if (detect) detect.hidden = !bound || demoMode;
+  const exportChat = document.getElementById('menu-export-all');
+  if (exportChat) exportChat.hidden = !bound || demoMode || !state.conversation_id;
   const progress = sendingTo ? tr("正在派给 {0}…", executorLabel(sendingTo)) : verifying ? tr("正在确认待派任务…") : choiceBusy ? tr("正在保存…") : choiceError;
   const message = [progress, reason].filter(Boolean).join(' · ');
   document.getElementById('choice-notice')!.textContent = message;
@@ -1411,7 +1417,7 @@ async function confirmDispatch(executor: Executor): Promise<void> {
   }
 }
 
-async function submitSetting(name: string, args: Record<string, unknown>): Promise<boolean> {
+async function submitSetting(name: string, args: Record<string, unknown>, saved?: (result: DashboardState) => void): Promise<boolean> {
   if (demoMode) {
     switch (name) {
       case 'set_monitor_executor':
@@ -1452,6 +1458,7 @@ async function submitSetting(name: string, args: Record<string, unknown>): Promi
       throw new Error(String((res.structuredContent as {error?: string} | undefined)?.error || tr("保存失败，请重试")));
     }
     if (epoch === stateEpoch) applyIncoming(data);
+    saved?.(data);
     return true;
   } catch (error) {
     if (epoch === stateEpoch || modelSetting && request === settingRequest && conversation === state.conversation_id) {
@@ -1672,7 +1679,7 @@ function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now
   const deck = document.getElementById('multi-task-deck');
   const list = document.getElementById('multi-deck-list');
   const folded = deckFolded ?? cohort.every(s => s.status === 'completed' && !s.turns.some(t => t.pending_questions?.length));
-  if (cohort.length < 4 || folded) deckExpanded = false;
+  if (!active || folded) deckExpanded = false;
   if (list) list.hidden = folded;
   document.getElementById('mt-heading')?.setAttribute('aria-expanded', String(!folded));
   if (deck) {
@@ -1681,7 +1688,7 @@ function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now
   }
   const expand = document.getElementById('mt-expand-btn');
   if (expand) {
-    expand.hidden = folded || cohort.length < 4;
+    expand.hidden = folded || !active;
     expand.setAttribute('aria-expanded', String(deckExpanded));
     expand.textContent = deckExpanded ? tr("收起") : tr("展开全部");
   }
@@ -1699,6 +1706,8 @@ function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now
   if (summary) summary.textContent = counts.join(' · ');
 
   const existing = new Map([...list.children].map(el => [(el as HTMLElement).dataset.sid, el as HTMLButtonElement]));
+  const featured = cohort.find(s=>s.status==='running' && s.session_id===selectedSid)
+    || cohort.find(s=>s.status==='running') || cohort[0];
   cohort.forEach((s, index) => {
     const executor = taskExecutor(s);
     const peers = cohort.filter(other => other !== s && taskExecutor(other) === executor);
@@ -1728,7 +1737,7 @@ function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now
     const card = existing.get(previousKey) || document.createElement('button');
     existing.delete(previousKey);
     card.type = 'button';
-    card.className = 'mt-card' + (selected ? ' is-selected' : '');
+    card.className = 'mt-card' + (selected ? ' is-selected' : '') + (s===featured?' featured':'');
     card.dataset.sid = s.session_id;
     card.dataset.executor = executor;
     card.dataset.status = s.status;
@@ -2292,6 +2301,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
         | { kind: 'commentary'; text: string }
         | undefined;
 
+      const parent = received.dispatch_id;
+      const owned = received.conversation_id && (!hostConversation || received.conversation_id === hostConversation);
       const turnWsTag = workspaceTag(t.workspace_kind);
       const execSpeaker = executorOnRight
         ? `<div class="speaker-line right">
@@ -2315,6 +2326,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
         <div class="msg-row ${executorOnRight ? 'from-right' : 'from-left'}">
           <div class="msg-col ${executorOnRight ? 'exec-right-col' : 'codex-col'}">
             ${execSpeaker}
+            ${parent && owned && app && received.goal ? goalTools(received, esc) : ''}
 
             <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
               ${(received.status === 'running' || received.worker_running) && received.cancel_token && received.dispatch_id ? `<details class="workspace-path" data-key="${esc(cancelKey)}" ${expandedKeys.has(cancelKey) ? 'open' : ''}>
@@ -2354,8 +2366,6 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           </div>
         </div>`;
 
-      const parent = received.dispatch_id;
-      const owned = received.conversation_id && (!hostConversation || received.conversation_id === hostConversation);
       const composing = parent && owned && !received.pending_questions?.length && (canContinue(received) ||
         (received === latest && (received.worker_running || received.status === 'running')) || replyDrafts.has(parent));
       return `<div class="round-pair${finishing ? ' finishing-turn' : ''}" data-executor="${executor}"${received.origin ? ` data-origin="${esc(received.origin)}"` : ''}>${agBubble}${codexBubble}
@@ -2512,7 +2522,7 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
     deckExpanded = false;
     deckFolded = undefined;
     // Never carry an open settings dialog to another chat.
-    for (const id of ['model-settings', 'defaults-dialog', 'workspace-dialog']) {
+    for (const id of ['model-settings', 'defaults-dialog', 'workspace-dialog','dispatch-tools']) {
       const dialog = document.getElementById(id) as HTMLDialogElement | null;
       if (dialog?.open) dialog.close();
     }
@@ -2891,6 +2901,7 @@ let translateShell: ReturnType<typeof bindShell>;
 function displayLanguage(next: Language): void {
   if (next === language) return;
   translateShell(next);
+  syncHistoryScopes();
   render();
   applyTheme(document.documentElement.dataset.theme);
   const labelKey = document.documentElement.dataset.syncLabelKey;
@@ -2956,7 +2967,7 @@ function wireOverflowMenu(): void {
   const toggle = document.getElementById('more-btn') as HTMLButtonElement | null;
   const menu = document.getElementById('more-menu');
   if (!toggle || !menu) return;
-  const items = () => Array.from(menu.querySelectorAll<HTMLButtonElement>('button:not([hidden]):not(:disabled)'));
+  const items = () => Array.from(menu.querySelectorAll<HTMLButtonElement>('button:not([hidden]):not(:disabled)')).filter(b => b.getClientRects().length);
   function close(returnFocus = false) {
     menu!.hidden = true;
     toggle!.setAttribute('aria-expanded', 'false');
@@ -2990,10 +3001,8 @@ function wireOverflowMenu(): void {
     if (button.disabled) return;
     if (button.id === 'menu-detect') {
       refreshExecutors = true; lastFingerprint = ''; void pollNow();
-    } else if (button.id === 'menu-reset') {
-      document.getElementById('route-fast')?.querySelector<HTMLButtonElement>('[data-reset-speed]')?.click();
-    } else {
-      document.getElementById(button.dataset.target || '')?.click();
+    } else if (button.dataset.target) {
+      document.getElementById(button.dataset.target)?.click();
     }
   });
   const clickedOutside = (event: Event) => {
@@ -3009,35 +3018,9 @@ function modelOptions(): HTMLButtonElement[] {
   return Array.from(document.getElementById('model-options')!.querySelectorAll<HTMLButtonElement>('[role="option"]'));
 }
 
-function positionModelMenu(trigger: HTMLElement, menu: HTMLElement): void {
-  const anchor = trigger.getBoundingClientRect();
-  const { clientWidth, clientHeight } = document.documentElement;
-  const width = Math.min(clientWidth - 16, menu.id === 'model-options' ? anchor.width : 228);
-  menu.style.width = width + 'px';
-  menu.style.left = Math.max(8, Math.min(anchor.left, clientWidth - width - 8)) + 'px';
-  const below = clientHeight - anchor.bottom - 14;
-  const above = anchor.top - 14;
-  const up = below < Math.min(270, menu.scrollHeight + 2) && above > below;
-  menu.style.maxHeight = Math.max(0, Math.min(270, up ? above : below)) + 'px';
-  menu.style.top = up ? 'auto' : anchor.bottom + 6 + 'px';
-  menu.style.bottom = up ? clientHeight - anchor.top + 6 + 'px' : 'auto';
-}
-
-function toggleModelMenu(trigger: HTMLElement, menu: HTMLElement, open: boolean): void {
-  trigger.setAttribute('aria-expanded', String(open));
-  if (open) {
-    menu.hidden = false;
-    menu.showPopover?.();
-    positionModelMenu(trigger, menu);
-  } else if (!menu.hidden) {
-    menu.hidePopover?.();
-    menu.hidden = true;
-  }
-}
-
 function setModelListOpen(open: boolean, focusIndex?: number): void {
   const trigger = document.getElementById('model-picker-btn')!;
-  toggleModelMenu(trigger, document.getElementById('model-options')!, open);
+  togglePicker(trigger, document.getElementById('model-options')!, open);
   if (focusIndex !== undefined) modelOptions().at(focusIndex)?.focus();
 }
 
@@ -3316,7 +3299,7 @@ function wireModelSettings(): void {
   const effortOptions = document.getElementById('effort-options');
   const setEffortOpen = (open: boolean) => {
     if (!effort || !effortOptions) return;
-    toggleModelMenu(effort, effortOptions, open);
+    togglePicker(effort, effortOptions, open);
   };
   if (effort && effortOptions) {
     effort.onclick = () => {
@@ -3353,8 +3336,8 @@ function wireModelSettings(): void {
     const align = (button: HTMLElement, menu: HTMLElement) => {
       if (menu.hidden) return;
       const anchor = button.getBoundingClientRect();
-      if (anchor.bottom <= bounds.top || anchor.top >= bounds.bottom) toggleModelMenu(button, menu, false);
-      else positionModelMenu(button, menu);
+      if (anchor.bottom <= bounds.top || anchor.top >= bounds.bottom) togglePicker(button, menu, false);
+      else positionPicker(button, menu);
     };
     align(pickerButton, list);
     if (effort && effortOptions) align(effort, effortOptions);
@@ -3947,6 +3930,25 @@ function wireFollowupHint() {
 
 function wireControls(): void {
   syncFollowup = wireFollowupHint();
+  wireDeckSize(()=>{deckExpanded=true;render()});
+  const sessionActions = wireTaskTools({
+    current:()=>state, find:replyTurn, escape:esc,
+    save:async args=>{
+      let queued: number | undefined;
+      const ok = await submitSetting('save_global_defaults', args, data => { queued = data.history_queued; });
+      return ok ? {queued} : {error:modelError || tr("保存失败，请重试")};
+    },
+    async call(name,args){
+      if(!app)throw Error(tr("请在 Monitor 面板中打开"));
+      const owner=state.conversation_id;
+      const response=await app.callServerTool({name,arguments:args},{timeout:180000});
+      if(owner!==state.conversation_id)throw Error(tr("对话已切换"));
+      const data=response.structuredContent;
+      if(response.isError||!data||data.error)throw Error(String(data?.error||tr("操作失败")));
+      if(isDashboardState(data))applyIncoming(data);
+      return data;
+    }
+  });
   const feed = document.getElementById('chat-feed');
   document.addEventListener?.('selectionchange', () => {
     const selection = window.getSelection?.();
@@ -3962,6 +3964,7 @@ function wireControls(): void {
       fillDisclosure(detail);
       if (detail.classList.contains('reply-drawer')) requestAnimationFrame(() => {
         if (detail.open && detail.isConnected) {
+          if(deckExpanded && (innerHeight<720 || innerWidth<450)){deckExpanded=false;render()}
           detail.querySelector('textarea')?.focus({preventScroll:true});
           detail.scrollIntoView({block:'nearest'});
         }
@@ -4061,7 +4064,16 @@ function wireControls(): void {
     const turn = session.turns.at(-1);
     const stop = turn && (turn.status === 'running' || turn.worker_running) && turn.dispatch_id && turn.cancel_token
       ? {...scope, dispatch_id:turn.dispatch_id, run_token:turn.cancel_token} : undefined;
-    return {...scope, session_id:sid, dispatch_id:did, title:taskTitle(session), stop};
+    // A history row may be unselected or truncated. Use its own native ID
+    // and an owning dispatch, never the active chat or a provisional row ID.
+    const source = [...session.turns].reverse().find(t => t.native_session_id && t.dispatch_id &&
+      t.conversation_id && (scope.all_history || t.conversation_id === scope.conversation_id));
+    const native = source && {
+      native_session_id:source.native_session_id!,
+      dispatch_id:source.dispatch_id!,
+      conversation_id:source.conversation_id!,
+    };
+    return {...scope, session_id:sid, dispatch_id:did, title:taskTitle(session), stop, native};
   }, async ({session_id, dispatch_id, conversation_id, all_history}, confirmation) => {
     const args = {session_id, dispatch_id, conversation_id, all_history, confirmation};
     let result: DeleteReply | undefined;
@@ -4082,7 +4094,7 @@ function wireControls(): void {
     lastFingerprint = '';
     render();
     void pollNow();
-  }, requestStop);
+  }, requestStop, sessionActions?.copySession, app ? sessionActions?.exportSession : undefined);
   const codexIcon = document.getElementById('route-codex-icon');
   if (codexIcon) codexIcon.innerHTML = MINI_OPENAI_SVG;
   document.addEventListener?.('click', event => {
@@ -4236,16 +4248,24 @@ function wireControls(): void {
       render();
     };
   }
-  const scopes = [...document.querySelectorAll<HTMLSelectElement>('[data-history-scope]')];
+  const scopes = [...document.querySelectorAll<HTMLButtonElement>('[data-history-scope]')];
+  const refreshScopes = scopes.map(scope => bindPicker(scope, () => tr("历史范围"), () => [
+    {value:'current', label:tr("当前对话")}, {value:'all', label:tr("全部历史")},
+  ]));
+  syncHistoryScopes = () => {
+    scopes.forEach((scope, i) => {
+      scope.value = allHistory ? 'all' : 'current';
+      refreshScopes[i]();
+    });
+  };
+  syncHistoryScopes();
   for (const scope of scopes) {
-    scope.value = allHistory ? 'all' : 'current';
     scope.disabled = isWebMode;
     scope.onchange = () => {
-      if (choiceBusy) { scope.value = allHistory ? 'all' : 'current'; return; }
+      if (choiceBusy) { syncHistoryScopes(); return; }
       allHistory = scope.value === 'all';
-      for (const other of scopes) other.value = scope.value;
+      syncHistoryScopes();
       stateEpoch++; lastFingerprint = ''; pinnedTarget = null;
-      choiceBusy = false;
       void pollNow();
     };
   }
@@ -4336,7 +4356,7 @@ function bindHost(host: App): void {
     }
     if (hostConversation !== state.conversation_id) earlierEvents.clear();
     allHistory = !hostConversation;
-    document.querySelectorAll<HTMLSelectElement>('[data-history-scope]').forEach(el => { el.value = allHistory ? 'all' : 'current'; });
+    syncHistoryScopes();
     viewedConversation = null;
     if (!hostConversation) {
       const {sessions, focus_session_id, focus_dispatch_id} = result.structuredContent;
@@ -4500,6 +4520,7 @@ async function boot(): Promise<void> {
       taskLogDetails.set(session.session_id, {open: [`${key}:ev:1:f:0`, `${key}:ev:2`], inner: new Map()});
     }
     translateShell(demoLanguage);
+    syncHistoryScopes();
     applyTheme(params.get('theme') === 'dark' ? 'dark' : 'light');
     setLiveBadge(true, '演示模式');
     render();

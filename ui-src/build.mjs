@@ -300,9 +300,9 @@ html, body {
 .task-trigger-title { flex: 1; min-width: 0; }
 .task-count { color: var(--ink-2); white-space: nowrap; }
 .task-options { position: absolute; inset: calc(100% + 5px) 0 auto; max-height: min(55vh,390px); overflow: auto; overscroll-behavior: contain; padding: 6px; background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 17px; box-shadow: 0 10px 32px #17181f23; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
-.history-tools { display:flex; gap:6px; align-items:center; padding:4px 2px 8px; }
+.history-tools { display:flex; gap:8px; align-items:center; padding:4px 3px 8px; }
 .history-tools input { min-width:0; flex:1; }
-.history-scope, .older-events { background:var(--surface); color:var(--ink-2); font:inherit; border:1px solid var(--border); border-radius:8px; padding:4px 6px; }
+.older-events { background:var(--surface); color:var(--ink-2); font:inherit; border:1px solid var(--border); border-radius:8px; padding:4px 6px; }
 .older-events { cursor:pointer; margin:4px; }
 .workspace-path { color:var(--ink-2); font-size:12px; overflow-wrap:anywhere; }
 .workspace-path summary { cursor:pointer; }
@@ -843,6 +843,7 @@ for (const {family, weight, style, data} of ${JSON.stringify(panelFonts)}) {
 </script>
 <style>${css}
 ${fs.readFileSync(path.join(here, 'dispatch.css'), 'utf8')}
+${fs.readFileSync(path.join(here, 'task-tools.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'sidebar.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'conversation-menu.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'quota.css'), 'utf8')}
@@ -907,7 +908,7 @@ ${dshLicense}
       </div>
     </div>
     <div class="side-head">
-      <select data-history-scope class="history-scope" aria-label="历史范围"><option value="current">当前对话</option><option value="all">全部历史</option></select>
+      <button id="side-scope" type="button" data-history-scope class="history-scope"></button>
       <div class="search-field">
         <svg class="search-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="M13.5 13.5L17 17" stroke-linecap="round"/></svg>
         <input id="side-search" class="ctrl-input" type="search" placeholder="搜索对话..." />
@@ -925,7 +926,7 @@ ${dshLicense}
         <span id="route-fast" hidden><span class="fast-group">
           <button type="button" class="fast-switch" role="switch" aria-label="派发给 Codex 的任务速度" aria-checked="false" data-fast>
             <span class="fast-word">Fast</span>${fastTrack()}
-          </button><button type="button" class="speed-reset" data-reset-speed hidden title="随配置">随配置</button>
+          </button><button type="button" class="speed-reset" data-reset-speed hidden title="恢复跟随 Codex 速度配置" aria-label="恢复跟随 Codex 速度配置">${toolbarIcon('M3.5 4.5v4h4M4 8a6.4 6.4 0 1 1 .9 6.1')}</button>
         </span></span>
         <div class="route-settings">
           <button id="model-settings-btn" type="button" aria-haspopup="dialog" aria-controls="model-settings" hidden>
@@ -978,18 +979,6 @@ ${dshLicense}
         </section>
         <span class="update-anchor">
           <button id="check-update-btn" class="icon-btn" type="button" title="检查插件更新" hidden>检查更新</button>
-          <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
-            <span id="more-menu" role="menu" aria-label="更多操作" hidden>
-              <button role="menuitem" id="menu-check-update" title="检查插件更新" hidden>${toolbarIcon('M10 2.5v10m-4-4 4 4 4-4M3 13v3.5h14V13')}检查更新</button>
-              <button role="menuitem" data-target="workspace-btn" aria-haspopup="dialog" aria-controls="workspace-dialog" hidden>${workspaceIcon}当前工作区<span id="menu-workspace-value"></span></button>
-              <button role="menuitem" data-target="defaults-btn" aria-haspopup="dialog" aria-controls="defaults-dialog">${slidersIcon}新对话默认配置</button>
-              <button role="menuitem" id="menu-reset" hidden>${bolt}随配置</button>
-              <button role="menuitem" data-target="language-btn" aria-haspopup="dialog" aria-controls="language-dialog">${languageIcon}Language / 语言</button>
-              <button role="menuitem" data-target="theme-btn">${toolbarIcon('M16.2 12.1A6.5 6.5 0 0 1 7.9 3.8a6.5 6.5 0 1 0 8.3 8.3z')}切换浅色 / 深色主题</button>
-              <button role="menuitem" data-target="refresh-btn">${toolbarIcon('M16.5 10a6.5 6.5 0 1 1-1.6-4.25M16.5 3.5v3.2h-3.2')}刷新</button>
-              <button role="menuitem" id="menu-detect" hidden>${toolbarIcon('M14 8.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 1 1 11 0Zm-1.5 4 4.5 4.5')}重新检测执行器</button>
-            </span>
-          </span>
           <span id="release-toast" role="status" aria-atomic="true"></span>
         </span>
         <button id="defaults-btn" type="button" class="icon-btn" title="新对话默认配置" aria-label="新对话默认配置" aria-haspopup="dialog" aria-controls="defaults-dialog">${slidersIcon}</button>
@@ -1000,6 +989,18 @@ ${dshLicense}
         <button id="refresh-btn" class="icon-btn" type="button" title="立即刷新">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.25"/><path d="M16.5 3.5v3.2h-3.2"/></svg>
         </button>
+          <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
+            <span id="more-menu" role="menu" aria-label="更多操作" hidden>
+              <button role="menuitem" id="menu-check-update" title="检查插件更新" hidden>${toolbarIcon('M10 2.5v10m-4-4 4 4 4-4M3 13v3.5h14V13')}检查更新</button>
+              <button role="menuitem" type="button" id="menu-export-all" data-export-all aria-haspopup="dialog" hidden>${toolbarIcon('M10 2.5v10m-4-4 4 4 4-4M3 13v3.5h14V13')}导出整个 Antigravity 对话</button>
+              <button role="menuitem" data-target="workspace-btn" aria-haspopup="dialog" aria-controls="workspace-dialog" hidden>${workspaceIcon}当前工作区<span id="menu-workspace-value"></span></button>
+              <button role="menuitem" data-target="defaults-btn" aria-haspopup="dialog" aria-controls="defaults-dialog">${slidersIcon}新对话默认配置</button>
+              <button role="menuitem" data-target="language-btn" aria-haspopup="dialog" aria-controls="language-dialog">${languageIcon}Language / 语言</button>
+              <button role="menuitem" data-target="theme-btn">${toolbarIcon('M16.2 12.1A6.5 6.5 0 0 1 7.9 3.8a6.5 6.5 0 1 0 8.3 8.3z')}切换浅色 / 深色主题</button>
+              <button role="menuitem" data-target="refresh-btn">${toolbarIcon('M16.5 10a6.5 6.5 0 1 1-1.6-4.25M16.5 3.5v3.2h-3.2')}刷新</button>
+              <button role="menuitem" id="menu-detect" hidden>${toolbarIcon('M14 8.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 1 1 11 0Zm-1.5 4 4.5 4.5')}重新检测执行器</button>
+            </span>
+          </span>
       </div>
     </header>
     <details id="codex-context" hidden>
@@ -1028,16 +1029,17 @@ ${dshLicense}
     <div class="compact-switcher">
       <details id="task-picker" class="task-picker">
         <summary id="task-trigger" aria-label="切换查看的任务"></summary>
-        <div class="task-options"><div class="history-tools"><select data-history-scope class="history-scope" aria-label="历史范围"><option value="current">当前对话</option><option value="all">全部历史</option></select><input id="picker-search" class="ctrl-input" type="search" aria-label="搜索历史" placeholder="搜索历史任务" /></div><div id="task-options"></div></div>
+        <div class="task-options"><div class="history-tools"><button id="compact-scope" type="button" data-history-scope class="history-scope"></button><input id="picker-search" class="ctrl-input" type="search" aria-label="搜索历史" placeholder="搜索历史任务" /></div><div id="task-options"></div></div>
       </details>
     </div>
 
     <section id="multi-task-deck" aria-labelledby="mt-heading" hidden>
       <div class="mt-deck-head"><button type="button" id="mt-heading" aria-controls="multi-deck-list" aria-expanded="true">本对话任务</button><span id="multi-deck-summary"></span>
         <button id="mt-expand-btn" type="button" aria-controls="multi-deck-list" aria-expanded="false" hidden>展开全部</button>
-        <button id="mt-history-btn" type="button" aria-controls="task-picker" aria-expanded="false">历史 ▾</button>
+        <button id="mt-history-btn" type="button" aria-controls="task-picker" aria-expanded="false">历史${pickerChevron}</button>
       </div>
       <div id="multi-deck-list" class="mt-deck-list"></div>
+      <div id="mt-divider" role="separator" aria-orientation="horizontal" aria-valuemin="56" tabindex="0" aria-label="调整任务列表高度" title="上下拖动调整高度，双击重置"></div>
     </section>
 
     <section id="major-upgrade" class="update-bar major-upgrade" aria-labelledby="major-title" hidden>
@@ -1072,7 +1074,11 @@ ${dshLicense}
     <div id="service-update" class="route-notice" role="status" hidden>监控服务仍在使用旧版。重新加载 Monitor MCP 或重启 Antigravity 即可启用对话隔离和历史搜索。</div>
     <div id="mixed-route" class="mixed-route" hidden></div>
     <button type="button" id="reopen-choice" class="reopen-choice" hidden>待派任务 · 选择执行器</button>
+    <span id="session-feedback" role="status" aria-atomic="true"></span>
     <div id="conversation-menu" role="menu" aria-label="对话操作" hidden>
+      <button type="button" role="menuitem" data-copy-session hidden>${toolbarIcon('M8.5 7h7A1.5 1.5 0 0 1 17 8.5v7a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 7 15.5v-7A1.5 1.5 0 0 1 8.5 7ZM4 13a1.5 1.5 0 0 1-1-1.5v-7A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4')}复制 Session ID</button>
+      <button type="button" role="menuitem" data-export-session aria-haspopup="dialog" hidden>${toolbarIcon('M10 2.5v10m-4-4 4 4 4-4M3 13v3.5h14V13')}导出完整子会话</button>
+      <div role="separator" hidden></div>
       <button type="button" role="menuitem" data-menu-stop disabled><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="4.5" y="4.5" width="11" height="11" rx="2"/></svg><span data-stop-label>中止本单</span></button>
       <button type="button" role="menuitem" data-menu-delete>${trashIcon}永久删除此对话</button>
       <p data-stop-error role="alert" hidden></p>
@@ -1115,7 +1121,7 @@ ${dshLicense}
               <span id="model-picker-value">选择模型</span>
               ${pickerChevron}
             </button>
-            <div id="model-options" popover="manual" role="listbox" aria-labelledby="model-preset-label" hidden></div>
+            <div id="model-options" class="picker-options" popover="manual" role="listbox" aria-labelledby="model-preset-label" hidden></div>
           </div>
           <form id="model-manual" novalidate hidden>
             <input id="model-id" aria-label="模型 ID" aria-describedby="model-status" placeholder="输入模型 ID" maxlength="128" autocomplete="off" spellcheck="false">
@@ -1151,6 +1157,10 @@ ${dshLicense}
         <button id="model-confirm" type="button">确认</button>
       </div>
     </dialog>
+    <dialog id="dispatch-tools" class="choice" aria-labelledby="tools-title">
+      <div class="choice-head"><h2 id="tools-title" tabindex="-1" autofocus></h2><form method="dialog"><button class="choice-later">关闭</button></form></div>
+      <div id="tools-body"></div><p role="status" id="tools-message"></p>
+    </dialog>
     <dialog id="workspace-dialog" class="choice" aria-labelledby="workspace-title" aria-describedby="workspace-note">
       <div class="choice-head"><h2 id="workspace-title" tabindex="-1" autofocus>当前对话的工作区</h2>
         <form method="dialog"><button class="choice-later">关闭</button></form></div>
@@ -1166,6 +1176,7 @@ ${dshLicense}
           <span>始终 Worktree</span><small>在独立的 Git 工作副本中编辑。</small>
         </button>
       </div>
+      <button type="button" class="defaults-model-btn extra-link" data-dsh-options="chat">DSH 分组与长期目标</button>
       <p id="workspace-status" class="choice-notice" role="status" hidden></p>
     </dialog>
     <dialog id="defaults-dialog" class="choice" aria-labelledby="defaults-title">
@@ -1204,6 +1215,7 @@ ${dshLicense}
             <button type="button" class="defaults-model-btn" data-open-global-model="codex" aria-haspopup="dialog" aria-controls="model-settings">
               <span>Codex 默认模型 / 强度</span><small id="defaults-codex-summary">跟随配置 · 智能分档</small>
             </button>
+            <button type="button" class="defaults-model-btn" data-dsh-options="global">DSH 分组与长期目标</button>
             <button type="button" class="defaults-model-btn" data-open-global-model="dsh" aria-haspopup="dialog" aria-controls="model-settings">
               <span>DSH 默认模型 / 强度</span><small id="defaults-dsh-summary">跟随配置 · 智能分档</small>
             </button>
@@ -1232,6 +1244,7 @@ ${dshLicense}
         ${fastControl("本单 Codex Fast")}
       </div>
       <p class="choice-note">本对话会记住选择，之后可在顶栏改派。</p>
+      <button type="button" class="extra-link defaults-model-btn" data-dsh-options="chat">DSH 分组与长期目标</button>
       <div id="choice-notice" class="choice-notice" role="status"></div>
       <div class="choice-footer">
         <button id="cancel-pending" type="button">${trashIcon}撤销这笔待派单</button>
