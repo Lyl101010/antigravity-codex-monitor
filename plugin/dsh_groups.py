@@ -59,6 +59,119 @@ def request_title(workspace_id, previous, title):
 
 GROUP_START = "# BEGIN antigravity-codex-monitor workspace groups"
 GROUP_END = "# END antigravity-codex-monitor workspace groups"
+PLUGIN_ENTRY_ID = "antigravity-monitor-workspaces"
+_MONITOR_ID_LINE = re.compile(r"^(?:id|'id'|\"id\")[ \t]*:[ \t]*['\"]?" + re.escape(PLUGIN_ENTRY_ID) + r"['\"]?[ \t]*(?:#.*)?$")
+
+
+def _is_monitor_plugin_item(item_lines, child_indent):
+    first = re.match(r"^" + re.escape(child_indent) + r"-([ \t]+)(.*)$", item_lines[0].rstrip("\r\n"))
+    if not first:
+        return False
+    if _MONITOR_ID_LINE.match(first.group(2)):
+        return True
+    key_prefix = " " * (len(child_indent) + 1 + len(first.group(1)))
+    return any(line.startswith(key_prefix) and not line[len(key_prefix):len(key_prefix) + 1].isspace()
+               and _MONITOR_ID_LINE.match(line[len(key_prefix):].rstrip("\r\n")) for line in item_lines[1:])
+
+
+def _strip_monitor_insert_children(lines):
+    indents = [m.group(1) for line in lines if (m := re.match(r"^([ \t]+)-(?:[ \t]|$)", line))]
+    if not indents:
+        return lines
+    child_indent = min(indents, key=len)
+    item_start = re.compile(r"^" + re.escape(child_indent) + r"-(?:[ \t]|$)")
+    leading = []
+    children = []
+    current = None
+    for line in lines:
+        if item_start.match(line):
+            current = [line]
+            children.append(current)
+        elif current is None:
+            leading.append(line)
+        else:
+            current.append(line)
+    kept = [item for item in children if not _is_monitor_plugin_item(item, child_indent)]
+    if not kept:
+        return None
+    if len(kept) == len(children):
+        return lines
+    return [*leading, *(line for item in kept for line in item)]
+
+
+def _strip_monitor_flow_list(body):
+    out = []
+    for line in body.splitlines(keepends=True):
+        eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        stripped = line[:-len(eol)] if eol else line
+        core = stripped.rstrip()
+        has_comma = core.endswith(",")
+        candidate = core[:-1].rstrip() if has_comma else core
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            out.append(line)
+            continue
+        if (isinstance(parsed, dict) and list(parsed.keys()) == ["insert"]
+                and isinstance(parsed["insert"], list)):
+            remaining = [entry for entry in parsed["insert"]
+                         if not (isinstance(entry, dict) and entry.get("id") == PLUGIN_ENTRY_ID)]
+            if len(remaining) == len(parsed["insert"]):
+                out.append(line)
+            elif remaining:
+                out.append(json.dumps({"insert": remaining}, ensure_ascii=False) + ("," if has_comma else "") + eol)
+            continue
+        out.append(line)
+    return "".join(out)
+
+
+def _strip_monitor_block_body(body):
+    lines = body.splitlines(keepends=True)
+    indents = [m.group(1) for line in lines if (m := re.match(r"^([ \t]*)-(?:[ \t]|$)", line))]
+    if not indents:
+        return body
+    base_indent = min(indents, key=len)
+    item_start = re.compile(r"^" + re.escape(base_indent) + r"-(?:[ \t]|$)")
+    insert_block = re.compile(r"^" + re.escape(base_indent) + r"-[ \t]+insert[ \t]*:[ \t]*(?:#.*)?$")
+    insert_flow = re.compile(r"^(" + re.escape(base_indent) + r"-[ \t]+insert[ \t]*:[ \t]*)(\[.*\])([ \t]*(?:#.*)?)$")
+    leading = []
+    items = []
+    current = None
+    for line in lines:
+        if item_start.match(line):
+            current = [line]
+            items.append(current)
+        elif current is None:
+            leading.append(line)
+        else:
+            current.append(line)
+    kept = []
+    for item in items:
+        head = item[0].rstrip("\r\n")
+        eol = item[0][len(head):]
+        if insert_block.match(head):
+            remaining = _strip_monitor_insert_children(item[1:])
+            if remaining is None:
+                continue
+            kept.append([item[0], *remaining])
+        elif flow := insert_flow.match(head):
+            try:
+                parsed = json.loads(flow.group(2))
+            except ValueError:
+                kept.append(item)
+                continue
+            if isinstance(parsed, list):
+                remaining = [entry for entry in parsed
+                             if not (isinstance(entry, dict) and entry.get("id") == PLUGIN_ENTRY_ID)]
+                if len(remaining) == len(parsed):
+                    kept.append(item)
+                elif remaining:
+                    kept.append([flow.group(1) + json.dumps(remaining, ensure_ascii=False) + flow.group(3) + eol, *item[1:]])
+                continue
+            kept.append(item)
+        else:
+            kept.append(item)
+    return "".join([*leading, *(line for item in kept for line in item)])
 
 
 def insert_desktop_group(text, plugin, newline):
@@ -80,24 +193,19 @@ def insert_desktop_group(text, plugin, newline):
         if value.startswith("["):
             # A trailing comma is valid even when the original flow list is empty.
             pos = offset + len(line) - len(content) + 1
-            entry = {"insert": [{"id": "antigravity-monitor-workspaces", "name": path,
+            entry = {"insert": [{"id": PLUGIN_ENTRY_ID, "name": path,
                                  "inject": ["workspaceRegistry", "sessionController"]}]}
             addition = newline.join((" " + GROUP_START + " (flow)", json.dumps(entry, ensure_ascii=False) + ",",
                                      GROUP_END + " (flow)", ""))
             return text[:pos] + addition + text[pos:]
         if re.match(r"-(?:\s|$)", value):
             indent = " " * (len(line) - len(content))
-            # Keep explicit document boundaries after the new block item.
-            end = re.search(r"(?m)^(?:\.\.\.|---)(?=\s|$)", text[offset:])
-            pos = offset + end.start() if end else len(text)
-            # With an unterminated last line, a new newline could change the
-            # value of a trailing YAML block scalar. Insert before the list.
-            if not end and not text.endswith("\n"):
-                pos = offset
-            item = (GROUP_START, indent + "- insert:", indent + "    - id: antigravity-monitor-workspaces",
+            # Insert ahead of existing entries so edits appended at EOF stay outside
+            # the markers and unterminated trailing block scalars stay untouched.
+            item = (GROUP_START, indent + "- insert:", indent + f"    - id: {PLUGIN_ENTRY_ID}",
                     indent + "      name: " + json.dumps(path, ensure_ascii=False),
                     indent + "      inject: [workspaceRegistry, sessionController]", GROUP_END, "")
-            return text[:pos] + newline.join(item) + text[pos:]
+            return text[:offset] + newline.join(item) + text[offset:]
         if re.match(r"\.\.\.(?:\s|$)", value):
             break
         raise ValueError(localize("DSH 桌面配置的根节点须为补丁列表，请检查 cordis.patch.yml。"))
@@ -125,8 +233,10 @@ def desktop_change(plugin, enable=True, *, data_home=None):
         raise ValueError(localize("请将 DSH 配置保存为 UTF-8 或带 BOM 的 UTF-16：{0}", patch)) from exc
     newline = "\r\n" if "\r\n" in text else "\n"
     start, end = re.escape(GROUP_START), re.escape(GROUP_END)
-    clean = re.sub(r"(?m) " + start + r" \(flow\)\r?\n[\s\S]*?^" + end + r" \(flow\)(?:\r?\n|$)", "", text)
-    clean = re.sub(r"(?m)^" + start + r"\r?\n[\s\S]*?^" + end + r"(?:\r?\n|$)", "", clean)
+    clean = re.sub(r"(?m) ?" + start + r" \(flow\)\r?\n([\s\S]*?)^" + end + r" \(flow\)(?:\r?\n|$)",
+                   lambda match: _strip_monitor_flow_list(match.group(1)), text)
+    clean = re.sub(r"(?m)^" + start + r"\r?\n([\s\S]*?)^" + end + r"(?:\r?\n|$)",
+                   lambda match: _strip_monitor_block_body(match.group(1)), clean)
     if not enable and clean == text:
         return patch, original, raw
     result = insert_desktop_group(clean, plugin, newline) if enable else clean
