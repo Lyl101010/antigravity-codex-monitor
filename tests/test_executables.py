@@ -361,3 +361,63 @@ class ExecutableTests(unittest.TestCase):
             with patch.object(sys, "platform", "linux"), patch.dict(os.environ, XDG_DATA_HOME=str(data)), \
                  patch.object(subprocess, "run", side_effect=AssertionError("desktop launcher must not run")):
                 self.assertEqual(executables.executable(name), str(cli))
+
+    def test_linux_codex_desktop_id_and_newer_stable_selection(self):
+        data = self.root / "xdg-data"
+        apps = data / "applications"
+        apps.mkdir(parents=True)
+        desktop_root = self.root / "opt-codex-desktop"
+        desktop_cli = self.make_cli(desktop_root / "resources/codex")
+        (apps / "codex-desktop.desktop").write_text(
+            f'[Desktop Entry]\nExec="{(desktop_root / "start.sh").as_posix()}" %U\n', encoding="utf-8")
+        standalone = self.make_cli(self.root / ".codex/packages/standalone/current/bin/codex")
+        launcher = self.root / ".local/bin/codex"
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.symlink_to(standalone)
+        custom = self.make_cli(self.root / "custom-npm/bin/codex")
+        versions = {standalone: "0.173.0", desktop_cli: "0.177.1"}
+
+        def probe(name, path, **kwargs):
+            self.assertEqual(name, "codex")
+            target = Path(path).resolve()
+            return {"available": True, "path": path, "version": "codex-cli " + versions[target]}
+
+        with patch.object(sys, "platform", "linux"), \
+                patch.dict(os.environ, XDG_DATA_HOME=str(data), XDG_DATA_DIRS="", PATH=str(launcher.parent)), \
+                patch.object(executables, "_probe", side_effect=probe):
+            executables.refresh()
+            self.assertTrue(executables.desktop_codex(desktop_cli))
+            self.assertFalse(executables.desktop_codex(custom))
+            # Newer Desktop CLI beats older standalone symlinked into ~/.local/bin.
+            self.assertEqual(executables.executable("codex"), str(desktop_cli))
+            # Newer standalone beats older Desktop CLI.
+            versions[standalone] = "0.178.0"
+            executables.refresh()
+            self.assertEqual(executables.executable("codex"), str(launcher))
+            # Custom npm/PATH binary is never overridden by Desktop.
+            with patch.dict(os.environ, PATH=str(custom.parent)):
+                executables.refresh()
+                self.assertEqual(executables.executable("codex"), str(custom))
+            # Explicit override always wins.
+            with patch.dict(os.environ, ANTIGRAVITY_MONITOR_CODEX_PATH=str(desktop_cli)):
+                self.assertEqual(executables.executable("codex"), str(desktop_cli))
+
+    def test_macos_desktop_and_standalone_share_the_newer_stable_cli(self):
+        bundle = self.root / "Applications/Codex.app"
+        desktop_cli = self.make_cli(bundle / "Contents/Resources/codex")
+        standalone = self.make_cli(self.root / ".codex/packages/standalone/current/bin/codex")
+        versions = {standalone: "0.173.0", desktop_cli: "0.177.1"}
+
+        def probe(name, path, **kwargs):
+            self.assertEqual(name, "codex")
+            return {"available": True, "path": path, "version": "codex-cli " + versions[Path(path)]}
+
+        with patch.object(sys, "platform", "darwin"), \
+                patch.object(executables, "mac_app", return_value=bundle), \
+                patch.object(executables, "_probe", side_effect=probe):
+            executables.refresh()
+            self.assertTrue(executables.desktop_codex(desktop_cli))
+            self.assertEqual(executables.executable("codex"), str(desktop_cli))
+            versions[standalone] = "0.179.0"
+            executables.refresh()
+            self.assertEqual(executables.executable("codex"), str(standalone))
