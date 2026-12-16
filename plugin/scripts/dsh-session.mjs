@@ -194,11 +194,12 @@ export async function runNative(ctx, r, send, signal) {
       return;
     }
     const sandbox = ctx.get('sandboxPolicy');
-    const desired = r.permission || (!r.session ? r.sandbox : '');
+    let desired = r.permission || (!r.session ? r.sandbox : '');
     const rank = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 };
     const limit = rank[r.sandbox];
     const requested = desired && permission.resolve(desired);
-    if (requested && !(rank[requested.sandbox] <= limit)) throw Error('Permission exceeds dispatch scope');
+    // An individual read-only dispatch always takes priority over wider defaults.
+    if (requested && rank[requested.sandbox] > limit) desired = r.sandbox;
     if (desired) permission.set(session, desired);
     const effective = () => sandbox.overrideOf(session) ?? sandbox.defaultMode;
     if (!(rank[effective()] <= limit)) permission.set(session, r.sandbox);
@@ -300,6 +301,7 @@ export async function runNative(ctx, r, send, signal) {
     }
     let reply = '',
       reason,
+      endSeq,
       accepted = false,
       failure;
     stops.push(
@@ -345,6 +347,7 @@ export async function runNative(ctx, r, send, signal) {
             result: text(data.message).slice(0, 32768),
           });
         if (type === 'turn/end') {
+          endSeq = seq + 1;
           reason = data.reason;
           ended = true;
         }
@@ -363,7 +366,7 @@ export async function runNative(ctx, r, send, signal) {
     usage(ctx, session, send);
     if (!accepted || !reason)
       throw Error(failure || 'Dispatch not confirmed. Check native history before retrying.');
-    send({ type: 'final', sessionId: id, text: reply, reason, seq: session.seq });
+    send({ type: 'final', sessionId: id, text: reply, reason, seq: endSeq });
     if (reason.kind !== 'completed') throw Error(failure || reason.error?.message || reason.kind);
   } finally {
     signal.removeEventListener('abort', cancel);

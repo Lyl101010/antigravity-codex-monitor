@@ -109,7 +109,10 @@ def freeze(db, job, executor, retry):
         opts.update(agent="",permission="")
     if job["parent_dispatch_id"]:
         parent = db.execute("SELECT trace FROM jobs WHERE id=?", (job["parent_dispatch_id"],)).fetchone()
-        goal = json.loads(parent[0]).get("goal") if parent else None
+        prior = json.loads(parent[0]) if parent else {}
+        if prior.get("dsh_origin") and prior.get("session_id") == job["resume"]:
+            opts["native_origin"] = prior["dsh_origin"]
+        goal = prior.get("goal")
         # Ordinary replies never silently start a second autonomous goal.
         opts["mode"] = "normal"
         if job["prompt"].strip() == "/goal resume":

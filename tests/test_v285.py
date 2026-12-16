@@ -154,6 +154,48 @@ assert.deepEqual((await remote()).sources,{});
         self.assertEqual([t["prompt"] for t in turns[0][2]["dsh_external"]], ["manual"])
         self.assertFalse(dsh_context.live("other", "session-x"))
 
+    def test_compaction_follows_desktop_turn_not_metadata(self):
+        self.add_history("a", "room", "session-a", self.cwd)
+        previous = dict(state="completed", updated_ms=1)
+        with routing.connection(True) as db:
+            db.execute(
+                "UPDATE jobs SET trace=json_set(trace,'$.dsh_request','monitor-a'),context_action=? WHERE id='a'",
+                (json.dumps(previous),),
+            )
+            row = db.execute("SELECT * FROM jobs WHERE id='a'").fetchone()
+        entry = dict(seq=12, end=17, status="completed", time=row["started"] + 5, request="manual")
+        snap = dict(seq=24, turns=[entry])
+        trace = json.loads(row["trace"])
+        turn = {}
+        dsh_context.fields(turn, row, trace)
+        with patch.object(dsh_context, "live", return_value=snap), patch.object(dsh_context, "run") as run:
+            dsh_context.merge([("a", row, turn)], "session-a", {"a": trace})
+            self.assertEqual(turn["compact_action"]["state"], "idle")
+            self.assertEqual(turn["compact_action"]["turn_id"], "monitor-a-18")
+            with self.assertRaises(ValueError):
+                dsh_context.request("room", "a", "session-a", "monitor-a", "start")
+            snap["seq"] += 1
+            dsh_context.request("room", "a", "session-a", "monitor-a-18", "start")
+            run.assert_called_once()
+            with routing.connection(True) as db:
+                dsh_context.reserve(db, "a", dict(previous, afterSeq=18))
+            result = dsh_context.request("room", "a", "session-a", "monitor-a-18", "start")
+            self.assertEqual(result["state"], "completed")
+            run.assert_called_once()
+
+    def test_limit_desktop_replay_without_modifying_native_history(self):
+        import state_payload
+
+        history = [dict(seq=i, prompt="消息" * 31000, reply="回复" * 30000) for i in range(3)]
+        turn = dict(dsh_external=history, final_message="ok")
+        state = dict(sessions=[dict(turns=[turn])])
+        state_payload._fit_state(state, 750000)
+        self.assertLessEqual(state_payload._payload_size(state), 750000)
+        self.assertEqual(turn["dsh_external"][-1]["seq"], 2)
+        self.assertGreater(turn["omitted_dsh_external"], 0)
+        self.assertEqual(len(history), 3)
+        self.assertEqual(turn["final_message"], "ok")
+
     def test_dsh_approval_must_use_panel_and_match_attempt(self):
         self.add_history("a", "room", "session-a", self.cwd, status="running")
         q = routing.record_question(
@@ -369,7 +411,7 @@ export function apply(ctx) {
                     effort="medium",
                     started=routing.now_ms(),
                     status="running",
-                    dsh_options=dict(agent="standard"),
+                    dsh_options=dict(agent="standard", permission="workspace-write" if not i else ""),
                 )
                 with (
                     tempfile.TemporaryFile() as diag,
@@ -383,6 +425,7 @@ export function apply(ctx) {
                 self.assertEqual(trace["session_id"], sid)
                 self.assertEqual(trace["transport_kind"], "dsh_desktop")
                 self.assertEqual(trace["dsh_delivery"], "finished")
+                self.assertEqual(trace["dsh_permission"], "read-only")
                 if not i:
                     path = dsh_groups.home() / "antigravity-monitor/origins" / (sid + ".json")
                     for _ in range(110):

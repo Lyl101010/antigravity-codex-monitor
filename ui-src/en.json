@@ -540,6 +540,7 @@
   "使用 DSH 上报的上下文估算。": "Based on DSH context estimates.",
   "等待 DSH 上报上下文用量。": "Waiting for DSH context usage.",
   "DSH 桌面端": "DSH Desktop",
+  "条消息请在原生会话中查看": "messages available in the native session",
   "原生会话": "Native session",
   "等待确认派单状态": "Awaiting dispatch confirmation",
   "仅在本轮结束且没有新输入时压缩，可能消耗额度。": "Compact after this turn only if no new prompt arrives. This may use credits.",

@@ -2278,9 +2278,12 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
         import dsh_context
         dsh_context.merge(group,sid,traces)
         last_did, last_row, last_turn = group[-1]
-        status = "running" if any(turn["status"] == "running" for _, _, turn in group) else last_turn["status"]
+        status = "running" if any(turn["status"] == "running" or turn.get("dsh_external_running")
+                                  for _, _, turn in group) else last_turn["status"]
         max_updated = max(row["updated"] for _, row, _ in group)
-        updated_ms = last_row["started"] if status == "running" else max_updated
+        if last_turn.get("dsh_external"):
+            max_updated = max(max_updated, last_turn["dsh_external"][-1]["time"])
+        updated_ms = last_row["started"] if last_row["status"] == "running" else max_updated
         cwd = last_turn["cwd"]
         project_key, project_root, project, _ = repo_identity(cwd)
         model = last_turn["model"] or next((turn["model"] for _, _, turn in reversed(group) if turn.get("model")), "")

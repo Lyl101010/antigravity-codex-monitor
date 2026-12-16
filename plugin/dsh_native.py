@@ -159,8 +159,8 @@ def prepare(job, trace, private, env, *, action="run"):
         return None
     cwd = Path(job["cwd"]).resolve(strict=True)
     source = job.get("workspace_source")
-    origin = None
-    if opts.get("group") == "project" or trace.get("source_workdir"):
+    origin = opts.get("native_origin") if job.get("resume") else None
+    if not origin and (opts.get("group") == "project" or trace.get("source_workdir")):
         origin = dsh_options.source_project(job["conversation"], cwd, source)
     origin = Path(origin or cwd).resolve(strict=True)
     if origin != cwd and not (source or trace.get("source_workdir") or cwd.is_relative_to(origin)):

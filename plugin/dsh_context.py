@@ -26,11 +26,40 @@ def live(owner, sid):
     p = dsh_groups.home() / "antigravity-monitor/live" / (sid + ".json")
     try:
         data = _load(p, p.stat().st_mtime_ns)
-        if isinstance(data, dict) and data.get("conversation") == owner:
-            return data
+        if not isinstance(data, dict) or data.get("conversation") != owner:
+            return {}
+        events = data.get("turns", [])
+        if not isinstance(events, list) or not all(
+            isinstance(e, dict)
+            and type(e.get("time")) is int
+            and type(e.get("seq")) is int
+            and isinstance(e.get("request", ""), str)
+            and all(isinstance(e.get(k, ""), str) for k in ("prompt", "reply", "status"))
+            for e in events
+        ):
+            return {}
+        if (
+            not isinstance(data.get("pressure"), (dict, type(None)))
+            or type(data.get("updated", 0)) is not int
+        ):
+            return {}
+        return data
     except (OSError, ValueError):
         pass
     return {}
+
+
+def external_boundary(snapshot, row, request_id):
+    # Title changes and compaction also increment session.seq. Only a later
+    # user turn should re-enable the button after a completed compaction.
+    events = snapshot.get("turns")
+    if not events or not request_id:
+        return None
+    entry = events[-1]
+    if entry.get("request") == request_id or entry["time"] < (row["started"] or 0):
+        return None
+    end = entry.get("end")
+    return end + 1 if type(end) is int and end >= entry["seq"] else None
 
 
 def merge(group, sid, traces):
@@ -40,15 +69,14 @@ def merge(group, sid, traces):
     # A late native receipt may repair a disconnected display, never trigger a second prompt.
     last = traces[did]
     events = snapshot.get("turns", [])
-    if (
-        events
-        and events[-1].get("request") != last.get("dsh_request")
-        and events[-1]["time"] >= row["started"]
-        and snapshot.get("seq")
-        and turn.get("compact_action")
-        and row["status"] != "running"
-    ):
-        turn["compact_action"]["turn_id"] = last["dsh_request"] + "-" + str(snapshot["seq"])
+    action = turn.get("compact_action")
+    if action and row["status"] != "running":
+        boundary = external_boundary(snapshot, row, last.get("dsh_request"))
+        if boundary:
+            action["turn_id"] = last["dsh_request"] + "-" + str(boundary)
+            previous = json.loads(row["context_action"] or "{}")
+            if previous.get("afterSeq") != boundary and action["state"] in ("completed", "failed", "idle"):
+                action.update(state="idle", error="")
     for entry in events:
         if entry.get("request") and entry["request"] in seen:
             if (
@@ -71,7 +99,7 @@ def merge(group, sid, traces):
         ):
             continue
         target.setdefault("dsh_external", []).append(entry)
-    if events and events[-1]["status"] == "running" and turn.get("dsh_external"):
+    if events and events[-1].get("status") == "running" and turn.get("dsh_external"):
         turn["can_continue"] = False
         turn.pop("compact_action", None)
         turn["dsh_external_running"] = True
@@ -87,7 +115,7 @@ def merge(group, sid, traces):
     if snapshot.get("pressure") and snapshot.get("updated", 0) > (turn.get("dsh_context") or {}).get(
         "updated_ms", 0
     ):
-        dsh_native.project(turn, dict(type="context", **snapshot["pressure"]), snapshot["updated"])
+        dsh_native.project(turn, dict(snapshot["pressure"], type="context"), snapshot["updated"])
 
 
 def fields(target, row, trace):
@@ -127,14 +155,9 @@ def request(owner, did, sid, tid, action):
         trace = json.loads(row["trace"]) if row else {}
         expected = trace.get("dsh_request")
         snapshot = live(owner, sid)
-        latest = snapshot.get("turns") or []
-        external = (
-            bool(latest and latest[-1].get("request") != expected and latest[-1]["time"] >= row["started"])
-            if row
-            else False
-        )
-        if external and expected and snapshot.get("seq") and action == "start":
-            expected += "-" + str(snapshot["seq"])
+        boundary = external_boundary(snapshot, row, expected) if row and action == "start" else None
+        if boundary:
+            expected += "-" + str(boundary)
         if not row or not head or head["id"] != did or expected != tid:
             raise ValueError(localize("会话已更新，请在最新任务中压缩"))
         previous = json.loads(row["context_action"] or "{}")
@@ -146,7 +169,7 @@ def request(owner, did, sid, tid, action):
         if db.execute("SELECT 1 FROM deleting_sessions WHERE executor='dsh' AND native=?", (sid,)).fetchone():
             raise ValueError(localize("正在删除这段原生会话，请等待删除完成"))
         codex_context.require_idle(db, sid, routing.now_ms())
-        if previous.get("state") == "completed":
+        if previous.get("state") == "completed" and previous.get("afterSeq") == boundary:
             return dict(state="completed")
         if (row["status"] == "running") != (action == "queue") or row["cancel_requested"]:
             raise ValueError(localize("当前任务暂时无法压缩，请稍后重试"))
@@ -155,8 +178,8 @@ def request(owner, did, sid, tid, action):
             updated_ms=routing.now_ms(),
             state="queued" if action == "queue" else "running",
         )
-        if external and action == "start":
-            item["afterSeq"] = snapshot["seq"]
+        if boundary:
+            item["afterSeq"] = boundary
         reserve(db, did, item)
     if action == "start":
         return run(did, item["ticket"])

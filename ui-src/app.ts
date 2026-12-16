@@ -86,6 +86,7 @@ type Turn = {
   goal_attempt?: string;
   compact_action?: {state: 'idle' | 'queued' | 'running' | 'completed' | 'failed'; turn_id: string; error?: string};
   dsh_context?: {used?:number; window?:number; updated_ms?:number; compactions?:number; compacting?:boolean; estimated?:boolean};
+  omitted_dsh_external?:number;
   dsh_external?: Array<{seq:number;prompt:string;reply:string;status:string}>;
   dsh_permission?:string;
   dsh_agent?:string;
@@ -2380,7 +2381,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               }
             </div>
           </div>
-        </div>${(received.dsh_external||[]).map(entry=>`<div class="dsh-external"><small>${tr('DSH 桌面端')} · ${entry.status==='running'?tr('执行中'):esc(entry.status)}</small><p>${esc(entry.prompt)}</p><p>${esc(entry.reply)}</p></div>`).join('')}`;
+        </div>${received.omitted_dsh_external?`<div class="dsh-external"><small>${tr('DSH 桌面端')} · ${received.omitted_dsh_external} ${tr('条消息请在原生会话中查看')}</small></div>`:''}${(received.dsh_external||[]).map(entry=>`<div class="dsh-external"><small>${tr('DSH 桌面端')} · ${entry.status==='running'?tr('执行中'):esc(entry.status)}</small><p>${esc(entry.prompt)}</p><p>${esc(entry.reply)}</p></div>`).join('')}`;
 
       const composing = parent && owned && !received.pending_questions?.length && (canContinue(received) ||
         (received === latest && (received.worker_running || received.status === 'running')) || replyDrafts.has(parent));
