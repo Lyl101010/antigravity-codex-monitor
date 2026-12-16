@@ -349,5 +349,10 @@
   "目标状态已改变，请刷新后重试": "Goal state changed. Refresh and try again.",
   "请先选择按项目聚合，再整理历史派单。": "Select Group by project before organizing past tasks.",
   "设置已保存，历史派单整理请求未写入，请重试。": "Settings saved. Could not queue past tasks for grouping. Please retry.",
-  "此派单 ID 的目标设置不同，请使用新编号": "The goal settings differ. Use a new dispatch ID."
+  "此派单 ID 的目标设置不同，请使用新编号": "The goal settings differ. Use a new dispatch ID.",
+  "请在 Monitor 面板中确认 DSH 审批。": "Confirm the DSH approval in Monitor.",
+  "历史派单已变化，请重新预览。": "Task history changed. Preview the batch again.",
+  "暂无可压缩的历史记录。": "No compactable history yet.",
+  "压缩请求失败，请重试": "Compaction failed. Please retry.",
+  "Agent 模式和审查权限仅适用于 DSH。": "Agent presets and review permissions require DSH."
 }

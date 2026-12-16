@@ -62,7 +62,8 @@ class BrowserAudit(unittest.TestCase):
         prefix = PAGE.split("async function run(){", 1)[0].replace("  const name=data.params?.name;", """
   const name=data.params?.name;
   const args=data.params?.arguments;
-  if(name==='list_dsh_workspaces')return reply(data.id,{workspaces:[{id:'w',title:'Demo',path:'/test/repo'}]});
+  if(name==='organize_dsh_history')return reply(data.id,args.action==='preview'?{state:'preview',batch:'p',count:2,skipped:1}:{state:'done',success:2,skipped:0,failed:0});
+  if(name==='list_dsh_workspaces')return reply(data.id,{agents:['standard','ptc'],permissions:['read-only','workspace-write'],workspaces:[{id:'w',title:'Demo',path:'/test/repo'}]});
   if(name==='save_global_defaults'||name==='save_workspace_mode'){
     writes.push({name,args});
     if(failSave)return post({id:data.id,result:{isError:true,content:[],structuredContent:{error:'Retry workspace'}}});
@@ -488,7 +489,7 @@ async function run(){
     check(!q('#defaults-dialog [data-chat-ws]'),'chat workspace in defaults');
     check(q('#defaults-title').textContent===(language==='en'?'New chat defaults':'新对话默认配置'),'title');
     check(q('#defaults-body').scrollWidth<=q('#defaults-body').clientWidth+1,'defaults overflow '+width);
-    if(width===320 || width===1100){
+    if(width===320 || width===360 || width===1100){
       await hit('[data-dsh-options=global]');
       const pick=async(key,value)=>{
         const trigger='#dsh-'+key;
@@ -501,15 +502,19 @@ async function run(){
       };
       check(q('#dsh-group').textContent===(language==='en'?'Group by working directory':'按实际工作目录分组'),'working directory label');
       const note=q('#group-hint').textContent;
-      check(q('#history-action').hidden,'only offer history with project grouping');
+      check(!q('#history-action').hidden,'history available with original grouping');
+      await hit('#regroup-history');
+      await until(()=>q('#history-status').textContent.includes('2'),'history preview');
+      await hit('#regroup-history');
+      await until(()=>q('#history-status').textContent.includes('0'),'history result');
+      await pick('agent','ptc');await pick('permission','read-only');
       await pick('group','project');
       check(q('#group-hint').textContent!==note,'project explanation');
       const tag=q('#dsh-group .picker-badge');
       check(tag.textContent===(language==='en'?'Recommended':'推荐') && tag.parentElement.scrollWidth<=tag.parentElement.clientWidth+1,'recommended badge');
-      check(!q('#history-action').hidden&&!q('#regroup-history').checked,'opt in to history');
-      await hit('#regroup-history');
+      check(!q('#history-action').hidden,'independent history action');
       await pick('group','existing');
-      check(q('#history-action').hidden&&!q('#regroup-history').checked,'clear history choice on switching');
+      check(!q('#history-action').hidden,'keep history action on switching');
       await until(()=>!q('#dsh-target').disabled,'load existing workspaces');
       check(q('#tools-body .primary').disabled,'choose a workspace before saving');
       await pick('target','w');

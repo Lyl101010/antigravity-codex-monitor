@@ -1941,12 +1941,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if action == "language":
                 result = save_language(data.get("language"))
             elif action == "compact":
-                result = manual_compaction.request(data.get("conversation_id"), data.get("dispatch_id"),
+                import dsh_context
+                handler = dsh_context if data.get("executor")=="dsh" else manual_compaction
+                result = handler.request(data.get("conversation_id"), data.get("dispatch_id"),
                     data.get("session_id"), data.get("turn_id"), data.get("action"))
             elif action == "question_reply":
                 receipt = routing.submit_question_reply(data.get("conversation_id"), data.get("dispatch_id"),
                     data.get("question_id"), data.get("reply_id"), data.get("answers"), attempt_id=data.get("attempt_id", ""),
-                    expected_question_revision=data.get("expected_question_revision"), origin="panel")
+                    expected_question_revision=data.get("expected_question_revision"), origin="panel", dsh_approval=True)
                 result = {"reply_receipt": receipt, "requested": True}
             elif action == "continue":
                 parent = routing.identity(data.get("parent_dispatch_id"))

@@ -830,7 +830,7 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(title, 'Poll Codex State')
                 self.assertTrue(description)
                 self.assertEqual(meta, {'ui': {'visibility': ['app']}})
-                for name in ("export_monitor_logs","list_dsh_workspaces","control_dsh_goal","save_new_chat_models", "save_global_defaults", "save_workspace_mode", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text", "compact_codex_context"):
+                for name in ("export_monitor_logs","list_dsh_workspaces","control_dsh_goal","save_new_chat_models", "save_global_defaults", "save_workspace_mode", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text", "compact_codex_context","compact_dsh_context","organize_dsh_history","approve_dsh_action"):
                     self.assertEqual(server.mcp.tools[name][2], {"ui": {"visibility": ["app"]}})
                 for name in ("continue_monitor_dispatch", "steer_monitor_dispatch", "cancel_monitor_dispatch", "list_dsh_models", "list_codex_models"):
                     self.assertEqual(server.mcp.tools[name][2], {"ui": {"visibility": ["model", "app"]}})
@@ -841,7 +841,7 @@ class MonitorTests(unittest.TestCase):
     def test_mcp_tool_input_schema_metadata(self):
         server = load('monitor_server_schema', ROOT/'plugin/server.py')
         tools = asyncio.run(server.mcp.list_tools())
-        self.assertEqual(len(tools), 33)
+        self.assertEqual(len(tools), 36)
         for tool in tools:
             wire = tool.model_dump(by_alias=True)
             with self.subTest(tool=wire['name']):
@@ -890,6 +890,14 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(saved.structuredContent["global_defaults"]["codex"]["model"], "local/global")
             self.assertTrue(server.save_global_defaults(chat_workspace_mode="in-place").isError)
             self.assertEqual(server.open_codex_monitor(conversation_id="other").structuredContent["workspace_mode"], "auto")
+
+    def test_regroup_history_mcp_v2_alias(self):
+        with patch.dict(sys.modules, self.server_modules(sdk="mcp.server")):
+            server = load("monitor_server", ROOT/"plugin/server.py")
+            with patch.object(server.routing, "executable", return_value=sys.executable), patch("dsh_history.enqueue", return_value=2):
+                response = server.save_global_defaults(dsh_defaults={"group":"project"}, regroup_history=True)
+                self.assertFalse(response.is_error)
+                self.assertEqual(response.structured_content["history_queued"], 2)
 
     def test_regroup_history_is_one_time_and_explicit(self):
         server = self.load_server()
@@ -1467,7 +1475,7 @@ if sys.argv[1] != 'child':
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            panel_names = ["export_monitor_logs","list_dsh_workspaces","control_dsh_goal","save_new_chat_models", "save_global_defaults", "save_workspace_mode", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text", "manage_codex_cli_update", "compact_codex_context"]
+            panel_names = ["export_monitor_logs","list_dsh_workspaces","control_dsh_goal","save_new_chat_models", "save_global_defaults", "save_workspace_mode", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text", "manage_codex_cli_update", "compact_codex_context","compact_dsh_context","organize_dsh_history","approve_dsh_action"]
             tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
                      "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "continue_monitor_dispatch", "steer_monitor_dispatch",
@@ -1643,7 +1651,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.8.4')
+        self.assertEqual(manifest['version'],'2.8.5')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)

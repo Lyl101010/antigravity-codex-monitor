@@ -434,8 +434,7 @@ def active_leases(db, kind, job_id, handing_off=""):
 def claim_session(db, job, session, handing_off=""):
     if db.execute("SELECT 1 FROM deleting_sessions WHERE executor=? AND native=?", (job["executor"], session)).fetchone():
         raise ValueError(localize("正在删除这段原生会话，请等待删除完成"))
-    if job["executor"] == "codex":
-        codex_context.require_idle(db, session, now_ms())
+    codex_context.require_idle(db, session, now_ms())
     key = f"session:{job['executor']}:{session}"
     conflicts = [dict(row) for row in active_leases(db, "session", job["id"], handing_off) if row["resource_key"] == key]
     if conflicts:
@@ -719,7 +718,7 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
                           ON CONFLICT(id) DO UPDATE SET effort=excluded.effort""", (job_id, job["effort"]))
             db.execute("UPDATE jobs SET effort=? WHERE id=?", (effort, job_id))
     if retry:
-        if job["executor"] == "codex" and job["native_session_id"]:
+        if job["native_session_id"]:
             codex_context.require_idle(db, job["native_session_id"], now_ms())
         db.execute("DELETE FROM job_events WHERE job_id=?", (job_id,))
         db.execute("UPDATE jobs SET native_session_id=NULL,native_rollout_path=NULL,native_turn_id=NULL,transport_kind=NULL,context_action=NULL WHERE id=?", (job_id,))
@@ -1066,7 +1065,7 @@ def _continue_reply(db, reply):
 
 
 def submit_question_reply(conversation, dispatch_id, question_id, reply_id, answers, *, attempt_id="",
-                          expected_question_revision=None, origin="panel"):
+                          expected_question_revision=None, origin="panel", dsh_approval=False):
     key = (identity(conversation), identity(dispatch_id), identity(question_id))
     identity(reply_id)
     if origin not in ("agent", "panel") or not isinstance(answers, (dict, list)) or not answers:
@@ -1077,6 +1076,9 @@ def submit_question_reply(conversation, dispatch_id, question_id, reply_id, answ
         question = db.execute("SELECT * FROM questions WHERE conversation_id=? AND dispatch_id=? AND question_id=?", key).fetchone()
         if not question or (attempt_id and question["attempt_id"] != attempt_id):
             raise ValueError(localize("当前对话或执行轮次找不到该问题"))
+        native_approval = question["kind"]=="approval" and question["executor"]=="dsh"
+        if native_approval and (not dsh_approval or origin!="panel" or not attempt_id or expected_question_revision is None):
+            raise ValueError(localize("请在 Monitor 面板中确认 DSH 审批。"))
         old = db.execute(_REPLY_AND_QUESTION + " WHERE r.reply_id=?", (reply_id,)).fetchone()
         if old:
             if tuple(old[k] for k in ("conversation_id", "dispatch_id", "question_id")) != key or old["answers_json"] != encoded:
@@ -1098,7 +1100,11 @@ def submit_question_reply(conversation, dispatch_id, question_id, reply_id, answ
             from interaction_io import answer_values, approval_decision
             values = answer_values(items, answers)
             if question["kind"] == "approval":
-                approval_decision(values)
+                if native_approval:
+                    if len(values)!=1 or values.get("decision") not in (["允许本次操作"],["拒绝本次操作"],["取消本次操作"]):
+                        raise ValueError(localize("请选择一项原生审批决定"))
+                else:
+                    approval_decision(values)
             elif question["source"] == "dsh_question":
                 for item in items:
                     labels = {o["label"] for o in item.get("options") or []}
@@ -1486,7 +1492,7 @@ def failed_before_launch(raw_trace):
     return message.startswith("Command '['git', '-C', ") and "'worktree', 'add', '--detach'" in message
 
 
-def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", resume="", codex_speed=None, codex_model=None, *, followup_mode="", dsh_model=None, dsh_allow_subagents=None, workspace_mode=None, dsh_mode=None, goal_rounds=None, report_minutes=None):
+def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", resume="", codex_speed=None, codex_model=None, *, followup_mode="", dsh_model=None, dsh_allow_subagents=None, workspace_mode=None, dsh_mode=None, goal_rounds=None, report_minutes=None, dsh_agent=None, dsh_permission=None):
     import event_followup
     identity(conversation)
     identity(job_id)
@@ -1495,7 +1501,7 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
     dsh_allow_flag = normalize_bool_flag(dsh_allow_subagents)
     if dsh_mode is None and prompt.lstrip().startswith("/goal "):
         dsh_mode = "goal"
-    options = dsh_options.validate(dsh_mode, goal_rounds, report_minutes)
+    options = dsh_options.validate(dsh_mode, goal_rounds, report_minutes,dsh_agent,dsh_permission)
     ws_mode = str(workspace_mode).strip() if workspace_mode is not None else ""
     ws_mode = ws_mode or None
     if ws_mode is not None and ws_mode not in WORKSPACE_MODES:
@@ -2173,6 +2179,9 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
             continuation[did] = fields
             if row["executor"] == "codex" and native and sid and row["native_turn_id"]:
                 codex_context.action_fields(fields, row, traces[did], now_ms())
+            if row["executor"]=="dsh" and native and version>=16:
+                import dsh_context
+                dsh_context.fields(fields,row,traces[did])
             workdir = _resolve_lineage_workdir(db, row, traces[did])
             if (not resolve_continuations or not sid or row["status"] not in ("completed", "aborted", "failed")
                     or not workdir):
@@ -2266,10 +2275,15 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                              updated_fmt=format_time(updated), status=status, turns=[turn], tokens_used=0))
     for (_, sid), group in dsh_groups.items():
         group.sort(key=lambda item: (item[1]["started"] or 0, item[1]["created"] or 0, item[0]))
+        import dsh_context
+        dsh_context.merge(group,sid,traces)
         last_did, last_row, last_turn = group[-1]
-        status = "running" if any(turn["status"] == "running" for _, _, turn in group) else last_turn["status"]
+        status = "running" if any(turn["status"] == "running" or turn.get("dsh_external_running")
+                                  for _, _, turn in group) else last_turn["status"]
         max_updated = max(row["updated"] for _, row, _ in group)
-        updated_ms = last_row["started"] if status == "running" else max_updated
+        if last_turn.get("dsh_external"):
+            max_updated = max(max_updated, last_turn["dsh_external"][-1]["time"])
+        updated_ms = last_row["started"] if last_row["status"] == "running" else max_updated
         cwd = last_turn["cwd"]
         project_key, project_root, project, _ = repo_identity(cwd)
         model = last_turn["model"] or next((turn["model"] for _, _, turn in reversed(group) if turn.get("model")), "")

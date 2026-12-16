@@ -13,7 +13,7 @@ ACTION_TTL_MS = 240_000
 
 
 def active_compaction(db, now, sid=None):
-    query = """SELECT 1 FROM jobs WHERE executor='codex' AND context_action IS NOT NULL
+    query = """SELECT 1 FROM jobs WHERE executor IN ('codex','dsh') AND context_action IS NOT NULL
         AND json_extract(context_action,'$.state')='running'
         AND json_extract(context_action,'$.updated_ms')>?"""
     params = [now - ACTION_TTL_MS]

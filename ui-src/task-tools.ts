@@ -2,6 +2,8 @@ import { bindPicker, type PickerOption } from './picker';
 import { tr } from './language';
 
 export type DshOptions = {
+  agent?: string;
+  permission?: string;
   group: string;
   target: string;
   name: string;
@@ -28,7 +30,12 @@ type RecordTurn = {
   continue_revision?: string;
 };
 type Props = {
-  current: () => { conversation_id?: string; dsh_options?: DshOptions; dsh_defaults?: DshOptions };
+  current: () => {
+    conversation_id?: string;
+    catalog_cwd?: string;
+    dsh_options?: DshOptions;
+    dsh_defaults?: DshOptions;
+  };
   find: (id: string) => RecordTurn | undefined;
   escape: (v: unknown) => string;
   save: (args: Record<string, unknown>) => Promise<{ error?: string; queued?: number }>;
@@ -139,8 +146,9 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
           <button id="dsh-target" name="target" type="button"></button></div>
         <label class="tool-field" hidden>${tr('分组名称')}<input name="name" maxlength="80" autocomplete="off"></label>
         <p id="group-hint"></p>
-        <div id="history-action" hidden>
-          <label class="tools-check"><input type="checkbox" id="regroup-history" aria-describedby="regroup-scope">${tr('同时整理历史派单')}</label>
+        <div id="history-action">
+          <button type="button" id="regroup-history" aria-describedby="regroup-scope">${tr('整理历史派单')}</button>
+          <p id="history-status" role="status"></p>
           <p id="regroup-scope">${
             global
               ? tr('只整理一次，按项目归类所有对话的历史派单。')
@@ -149,6 +157,12 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
         </div>
       </section>
       <section class="tool-section">
+        <div class="tool-field"><label for="dsh-agent">${tr('Agent 模式')}</label>
+          <button type="button" name="agent" id="dsh-agent"></button></div>
+        <div class="tool-field"><label for="dsh-permission">${tr('审查权限')}</label>
+          <button type="button" name="permission" id="dsh-permission"></button></div>
+        <p>${tr('仅用于新会话。续派沿用已有模式和权限，受派单范围限制。')}</p>
+        <p data-bridge-status></p>
         <div class="tool-field"><label for="dsh-mode">${modeLabel}</label>
           <button id="dsh-mode" name="mode" type="button"></button></div>
         <div class="goal-fields" hidden><label class="tool-field">${tr('最大轮数')}<input type="number" inputmode="numeric" required min="1" max="1000" name="rounds"></label>
@@ -164,8 +178,83 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
     const target = field('target') as HTMLButtonElement;
     const mode = field('mode') as HTMLButtonElement;
     const name = field('name') as HTMLInputElement;
-    const history = form.querySelector<HTMLInputElement>('#regroup-history')!;
-    history.checked = false;
+    const history = form.querySelector<HTMLButtonElement>('#regroup-history')!;
+    const status = form.querySelector<HTMLElement>('#history-status')!;
+    let action = 'preview',
+      batch = '',
+      skipped = 0;
+    const scope = global ? '' : conversation_id;
+    const memo = 'monitor.history.' + (scope || 'global');
+    try {
+      batch = sessionStorage.getItem(memo) || '';
+      if (batch) action = 'status';
+    } catch {}
+    const organize = async () => {
+      if ((!global && !scope) || (scope && current().conversation_id !== scope) || !dialog.open || id !== seq)
+        return;
+      history.disabled = true;
+      try {
+        const result = await call('organize_dsh_history', {
+          action,
+          batch,
+          conversation_id: scope || '',
+          cwd: global ? '' : state.catalog_cwd || '',
+        });
+        if (id !== seq || !dialog.open) return;
+        batch = String(result.batch || '');
+        if (result.state === 'preview') {
+          skipped = Number(result.skipped || 0);
+          status.textContent = tr('可整理 {0} 个，跳过 {1} 个。', result.count, skipped);
+          action = result.count ? 'submit' : 'preview';
+          history.textContent = result.count ? tr('确认整理') : tr('重新预览');
+        } else if (result.state === 'pending') {
+          action = 'status';
+          try {
+            sessionStorage.setItem(memo, batch);
+          } catch {}
+          history.textContent = tr('查看进度');
+          status.textContent = tr('已排队，等待 DSH 桌面端处理。');
+          setTimeout(() => {
+            if (action === 'status' && !history.disabled) void organize();
+          }, 3500);
+        } else {
+          try {
+            sessionStorage.removeItem(memo);
+          } catch {}
+          const labels: Record<string, string> = {
+            manual: tr('手动分组'),
+            pending: tr('待处理'),
+            directory: tr('目录变化'),
+            membership: tr('归属变化'),
+            renamed: tr('已改名'),
+            changed: tr('已变化'),
+            unavailable: tr('不可用或运行中'),
+          };
+          const detail = Object.entries(result.reasons || {})
+            .map(([k, n]) => (labels[k] || k) + ' ' + n)
+            .join(' · ');
+          status.textContent =
+            tr(
+              '已整理 {0} 个，跳过 {1} 个，失败 {2} 个。',
+              result.success,
+              skipped + Number(result.skipped || 0),
+              result.failed,
+            ) +
+            ' ' +
+            detail;
+          action = result.failed ? 'retry' : 'preview';
+          history.textContent = result.failed ? tr('重试失败项') : tr('重新预览');
+        }
+      } catch (e) {
+        status.textContent = error(e);
+        action = 'preview';
+        history.textContent = tr('重新预览');
+      } finally {
+        history.disabled = false;
+      }
+    };
+    history.onclick = () => void organize();
+    if (action === 'status') void organize();
     const submit = form.querySelector<HTMLButtonElement>('[type="submit"]')!;
     for (const [key, v] of Object.entries(opt)) if (field(key)) field(key).value = String(v);
     bindPicker(
@@ -181,6 +270,30 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
         { value: 'goal', label: tr('长期目标') },
       ],
     );
+    const labels: Record<string, string> = {
+      standard: tr('标准模式'),
+      chat: tr('聊天模式'),
+      ptc: 'PTC',
+      minimal: tr('极简模式'),
+      cordis: tr('创造模式'),
+      'read-only': tr('仅可查看'),
+      'workspace-write': tr('工作区内修改'),
+      'danger-full-access': tr('完全权限'),
+      auto: tr('自动审查 EXP'),
+    };
+    const choices: Record<string, PickerOption[]> = {};
+    const refresh = ['agent', 'permission'].map((key) => {
+      const btn = field(key) as HTMLButtonElement;
+      const title = key === 'agent' ? tr('Agent 模式') : tr('审查权限');
+      const initial = key === 'agent' ? tr('跟随 DSH') : tr('跟随当前配置');
+      choices[key] = [{ value: '', label: initial }];
+      return bindPicker(
+        btn,
+        () => title,
+        () => choices[key],
+        () => btn.value || initial,
+      );
+    });
     let workspaces: PickerOption[] = [];
     let loading = true,
       workspaceError = '',
@@ -196,9 +309,6 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
       const named = group.value === 'named',
         existing = group.value === 'existing',
         goal = mode.value === 'goal';
-      const project = group.value === 'project';
-      form.querySelector<HTMLElement>('#history-action')!.hidden = !project;
-      if (!project) history.checked = false;
       name.parentElement!.hidden = !named;
       name.required = named;
       target.parentElement!.hidden = !existing;
@@ -222,6 +332,14 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
     void call('list_dsh_workspaces', { conversation_id: conversation_id || '' })
       .then((data) => {
         if (id !== seq) return;
+        form.querySelector<HTMLElement>('[data-bridge-status]')!.textContent = data.bridge
+          ? tr('DSH 桌面桥接已连接')
+          : tr('未加载 DSH 桌面桥接');
+        for (const key of ['agent', 'permission']) {
+          for (const value of (data[key + 's'] as string[]) || [])
+            choices[key].push({ value, label: labels[value] || value });
+        }
+        refresh.forEach((fn) => fn());
         const rows = (data.workspaces as { title: string; path: string; id: string }[]) || [];
         workspaces = rows.map((w) => ({ value: w.id, label: w.title, detail: w.path }));
       })
@@ -238,6 +356,8 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
       e.preventDefault();
       if (id !== seq || submit.disabled || current().conversation_id !== conversation_id) return;
       const settings = {
+        agent: field('agent').value,
+        permission: field('permission').value,
         group: field('group').value,
         target: target.value,
         name: field('name').value,
@@ -246,29 +366,12 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
         minutes: field('minutes').disabled ? opt.minutes : Number(field('minutes').value),
       };
       saving = submit.disabled = true;
-      const regroup = group.value === 'project' && history.checked;
-      const { error: failure, queued } = await save({
-        ...(global ? { dsh_defaults: settings } : { chat_dsh: settings }),
-        ...(regroup ? { regroup_history: true } : {}),
-      });
+      const { error: failure } = await save(global ? { dsh_defaults: settings } : { chat_dsh: settings });
       if (id !== seq || !dialog.open) return;
-      if (failure || (regroup && typeof queued !== 'number')) {
+      if (failure) {
         saving = false;
         update();
-        message.textContent = failure || tr('请重新加载 Monitor MCP 后再整理历史派单。');
-      } else if (regroup) {
-        const summary = !queued
-          ? tr('没有需要整理的历史会话。')
-          : queued === 1
-            ? tr('已提交 1 个历史会话，DSH 桌面端运行时会更新侧栏。')
-            : tr('已提交 {0} 个历史会话，DSH 桌面端运行时会更新侧栏。', queued);
-        show(
-          tr('设置已保存'),
-          `<p role="status">${esc(summary)}</p><button type="button" class="primary">${tr('知道了')}</button>`,
-        );
-        const done = body.querySelector('button')!;
-        done.onclick = () => dialog.close();
-        done.focus({ preventScroll: true });
+        message.textContent = failure;
       } else dialog.close();
     };
   }
