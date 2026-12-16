@@ -88,7 +88,7 @@ async function regroup(registry, pending, items, summaries) {
 }
 
 // WorkspaceRegistry belongs to the desktop host. Its mutations also notify the live sidebar.
-async function drain(ctx, pending, failures) {
+async function drain(ctx, pending, failures, changed) {
   const names = await readdir(pending).catch(error => {
     if (error.code === 'ENOENT') return [];
     throw error;
@@ -109,6 +109,7 @@ async function drain(ctx, pending, failures) {
       if (history.test(name)) {
         summaries ??= (await ctx.sessionController.list({}, new AbortController().signal)).items;
         const stats=await regroup(ctx.workspaceRegistry, pending, req, summaries);
+        if (stats.success) changed();
         await saveOrigin(join(dirname(pending),'results',name),stats);
         await unlink(file);
         failures.delete(name);
@@ -126,6 +127,7 @@ async function drain(ctx, pending, failures) {
         for (const folder of ['origins','live']) {
           await unlink(join(dirname(pending),folder,session+'.json')).catch(e=>{if(e.code!=='ENOENT')throw e});
         }
+        changed();
         ctx.emit('api-session/removed', session);
         await unlink(file);
         failures.delete(name);
@@ -179,6 +181,7 @@ async function drain(ctx, pending, failures) {
         await workspace.attachSession(session);
       }
       await saveOrigin(origin, {target,label,conversation:req.conversation,dispatch:req.dispatch,chat:req.chat});
+      changed();
       if (!summary.title) {
         const info=await ctx.sessionController.projections?.({sessionId:session},new AbortController().signal).catch(()=>null);
         const title=info?.values?.title || info?.values?.sessionTitle || req.summary;
@@ -195,14 +198,16 @@ async function drain(ctx, pending, failures) {
   }
 }
 
-export async function apply(ctx) {
+export async function apply(ctx, refresh) {
   const pending = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'antigravity-monitor', 'pending');
   const failures = new Map();
   let timer;
   let stopped = false;
   async function poll() {
     try {
-      await drain(ctx, pending, failures);
+      let changed = false;
+      await drain(ctx, pending, failures, () => { changed = true; });
+      if (!stopped) await refresh?.(changed);
     } catch (error) {
       console.warn('Antigravity workspace grouping:', String(error));
     } finally {
