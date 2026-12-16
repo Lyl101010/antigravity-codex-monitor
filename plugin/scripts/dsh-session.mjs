@@ -5,6 +5,7 @@ import { join, isAbsolute } from 'node:path';
 import { watchSteer } from './dsh-steer.mjs';
 import { watchChanges } from './dsh-file-changes.mjs';
 import { resolveModelTarget } from './dsh-effort.mjs';
+import { scopeCompaction, withdrawRejected } from './dsh-compaction.mjs';
 import { driveGoal } from './dsh-goal.mjs';
 import { bridgeQuestion } from './dsh-questions.mjs';
 
@@ -170,6 +171,7 @@ export async function runNative(ctx, r, send, signal) {
     )
       throw Error('Dispatch already accepted. Refresh the session.');
     if (r.action === 'compact') {
+      stops.push(scopeCompaction(ctx, agent));
       if (
         !Number.isSafeInteger(r.afterSeq) ||
         r.afterSeq > session.seq ||
@@ -231,7 +233,9 @@ export async function runNative(ctx, r, send, signal) {
             ? ['high', 'low']
             : ['max', 'high', 'medium']),
       ].find((x) => efforts.includes(x));
+    stops.push(scopeCompaction(ctx, agent, target, info));
     agent.model.select({ ...target, ...(effort ? { reasoningEffort: effort } : {}) });
+    const selected = agent.model.current() || target;
     send({
       type: 'session',
       sessionId: id,
@@ -303,10 +307,14 @@ export async function runNative(ctx, r, send, signal) {
       reason,
       endSeq,
       accepted = false,
+      switchRejected = false,
       failure;
     stops.push(
       ctx.on('agent/error', ({ agent: a, error }) => {
-        if (a === agent && own && !ended) failure = String(error);
+        if (a === agent && own && !ended) {
+          failure = String(error);
+          switchRejected = error?.code === 'MODEL_SWITCH_COMPACTION_FAILED';
+        }
       }),
     );
     stops.push(
@@ -362,7 +370,13 @@ export async function runNative(ctx, r, send, signal) {
     else
       agent.followup({ id: randomUUID(), role: 'user', content, source: { kind: 'user', rpcId: r.request } });
     await agent.whenIdle();
+    const rejected =
+      !accepted &&
+      switchRejected &&
+      !signal.aborted &&
+      (await withdrawRejected(controller, agent, r.request, selection, selected));
     await ctx.get('sessions').flush(session);
+    if (rejected) send({ type: 'rejected', request: r.request, sessionId: id });
     usage(ctx, session, send);
     if (!accepted || !reason)
       throw Error(failure || 'Dispatch not confirmed. Check native history before retrying.');

@@ -203,6 +203,17 @@ def project(trace, row, now):
             dsh_delivery="accepted", prompt_received=True, _ack_forwarded=True, dsh_user_seq=row.get("seq")
         )
         return True
+    if row.get("type") == "rejected":
+        if (
+            not trace.get("dsh_request")
+            or row.get("request") != trace["dsh_request"]
+            or not row.get("sessionId")
+            or trace.get("dsh_delivery") != "opened"
+            or trace.get("prompt_received")
+        ):
+            return False
+        trace["dsh_delivery"] = "rejected"
+        return True
     if row.get("type") == "context":
         used = row.get("projectedTokens", row.get("pressureTokens"))
         window = row.get("contextWindow")

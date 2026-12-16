@@ -143,7 +143,7 @@ def capture_final_question(trace, record, item=None):
 
 def project_event(trace, record, stamp, *, detect_final=True):
     kind = record.get("type")
-    if kind in ("context", "accepted"):
+    if kind in ("context", "accepted", "rejected"):
         return dsh_native.project(trace,record,stamp)
     if kind == "session":
         trace["session_id"] = record.get("sessionId", "")

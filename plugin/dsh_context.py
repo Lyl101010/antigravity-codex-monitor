@@ -122,7 +122,7 @@ def fields(target, row, trace):
     for key in ("dsh_agent", "dsh_permission", "dsh_delivery", "dsh_context", "transport_kind"):
         if trace.get(key):
             target[key] = trace[key]
-    if not trace.get("dsh_request") or not trace.get("session_id"):
+    if trace.get("dsh_delivery") == "rejected" or not trace.get("dsh_request") or not trace.get("session_id"):
         return
     item = json.loads(row["context_action"] or "{}")
     if item.get("state") == "running" and routing.now_ms() - item["updated_ms"] > codex_context.ACTION_TTL_MS:
