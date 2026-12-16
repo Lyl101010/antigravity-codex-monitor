@@ -382,7 +382,15 @@ def install_locked(args, target, config=None, *, protected=()):
         if expected:
             verify(argparse.Namespace(target_dir=target, python=py['path'], panel_only=True))
         dsh_groups.publish_desktop(change)
-        configure_followup_sidecar(target, service_env.get('ANTIGRAVITY_MONITOR_FOLLOWUP_MODE'))
+        try:
+            configure_followup_sidecar(target, service_env.get('ANTIGRAVITY_MONITOR_FOLLOWUP_MODE'))
+        except BaseException:
+            if change and change[0].read_bytes() == change[2]:
+                if change[1] is None:
+                    change[0].unlink()
+                else:
+                    dsh_groups.atomic_write(change[0], change[1])
+            raise
 
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=f'.{target.name}-') as staging:
         staged = Path(staging)/'plugin'

@@ -60,118 +60,119 @@ def request_title(workspace_id, previous, title):
 GROUP_START = "# BEGIN antigravity-codex-monitor workspace groups"
 GROUP_END = "# END antigravity-codex-monitor workspace groups"
 PLUGIN_ENTRY_ID = "antigravity-monitor-workspaces"
-_MONITOR_ID_LINE = re.compile(r"^(?:id|'id'|\"id\")[ \t]*:[ \t]*['\"]?" + re.escape(PLUGIN_ENTRY_ID) + r"['\"]?[ \t]*(?:#.*)?$")
+if __package__:
+    from ._yaml import Document, YAMLError
+else:
+    from _yaml import Document, YAMLError
 
 
-def _is_monitor_plugin_item(item_lines, child_indent):
-    first = re.match(r"^" + re.escape(child_indent) + r"-([ \t]+)(.*)$", item_lines[0].rstrip("\r\n"))
-    if not first:
-        return False
-    if _MONITOR_ID_LINE.match(first.group(2)):
-        return True
-    key_prefix = " " * (len(child_indent) + 1 + len(first.group(1)))
-    return any(line.startswith(key_prefix) and not line[len(key_prefix):len(key_prefix) + 1].isspace()
-               and _MONITOR_ID_LINE.match(line[len(key_prefix):].rstrip("\r\n")) for line in item_lines[1:])
+def _parse(text):
+    try:
+        doc = Document(text)
+        node = doc.get_single_node()
+        if node and node.id != "sequence" and not (node.id == "scalar" and node.value == ""):
+            raise ValueError("cordis.patch.yml: expected a list of patches")
+        return node if node and node.id == "sequence" else None
+    except (YAMLError, RecursionError) as error:
+        raise ValueError("cordis.patch.yml: cannot safely parse desktop patches") from error
 
 
-def _strip_monitor_insert_children(lines):
-    indents = [m.group(1) for line in lines if (m := re.match(r"^([ \t]+)-(?:[ \t]|$)", line))]
-    if not indents:
-        return lines
-    child_indent = min(indents, key=len)
-    item_start = re.compile(r"^" + re.escape(child_indent) + r"-(?:[ \t]|$)")
-    leading = []
-    children = []
-    current = None
-    for line in lines:
-        if item_start.match(line):
-            current = [line]
-            children.append(current)
-        elif current is None:
-            leading.append(line)
+def _mapping(node):
+    if node.id != "mapping":
+        return {}
+    fields = {k.value: v for k, v in node.value if k.id == "scalar"}
+    if len(fields) != len(node.value):
+        raise ValueError("cordis.patch.yml: ambiguous patch keys")
+    return fields
+
+
+def _entries(root):
+    for row in root.value if root else ():
+        fields = _mapping(row)
+        children = fields.get("insert")
+        if children and children.id == "sequence":
+            for item in children.value:
+                fields = _mapping(item)
+                if fields.get("id") and fields["id"].value == PLUGIN_ENTRY_ID:
+                    yield row, children, item, getattr(fields.get("name"), "value", "")
+
+
+def _end(node):
+    # Block collections end at the next token, past unrelated comments.
+    if node.id == "scalar" or node.flow_style or not node.value:
+        return node.end_mark.index
+    return _end(node.value[-1][1] if node.id == "mapping" else node.value[-1])
+
+
+def _remove(text, seq, node):
+    a, b = node.start_mark.index, _end(node)
+    if not seq.start_mark.index <= a < b <= seq.end_mark.index:
+        raise ValueError("cordis.patch.yml: aliased plugin entry")
+    if seq.flow_style:
+        comma = re.match(r"[ \t\r\n]*,", text[b:])
+        if comma:
+            b += comma.end()
+    else:
+        prefix = text[:a]
+        dash = re.search(r"(?m)^[ \t]*-[ \t]*(?:\r?\n[ \t]*)?\Z", prefix)
+        if not dash:
+            raise ValueError("cordis.patch.yml: ambiguous list item")
+        a = dash.start()
+    rest = re.match(r"[ \t]*\r?\n", text[b:])
+    if rest:
+        b += rest.end()
+    # Keep standalone user comments between fields.
+    notes = "".join(line for line in text[a:b].splitlines(True) if line.lstrip().startswith("#"))
+    return text[:a] + notes + text[b:]
+
+
+def _clean(text):
+    start, end = re.escape(GROUP_START), re.escape(GROUP_END)
+    marker = re.compile(r"(?m)(?:^[ \t]*|(?<=\[) )(" + start + "|" + end +
+                        r")(?: \(flow\))?[ \t]*(?:\r?\n|$)|(?<=\])[ \t]+" + end + r" \(flow\)(?=\r?$)")
+    # Do not interpret comment-like text in literal scalars as delimiters.
+    root = _parse(text)
+    if not root or PLUGIN_ENTRY_ID not in text and GROUP_START not in text:
+        return text
+    spans = []
+    def collect(node, seen):
+        if id(node) in seen:
+            return
+        seen.add(id(node))
+        if node.id == "scalar":
+            spans.append((node.start_mark.index, node.end_mark.index))
+        elif node.id == "sequence":
+            for v in node.value:
+                collect(v, seen)
         else:
-            current.append(line)
-    kept = [item for item in children if not _is_monitor_plugin_item(item, child_indent)]
-    if not kept:
-        return None
-    if len(kept) == len(children):
-        return lines
-    return [*leading, *(line for item in kept for line in item)]
-
-
-def _strip_monitor_flow_list(body):
-    out = []
-    for line in body.splitlines(keepends=True):
-        eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
-        stripped = line[:-len(eol)] if eol else line
-        core = stripped.rstrip()
-        has_comma = core.endswith(",")
-        candidate = core[:-1].rstrip() if has_comma else core
-        try:
-            parsed = json.loads(candidate)
-        except ValueError:
-            out.append(line)
-            continue
-        if (isinstance(parsed, dict) and list(parsed.keys()) == ["insert"]
-                and isinstance(parsed["insert"], list)):
-            remaining = [entry for entry in parsed["insert"]
-                         if not (isinstance(entry, dict) and entry.get("id") == PLUGIN_ENTRY_ID)]
-            if len(remaining) == len(parsed["insert"]):
-                out.append(line)
-            elif remaining:
-                out.append(json.dumps({"insert": remaining}, ensure_ascii=False) + ("," if has_comma else "") + eol)
-            continue
-        out.append(line)
-    return "".join(out)
-
-
-def _strip_monitor_block_body(body):
-    lines = body.splitlines(keepends=True)
-    indents = [m.group(1) for line in lines if (m := re.match(r"^([ \t]*)-(?:[ \t]|$)", line))]
-    if not indents:
-        return body
-    base_indent = min(indents, key=len)
-    item_start = re.compile(r"^" + re.escape(base_indent) + r"-(?:[ \t]|$)")
-    insert_block = re.compile(r"^" + re.escape(base_indent) + r"-[ \t]+insert[ \t]*:[ \t]*(?:#.*)?$")
-    insert_flow = re.compile(r"^(" + re.escape(base_indent) + r"-[ \t]+insert[ \t]*:[ \t]*)(\[.*\])([ \t]*(?:#.*)?)$")
-    leading = []
-    items = []
-    current = None
-    for line in lines:
-        if item_start.match(line):
-            current = [line]
-            items.append(current)
-        elif current is None:
-            leading.append(line)
+            for k, v in node.value:
+                collect(k, seen)
+                collect(v, seen)
+    collect(root, set())
+    marks = [m for m in marker.finditer(text) if not any(a <= m.start() < b for a,b in spans)]
+    for _ in range(64):
+        entry = next(_entries(root), None)
+        if not entry:
+            break
+        row, children, item, path = entry
+        owned = isinstance(path, str) and path.replace("\\", "/").endswith(("/monitor-view/host.mjs", "/dsh-workspaces.mjs"))
+        if not owned and not (any(GROUP_START in m[0] for m in marks) and
+                              any(GROUP_END in m[0] for m in marks) and
+                              (not path or str(path).endswith("/host.mjs"))):
+            raise ValueError("cordis.patch.yml: conflicting antigravity-monitor-workspaces registration")
+        if len(children.value) == 1:
+            if len(row.value) != 1:
+                raise ValueError("cordis.patch.yml: mixed insert operation")
+            text = _remove(text, root, row)
         else:
-            current.append(line)
-    kept = []
-    for item in items:
-        head = item[0].rstrip("\r\n")
-        eol = item[0][len(head):]
-        if insert_block.match(head):
-            remaining = _strip_monitor_insert_children(item[1:])
-            if remaining is None:
-                continue
-            kept.append([item[0], *remaining])
-        elif flow := insert_flow.match(head):
-            try:
-                parsed = json.loads(flow.group(2))
-            except ValueError:
-                kept.append(item)
-                continue
-            if isinstance(parsed, list):
-                remaining = [entry for entry in parsed
-                             if not (isinstance(entry, dict) and entry.get("id") == PLUGIN_ENTRY_ID)]
-                if len(remaining) == len(parsed):
-                    kept.append(item)
-                elif remaining:
-                    kept.append([flow.group(1) + json.dumps(remaining, ensure_ascii=False) + flow.group(3) + eol, *item[1:]])
-                continue
-            kept.append(item)
-        else:
-            kept.append(item)
-    return "".join([*leading, *(line for item in kept for line in item)])
+            text = _remove(text, children, item)
+        root = _parse(text)
+    if next(_entries(root), None):
+        raise ValueError("cordis.patch.yml: too many duplicate registrations")
+    spans.clear()
+    if root:
+        collect(root, set())
+    return marker.sub(lambda m: m[0] if any(a <= m.start() < b for a,b in spans) else "", text)
 
 
 def insert_desktop_group(text, plugin, newline):
@@ -232,16 +233,14 @@ def desktop_change(plugin, enable=True, *, data_home=None):
     except UnicodeError as exc:
         raise ValueError(localize("请将 DSH 配置保存为 UTF-8 或带 BOM 的 UTF-16：{0}", patch)) from exc
     newline = "\r\n" if "\r\n" in text else "\n"
-    start, end = re.escape(GROUP_START), re.escape(GROUP_END)
-    clean = re.sub(r"(?m) ?" + start + r" \(flow\)\r?\n([\s\S]*?)^" + end + r" \(flow\)(?:\r?\n|$)",
-                   lambda match: _strip_monitor_flow_list(match.group(1)), text)
-    clean = re.sub(r"(?m)^" + start + r"\r?\n([\s\S]*?)^" + end + r"(?:\r?\n|$)",
-                   lambda match: _strip_monitor_block_body(match.group(1)), clean)
+    clean = _clean(text)
     if not enable and clean == text:
         return patch, original, raw
     result = insert_desktop_group(clean, plugin, newline) if enable else clean
     if not enable and not any(s.strip() and not s.lstrip().startswith("#") for s in result.splitlines()):
         result = result.rstrip() + newline + "[]" + newline
+    if len(list(_entries(_parse(result)))) != int(enable):
+        raise ValueError("cordis.patch.yml: invalid Monitor registration count")
     return patch, original, bom + result.encode(encoding)
 
 
@@ -252,6 +251,14 @@ def publish_desktop(change):
     if (patch.read_bytes() if patch.exists() else None) != original:
         raise RuntimeError(localize("DSH 配置在安装期间发生了变化，请重试：{0}", patch))
     if result != (original or b""):
+        if original:
+            folder = patch.parents[2] / "antigravity-monitor" / "backups"
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            backup = folder / ("desktop-" + hashlib.sha256(original).hexdigest() + ".yml")
+            if not backup.exists():
+                atomic_write(backup, original)
+            if backup.read_bytes() != original or patch.read_bytes() != original:
+                raise RuntimeError("cordis.patch.yml: backup or source changed")
         atomic_write(patch, result)
     return True
 
