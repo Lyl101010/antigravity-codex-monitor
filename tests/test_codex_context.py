@@ -99,6 +99,15 @@ class ContextPanelTests(unittest.TestCase):
   }
 """)
         self.assertEqual(exercise_panel(ROOT / "plugin/ui/app.html", host + MANUAL_PAGE), "passed")
+        dsh_page = MANUAL_PAGE.replace("t.native_session_id='native';", """
+  t.executor=first.executor=state.route_executor='dsh';
+  t.dsh_delivery='accepted';t.dsh_agent='ptc';t.dsh_permission='read-only';
+  t.dsh_external=[{seq:10,prompt:'external prompt',reply:'external reply',status:'completed'}];
+  t.native_session_id='native';""").replace("t.codex_context","t.dsh_context").replace(
+            "t.executor='dsh';push();await until(()=>bar.hidden,'hide for DSH');",
+            "check(q('.dsh-external').textContent.includes('external reply'),'synced reply');")
+        self.assertEqual(exercise_panel(ROOT / "plugin/ui/app.html",
+            host.replace("compact_codex_context","compact_dsh_context")+dsh_page), "passed")
 
 
 MANUAL_PAGE = r"""

@@ -1,3 +1,4 @@
+import { startBridge } from './bridge.mjs';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -36,8 +37,26 @@ export async function apply(ctx) {
         kind: 'exact',
         auth: 'required',
         async resource(_request, peer) {
-          if (peer?.principal?.kind !== 'owner') return new Response(null, { status: 403 });
-          const sources = await snapshot();
+          const principal = peer?.principal;
+          if (!principal) return new Response(null, { status: 403 });
+          let sources = await snapshot();
+          if (principal.kind !== 'owner') {
+            const access = scope.get('remoteAccess');
+            if (!access?.snapshotFor) return new Response(null, { status: 403 });
+            const grants = access.snapshotFor(principal).grants || [];
+            const allowed = (kind, id) =>
+              grants.some(
+                (g) =>
+                  g.resource.kind === kind &&
+                  g.resource.id === id &&
+                  g.actions.some((name) => /(?:^|[.:/])(?:list|read|events|follow|projections)$/.test(name)),
+              );
+            sources = Object.fromEntries(
+              Object.entries(sources)
+                .filter(([id, v]) => allowed('session', id) && v.target && allowed('workspace', v.target))
+                .map(([id, v]) => [id, { target: v.target }]),
+            );
+          }
           const assignments = Object.entries(sources)
             .filter(([, v]) => v.target)
             .map(([id, v]) => [id, v.target]);
@@ -47,4 +66,11 @@ export async function apply(ctx) {
     );
   });
   await groupSessions(ctx);
+  // Preset discovery must run after the Cordis loader settles.
+  if (ctx.get?.('loader'))
+    void ctx
+      .get('loader')
+      .await()
+      .then(() => startBridge(ctx))
+      .catch((e) => console.warn('Monitor bridge', String(e)));
 }

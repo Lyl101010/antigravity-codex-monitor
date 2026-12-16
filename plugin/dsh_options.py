@@ -10,7 +10,7 @@ from urllib.request import url2pathname
 import dsh_groups
 from monitor_language import localize
 
-DEFAULT = dict(group="original", target="", name="", mode="normal", rounds=10, minutes=0)
+DEFAULT = dict(group="original", target="", name="", mode="normal", rounds=10, minutes=0, agent="", permission="")
 
 
 def migrate(db):
@@ -58,7 +58,10 @@ def groups():
         return []
 
 
-def validate(mode, rounds, minutes):
+def validate(mode, rounds, minutes, agent=None, permission=None):
+    for key, value in (("agent", agent), ("permission", permission)):
+        if value is not None and (not isinstance(value,str) or (value and not re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,96}",value))):
+            raise ValueError("Invalid DSH " + key)
     if mode is not None and mode not in ("normal", "goal"):
         raise ValueError(localize("请选择普通任务或长期目标"))
     if rounds is not None and (type(rounds) is not int or not 1 <= rounds <= 1000):
@@ -66,7 +69,7 @@ def validate(mode, rounds, minutes):
     if minutes is not None and (type(minutes) is not int or not 0 <= minutes <= 1440):
         raise ValueError(localize("回报间隔应为 0 到 1440 分钟"))
     return {
-        key: val for key, val in dict(mode=mode, rounds=rounds, minutes=minutes).items() if val is not None
+        key: val for key, val in dict(mode=mode, rounds=rounds, minutes=minutes, agent=agent, permission=permission).items() if val is not None
     }
 
 
@@ -74,7 +77,7 @@ def save(db, owner, values):
     if not isinstance(values, dict) or values.keys() - DEFAULT.keys():
         raise ValueError("Invalid DSH options")
     opts = {**preferences(db, owner), **values}
-    validate(opts["mode"], opts["rounds"], opts["minutes"])
+    validate(opts["mode"], opts["rounds"], opts["minutes"],opts["agent"],opts["permission"])
     if any(type(opts[k]) is not type(DEFAULT[k]) for k in DEFAULT):
         raise ValueError("Invalid DSH option type")
     choice = opts["group"]
@@ -93,6 +96,8 @@ def freeze(db, job, executor, retry):
     row = db.execute("SELECT request,config FROM dsh_tasks WHERE id=?", (job["id"],)).fetchone()
     request = json.loads(row[0]) if row else {}
     if executor != "dsh":
+        if request.get("agent") or request.get("permission"):
+            raise ValueError(localize("Agent 模式和审查权限仅适用于 DSH。"))
         if request.get("mode") == "goal":
             raise ValueError(localize("长期目标仅适用于 DSH，请先切换执行器"))
         return
@@ -100,6 +105,8 @@ def freeze(db, job, executor, retry):
         db.execute("UPDATE dsh_tasks SET control=NULL WHERE id=?", (job["id"],))
         return
     opts = {**preferences(db, job["conversation"]), **request}
+    if job["parent_dispatch_id"] or job["resume"]:
+        opts.update(agent="",permission="")
     if job["parent_dispatch_id"]:
         parent = db.execute("SELECT trace FROM jobs WHERE id=?", (job["parent_dispatch_id"],)).fetchone()
         goal = json.loads(parent[0]).get("goal") if parent else None

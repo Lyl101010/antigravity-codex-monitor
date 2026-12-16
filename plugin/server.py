@@ -93,7 +93,12 @@ def _fingerprint(limit, session_id, dispatch_id, context=None, conversation=""):
     args = (session_id, dispatch_id) if session_id or dispatch_id else ()
     files = (dashboard_server_loader.conversation_fingerprint(conversation, *args) if conversation
              else dashboard_server_loader.compute_fingerprint(*args))
-    return hashlib.sha256(json.dumps([limit, session_id, dispatch_id, files, context]).encode("ascii")).hexdigest()
+    import dsh_groups
+    try:
+        live_stamp = (dsh_groups.home()/"antigravity-monitor/live").stat().st_mtime_ns
+    except OSError:
+        live_stamp = None
+    return hashlib.sha256(json.dumps([limit, session_id, dispatch_id, files, context,live_stamp]).encode("ascii")).hexdigest()
 
 
 def _state_limit(limit, conversation):
@@ -197,6 +202,8 @@ def open_codex_monitor(
     workspace_mode: Annotated[
         str | None, Field(description="Suggestion for Git writes in Auto only. Use 'worktree' for parallel or risky work. 'in-place', 'auto' or null allow in-place edits only when idle. Fixed workspace settings are respected.")
     ] = None,
+    dsh_agent: Annotated[str | None, Field(description="Optional DSH Agent preset ID for a new session.")] = None,
+    dsh_permission: Annotated[str | None, Field(description="Explicitly authorized DSH permission preset for a new session, within mode limits.")] = None,
     dsh_mode: Annotated[Literal["normal", "goal"] | None, Field(description="DSH only. Use goal for an explicitly requested /goal objective, normal for one turn, null for chat settings.")] = None,
     goal_rounds: Annotated[int | None, Field(description="Maximum automatic DSH goal rounds (1-1000).")] = None,
     report_minutes: Annotated[int | None, Field(description="DSH goal progress interval in minutes, 0 disables progress events.")] = None,
@@ -208,7 +215,7 @@ def open_codex_monitor(
                                                      effort, resume_session_id, codex_speed, codex_model,
                                                      followup_mode=followup_mode, dsh_model=dsh_model,
                                                      dsh_allow_subagents=dsh_allow_subagents,
-                                                     workspace_mode=workspace_mode, dsh_mode=dsh_mode,
+                                                     workspace_mode=workspace_mode, dsh_mode=dsh_mode, dsh_agent=dsh_agent,dsh_permission=dsh_permission,
                                                      goal_rounds=goal_rounds, report_minutes=report_minutes),
                              conversation_id, cwd=cwd, followup_mode=event_followup.requested_mode(followup_mode))
     if followup_mode:
@@ -354,6 +361,37 @@ def reply_to_monitor_question(
     try:
         receipt = routing.submit_question_reply(conversation_id, dispatch_id, question_id, reply_id, answers,
             attempt_id=attempt_id, expected_question_revision=expected_question_revision, origin=origin)
+        return CallToolResult(content=[TextContent(type="text", text=receipt["delivery_state"])],
+                              structuredContent={"reply_receipt": receipt})
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))],
+                              structuredContent={"error": str(exc), "code": getattr(exc, "code", "question_reply_failed")},
+                              isError=True)
+
+
+@mcp.tool(
+    name="approve_dsh_action", title="确认 DSH 审批 / Confirm DSH approval",
+    description="Panel only. Record the user's decision for one live DSH approval.",
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
+)
+def approve_dsh_action(
+    dispatch_id: Annotated[str, Field(description="Monitor dispatch ID for the selected task.")],
+    question_id: Annotated[str, Field(description="ID of the pending user question in this dispatch.")],
+    reply_id: Annotated[str, Field(description="Stable replay key for the same question and answers.")],
+    answers: Annotated[dict | list, Field(description="Answers supplied by the user, as an object or list.")],
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
+    attempt_id: Annotated[
+        str, Field(description="Execution attempt ID from the displayed question. Empty uses the question's attempt.")
+    ] = "",
+    expected_question_revision: Annotated[
+        int | None, Field(description="Revision from the displayed question. Null skips the stale-revision check.")
+    ] = None,
+    origin: Annotated[str, Field(description="Request source: agent for an LLM call or panel for a UI action.")] = "panel",
+) -> CallToolResult:
+    try:
+        receipt = routing.submit_question_reply(conversation_id, dispatch_id, question_id, reply_id, answers,
+            attempt_id=attempt_id, expected_question_revision=expected_question_revision, origin=origin,dsh_approval=True)
         return CallToolResult(content=[TextContent(type="text", text=receipt["delivery_state"])],
                               structuredContent={"reply_receipt": receipt})
     except (ValueError, OSError, sqlite3.Error) as exc:
@@ -620,6 +658,31 @@ async def compact_codex_context(
 
 
 @mcp.tool(
+    name="compact_dsh_context",
+    title="压缩 DSH 上下文 / Compact DSH context",
+    description=("Panel-UI-only tool (visibility=['app']). Compact a selected DSH thread on user request, "
+                 "or queue or withdraw compaction at the end of the current dispatch."),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+)
+async def compact_dsh_context(
+    conversation_id: Annotated[str, Field(description="Antigravity conversation that owns the selected task.")],
+    dispatch_id: Annotated[str, Field(description="Monitor dispatch ID of the latest task for this DSH thread.")],
+    session_id: Annotated[str, Field(description="Native DSH thread ID from the selected task.")],
+    turn_id: Annotated[str, Field(description="Expected native DSH turn ID to reject stale actions.")],
+    action: Annotated[Literal["start", "queue", "cancel"], Field(
+        description="Start on an idle thread, queue until the running task finishes, or cancel a queued request.")],
+) -> CallToolResult:
+    import dsh_context
+    try:
+        result = await asyncio.to_thread(dsh_context.request, conversation_id, dispatch_id, session_id, turn_id, action)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        result = {"error": str(exc)}
+    return CallToolResult(content=[TextContent(type="text", text=result.get("error") or localize("已处理压缩请求"))],
+                          structuredContent=result, isError="error" in result)
+
+
+@mcp.tool(
     name="export_monitor_logs", title="导出会话记录 / Export local logs",
     description="Panel only. Write a local ZIP for this conversation or all its dispatches in the selected native session.",
     meta=APP_ONLY_META,
@@ -641,6 +704,27 @@ async def export_monitor_logs(
 
 
 @mcp.tool(
+    name="organize_dsh_history", title="整理历史派单 / Group past DSH tasks",
+    description="Panel only. Preview, submit or inspect a one-time DSH project grouping batch.",
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False,"openWorldHint":False},
+)
+def organize_dsh_history(
+    action: Annotated[Literal["preview","submit","status","retry"],Field(description="History operation.")],
+    conversation_id: Annotated[str,Field(description="Current conversation. Empty for all projects.")] = "",
+    cwd: Annotated[str,Field(description="Project hint for a new conversation.")] = "",
+    batch: Annotated[str,Field(description="Preview or submitted batch token.")] = "",
+) -> CallToolResult:
+    import dsh_history
+    try:
+        data=dsh_history.manage(conversation_id,cwd,action,batch)
+        return CallToolResult(content=[],structuredContent=data)
+    except (OSError,ValueError,sqlite3.Error) as exc:
+        message=f"DSH history ({action}): {exc}"
+        return CallToolResult(content=[TextContent(type="text",text=message)],structuredContent={"error":message},isError=True)
+
+
+@mcp.tool(
     name="list_dsh_workspaces", title="DSH 工作区 / DSH workspaces",
     description="Panel only. Read native DSH workspace IDs and titles for display grouping.",
     meta=APP_ONLY_META,
@@ -649,7 +733,9 @@ async def export_monitor_logs(
 def list_dsh_workspaces(
     conversation_id: Annotated[str, Field(description="Current panel scope, empty for new-chat defaults.")] = "",
 ) -> CallToolResult:
-    return CallToolResult(content=[], structuredContent={"workspaces": dsh_options.groups()})
+    import dsh_native
+    return CallToolResult(content=[], structuredContent={"workspaces": dsh_options.groups(),**dsh_native.catalog(),
+                          "bridge": bool(dsh_native.descriptor())})
 
 
 @mcp.tool(

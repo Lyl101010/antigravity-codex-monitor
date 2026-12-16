@@ -1,4 +1,5 @@
 """Send monitor-owned sessions to the workspace registry in the DSH desktop process."""
+
 import codecs
 import json
 import hashlib
@@ -45,7 +46,9 @@ def request_title(workspace_id, previous, title):
     if not re.fullmatch(r"[a-fA-F0-9-]{36}", workspace_id):
         return
     pending = home() / "antigravity-monitor/pending"
-    content = json.dumps(dict(workspace=workspace_id, previous=previous, title=title), ensure_ascii=False).encode("utf-8")
+    content = json.dumps(
+        dict(workspace=workspace_id, previous=previous, title=title), ensure_ascii=False
+    ).encode("utf-8")
     token = hashlib.sha256(content).hexdigest()[:16]
     path = pending / f"name-{workspace_id}-{token}.json"
     try:
@@ -128,13 +131,21 @@ def _remove(text, seq, node):
 
 def _clean(text):
     start, end = re.escape(GROUP_START), re.escape(GROUP_END)
-    marker = re.compile(r"(?m)(?:^[ \t]*|(?<=\[) )(" + start + "|" + end +
-                        r")(?: \(flow\))?[ \t]*(?:\r?\n|$)|(?<=\])[ \t]+" + end + r" \(flow\)(?=\r?$)")
+    marker = re.compile(
+        r"(?m)(?:^[ \t]*|(?<=\[) )("
+        + start
+        + "|"
+        + end
+        + r")(?: \(flow\))?[ \t]*(?:\r?\n|$)|(?<=\])[ \t]+"
+        + end
+        + r" \(flow\)(?=\r?$)"
+    )
     # Do not interpret comment-like text in literal scalars as delimiters.
     root = _parse(text)
     if not root or PLUGIN_ENTRY_ID not in text and GROUP_START not in text:
         return text
     spans = []
+
     def collect(node, seen):
         if id(node) in seen:
             return
@@ -148,17 +159,26 @@ def _clean(text):
             for k, v in node.value:
                 collect(k, seen)
                 collect(v, seen)
+
     collect(root, set())
-    marks = [m for m in marker.finditer(text) if not any(a <= m.start() < b for a,b in spans)]
     for _ in range(64):
+        if root is None:
+            break
+        spans.clear()
+        collect(root, set())
+        marks = [m for m in marker.finditer(text) if not any(a <= m.start() < b for a, b in spans)]
         entry = next(_entries(root), None)
         if not entry:
             break
         row, children, item, path = entry
-        owned = isinstance(path, str) and path.replace("\\", "/").endswith(("/monitor-view/host.mjs", "/dsh-workspaces.mjs"))
-        if not owned and not (any(GROUP_START in m[0] for m in marks) and
-                              any(GROUP_END in m[0] for m in marks) and
-                              (not path or str(path).endswith("/host.mjs"))):
+        owned = isinstance(path, str) and path.replace("\\", "/").endswith(
+            ("/monitor-view/host.mjs", "/dsh-workspaces.mjs")
+        )
+        if not owned and not (
+            any(GROUP_START in m[0] and m.end() <= item.start_mark.index for m in marks)
+            and any(GROUP_END in m[0] and m.start() >= _end(item) for m in marks)
+            and (not path or str(path).endswith("/host.mjs"))
+        ):
             raise ValueError("cordis.patch.yml: conflicting antigravity-monitor-workspaces registration")
         if len(children.value) == 1:
             if len(row.value) != 1:
@@ -172,7 +192,7 @@ def _clean(text):
     spans.clear()
     if root:
         collect(root, set())
-    return marker.sub(lambda m: m[0] if any(a <= m.start() < b for a,b in spans) else "", text)
+    return marker.sub(lambda m: m[0] if any(a <= m.start() < b for a, b in spans) else "", text)
 
 
 def insert_desktop_group(text, plugin, newline):
@@ -194,18 +214,37 @@ def insert_desktop_group(text, plugin, newline):
         if value.startswith("["):
             # A trailing comma is valid even when the original flow list is empty.
             pos = offset + len(line) - len(content) + 1
-            entry = {"insert": [{"id": PLUGIN_ENTRY_ID, "name": path,
-                                 "inject": ["workspaceRegistry", "sessionController"]}]}
-            addition = newline.join((" " + GROUP_START + " (flow)", json.dumps(entry, ensure_ascii=False) + ",",
-                                     GROUP_END + " (flow)", ""))
+            entry = {
+                "insert": [
+                    {
+                        "id": PLUGIN_ENTRY_ID,
+                        "name": path,
+                        "inject": ["workspaceRegistry", "sessionController"],
+                    }
+                ]
+            }
+            addition = newline.join(
+                (
+                    " " + GROUP_START + " (flow)",
+                    json.dumps(entry, ensure_ascii=False) + ",",
+                    GROUP_END + " (flow)",
+                    "",
+                )
+            )
             return text[:pos] + addition + text[pos:]
         if re.match(r"-(?:\s|$)", value):
             indent = " " * (len(line) - len(content))
             # Insert ahead of existing entries so edits appended at EOF stay outside
             # the markers and unterminated trailing block scalars stay untouched.
-            item = (GROUP_START, indent + "- insert:", indent + f"    - id: {PLUGIN_ENTRY_ID}",
-                    indent + "      name: " + json.dumps(path, ensure_ascii=False),
-                    indent + "      inject: [workspaceRegistry, sessionController]", GROUP_END, "")
+            item = (
+                GROUP_START,
+                indent + "- insert:",
+                indent + f"    - id: {PLUGIN_ENTRY_ID}",
+                indent + "      name: " + json.dumps(path, ensure_ascii=False),
+                indent + "      inject: [workspaceRegistry, sessionController]",
+                GROUP_END,
+                "",
+            )
             return text[:offset] + newline.join(item) + text[offset:]
         if re.match(r"\.\.\.(?:\s|$)", value):
             break
@@ -218,6 +257,23 @@ def insert_desktop_group(text, plugin, newline):
     return insert_desktop_group(prefix + "[]" + newline + text[offset:], plugin, newline)
 
 
+def _peer_content(text):
+    """Compare non-Monitor values after editing, including key ordering and scalar tags."""
+
+    def snapshot(node, ancestors):
+        if id(node) in ancestors:
+            raise ValueError("cordis.patch.yml: recursive alias")
+        if node.id == "scalar":
+            return node.tag, node.value
+        trail = ancestors | {id(node)}
+        if node.id == "sequence":
+            return node.tag, tuple(snapshot(child, trail) for child in node.value)
+        return node.tag, tuple((snapshot(k, trail), snapshot(v, trail)) for k, v in node.value)
+
+    root = _parse(text)
+    return tuple(snapshot(item, set()) for item in root.value) if root else ()
+
+
 def desktop_change(plugin, enable=True, *, data_home=None):
     profile = (data_home if data_home is not None else home()) / "profiles" / "desktop"
     if not profile.is_dir():
@@ -225,11 +281,20 @@ def desktop_change(plugin, enable=True, *, data_home=None):
     patch = profile / "cordis.patch.yml"
     original = patch.read_bytes() if patch.exists() else None
     raw = original or b""
-    bom, encoding = next(((b, e) for b, e in ((codecs.BOM_UTF16_LE, "utf-16-le"),
-                         (codecs.BOM_UTF16_BE, "utf-16-be"), (codecs.BOM_UTF8, "utf-8"))
-                         if raw.startswith(b)), (b"", "utf-8"))
+    bom, encoding = next(
+        (
+            (b, e)
+            for b, e in (
+                (codecs.BOM_UTF16_LE, "utf-16-le"),
+                (codecs.BOM_UTF16_BE, "utf-16-be"),
+                (codecs.BOM_UTF8, "utf-8"),
+            )
+            if raw.startswith(b)
+        ),
+        (b"", "utf-8"),
+    )
     try:
-        text = raw[len(bom):].decode(encoding)
+        text = raw[len(bom) :].decode(encoding)
     except UnicodeError as exc:
         raise ValueError(localize("请将 DSH 配置保存为 UTF-8 或带 BOM 的 UTF-16：{0}", patch)) from exc
     newline = "\r\n" if "\r\n" in text else "\n"
@@ -241,6 +306,8 @@ def desktop_change(plugin, enable=True, *, data_home=None):
         result = result.rstrip() + newline + "[]" + newline
     if len(list(_entries(_parse(result)))) != int(enable):
         raise ValueError("cordis.patch.yml: invalid Monitor registration count")
+    if _peer_content(clean) != _peer_content(_clean(result)):
+        raise ValueError("cordis.patch.yml: unexpected change to third-party patches")
     return patch, original, bom + result.encode(encoding)
 
 

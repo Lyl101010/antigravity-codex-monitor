@@ -13,6 +13,7 @@ import time
 
 from question_detect import detect_text_question
 import dsh_control
+import dsh_native
 from executables import npm_dsh_command
 from dsh_bridge import QuestionBridge, SteerBridge
 from interaction_io import stdout_queue
@@ -99,7 +100,10 @@ def save(job, trace, status="running", *, native_session=None):
                     kind="text_question", source="text", source_event_key="final-text",
                     reply_route="continue_session", payload=[candidate])
             routing.finish_question_attempt(db, job["id"], attempt)
-            if trace.get("can_queue_compaction"):
+            if trace.get("dsh_request"):
+                import dsh_context
+                compact = dsh_context.take_queued(db,job["id"],status)
+            elif trace.get("can_queue_compaction"):
                 import manual_compaction
                 compact = manual_compaction.take_queued(db, job["id"], attempt, trace)
         if isinstance(events, EventJournal):
@@ -110,7 +114,10 @@ def save(job, trace, status="running", *, native_session=None):
     if compact:
         # The original app-server has closed and the job is committed before
         # the independent compaction turn starts. Its result cannot fail the job.
-        manual_compaction.run(job["id"], compact)
+        if trace.get("dsh_request"):
+            dsh_context.run(job["id"],compact)
+        else:
+            manual_compaction.run(job["id"], compact)
 
 
 def current_assistant_message(trace, record, item=None):
@@ -136,6 +143,8 @@ def capture_final_question(trace, record, item=None):
 
 def project_event(trace, record, stamp, *, detect_final=True):
     kind = record.get("type")
+    if kind in ("context", "accepted"):
+        return dsh_native.project(trace,record,stamp)
     if kind == "session":
         trace["session_id"] = record.get("sessionId", "")
     elif kind == "tool_call":
@@ -262,15 +271,21 @@ def run_dsh(job, trace, diagnostics, control=None):
             interval = options.get("minutes", 0) * 60
             next_report = time.monotonic() + interval
             control_sent = False
-        trace["transport_kind"] = "dsh_headless_bridge"
+        native = dsh_native.prepare(job,trace,private,env) if job.get("dsh_options") is not None else None
+        if native:
+            args, body = native
+        else:
+            args += ["-"]
+            trace["transport_kind"] = "dsh_headless_bridge"
+            body = job["prompt"].encode("utf-8")
         save(job, trace)
-        task.write(job["prompt"].encode("utf-8"))
+        task.write(body)
         task.seek(0)
         if flag.stat().st_size:
             return "aborted"
         trace["sending_prompt"] = True
         save(job, trace)
-        with subprocess.Popen(dsh_control.command([*args, "-"], flag), stdin=task, stdout=subprocess.PIPE, stderr=diagnostics, cwd=cwd,
+        with subprocess.Popen(dsh_control.command(args, flag), stdin=task, stdout=subprocess.PIPE, stderr=diagnostics, cwd=cwd,
                               env=env, start_new_session=os.name != "nt",
                               encoding="utf-8", errors="replace",
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child, dsh_control.watch(child, flag) as stopped:
@@ -341,6 +356,9 @@ def run_dsh(job, trace, diagnostics, control=None):
                         correct = False
                     if not correct:
                         raise ValueError(localize("DSH 启动目录与派单不符：期望 {0}，实际 {1}", cwd, actual))
+                    if native:
+                        trace.update(dsh_agent=record.get("agent"), dsh_permission=record.get("permission"),
+                                     dsh_origin=record.get("origin"), dsh_delivery="opened")
                     publish_session(job, trace, session)
                     if job.get("conversation"):
                         try:
@@ -351,11 +369,17 @@ def run_dsh(job, trace, diagnostics, control=None):
                             dsh_groups.enqueue(session, cwd, title, group=group, source=str(source or ""),
                                 target=options.get("target",""), name=options.get("name",""),
                                 conversation=job["conversation"], dispatch=job.get("id",""), resume=bool(job.get("resume")),
-                                chat=str(names.titles.get(job["conversation"]) or "")[:100])
+                                chat=str(names.titles.get(job["conversation"]) or "")[:100],
+                                native_origin=trace.get("dsh_origin"),summary=workspace_names.prompt_title(re.sub(
+                                    r"(?i)(?:sk-[\w-]{8,}|(?:password|api[_-]?key|token|密码|密钥)\s*[:=：]\s*\S+)", "…", job["prompt"]))[:72])
                             if group == "original":
                                 names.sync_title(cwd, title)
                         except OSError as error:
                             trace["events"].append(dict(kind="commentary", ts="", text=localize("DSH 工作区登记失败：{0}", error)))
+                elif native and record.get("type") == "final" and current_assistant_message(trace, record):
+                    trace.update(dsh_delivery="finished", dsh_end_seq=record.get("seq"))
+                    project_event(trace,record,routing.now_ms(),detect_final=not goal_mode)
+                    save(job,trace)
                 elif record.get("type") == "final" and not current_assistant_message(trace, record):
                     continue
                 elif project_event(trace, record, routing.now_ms(), detect_final=not goal_mode):
@@ -415,6 +439,27 @@ def project_codex_command(trace, record, stamp):
     return True
 
 
+def exec_model(cli, cwd, requested, resume, env):
+    """An omitted -m on exec resume may inherit the previous one-off model."""
+    if requested or not resume:
+        return requested
+    import asyncio
+    import model_catalog
+    from executables import codex_command
+
+    async def configured():
+        async with model_catalog.native_requests(codex_command(cli), Path(cwd), env) as rpc:
+            config = await rpc(2, "config/read", {"cwd":str(cwd), "includeLayers":False})
+            model = model_catalog.effective_setting(config["config"], "model")
+            if not model:
+                page = await rpc(3, "model/list", {"limit":100, "includeHidden":False})
+                model = next((m["model"] for m in page["data"] if m.get("isDefault")), None)
+            if not model:
+                raise ValueError(localize("无法读取 Codex 当前默认模型，请检查模型配置后再续跑"))
+            return model
+    return asyncio.run(asyncio.wait_for(configured(),model_catalog.TIMEOUT))
+
+
 def run_codex(job, trace, diagnostics):
     cli = routing.executable("codex")
     if not cli:
@@ -442,7 +487,7 @@ def run_codex(job, trace, diagnostics):
         prompt.write_text(job["prompt"], encoding="utf-8")
         for win, unix, value in [("-CodexPath", "--codex-path", cli),
                                  ("-DispatchId", "--dispatch-id", job["id"]), ("-TargetPath", "--target-path", job["cwd"]),
-                                 ("-Model", "--model", launch_model(job)), ("-Speed", "--speed", job["codex_speed"]),
+                                 ("-Model", "--model", exec_model(cli, job["cwd"], launch_model(job), job["resume"] if "codex_model_source" in job.keys() and job["codex_model_source"] == "cli" else "", routing.codex_environment())), ("-Speed", "--speed", job["codex_speed"]),
                                  ("-Sandbox", "--sandbox", routing.dispatch_sandbox(job["mode"])),
                                  ("-Mode", "--mode", job["mode"]), ("-Effort", "--effort", job["effort"]),
                                  ("-PromptFile", "--prompt-file", str(prompt)), ("-ResumeSessionId", "--resume", job["resume"])]:
@@ -591,7 +636,8 @@ def main(job_id, attempt=None):
             if native_dir and native_dir != Path(workdir):
                 trace["source_workdir"] = str(native_dir)
                 if job["executor"] == "dsh":
-                    job = dsh_handoff(job, trace)
+                    if not (dsh_native.descriptor() or dsh_native.available()):
+                        job = dsh_handoff(job, trace)
             save(job, trace)
             job = dict(job)
             if job["executor"] == "codex" and not job["resume"]:

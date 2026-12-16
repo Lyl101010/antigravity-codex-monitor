@@ -4,7 +4,7 @@ from .scanner import Scanner
 from .parser import Parser
 from .composer import Composer
 from .resolver import BaseResolver
-from .error import YAMLError
+from .error import YAMLError as YAMLError
 
 
 class Document(Reader, Scanner, Parser, Composer, BaseResolver):

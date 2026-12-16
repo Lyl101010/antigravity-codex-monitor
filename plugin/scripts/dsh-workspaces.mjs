@@ -47,37 +47,44 @@ async function regroup(registry, pending, items, summaries) {
     const {session,source,cwd,conversation,dispatch} = item;
     const summary = byId.get(session);
     if (!/^session-[\w-]{1,128}$/.test(session) || !summary?.cwd || summary.blank ||
-        summary.running || !isAbsolute(source) || !isAbsolute(cwd)) return;
+        summary.running || !isAbsolute(source) || !isAbsolute(cwd)) return 'unavailable';
     const name = session + '.json';
     const origin = join(dirname(pending), 'origins', name);
     const prior = await readOptional(origin);
     const saved = JSON.parse(prior ?? '{}');
-    if (saved.target || saved.label || (saved.conversation && saved.conversation !== conversation)) return;
-    if (await readOptional(join(pending,name)) || await readOptional(join(pending,'removed-'+name))) return;
+    if (saved.target || saved.label || (saved.conversation && saved.conversation !== conversation)) return 'manual';
+    if (await readOptional(join(pending,name)) || await readOptional(join(pending,'removed-'+name))) return 'pending';
     const actual = await realpath(summary.cwd).catch(()=>null);
-    if (!actual || actual !== await realpath(cwd).catch(()=>null)) return;
+    if (!actual || actual !== await realpath(cwd).catch(()=>null)) return 'directory';
     const workspace = native.get(session);
     if (workspace) {
-      if ((await registry.resolveByPath(cwd))?.id !== workspace.id) return;
+      if ((await registry.resolveByPath(cwd))?.id !== workspace.id) return 'membership';
       const remembered = await readOptional(join(dirname(pending),'names',workspace.id+'.json'));
-      if (remembered && JSON.parse(remembered).title !== workspace.title) return;
+      if (remembered && JSON.parse(remembered).title !== workspace.title) return 'renamed';
     }
     if (!projects.has(source)) {
       const dir = await realpath(source).catch(()=>null);
       projects.set(source, dir ? await projectTarget(registry,dir) : null);
     }
     const target = projects.get(source);
-    if (!target || !registry.get(target) || await readOptional(origin) !== prior) return;
+    if (!target || !registry.get(target) || await readOptional(origin) !== prior) return 'changed';
     await saveOrigin(origin, {conversation,dispatch,...saved,target});
   }
-  // A transient error for one workspace must not prevent processing other
-  // projects. A retry skips sessions that already acquired a target.
-  let failure;
+  const result={state:'done',success:0,skipped:0,failed:0,reasons:{},failed_ids:[]};
   for (const item of items) {
-    try { await groupSession(item); }
-    catch (error) { failure ??= error; }
+    let why;
+    try {
+      why=await groupSession(item);
+      if (why) result.skipped++;
+      else result.success++;
+    } catch(error) {
+      result.failed++;
+      result.failed_ids.push(item.session);
+      why=error.code || 'write';
+    }
+    if(why) result.reasons[why]=(result.reasons[why]||0)+1;
   }
-  if (failure) throw failure;
+  return result;
 }
 
 // WorkspaceRegistry belongs to the desktop host. Its mutations also notify the live sidebar.
@@ -101,7 +108,8 @@ async function drain(ctx, pending, failures) {
       const req = JSON.parse(await readFile(file, 'utf8'));
       if (history.test(name)) {
         summaries ??= (await ctx.sessionController.list({}, new AbortController().signal)).items;
-        await regroup(ctx.workspaceRegistry, pending, req, summaries);
+        const stats=await regroup(ctx.workspaceRegistry, pending, req, summaries);
+        await saveOrigin(join(dirname(pending),'results',name),stats);
         await unlink(file);
         failures.delete(name);
         continue;
@@ -115,7 +123,9 @@ async function drain(ctx, pending, failures) {
         }
         if (ctx.workspaceRegistry.pinnedSessionIds.includes(session)) await ctx.workspaceRegistry.unpinSession(session);
         if (ctx.workspaceRegistry.archivedSessionIds.includes(session)) await ctx.workspaceRegistry.unarchiveSession(session);
-        await unlink(join(dirname(pending),'origins',session+'.json')).catch(e=>{if(e.code!=='ENOENT')throw e});
+        for (const folder of ['origins','live']) {
+          await unlink(join(dirname(pending),folder,session+'.json')).catch(e=>{if(e.code!=='ENOENT')throw e});
+        }
         ctx.emit('api-session/removed', session);
         await unlink(file);
         failures.delete(name);
@@ -157,6 +167,11 @@ async function drain(ctx, pending, failures) {
       if(target && !label && !registry.get(target)) target = undefined;
       // Keep membership separate from presentation. No registration of a worktree
       // as a new workspace when its session already has a display destination.
+      if (target && req.native_origin && !label && req.group==='project') {
+        const workspace=registry.get(target);
+        if(workspace?.path && await realpath(workspace.path)===await realpath(req.native_origin)
+           && !workspace.sessionIds.includes(session)) await workspace.attachSession(session);
+      }
       if (!target) {
         const existing = await registry.resolveByPath(cwd);
         const workspace = existing || await registry.create(cwd, title);
@@ -164,7 +179,12 @@ async function drain(ctx, pending, failures) {
         await workspace.attachSession(session);
       }
       await saveOrigin(origin, {target,label,conversation:req.conversation,dispatch:req.dispatch,chat:req.chat});
-      ctx.emit('api-session/added', summary);
+      if (!summary.title) {
+        const info=await ctx.sessionController.projections?.({sessionId:session},new AbortController().signal).catch(()=>null);
+        const title=info?.values?.title || info?.values?.sessionTitle || req.summary;
+        if(typeof title==='string' && title.trim()) ctx.emit('api-session/added',{...summary,title});
+        else ctx.emit('api-session/added',summary);
+      } else ctx.emit('api-session/added', summary);
       await unlink(file);
       failures.delete(name);
     } catch (error) {

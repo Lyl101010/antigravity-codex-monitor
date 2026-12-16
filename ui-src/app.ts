@@ -85,6 +85,13 @@ type Turn = {
   goal?: Goal;
   goal_attempt?: string;
   compact_action?: {state: 'idle' | 'queued' | 'running' | 'completed' | 'failed'; turn_id: string; error?: string};
+  dsh_context?: {used?:number; window?:number; updated_ms?:number; compactions?:number; compacting?:boolean; estimated?:boolean};
+  dsh_external?: Array<{seq:number;prompt:string;reply:string;status:string}>;
+  dsh_permission?:string;
+  dsh_agent?:string;
+  dsh_delivery?:string;
+  dsh_observed?:{status:string;reply:string};
+  transport_kind?:string;
   codex_context?: {used?: number; window?: number; updated_ms?: number; compacting?: boolean; compactions?: number};
 };
 type Session = {
@@ -161,7 +168,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 const isWebMode = window.parent === window;
 let demoMode = false;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.4' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.5' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -978,15 +985,15 @@ async function requestCompact(turn: Turn, operation: CompactOperation, key: stri
   confirmCompact = compactError = '';
   const args = {dispatch_id:turn.dispatch_id, conversation_id:turn.conversation_id,
     session_id:turn.native_session_id, turn_id:turn.compact_action.turn_id, action:operation};
-  renderContext(turn, 'codex');
+  renderContext(turn, turn.executor || 'codex');
   try {
     let result: {state?:string; error?:string} | undefined;
     if (isWebMode) {
       const response = await fetch('/api/dispatch/compact', {method:'POST',
-        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'compact'}, body:JSON.stringify(args)});
+        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'compact'}, body:JSON.stringify({...args,executor:turn.executor})});
       result = await response.json();
     } else if (app && connected) {
-      const reply = await app.callServerTool({name:'compact_codex_context', arguments:args});
+      const reply = await app.callServerTool({name:turn.executor==='dsh'?'compact_dsh_context':'compact_codex_context', arguments:args});
       result = reply.structuredContent as typeof result;
     }
     if (!result?.state || result.error) throw Error(result?.error || tr("请重新加载 Monitor MCP 后重试"));
@@ -1010,9 +1017,10 @@ async function requestCompact(turn: Turn, operation: CompactOperation, key: stri
 function renderContext(turn?: Turn, executor?: Executor): void {
   const bar = document.getElementById('codex-context') as HTMLDetailsElement | null;
   if (!bar) return;
-  const context = executor === 'codex' ? turn?.codex_context : undefined;
+  const dsh = executor==='dsh';
+  const context = dsh ? turn?.dsh_context : executor === 'codex' ? turn?.codex_context : undefined;
   const {used, window: limit, updated_ms, compactions = 0} = context || {};
-  const action = executor === 'codex' && turn?.dispatch_id && turn.native_session_id && turn.conversation_id
+  const action = ((dsh && !!turn?.dsh_delivery) || executor === 'codex') && turn?.dispatch_id && turn.native_session_id && turn.conversation_id
     && (!hostConversation || turn.conversation_id === hostConversation) && !demoMode ? turn.compact_action : undefined;
   const running = turn?.status === 'running' || !!turn?.worker_running;
   const compacting = action?.state === 'running' || (context?.compacting && running);
@@ -1020,7 +1028,7 @@ function renderContext(turn?: Turn, executor?: Executor): void {
   const canCompact = !!action && !compacting && action.state !== 'completed' && (queued || running || turn?.can_continue);
   const measured = !compacting && typeof used === 'number' && Number.isSafeInteger(used) && used >= 0
     && typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0;
-  bar.hidden = !measured && !compacting && !compactions && !canCompact;
+  bar.hidden = !(dsh && typeof used==="number") && !measured && !compacting && !compactions && !canCompact;
   const key = bar.hidden ? '' : JSON.stringify([turn?.dispatch_id || turn?.turn_id, action?.turn_id]);
   if (bar.dataset.turn !== key) {
     bar.open = false;
@@ -1042,9 +1050,9 @@ function renderContext(turn?: Turn, executor?: Executor): void {
   const warn = percent >= 70;
   bar.dataset.tone = high ? 'high' : warn ? 'warn' : 'normal';
   bar.querySelector('.ctx-label')!.textContent = tr("上下文");
-  bar.querySelector('summary')!.title = tr("按 Codex 最新上报的用量估算。达到 70% 和 85% 时提醒，自动压缩时机由 Codex 决定。");
+  bar.querySelector('summary')!.title = dsh ? tr('使用 DSH 上报的上下文估算。') : tr("按 Codex 最新上报的用量估算。达到 70% 和 85% 时提醒，自动压缩时机由 Codex 决定。");
   bar.querySelector('strong')!.textContent = compacting ? tr("正在压缩…") :
-    measured ? Number(percent.toFixed(1)) + '%' : compactions ? tr("已压缩") : tr("待上报");
+    measured ? Number(percent.toFixed(1)) + '%' : dsh && typeof used==='number'? used.toLocaleString()+' tokens' : compactions ? tr("已压缩") : tr("待上报");
   const meter = bar.querySelector('meter')!;
   meter.hidden = !measured;
   meter.value = percent;
@@ -1057,6 +1065,7 @@ function renderContext(turn?: Turn, executor?: Executor): void {
   ] : [];
   bar.querySelector('.ctx-counts')!.innerHTML = counts.map(label => '<span>' + esc(label) + '</span>').join('');
   const meta: string[] = [];
+  if (dsh && turn.dsh_context?.estimated && measured) meta.push('≈ '+used.toLocaleString()+' / '+limit.toLocaleString());
   if (compactions) meta.push(tr("本轮压缩 {0} 次", compactions));
   if (updated_ms && !compacting) meta.push(tr("更新于 {0}", new Date(updated_ms).toLocaleTimeString(
     language === 'en' ? 'en-US' : 'zh-CN', {hour12:false})));
@@ -1071,6 +1080,10 @@ function renderContext(turn?: Turn, executor?: Executor): void {
     !measured ? (compactions ? tr("等待 Codex 上报压缩后的用量。") : tr("等待 Codex 上报上下文用量。")) :
     !action && !turn.dispatch_id && !demoMode ? tr("独立会话请在原 Codex 客户端压缩。") :
     high ? tr("继续同一任务时可以压缩上下文，切换任务时建议新建会话。") : '');
+  if(dsh && (confirming || !error && (compacting || !measured && !queued))) {
+    info.textContent = confirming ? (running ? tr('仅在本轮结束且没有新输入时压缩，可能消耗额度。') : tr('DSH 将压缩较早的对话，可能消耗额度。')) :
+      compacting ? tr('DSH 正在整理对话，完成后将更新用量。') : tr('等待 DSH 上报上下文用量。');
+  }
   const btn = bar.querySelector<HTMLButtonElement>('#ctx-compact')!;
   const dismiss = bar.querySelector<HTMLButtonElement>('#ctx-dismiss')!;
   dismiss.hidden = !confirming;
@@ -1455,7 +1468,7 @@ async function submitSetting(name: string, args: Record<string, unknown>, saved?
       ? {...state, ...res.structuredContent} : res.structuredContent;
     if (res.isError || !isDashboardState(data) || (name === 'save_workspace_mode'
         && (data.conversation_id !== conversation || data.workspace_mode !== args.workspace_mode))) {
-      throw new Error(String((res.structuredContent as {error?: string} | undefined)?.error || tr("保存失败，请重试")));
+      throw new Error(String((res.structuredContent as {error?: string} | undefined)?.error || (res.content as any[])?.find(c=>c.type==="text")?.text || tr("保存失败，请重试")));
     }
     if (epoch === stateEpoch) applyIncoming(data);
     saved?.(data);
@@ -1630,7 +1643,7 @@ function questionCards(turn: Turn, owned: boolean): string {
       continue;
     }
     const questions = (q?.questions || []).map((item, i) => {
-      const approval = q?.source === 'codex_approval';
+      const approval = q?.kind === 'approval';
       const title = approval ? approvalQuestion(questionTitle(item), item.approval_label_lines) : questionTitle(item);
       const options = (item.options || []).map((option, j) => `<button type="button" class="question-option"
         data-choice="${j}" aria-pressed="false"><strong>${esc(approval ? tr(option.label) : option.label)}</strong>${option.description ? `<small>${esc(option.description)}</small>` : ''}</button>`).join('');
@@ -2326,6 +2339,9 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
         <div class="msg-row ${executorOnRight ? 'from-right' : 'from-left'}">
           <div class="msg-col ${executorOnRight ? 'exec-right-col' : 'codex-col'}">
             ${execSpeaker}
+            ${received.dsh_delivery==='unknown'?`<div class="dsh-native">${tr('等待确认派单状态')}</div>`:''}
+            ${received.dsh_observed?`<div class="dsh-external"><small>${tr('原生会话')} · ${esc(received.dsh_observed.status)}</small><p>${esc(received.dsh_observed.reply)}</p></div>`:''}
+            ${received.dsh_agent ? `<div class="dsh-native">${esc([received.transport_kind==='dsh_desktop'?tr('DSH 桌面端'):'SDK-Preset',received.dsh_agent,received.dsh_permission].filter(Boolean).join(' · '))}</div>` : ''}
             ${parent && owned && app && received.goal ? goalTools(received, esc) : ''}
 
             <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
@@ -2364,7 +2380,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               }
             </div>
           </div>
-        </div>`;
+        </div>${(received.dsh_external||[]).map(entry=>`<div class="dsh-external"><small>${tr('DSH 桌面端')} · ${entry.status==='running'?tr('执行中'):esc(entry.status)}</small><p>${esc(entry.prompt)}</p><p>${esc(entry.reply)}</p></div>`).join('')}`;
 
       const composing = parent && owned && !received.pending_questions?.length && (canContinue(received) ||
         (received === latest && (received.worker_running || received.status === 'running')) || replyDrafts.has(parent));
@@ -3731,7 +3747,7 @@ async function sendQuestion(form: HTMLFormElement): Promise<void> {
       if (!response.ok) throw Error(result?.error || tr("提交失败，请重试"));
     } else {
       if (!app || !connected) throw Error(tr("面板尚未连接，请稍后重试"));
-      const response = await app.callServerTool({name:'reply_to_monitor_question', arguments:args});
+      const response = await app.callServerTool({name:question.kind==='approval' && question.source==='dsh_question'?'approve_dsh_action':'reply_to_monitor_question', arguments:args});
       result = response.structuredContent;
       if (response.isError) throw Error(result?.error || tr("提交失败，请重试"));
     }
@@ -3944,7 +3960,7 @@ function wireControls(): void {
       const response=await app.callServerTool({name,arguments:args},{timeout:180000});
       if(owner!==state.conversation_id)throw Error(tr("对话已切换"));
       const data=response.structuredContent;
-      if(response.isError||!data||data.error)throw Error(String(data?.error||tr("操作失败")));
+      if(response.isError||!data||data.error)throw Error(String(data?.error||(response.content as any[])?.find(c=>c.type==="text")?.text||tr("操作失败")));
       if(isDashboardState(data))applyIncoming(data);
       return data;
     }

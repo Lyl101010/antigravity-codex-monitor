@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English** · [🎮 Live Interactive Demo (No Install)](https://lyl101010.github.io/antigravity-codex-monitor/?lang=en)
 
-[![Version](https://img.shields.io/badge/version-2.8.4-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.5-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#quick-install-new-users)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#quick-install-new-users)
 [![Windows, macOS, and Linux verification](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -93,7 +93,7 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
 - **Instant Stop, Safe Cleanup & Opt-In In-Panel Updates**<br>
   Stop any running or queued dispatch from its row menu (**`⋮` → Stop task immediately**) or straight from chat (`cancel_monitor_dispatch`), and permanently delete finished dispatch sessions after reviewing a clear scope preview. Opening the panel checks GitHub Releases automatically (and every 6 hours while open), downloading only after you click **Update to v…** and waiting safely for active tasks to finish.
 
-### 4. Session review and DSH goals (v2.8.4)
+### 4. Session review and DSH integration (v2.8.5)
 
 In history, open **⋮** beside a session to **Copy Session ID** or **Export full session**. The export includes all dispatches and follow-ups in that chat with the same executor and native Session ID. Choose **⋯ → Export entire Antigravity chat** at the top of the panel to save the main transcript and all Codex and DSH dispatches to one ZIP.
 
@@ -101,9 +101,17 @@ Open `README.md` in the ZIP for the overview and `manifest.json` for parent IDs 
 
 The compact list shows one task with priority given to running work. Drag the divider to resize the expanded list. Wide and narrow panels remember separate heights. Double-click to reset.
 
-Choose **Workspace → DSH groups & goals** for this chat or use **New chat defaults**. The default groups tasks by working directory, so worktrees appear separately. You can also group by project, choose an existing workspace or create a named group. Reuse the same name to share a group. Project view changes the DSH sidebar while each task keeps its own working directory. Scratch sessions with no unique source are grouped by working directory.
+Open **Workspace → DSH groups & goals** or **New chat defaults**. Choose an available Agent preset and permission profile for new sessions. Resuming keeps the session preset and respects the task permission ceiling. Review one-time requests in the panel.
 
-We recommend **Group by project** when several chats share the same project. Select **Also group past tasks** and save to include historical DSH sessions once. Chat settings cover the related projects across chats. New chat defaults cover all chats, grouped by their respective projects. DSH Desktop updates the sidebar when running. Manual groups, active sessions and sessions without a clear project stay in place. Switch back at the bottom of the sidebar for native search and archive actions. Monitor sessions show **AG** in the list and the source in the session header. Restart Monitor MCP and DSH Desktop after upgrading.
+**Group by project** keeps new sessions under the main project on supported DSH hosts while work runs in the chosen checkout. If a checkout disappears or changes identity, restore it before resuming. Grouping by working directory, existing workspaces and named groups remain available.
+
+Use **Group past tasks** in any grouping mode. Preview the batch and confirm. Chat settings cover related projects across chats. Global settings cover all projects. Manual groups, active sessions and sessions without a clear source stay in place. Offline batches wait for DSH Desktop. Historical grouping changes the project view only. Remote display requires a client that loads the project view and supplies the relevant access grants.
+
+Monitor uses the connected DSH host when available and SDK-Preset when the desktop is offline and the profile is supported. Older installations retain the compatible headless path. Desktop messages appear separately and do not trigger dispatch receipts. Available presets, permissions and models depend on the active host. Third-party providers must be registered in that profile.
+
+Expand **Context** to review the usage estimate and capacity reported by DSH. Compact an idle session or queue and cancel a request while a task runs. Later user input invalidates a stale compaction request. Summarization may consume model credits.
+
+After upgrading, reload Monitor MCP and restart DSH Desktop. Changes to the desktop configuration create backups under DSH_HOME/antigravity-monitor/backups. Upgrades back up the existing dispatch database under CODEX_HOME/antigravity-monitor-backups. Keep these files private.
 
 Ordinary tasks run one turn by default. Select **Long-term goal** or prefix a single DSH task with `/goal ` to use the native goal service on a supported DSH installation. The default limit is 10 rounds. Periodic reports start off disabled. Set a minute interval to report rounds and changed files when the original chat is idle in event mode or at the next check in timer mode. Reports combine undelivered file changes across intervals. The final receipt includes any remaining changes. Resuming a goal at its limit adds the chat's configured number of rounds. Pause and clear stop further rounds. The final receipt includes the phase and cumulative round count.
 

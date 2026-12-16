@@ -29,7 +29,7 @@ def _assignable(root, sid, owner):
     return not (root / "pending" / ("removed-" + sid + ".json")).exists()
 
 
-def plan(owner="", cwd=""):
+def plan(owner="", cwd="", stats=None):
     """Read a snapshot, then do filesystem work outside the ledger transaction."""
     import routing
 
@@ -108,13 +108,65 @@ def plan(owner="", cwd=""):
             session=sid, conversation=chat, dispatch=row["id"], cwd=workdir, source=str(source)
         )
 
-    return [
+    result = [
         item
         for sid, item in candidates.items()
         if sid not in protected
         and (not owner or Path(item["source"]) in scope)
         and _assignable(root, sid, item["conversation"])
     ]
+
+    if stats is not None:
+        scoped = {
+            row["sid"]
+            for row in rows
+            if row["executor"] == "dsh"
+            and row["sid"]
+            and (
+                not owner
+                or row["conversation"] == owner
+                or project(row["conversation"], row["workdir"], row["workspace_source"]) in scope
+            )
+        }
+        stats.update(skipped=len(scoped - {item["session"] for item in result}))
+    return result
+
+
+def manage(owner, cwd, action, batch=""):
+    import hashlib
+
+    root = dsh_groups.home() / "antigravity-monitor"
+    prefix = hashlib.sha256(owner.encode()).hexdigest()[:16]
+    if action in ("status", "retry"):
+        if not re.fullmatch(prefix + r"[a-f0-9]{48}", batch):
+            raise ValueError("Unknown history batch")
+        file = root / "results" / ("history-" + batch + ".json")
+        if not file.exists():
+            return dict(state="pending", batch=batch)
+        result = json.loads(file.read_bytes())
+        if action == "status":
+            return {k: v for k, v in result.items() if k != "failed_ids"} | dict(batch=batch)
+    stats = dict(skipped=0)
+    items = plan(owner, cwd, stats)
+    if action == "retry":
+        failed = set(result.get("failed_ids", []))
+        items = [item for item in items if item["session"] in failed]
+    payload = json.dumps(items, ensure_ascii=False).encode()
+    digest = prefix + hashlib.sha256(payload).hexdigest()[:48]
+    if action == "preview":
+        return dict(state="preview", batch=digest, count=len(items), **stats)
+    if action == "submit" and digest != batch:
+        raise ValueError(localize("历史派单已变化，请重新预览。"))
+    if not items:
+        return dict(state="done", success=0, failed=0, **stats)
+    # Distinguish separate runs of an identical preview from a retry of one request.
+    import secrets
+
+    token = prefix + secrets.token_hex(24)
+    dest = root / "pending"
+    dest.mkdir(exist_ok=True, parents=True)
+    dsh_groups.atomic_write(dest / ("history-" + token + ".json"), payload)
+    return dict(state="pending", batch=token, count=len(items), **stats)
 
 
 def enqueue(owner="", cwd=""):

@@ -58,75 +58,87 @@ async function run(ctx) {
   if (ctx.get('approval').overrideOf(session) !== 'never')
     session.append('approval/policy', { policy: 'never' });
   emit('session', { sessionId, cwd });
-  let lastText = '',
-    lastReason = '',
-    currentId = '',
-    rounds = 0,
-    limit = cfg.rounds,
-    failure,
-    finalPhase;
-  const report = (view, phase = view?.phase) => {
-    if (finalPhase || !phase || (view && currentId && view.id !== currentId)) return;
-    currentId ||= view?.id || '';
-    rounds = Math.max(rounds, view?.roundsStarted || 0);
-    limit = view?.maxGoalRounds || limit;
-    if (phase !== 'active') finalPhase = phase;
-    emit('monitor_goal', {
-      sessionId,
-      id: currentId,
-      phase,
-      rounds,
-      limit,
-      reason: view?.blockedReason?.message || '',
-    });
-  };
-  ctx.on('agent/error', ({ agent: a, error }) => {
-    if (a === agent) failure = String(error);
-  });
-  ctx.on('session/event', (owner, { type, data }) => {
-    if (owner !== session) return;
-    if (type === 'goal/change') {
-      // An edit to increase an exhausted limit is still in the blocked phase.
-      // Only the subsequent resume starts the new dispatch.
-      if (cfg.resume_goal && !currentId && data.operation === 'edit') return;
-      if (data.operation === 'clear') report(undefined, 'cleared');
-      else report({ ...data.goal, roundsStarted: data.roundsStarted });
-    } else if (
-      type === 'user/message' &&
-      data.source?.kind === 'goal' &&
-      data.source.goalId === currentId
-    ) {
-      rounds = data.source.round;
-      report(goals.get(agent));
-    } else if (type === 'assistant/message') {
-      const message = textOf(data.message.content);
-      if (message) {
-        lastText = message;
-        emit('text', { text: message });
-      }
-    } else if (type === 'tool/call') {
-      let input = data.arguments;
-      if (typeof input === 'string')
-        try {
-          input = JSON.parse(input);
-        } catch {
-          input = {};
-        }
-      emit('tool_call', { callId: data.callId, tool: data.name, input });
-    } else if (type === 'tool/result') {
-      const m = data.message;
-      emit('tool_result', {
-        callId: m.toolCallId,
-        status: m.isError ? 'error' : 'completed',
-        result: textOf(m.content).slice(0, 32768),
-      });
-    } else if (type === 'turn/end') {
-      lastReason = data.reason.kind;
-      if (lastReason === 'completed') failure = undefined;
-      emit('status', { phase: 'turn_end', reason: data.reason });
-    }
-  });
+  return driveGoal(ctx, agent, cfg, objective, emit);
+}
+
+export async function driveGoal(ctx, agent, cfg, objective, emit) {
+  const session = agent.session,
+    sessionId = session.id,
+    goals = ctx.get('goals');
+  const stops = [];
   try {
+    let lastText = '',
+      lastReason = '',
+      currentId = '',
+      rounds = 0,
+      limit = cfg.rounds,
+      failure,
+      finalPhase;
+    const report = (view, phase = view?.phase) => {
+      if (finalPhase || !phase || (view && currentId && view.id !== currentId)) return;
+      currentId ||= view?.id || '';
+      rounds = Math.max(rounds, view?.roundsStarted || 0);
+      limit = view?.maxGoalRounds || limit;
+      if (phase !== 'active') finalPhase = phase;
+      emit('monitor_goal', {
+        sessionId,
+        id: currentId,
+        phase,
+        rounds,
+        limit,
+        reason: view?.blockedReason?.message || '',
+      });
+    };
+    stops.push(
+      ctx.on('agent/error', ({ agent: a, error }) => {
+        if (a === agent) failure = String(error);
+      }),
+    );
+    stops.push(
+      ctx.on('session/event', (owner, { type, data }) => {
+        if (owner !== session) return;
+        if (type === 'goal/change') {
+          // An edit to increase an exhausted limit is still in the blocked phase.
+          // Only the subsequent resume starts the new dispatch.
+          if (cfg.resume_goal && !currentId && data.operation === 'edit') return;
+          if (data.operation === 'clear') report(undefined, 'cleared');
+          else report({ ...data.goal, roundsStarted: data.roundsStarted });
+        } else if (
+          type === 'user/message' &&
+          data.source?.kind === 'goal' &&
+          data.source.goalId === currentId
+        ) {
+          rounds = data.source.round;
+          report(goals.get(agent));
+        } else if (type === 'assistant/message') {
+          const message = textOf(data.message.content);
+          if (message) {
+            lastText = message;
+            emit('text', { text: message });
+          }
+        } else if (type === 'tool/call') {
+          let input = data.arguments;
+          if (typeof input === 'string')
+            try {
+              input = JSON.parse(input);
+            } catch {
+              input = {};
+            }
+          emit('tool_call', { callId: data.callId, tool: data.name, input });
+        } else if (type === 'tool/result') {
+          const m = data.message;
+          emit('tool_result', {
+            callId: m.toolCallId,
+            status: m.isError ? 'error' : 'completed',
+            result: textOf(m.content).slice(0, 32768),
+          });
+        } else if (type === 'turn/end') {
+          lastReason = data.reason.kind;
+          if (lastReason === 'completed') failure = undefined;
+          emit('status', { phase: 'turn_end', reason: data.reason });
+        }
+      }),
+    );
     if (cfg.resume_goal) {
       let view = goals.get(agent);
       if (!view || view.id !== cfg.resume_goal || !['active', 'paused', 'blocked'].includes(view.phase))
@@ -175,7 +187,8 @@ async function run(ctx) {
     if (kind === 'error')
       throw Error(failure || goals.get(agent)?.blockedReason?.message || 'Goal ended with an error');
   } finally {
-    await ctx.sessions.flush(session);
+    stops.forEach((stop) => stop());
+    await ctx.get('sessions').flush(session);
   }
 }
 

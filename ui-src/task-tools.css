@@ -223,14 +223,19 @@
   border-radius: 12px;
   background: var(--surface-subtle);
 }
-#history-action:has(input:checked) {
-  background: color-mix(in srgb, var(--clay-soft) 55%, var(--surface));
+#regroup-history {
+  color:var(--ink);
+  font-weight:600;
+  cursor:pointer;
+  border:1px solid var(--border);
+  border-radius:8px;
+  padding:6px 10px;
+  background:var(--surface);
 }
-#history-action label {
-  font-weight: 600;
-}
+#history-status:empty { display:none }
+#history-status { color:var(--ink); overflow-wrap:anywhere; }
 #history-action p {
-  margin: 5px 0 0 27px;
+  margin: 5px 0 0;
 }
 @media (max-width: 370px) {
   html[lang='en'] #dsh-group {
@@ -374,3 +379,8 @@
   user-select: text;
   font-family: var(--mono);
 }
+
+.dsh-native,.dsh-external small { color:var(--muted); font:500 11px/1.5 var(--sans);overflow-wrap:anywhere }
+.dsh-external { padding-block:12px; border-top:1px solid var(--border); overflow-wrap:anywhere; }
+.dsh-external p { margin:6px 0; white-space:pre-wrap }
+.dsh-external p:first-of-type { font-weight:600 }
