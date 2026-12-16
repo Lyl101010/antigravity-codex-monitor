@@ -293,3 +293,36 @@ class InstallerRegressions(unittest.TestCase):
                     self.assertNotIn("antigravity-monitor-workspaces", result)
                 else:
                     self.assertEqual(result.count("antigravity-monitor-workspaces"), 1)
+
+    def test_rewritten_desktop_flow_and_backup(self):
+        overlay = self.terminal_dsh / "profiles/desktop/cordis.patch.yml"
+        overlay.parent.mkdir(parents=True)
+        for body in (
+            '[\n  # BEGIN antigravity-codex-monitor workspace groups (flow)\n'
+            '  { "insert": [\n   { "id": "antigravity-monitor-workspaces",\n'
+            '     "name": "C:/old/scripts/monitor-view/host.mjs" }\n  ] },\n'
+            '  { id: plugin-market } # peer\n] # END antigravity-codex-monitor workspace groups (flow)\n',
+            '- insert: [{id: antigravity-monitor-workspaces, name: /monitor-view/host.mjs}, {id: plugin-market}] # peer\n',
+            '- insert:\n    - id: antigravity-monitor-workspaces\n      name: /monitor-view/host.mjs\n'
+            '    # peer\n    - id: plugin-market\n',
+        ):
+            with self.subTest(source=body):
+                overlay.write_bytes(body.encode())
+                for _ in range(2):
+                    dsh_groups.configure_desktop(self.target)
+                    self.assertEqual(overlay.read_text().count(dsh_groups.PLUGIN_ENTRY_ID), 1)
+                dsh_groups.configure_desktop(self.target, enable=False)
+                self.assertNotIn(dsh_groups.PLUGIN_ENTRY_ID, overlay.read_text())
+                self.assertIn('plugin-market', overlay.read_text())
+                self.assertIn('# peer', overlay.read_text())
+                backups = self.terminal_dsh / 'antigravity-monitor/backups'
+                self.assertIn(body.encode(), [b.read_bytes() for b in backups.glob('*.yml')])
+
+    def test_unknown_same_id_is_not_overwritten(self):
+        overlay = self.terminal_dsh / "profiles/desktop/cordis.patch.yml"
+        overlay.parent.mkdir(parents=True)
+        example = b'- insert: [{id: antigravity-monitor-workspaces, name: user-plugin}]\n'
+        overlay.write_bytes(example)
+        with self.assertRaises(ValueError):
+            dsh_groups.configure_desktop(self.target)
+        self.assertEqual(overlay.read_bytes(), example)
