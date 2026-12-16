@@ -1012,11 +1012,14 @@ def save_global_defaults(
         default_executor=default_executor, workspace_mode=workspace_mode, codex_speed=codex_speed,
         conversation=conversation_id, chat_workspace_mode=chat_workspace_mode,
         dsh_defaults=dsh_defaults, chat_dsh=chat_dsh), conversation_id, cwd)
-    if regroup_history and not getattr(result, "isError", False):
+    if regroup_history and not getattr(result, "is_error", getattr(result, "isError", False)):
         import dsh_history
         try:
             count = dsh_history.enqueue(conversation_id, cwd) if chat_dsh is not None else dsh_history.enqueue()
-            result.structuredContent["history_queued"] = count
+            payload = getattr(result, "structured_content", None)
+            if payload is None:
+                payload = result.structuredContent
+            payload["history_queued"] = count
         except (OSError, ValueError, sqlite3.Error) as exc:
             return CallToolResult(content=[TextContent(type="text", text=str(exc))],
                                   structuredContent={"error": str(exc)}, isError=True)

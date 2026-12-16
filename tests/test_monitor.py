@@ -891,6 +891,14 @@ class MonitorTests(unittest.TestCase):
             self.assertTrue(server.save_global_defaults(chat_workspace_mode="in-place").isError)
             self.assertEqual(server.open_codex_monitor(conversation_id="other").structuredContent["workspace_mode"], "auto")
 
+    def test_regroup_history_mcp_v2_alias(self):
+        with patch.dict(sys.modules, self.server_modules(sdk="mcp.server")):
+            server = load("monitor_server", ROOT/"plugin/server.py")
+            with patch.object(server.routing, "executable", return_value=sys.executable), patch("dsh_history.enqueue", return_value=2):
+                response = server.save_global_defaults(dsh_defaults={"group":"project"}, regroup_history=True)
+                self.assertFalse(response.is_error)
+                self.assertEqual(response.structured_content["history_queued"], 2)
+
     def test_regroup_history_is_one_time_and_explicit(self):
         server = self.load_server()
         with patch.object(server.routing, "executable", return_value=sys.executable), patch("dsh_history.enqueue",return_value=3) as queue:
