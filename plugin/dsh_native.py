@@ -137,9 +137,16 @@ def sdk_args(env, cwd):
 def prepare(job, trace, private, env, *, action="run"):
     import dsh_options
     import routing
+    import dispatch_workspace as ws
 
     host = descriptor()
-    opts = job.get("dsh_options") or {}
+    opts = job.get("dsh_options") if job.get("dsh_options") is not None else {}
+    cwd = Path(job["cwd"]).resolve(strict=True)
+    source = job.get("workspace_source")
+    project = dsh_options.source_project(job["conversation"], cwd, source)
+    if not job.get("resume") and project:
+        with routing.connection() as db:
+            opts.update(dsh_options.project_choice(db, project))
     if host:
         try:
             probe, _, _ = connect(host)
@@ -151,19 +158,31 @@ def prepare(job, trace, private, env, *, action="run"):
         if (
             opts.get("agent")
             or opts.get("permission")
+            or opts.get("imported")
+            or opts.get("group") == "existing"
             or action == "compact"
             or trace.get("source_workdir")
             and job.get("resume")
         ):
             raise ValueError("DSH SDK-Preset unavailable. Check the DSH path and version.")
         return None
-    cwd = Path(job["cwd"]).resolve(strict=True)
-    source = job.get("workspace_source")
     origin = opts.get("native_origin") if job.get("resume") else None
+    if not origin and not job.get("resume") and opts.get("group") == "existing":
+        selected = next((item for item in dsh_options.groups() if item["id"] == opts.get("target")), None)
+        if not selected or not Path(selected["path"]).is_absolute():
+            raise ValueError("DSH workspace is no longer available")
+        origin = selected["path"]
     if not origin and (opts.get("group") == "project" or trace.get("source_workdir")):
-        origin = dsh_options.source_project(job["conversation"], cwd, source)
+        origin = project
+    if not origin and not project and not job.get("resume") and ws.scratch_session(cwd, ws.scratch_root()):
+        origin = ws.scratch_root() / "Scratch"
+        origin.mkdir(parents=True, exist_ok=True)
+        opts.update(group="project", scratch=True)
     origin = Path(origin or cwd).resolve(strict=True)
-    if origin != cwd and not (source or trace.get("source_workdir") or cwd.is_relative_to(origin)):
+    if not origin.is_dir():
+        raise ValueError("Missing DSH project directory")
+    if origin != cwd and not (source or trace.get("source_workdir") or cwd.is_relative_to(origin)
+            or opts.get("native_origin") or opts.get("group") in ("existing", "project")):
         raise ValueError("Cannot verify the DSH worktree source")
     request = trace.setdefault("dsh_request", "monitor-" + uuid.uuid4().hex)
     body = dict(
@@ -173,6 +192,7 @@ def prepare(job, trace, private, env, *, action="run"):
         cwd=str(cwd),
         origin=str(origin),
         worktree=origin != cwd,
+        shared=origin != cwd and opts.get("group") in ("existing", "project") and not opts.get("scratch"),
         agent=opts.get("agent", ""),
         permission=opts.get("permission", ""),
         sandbox=routing.dispatch_sandbox(job["mode"]).replace("full-access", "danger-full-access"),
@@ -248,6 +268,42 @@ def _catalog(path, home, bucket):
         return {}
 
 
+def query(action, **params):
+    """Issue one local control request, never a prompt. Mutations require the desktop registry."""
+    import routing
+
+    body = dict(action=action, **params)
+    host = descriptor()
+    if host:
+        try:
+            rows = list(desktop_rows(dict(body, host=host), timeout=30))
+        except (OSError, ValueError):
+            if action == "workspace":
+                raise
+            host = None  # Only reads can fall back after a desktop disconnect.
+    if not host:
+        if action == "workspace":
+            raise ValueError("Open DSH Desktop and load the Monitor integration first.")
+        if not available():
+            raise ValueError("DSH SDK-Preset unavailable. Check the DSH path and version.")
+        env = routing.codex_environment()
+        try:
+            child = subprocess.run(sdk_args(env, ROOT), input=json.dumps(body).encode(),
+                                   cwd=ROOT, capture_output=True, env=env, timeout=30, creationflags=FLAGS)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("DSH session query timed out") from exc
+        rows = [json.loads(line) for line in child.stdout.splitlines() if line.startswith(b"{")]
+    result = None
+    for row in rows:
+        if row.get("type") == "error":
+            raise ValueError(str(row.get("message", "DSH request failed"))[:500])
+        if row.get("type") == "result":
+            result = row["data"]
+    if not isinstance(result, dict):
+        raise ValueError("DSH did not return the requested data. Reload the DSH desktop integration.")
+    return result
+
+
 def catalog():
     import dsh_groups
     import routing
@@ -260,7 +316,7 @@ def catalog():
 
 if __name__ == "__main__":
     try:
-        for row in desktop_rows(json.load(sys.stdin)):
+        for row in desktop_rows(json.load(sys.stdin.buffer)):
             if row.get("type") == "closed":
                 sys.exit(0 if row.get("ok") else 1)
             print(json.dumps(row), flush=True)

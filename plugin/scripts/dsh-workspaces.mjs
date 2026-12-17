@@ -52,23 +52,40 @@ async function regroup(registry, pending, items, summaries) {
     const origin = join(dirname(pending), 'origins', name);
     const prior = await readOptional(origin);
     const saved = JSON.parse(prior ?? '{}');
-    if (saved.target || saved.label || (saved.conversation && saved.conversation !== conversation)) return 'manual';
+    if (saved.conversation && saved.conversation !== conversation) return 'manual';
+    if (item.previous == null) {
+      if (saved.target || saved.label) return 'manual';
+    } else if ((prior === undefined ? null : createHash('sha256').update(prior).digest('hex')) !== item.previous)
+      return 'changed';
     if (await readOptional(join(pending,name)) || await readOptional(join(pending,'removed-'+name))) return 'pending';
     const actual = await realpath(summary.cwd).catch(()=>null);
-    if (!actual || actual !== await realpath(cwd).catch(()=>null)) return 'directory';
+    if (!actual || (actual !== await realpath(cwd).catch(()=>null) &&
+        (!item.origin || actual !== await realpath(item.origin).catch(()=>null)))) return 'directory';
     const workspace = native.get(session);
     if (workspace) {
-      if ((await registry.resolveByPath(cwd))?.id !== workspace.id) return 'membership';
+      if ((await registry.resolveByPath(actual))?.id !== workspace.id) return 'membership';
       const remembered = await readOptional(join(dirname(pending),'names',workspace.id+'.json'));
       if (remembered && JSON.parse(remembered).title !== workspace.title) return 'renamed';
     }
-    if (!projects.has(source)) {
-      const dir = await realpath(source).catch(()=>null);
-      projects.set(source, dir ? await projectTarget(registry,dir) : null);
+    const destination = item.destination || {group:'project'};
+    const group = destination.group;
+    let target, label;
+    if (group === 'named' && destination.name?.trim()) {
+      label = destination.name.trim().slice(0,80);
+      target = 'monitor-' + createHash('sha256').update(label).digest('hex').slice(0,24);
+    } else if (group === 'existing') {
+      target = registry.get(destination.target)?.id;
+    } else {
+      const path = group === 'original' ? cwd : source;
+      if (!projects.has(path)) {
+        const dir = await realpath(path).catch(()=>null);
+        projects.set(path, dir ? await projectTarget(registry,dir) : null);
+      }
+      target = projects.get(path);
     }
-    const target = projects.get(source);
-    if (!target || !registry.get(target) || await readOptional(origin) !== prior) return 'changed';
-    await saveOrigin(origin, {conversation,dispatch,...saved,target});
+    if (!target || (!label && !registry.get(target)) || await readOptional(origin) !== prior ||
+        await readOptional(join(pending,name)) || await readOptional(join(pending,'removed-'+name))) return 'changed';
+    await saveOrigin(origin, {...saved,conversation,dispatch,target,label,group});
   }
   const result={state:'done',success:0,skipped:0,failed:0,reasons:{},failed_ids:[]};
   for (const item of items) {
@@ -154,7 +171,11 @@ async function drain(ctx, pending, failures, changed) {
       let saved = {};
       try { saved = JSON.parse(await readFile(origin,'utf8')) } catch(e) { if(e.code!=='ENOENT')throw e }
       let target, label;
-      if (req.resume && saved.target) {
+      if (req.imported) {
+        // Taking over a native session should not also reassign it to a new workspace.
+        target = saved.target || (await registry.resolveByPath(req.native_origin || cwd))?.id;
+        label = saved.label;
+      } else if (req.resume && saved.target) {
         target = saved.target; label = saved.label;
       } else if (req.group === 'existing') {
         target = registry.get(req.target)?.id;
@@ -169,18 +190,20 @@ async function drain(ctx, pending, failures, changed) {
       if(target && !label && !registry.get(target)) target = undefined;
       // Keep membership separate from presentation. No registration of a worktree
       // as a new workspace when its session already has a display destination.
-      if (target && req.native_origin && !label && req.group==='project') {
+      if (target && req.native_origin && !label && ['project','existing'].includes(req.group)) {
         const workspace=registry.get(target);
         if(workspace?.path && await realpath(workspace.path)===await realpath(req.native_origin)
            && !workspace.sessionIds.includes(session)) await workspace.attachSession(session);
       }
       if (!target) {
-        const existing = await registry.resolveByPath(cwd);
-        const workspace = existing || await registry.create(cwd, title);
+        const path = req.imported && req.native_origin || cwd;
+        const existing = await registry.resolveByPath(path);
+        const workspace = existing || await registry.create(path, title);
         if (!existing && workspace.title === title) await rememberTitle(pending, workspace);
         await workspace.attachSession(session);
       }
-      await saveOrigin(origin, {target,label,conversation:req.conversation,dispatch:req.dispatch,chat:req.chat});
+      await saveOrigin(origin, {target,label,group:req.resume && saved.target ? saved.group : req.group,
+        conversation:req.conversation,dispatch:req.dispatch,chat:req.chat});
       changed();
       if (!summary.title) {
         const info=await ctx.sessionController.projections?.({sessionId:session},new AbortController().signal).catch(()=>null);

@@ -12,27 +12,45 @@ import dsh_options
 from monitor_language import localize
 
 
-def _assignable(root, sid, owner):
-    # A pre-upgrade origin with a target may be an explicitly chosen workspace.
-    # Never replace it, even if the original per-dispatch settings have expired.
-    for folder in ("origins", "pending"):
-        try:
-            data = json.loads((root / folder / (sid + ".json")).read_bytes())
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError):
+def _assignment(root, item, include_manual):
+    sid = item["session"]
+    name = sid + ".json"
+    if (root / "pending" / name).exists() or (root / "pending" / ("removed-" + name)).exists():
+        return False
+    try:
+        raw = (root / "origins" / name).read_bytes()
+        data = json.loads(raw)
+    except FileNotFoundError:
+        item["previous"] = None
+        return True
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or data.get("conversation") not in (None, "", item["conversation"]):
+        return False
+    # v2.8.5 also wrote target for automatic project grouping. Require a matching
+    # ledger owner and dispatch for those old records, never infer from a title.
+    proven = data.get("conversation") == item["conversation"] and data.get("dispatch") in item["dispatches"]
+    if data.get("target") or data.get("label"):
+        if not proven or (not include_manual and (data.get("label") or
+                data.get("group") in ("named", "existing") or
+                not (data.get("group") in ("project", "original") or item["automatic"]))):
             return False
-        if not isinstance(data, dict) or data.get("conversation") not in (None, "", owner):
-            return False
-        if data.get("target") or data.get("label") or data.get("group") in ("named", "existing"):
-            return False
-    return not (root / "pending" / ("removed-" + sid + ".json")).exists()
+    item["previous"] = hashlib.sha256(raw).hexdigest()
+    return True
 
 
-def plan(owner="", cwd="", stats=None):
+def plan(owner="", cwd="", stats=None, *, include_manual=False, destination=None):
     """Read a snapshot, then do filesystem work outside the ledger transaction."""
     import routing
 
+    destination = destination or {"group": "project"}
+    group = destination.get("group")
+    if group not in ("project", "existing", "original", "named"):
+        raise ValueError("Unknown DSH workspace choice")
+    if group == "existing" and not any(w["id"] == destination.get("target") for w in dsh_options.groups()):
+        raise ValueError(localize("找不到所选 DSH 工作区，请重新选择"))
+    if group == "named" and not (0 < len(destination.get("name", "").strip()) <= 80):
+        raise ValueError(localize("请填写 1 到 80 个字符的分组名称"))
     root = dsh_groups.home() / "antigravity-monitor"
     with routing.connection() as db:
         if db is None:
@@ -43,7 +61,7 @@ def plan(owner="", cwd="", stats=None):
                 coalesce(nullif(j.native_session_id,''), json_extract(j.trace,'$.session_id'),
                     CASE WHEN j.status IN ('pending','running') THEN nullif(j.resume,'') END) AS sid,
                 coalesce(nullif(json_extract(j.trace,'$.workdir'),''),j.workspace_checkout,j.cwd) AS workdir,
-                json_extract(t.config,'$.group') AS placement
+                json_extract(t.config,'$.group') AS placement, json_extract(j.trace,'$.dsh_origin') AS origin
             FROM jobs j LEFT JOIN dsh_tasks t ON j.id=t.id
             WHERE j.executor='dsh' OR (j.conversation=? AND j.executor='codex')
             ORDER BY j.started,j.rowid""",
@@ -89,9 +107,8 @@ def plan(owner="", cwd="", stats=None):
             or not re.fullmatch(r"session-[a-zA-Z0-9_-]{1,128}", sid)
         ):
             continue
-        if row["status"] not in ("completed", "failed", "aborted") or row["placement"] in (
-            "existing",
-            "named",
+        if row["status"] not in ("completed", "failed", "aborted") or (
+            not include_manual and row["placement"] in ("existing", "named")
         ):
             protected.add(sid)
             continue
@@ -104,17 +121,22 @@ def plan(owner="", cwd="", stats=None):
             first = candidates[sid]
             if first["conversation"] != chat or Path(first["source"]) != source:
                 protected.add(sid)
+        previous = candidates.get(sid, {})
         candidates[sid] = dict(
-            session=sid, conversation=chat, dispatch=row["id"], cwd=workdir, source=str(source)
+            session=sid, conversation=chat, dispatch=row["id"], cwd=workdir, source=str(source),
+            origin=row["origin"] or previous.get("origin"), destination=destination,
+            automatic=row["placement"] == "project" or previous.get("automatic", False),
+            dispatches=[*previous.get("dispatches", []), row["id"]]
         )
 
-    result = [
-        item
-        for sid, item in candidates.items()
-        if sid not in protected
-        and (not owner or Path(item["source"]) in scope)
-        and _assignable(root, sid, item["conversation"])
-    ]
+    result = []
+    for sid, item in candidates.items():
+        if sid in protected or (owner and Path(item["source"]) not in scope):
+            continue
+        if _assignment(root, item, include_manual):
+            item.pop("dispatches")
+            item.pop("automatic")
+            result.append(item)
 
     if stats is not None:
         scoped = {
@@ -132,7 +154,7 @@ def plan(owner="", cwd="", stats=None):
     return result
 
 
-def manage(owner, cwd, action, batch=""):
+def manage(owner, cwd, action, batch="", *, include_manual=False, destination=None):
     import hashlib
 
     root = dsh_groups.home() / "antigravity-monitor"
@@ -147,7 +169,7 @@ def manage(owner, cwd, action, batch=""):
         if action == "status":
             return {k: v for k, v in result.items() if k != "failed_ids"} | dict(batch=batch)
     stats = dict(skipped=0)
-    items = plan(owner, cwd, stats)
+    items = plan(owner, cwd, stats, include_manual=include_manual, destination=destination)
     if action == "retry":
         failed = set(result.get("failed_ids", []))
         items = [item for item in items if item["session"] in failed]

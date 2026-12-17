@@ -223,7 +223,17 @@
   border-radius: 12px;
   background: var(--surface-subtle);
 }
-#regroup-history {
+#workspace-tools { min-width: 0; }
+#workspace-tools summary { cursor: pointer; color: var(--ink); font: 600 13px/1.5 var(--sans); }
+#workspace-tools > :not(summary) { margin-top: 9px; }
+#workspace-tools .workspace-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.workspace-check { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; font: 12px/1.5 var(--sans); }
+.workspace-check input { margin: 0; flex: none; }
+#workspace-tools button:disabled { opacity: .5; cursor: default; }
+#workspace-tools button, #regroup-history {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
   color:var(--ink);
   font-weight:600;
   cursor:pointer;

@@ -32,6 +32,7 @@ class WriteHandler(helpers.SlowHandler):
         request = json.loads(raw)
         if request.get("stream") and "fixture-write" not in str(request["messages"]):
             self.server.tools = [t["name"] for t in request.get("tools", [])]
+            self.server.shared = "project-memory-proof" in str(request["messages"])
             return self.tool(
                 request, "fixture-write", "write", dict(file_path="native-proof.txt", content="checkout only")
             )
@@ -47,6 +48,37 @@ class DshHistory(unittest.TestCase):
     setUp = helpers.LocalProfile.setUp
     insert = helpers.LocalProfile.insert
     add_history = helpers.LocalProfile.add_history
+
+    def test_project_binding_memory_and_history(self):
+        destination = self.home / "workspace"
+        destination.mkdir()
+        desktop = dsh_groups.home()
+        (desktop / "storages").mkdir(parents=True)
+        records = dict(tables=dict(workspaces=dict(w=dict(path=str(destination), title="Workspace"))))
+        (desktop / "storages/workspace.json").write_text(json.dumps(records))
+        (self.cwd / "AGENTS.md").write_bytes(b"project")
+        (destination / "AGENTS.md").write_bytes(b"local")
+        args = ("room", str(self.cwd), "w")
+        confirm = dsh_options.copy_memory(*args, "")["confirm"]
+        self.assertEqual((destination / "AGENTS.md").read_bytes(), b"local")
+        dsh_options.copy_memory(*args, confirm)
+        self.assertEqual((destination / "AGENTS.md").read_bytes(), b"project")
+        dsh_options.manage_workspace("switch", *args, "", "", "", False)
+        self.assertEqual(dsh_options.workspace_info("another", str(self.cwd))["project_choice"]["target"], "w")
+        self.add_history("automatic", "room", "session-auto", self.cwd, placement="project")
+        self.add_history("chosen", "room", "session-chosen", self.cwd, placement="existing")
+        folder = desktop / "antigravity-monitor/origins"
+        folder.mkdir(parents=True)
+        for sid, did in [("auto","automatic"), ("chosen","chosen")]:
+            (folder / ("session-" + sid + ".json")).write_text(json.dumps(dict(conversation="room", target="w", dispatch=did)))
+        self.assertEqual([r["session"] for r in dsh_history.plan("room")], ["session-auto"])
+        choices = dict(include_manual=True, destination=dict(group="existing", target="w"))
+        preview = dsh_history.manage("room", "", "preview", **choices)
+        self.assertEqual(preview["count"], 2)
+        with self.assertRaises(ValueError):
+            dsh_history.manage("room", "", "submit", preview["batch"])
+        dsh_options.manage_workspace("unlink", *args, "", "", "", False)
+        self.assertFalse(dsh_options.workspace_info("room", str(self.cwd))["project_choice"])
 
     def test_ledger_backup_while_update_guard_is_held(self):
         import install
@@ -269,8 +301,32 @@ class DshNative(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
         return records
 
+    def test_external_session_admission_and_worker(self):
+        import dispatch_status
+
+        self.start()
+        rows = self.run_cli(dict(cwd=str(self.cwd), agent="standard", request="external",
+                                 sandbox="read-only", prompt="first", effort="low"))
+        sid = rows[0]["sessionId"]
+        routing.save_global_defaults(default_executor="dsh")
+        receipt = routing.prepare("another", "import", "接续测试", "", mode="read-only", effort="high",
+                                  resume=sid, dsh_permission="read-only")
+        self.assertEqual(receipt["executor"], "dsh")
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            status = dispatch_status.summary("another", "import")
+            if status["status"] != "running":
+                break
+            time.sleep(.2)
+        self.assertEqual(status["status"], "completed", status)
+        self.assertEqual(status["native_session_id"], sid)
+        self.assertEqual(Path(status["workdir"]), self.cwd)
+        page = dsh_native.query("read", session=sid)
+        self.assertEqual([m["text"] for m in page["messages"] if m["role"] == "user"], ["first", "接续测试"])
+
     def test_native_write_and_no_subagents(self):
         peer = self.start(WriteHandler)
+        (self.cwd / "AGENTS.md").write_text("project-memory-proof", encoding="utf-8")
         child = self.home / "checkout"
         child.mkdir()
         records = self.run_cli(
@@ -278,6 +334,7 @@ class DshNative(unittest.TestCase):
                 cwd=str(child),
                 origin=str(self.cwd),
                 worktree=True,
+                shared=True,
                 agent="standard",
                 request="monitor-write",
                 sandbox="workspace-write",
@@ -287,6 +344,7 @@ class DshNative(unittest.TestCase):
                 effort="medium",
             )
         )
+        self.assertTrue(peer.shared)
         self.assertNotIn("subagent", peer.tools)
         self.assertTrue((child / "native-proof.txt").exists(), records)
         self.assertFalse((self.cwd / "native-proof.txt").exists())
@@ -407,7 +465,7 @@ export function apply(ctx) {
                     cwd=str(self.cwd),
                     mode="read-only",
                     resume=sid,
-                    prompt="Reply OK.",
+                    prompt="你好，请继续检查这个项目 🔍",
                     effort="medium",
                     started=routing.now_ms(),
                     status="running",
@@ -445,10 +503,23 @@ export function apply(ctx) {
                         time.sleep(0.1)
                     self.assertEqual([t["request"] for t in turns], [trace["dsh_request"], "manual-client"])
                     self.assertEqual(turns[-1]["reply"], "OK")
+                    self.assertEqual(turns[0]["prompt"], job["prompt"])
+                    self.assertEqual(dsh_native.query("inspect", session=sid)["workdir"], str(self.cwd))
+                    self.assertIn(sid, [r["session_id"] for r in dsh_native.query("sessions")["sessions"]])
+                    history = dsh_native.query("read", session=sid)
+                    self.assertEqual(history["messages"][0]["text"], job["prompt"])
+                    self.assertEqual(history["messages"][-1]["text"], "OK")
+                    other = self.home / "external"
+                    other.mkdir()
+                    workspace = dsh_native.query("workspace", operation="create", path=str(other), title="独立项目")
+                    updated = dsh_native.query("workspace", operation="rename", target=workspace["id"],
+                                               previous="独立项目", title="新名称")
+                    self.assertEqual(updated["title"], "新名称")
         finally:
             proc.terminate()
             proc.wait(timeout=8)
         self.assertEqual(len(peer.efforts), 3)
+        self.assertEqual(dsh_native.query("read", session=sid, limit=1)["next_offset"], 1)
         rows = self.run_cli(
             dict(
                 cwd=str(self.cwd),

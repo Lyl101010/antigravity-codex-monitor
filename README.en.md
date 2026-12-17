@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English** · [🎮 Live Interactive Demo (No Install)](https://lyl101010.github.io/antigravity-codex-monitor/?lang=en)
 
-[![Version](https://img.shields.io/badge/version-2.8.5-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.6-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#quick-install-new-users)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#quick-install-new-users)
 [![Windows, macOS, and Linux verification](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -93,7 +93,7 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
 - **Instant Stop, Safe Cleanup & Opt-In In-Panel Updates**<br>
   Stop any running or queued dispatch from its row menu (**`⋮` → Stop task immediately**) or straight from chat (`cancel_monitor_dispatch`), and permanently delete finished dispatch sessions after reviewing a clear scope preview. Opening the panel checks GitHub Releases automatically (and every 6 hours while open), downloading only after you click **Update to v…** and waiting safely for active tasks to finish.
 
-### 4. Session review and DSH integration (v2.8.5)
+### 4. Session review and DSH integration (v2.8.6)
 
 In history, open **⋮** beside a session to **Copy Session ID** or **Export full session**. The export includes all dispatches and follow-ups in that chat with the same executor and native Session ID. Choose **⋯ → Export entire Antigravity chat** at the top of the panel to save the main transcript and all Codex and DSH dispatches to one ZIP.
 
@@ -105,7 +105,11 @@ Open **Workspace → DSH groups & goals** or **New chat defaults**. Choose an av
 
 **Group by project** keeps new sessions under the main project on supported DSH hosts while work runs in the chosen checkout. If a checkout disappears or changes identity, restore it before resuming. Grouping by working directory, existing workspaces and named groups remain available.
 
-Use **Group past tasks** in any grouping mode. Preview the batch and confirm. Chat settings cover related projects across chats. Global settings cover all projects. Manual groups, active sessions and sessions without a clear source stay in place. Offline batches wait for DSH Desktop. Grouping preserves session IDs, worktrees and native workspace records. Remote clients subscribed to the supported DSH workspace stream refresh automatically and show grouped history under the main project. Guests see only authorized workspaces and sessions. Desktop users can switch back to the original list. Hosts with an incompatible interface keep the native list.
+**Manage DSH workspaces** can create a workspace for an existing folder or rename it via DSH Desktop. A project binding takes precedence over chat settings and can cover other folders in the same Antigravity project. Isolated checkouts read the shared workspace AGENTS.md. Copying the project file to that workspace requires confirmation before replacing an existing file. Temporary chats without a project use Scratch.
+
+Use `list_dsh_sessions` and `read_dsh_session` to find native sessions and page through user and assistant messages. `get_dispatch_status` reports the latest desktop turn separately. Select DSH and pass `resume_session_id` to `open_codex_monitor` to resume an external session. Omit `cwd` to keep the original directory. Replies accept model, effort, permission and mode overrides within the configured limits. Check native history before retrying an unconfirmed delivery.
+
+Use **Group past tasks** in any grouping mode. Preview the batch and confirm. Chat settings cover related projects across chats. Global settings cover all projects. Opt in to include verified manual groups. Active sessions and sessions without a clear source stay in place. Offline batches wait for DSH Desktop. Grouping preserves session IDs, worktrees and native workspace records. Remote clients subscribed to the supported DSH workspace stream refresh automatically and show grouped history under the main project. Guests see only authorized workspaces and sessions. Desktop users can switch back to the original list. Hosts with an incompatible interface keep the native list.
 
 Monitor uses the connected DSH host when available and SDK-Preset when the desktop is offline and the profile is supported. Older installations retain the compatible headless path. Desktop messages appear separately and do not trigger dispatch receipts. Available presets, permissions and models depend on the active host. Third-party providers must be registered in that profile.
 
@@ -216,7 +220,7 @@ After installing, updating, or editing `mcp_config.json`, reload the server in 3
 
 **If you only use Codex from the Microsoft Store, update the desktop app.** The bundled CLI may differ from the latest standalone release. You can skip the standalone installation even if Monitor shows **Update available**.
 
-Updating Monitor leaves the CLI unchanged by default. For an official standalone installation with its standard launcher, choose **Update Codex CLI** or enable **Auto-update the standalone CLI when idle**. Once enabled, opening the panel and periodic checks run `codex update` when an update is available and no tasks are running. The bundled Desktop CLI stays untouched. For npm, Homebrew, custom paths, or a missing standard launcher, use the original installation method.
+Updating Monitor leaves the CLI unchanged by default. For an official standalone installation with its standard launcher, choose **Update Codex CLI** or enable **Auto-update the standalone CLI when idle**. Once enabled, opening the panel and periodic checks run `codex update` when an update is available and no tasks are running. The bundled Desktop CLI stays untouched. Recognized global npm installations offer **Update via npm**. Other installations use their original channel. CLI updates appear on the footer badge. Click it to choose **Skip this version**.
 
 The dialog shows the Monitor and terminal versions separately. If an older Desktop CLI precedes the standalone CLI in your Windows user PATH, choose **Update and sync terminal** to move the standalone entry ahead of it. If the standalone CLI is already current, choose **Sync terminal**. Automatic updates preserve PATH order. Open a new terminal and run `codex --version`. If the old version still appears, check command precedence with `where.exe codex` on Windows or `type -a codex` on macOS and Linux.
 

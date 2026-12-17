@@ -122,12 +122,12 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
         value: 'project',
         label: tr('按项目聚合'),
         badge: tr('推荐'),
-        hint: tr('不同对话的派单按项目归组，工作目录不变。'),
+        hint: tr('新会话共享项目 AGENTS.md，写入仍按 Git 隔离设置执行。'),
       },
       {
         value: 'existing',
         label: tr('选择已有工作区'),
-        hint: tr('新派单在所选 DSH 工作区下显示，仍在原定目录执行。'),
+        hint: tr('新会话绑定所选工作区并读取其 AGENTS.md，执行目录保持不变。'),
       },
       {
         value: 'named',
@@ -146,14 +146,35 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
           <button id="dsh-target" name="target" type="button"></button></div>
         <label class="tool-field" hidden>${tr('分组名称')}<input name="name" maxlength="80" autocomplete="off"></label>
         <p id="group-hint"></p>
+        <p id="project-binding"></p>
+        <details id="workspace-tools">
+          <summary>${tr('管理 DSH 工作区')}</summary>
+          <label class="tool-field">${tr('工作区文件夹')}<input name="folder" dir="ltr" autocomplete="off"></label>
+          <label class="tool-field">${tr('工作区名称')}<input name="title" maxlength="80" autocomplete="off"></label>
+          <div class="workspace-actions">
+            <button type="button" data-workspace="create">${tr('创建并选中')}</button>
+            <button type="button" data-workspace="rename">${tr('重命名所选工作区')}</button>
+          </div>
+          <p>${tr('创建时使用已有文件夹。重命名和项目绑定会立即生效。')}</p>
+          <div data-project-tools ${global ? 'hidden' : ''}>
+            <label class="workspace-check"><input type="checkbox" name="sync">${tr('同时绑定本项目的其他文件夹')}</label>
+            <div class="workspace-actions">
+              <button type="button" data-workspace="switch">${tr('设为项目工作区')}</button>
+              <button type="button" data-workspace="unlink">${tr('解除项目绑定')}</button>
+              <button type="button" data-workspace="copy">${tr('复制项目 AGENTS.md')}</button>
+            </div>
+          </div>
+          <p id="dsh-workspace-status" role="status"></p>
+        </details>
         <div id="history-action">
+          <label class="workspace-check"><input type="checkbox" name="manual">${tr('包含已手动分组的派单')}</label>
           <button type="button" id="regroup-history" aria-describedby="regroup-scope">${tr('整理历史派单')}</button>
           <p id="history-status" role="status"></p>
           <p id="regroup-scope">${
             global
-              ? tr('只整理一次，按项目归类所有对话的历史派单。')
+              ? tr('整理范围包括所有项目。')
               : tr('只整理一次，范围包括同项目下的其他对话。')
-          } ${tr('保留手动分组，跳过运行中和来源不明的会话。')}</p>
+          } ${tr('按上方选择调整侧栏归属，保留原会话目录。跳过运行中和来源不明的会话。')}</p>
         </div>
       </section>
       <section class="tool-section">
@@ -161,7 +182,7 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
           <button type="button" name="agent" id="dsh-agent"></button></div>
         <div class="tool-field"><label for="dsh-permission">${tr('审查权限')}</label>
           <button type="button" name="permission" id="dsh-permission"></button></div>
-        <p>${tr('仅用于新会话。续派沿用已有模式和权限，受派单范围限制。')}</p>
+        <p>${tr('续派可单独指定审查权限，受派单范围限制。')}</p>
         <p data-bridge-status></p>
         <div class="tool-field"><label for="dsh-mode">${modeLabel}</label>
           <button id="dsh-mode" name="mode" type="button"></button></div>
@@ -197,6 +218,10 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
         const result = await call('organize_dsh_history', {
           action,
           batch,
+          include_manual: (field('manual') as HTMLInputElement).checked,
+          group: group.value,
+          target: group.value === 'existing' ? target.value : '',
+          name: group.value === 'named' ? name.value.trim() : '',
           conversation_id: scope || '',
           cwd: global ? '' : state.catalog_cwd || '',
         });
@@ -257,7 +282,7 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
     if (action === 'status') void organize();
     const submit = form.querySelector<HTMLButtonElement>('[type="submit"]')!;
     for (const [key, v] of Object.entries(opt)) if (field(key)) field(key).value = String(v);
-    bindPicker(
+    const syncGroup = bindPicker(
       group,
       () => groupLabel,
       () => groups,
@@ -305,6 +330,23 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
       () =>
         loading ? tr('正在加载工作区…') : workspaces.length ? tr('选择已有工作区') : tr('暂无 DSH 工作区'),
     );
+    const tools = form.querySelector<HTMLElement>('#workspace-tools')!;
+    const feedback = form.querySelector<HTMLElement>('#dsh-workspace-status')!;
+    const binding = form.querySelector<HTMLElement>('#project-binding')!;
+    let project = '', linked = '', busy = false, overwrite = '';
+    const workspaceButtons = [...tools.querySelectorAll<HTMLButtonElement>('button[data-workspace]')];
+    const selected = () => workspaces.find(w => group.value === 'existing' && w.value === target.value);
+    const resetMemory = () => {
+      overwrite = '';
+      tools.querySelector('button[data-workspace=copy]')!.textContent = tr('复制项目 AGENTS.md');
+    };
+    const prefill = () => {
+      const w = selected();
+      field('folder').value = w?.detail || project;
+      field('title').value = w?.label || project.split(/[\\/]/).pop() || '';
+      feedback.textContent = '';
+      resetMemory();
+    };
     function update() {
       const named = group.value === 'named',
         existing = group.value === 'existing',
@@ -318,10 +360,25 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
       form.querySelector<HTMLElement>('.goal-fields')!.hidden = !goal;
       form.querySelector<HTMLElement>('[data-goal-hint]')!.hidden = !goal;
       field('rounds').disabled = field('minutes').disabled = !goal;
-      submit.disabled = saving || (existing && !workspaces.some((item) => item.value === target.value));
+      binding.textContent = linked ? tr('项目绑定优先于对话设置，当前为 {0}', workspaces.find(w => w.value === linked)?.label || linked) : '';
+      for (const btn of workspaceButtons) {
+        const op = btn.dataset.workspace;
+        btn.disabled = busy || loading || (op === 'unlink' ? !linked :
+          op !== 'create' && (!selected() || (op !== 'rename' && !project)));
+      }
+      submit.disabled = saving || busy || (existing && !workspaces.some((item) => item.value === target.value));
       message.textContent = existing ? workspaceError : '';
     }
+    function resetPreview() {
+      if (action === 'status') return;
+      action = 'preview';
+      batch = '';
+      status.textContent = '';
+      history.textContent = tr('整理历史派单');
+    }
     form.onchange = (event) => {
+      if (event.target === group || event.target === target) prefill();
+      if ([group, target, name, field('manual')].includes(event.target as HTMLInputElement)) resetPreview();
       update();
       // Reveal newly enabled fields in short panes while keeping Save in reach.
       if (event.target === mode && mode.value === 'goal') {
@@ -329,7 +386,47 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
       }
     };
     update();
-    void call('list_dsh_workspaces', { conversation_id: conversation_id || '' })
+    for (const btn of workspaceButtons) btn.onclick = async () => {
+      if (id !== seq || busy || !dialog.open || current().conversation_id !== conversation_id) return;
+      const operation = btn.dataset.workspace!;
+      const w = selected();
+      const params = {conversation_id: scope || '', cwd: project, target: w?.value || ''};
+      busy = true;
+      feedback.textContent = '';
+      update();
+      try {
+        const data = operation === 'copy'
+          ? await call('copy_dsh_project_memory', {...params, previous: overwrite})
+          : await call('manage_dsh_workspace', {...params, operation, title: field('title').value.trim(),
+              path: field('folder').value.trim(), previous: w?.label || '',
+              sync: !global && (field('sync') as HTMLInputElement).checked});
+        if (id !== seq || !dialog.open) return;
+        resetMemory();
+        if (data.confirm) {
+          overwrite = String(data.confirm);
+          btn.textContent = tr('确认覆盖 AGENTS.md');
+          feedback.textContent = tr('目标文件已存在，请确认是否覆盖 {0}', data.path);
+          return;
+        }
+        if (operation === 'switch' || operation === 'unlink') linked = String(data.target || '');
+        if (data.id) {
+          const value = String(data.id);
+          workspaces = [...workspaces.filter(x => x.value !== value),
+            {value, label: String(data.title), detail: String(data.path)}];
+          target.value = value;
+          group.value = 'existing';
+          syncTarget(); syncGroup(); prefill(); resetPreview();
+        }
+        feedback.textContent = operation === 'copy' ? tr('项目记忆已同步') :
+          operation === 'create' ? tr('已选中工作区，保存后用于新派单。') : tr('工作区设置已更新');
+      } catch (e) {
+        feedback.textContent = error(e);
+      } finally {
+        busy = false;
+        update();
+      }
+    };
+    void call('list_dsh_workspaces', { conversation_id: scope || '', cwd: global ? '' : state.catalog_cwd || '' })
       .then((data) => {
         if (id !== seq) return;
         form.querySelector<HTMLElement>('[data-bridge-status]')!.textContent = data.bridge
@@ -340,6 +437,13 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
             choices[key].push({ value, label: labels[value] || value });
         }
         refresh.forEach((fn) => fn());
+        project = String(data.project_path || '');
+        linked = (data.project_choice as {target?:string})?.target || '';
+        if (linked && group.value === opt.group && target.value === opt.target) {
+          group.value = 'existing';
+          target.value = linked;
+          syncGroup();
+        }
         const rows = (data.workspaces as { title: string; path: string; id: string }[]) || [];
         workspaces = rows.map((w) => ({ value: w.id, label: w.title, detail: w.path }));
       })
@@ -350,6 +454,7 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
         if (id !== seq) return;
         loading = false;
         syncTarget();
+        prefill();
         update();
       });
     form.onsubmit = async (e) => {

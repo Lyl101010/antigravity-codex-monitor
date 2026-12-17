@@ -55,11 +55,42 @@ async function binding(id) {
 }
 
 async function validate(expected, dir) {
-  if (JSON.stringify(await identity(dir)) !== JSON.stringify(expected))
+  const { shared, ...identityFields } = expected;
+  if (JSON.stringify(await identity(dir)) !== JSON.stringify(identityFields))
     throw Error('Monitor worktree changed. Reconnect the original checkout before continuing.');
 }
 
+// DSH loads local instruction files relative to its execution directory.
+// Carry the selected project's current instructions into a separate checkout
+// without writing into the checkout or changing the user's prompt/history.
+async function sharedInstructions(agent) {
+  const origin = agent.session.header.cwd;
+  if (!origin || !valid.test(agent.id)) return;
+  const saved = await binding(agent.id);
+  if (!saved?.shared || saved.shared !== origin) return;
+  const file = join(origin, 'AGENTS.md');
+  try {
+    if ((await realpath(file)) !== file || (await stat(file)).size > 1048576) return;
+    const source = await readFile(file, 'utf8');
+    const local = await readFile(join(saved.dir, 'AGENTS.md'), 'utf8').catch(() => '');
+    if (source.trim() && source !== local) return source;
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+}
+
 export function installGuard(ctx) {
+  ctx.on('agent/pre-step', async ({ agent, step }, next) => {
+    const decision = await next();
+    if (step !== 1 || decision.kind === 'reject' || !decision.messages?.length) return decision;
+    const source = await sharedInstructions(agent);
+    if (!source) return decision;
+    const instructions = {
+      id: randomUUID(), role: 'user', source: { kind: 'monitor-project' },
+      content: [{ type: 'text', text: 'Shared project AGENTS.md (work only in the assigned checkout)\\n' + source }],
+    };
+    return { ...decision, messages: [...decision.messages, instructions] };
+  });
   ctx.on(
     'working-directory/access',
     async ({ agent, path }, next) => {
@@ -157,7 +188,9 @@ export async function runNative(ctx, r, send, signal) {
     if (header !== expected.dir) {
       if (!r.worktree) throw Error('Unverified worktree');
       await mkdir(join(home, 'bindings'), { recursive: true, mode: 0o700 });
-      await publish(join(home, 'bindings', id + '.json'), expected);
+      const prior = await binding(id);
+      const shared = prior ? prior.shared : r.shared && !r.session ? header : undefined;
+      await publish(join(home, 'bindings', id + '.json'), { ...expected, shared });
     }
     if (current !== expected.dir) await wd.set(agent, expected.dir);
     await validate(expected, await wd.ensure(agent));
