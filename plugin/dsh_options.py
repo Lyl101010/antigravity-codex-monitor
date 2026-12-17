@@ -1,5 +1,7 @@
 """Conversation defaults, frozen DSH launch options and goal controls."""
 
+import hashlib
+import os
 import json
 import re
 from pathlib import Path
@@ -10,7 +12,7 @@ from urllib.request import url2pathname
 import dsh_groups
 from monitor_language import localize
 
-DEFAULT = dict(group="original", target="", name="", mode="normal", rounds=10, minutes=0, agent="", permission="")
+DEFAULT = dict(group="project", target="", name="", mode="normal", rounds=10, minutes=0, agent="", permission="")
 
 
 def migrate(db):
@@ -92,10 +94,111 @@ def save(db, owner, values):
     db.execute("INSERT OR REPLACE INTO dsh_preferences VALUES (?,?)", (owner, json.dumps(opts)))
 
 
+def project_key(path):
+    # The slash is not valid in a conversation ID.
+    return "project/" + hashlib.sha256(os.path.normcase(str(path.resolve())).encode()).hexdigest()
+
+
+def project_choice(db, project):
+    if not project or db is None or db.execute("PRAGMA user_version").fetchone()[0] < 20:
+        return {}
+    row = db.execute("SELECT settings FROM dsh_preferences WHERE conversation=?", (project_key(project),)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def project_folders(owner, cwd, *, sync=False):
+    import dispatch_workspace as ws
+    import routing
+
+    routing.identity(owner)
+    if not cwd:
+        with routing.connection() as db:
+            if db is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 18:
+                row = db.execute("""SELECT coalesce(nullif(workspace_source,''),nullif(cwd,'')) FROM jobs
+                    WHERE conversation=? AND started IS NOT NULL ORDER BY started DESC LIMIT 1""", (owner,)).fetchone()
+                cwd = (row and row[0]) or ""
+    if cwd and (not Path(cwd).is_absolute() or not Path(cwd).is_dir()):
+        raise ValueError("Select an existing project directory")
+    project = source_project(owner, cwd or ws.scratch_root(), None)
+    roots = [project] if project and project.is_dir() else []
+    if sync:
+        for folder in bound_folders(owner):
+            path = source_project(owner, folder, None)
+            if path and path not in roots:
+                roots.append(path)
+    return roots
+
+
+def workspace_info(owner, cwd):
+    import routing
+
+    roots = project_folders(owner, cwd) if owner else []
+    with routing.connection() as db:
+        choice = project_choice(db, roots[0]) if roots else {}
+    return dict(project_path=str(roots[0]) if roots else "", project_choice=choice)
+
+
+def manage_workspace(operation, owner, cwd, target, path, title, previous, sync):
+    import routing
+    import dsh_native
+
+    if operation in ("create", "rename"):
+        if not 1 <= len(title.strip()) <= 80 or not title.strip().isprintable():
+            raise ValueError("A workspace title is required")
+        if operation == "create" and (not Path(path).is_absolute() or not Path(path).is_dir()):
+            raise ValueError("Select an existing absolute directory")
+        return dsh_native.query("workspace", operation=operation, target=target, path=path,
+                                title=title.strip(), previous=previous)
+    if operation not in ("switch", "unlink"):
+        raise ValueError("Unknown workspace operation")
+    roots = project_folders(owner, cwd, sync=sync)
+    if not roots:
+        raise ValueError("Select a project folder first")
+    if operation == "switch" and not any(w["id"] == target for w in groups()):
+        raise ValueError(localize("找不到所选 DSH 工作区，请重新选择"))
+    with routing.connection(True) as db:
+        for folder in roots:
+            if operation == "unlink":
+                db.execute("DELETE FROM dsh_preferences WHERE conversation=?", (project_key(folder),))
+            else:
+                db.execute("INSERT OR REPLACE INTO dsh_preferences VALUES (?,?)",
+                           (project_key(folder), json.dumps(dict(group="existing", target=target, name=""))))
+    return dict(projects=list(map(str, roots)), target=target if operation == "switch" else "")
+
+
+def copy_memory(owner, cwd, target, previous):
+    """Panel-only, explicit transfer. A changed destination requires another confirmation."""
+    roots = project_folders(owner, cwd)
+    selected = next((w for w in groups() if w["id"] == target), None)
+    if not roots or not selected:
+        raise ValueError("Select a project and a DSH workspace")
+    source = roots[0] / "AGENTS.md"
+    dest = Path(selected["path"]).resolve(strict=True) / "AGENTS.md"
+    if source.is_symlink() or dest.is_symlink() or not source.is_file() or source.stat().st_size > 1048576:
+        raise ValueError("AGENTS.md missing, linked or too large")
+    raw = source.read_bytes()
+    if dest.exists():
+        if not dest.is_file() or dest.stat().st_size > 1048576:
+            raise ValueError("Invalid target AGENTS.md")
+        old = dest.read_bytes()
+        if raw == old:
+            return dict(unchanged=True)
+        token = hashlib.sha256(str(dest).encode() + b"\0" + raw + b"\0" + old).hexdigest()
+        if previous != token:
+            return dict(confirm=token, path=str(dest))
+        dsh_groups.atomic_write(dest, raw)
+    else:
+        with dest.open("xb") as stream:
+            stream.write(raw)
+    return dict(copied=True, path=str(dest))
+
+
 def freeze(db, job, executor, retry):
     row = db.execute("SELECT request,config FROM dsh_tasks WHERE id=?", (job["id"],)).fetchone()
     request = json.loads(row[0]) if row else {}
     if executor != "dsh":
+        if request.get("imported"):
+            raise ValueError("Select DSH to resume this session")
         if request.get("agent") or request.get("permission"):
             raise ValueError(localize("Agent 模式和审查权限仅适用于 DSH。"))
         if request.get("mode") == "goal":
@@ -103,10 +206,17 @@ def freeze(db, job, executor, retry):
         return
     if retry and row and row[1]:
         db.execute("UPDATE dsh_tasks SET control=NULL WHERE id=?", (job["id"],))
-        return
+        return json.loads(row[1])
     opts = {**preferences(db, job["conversation"]), **request}
     if job["parent_dispatch_id"] or job["resume"]:
-        opts.update(agent="",permission="")
+        opts.update(agent="", permission=request.get("permission", ""))
+        if not opts.get("native_origin"):
+            previous = db.execute("""SELECT json_extract(trace,'$.dsh_origin') FROM jobs
+                WHERE conversation=? AND executor='dsh' AND native_session_id=?
+                AND json_extract(trace,'$.dsh_origin') IS NOT NULL ORDER BY started DESC LIMIT 1""",
+                (job["conversation"], job["resume"])).fetchone()
+            if previous:
+                opts["native_origin"] = previous[0]
     if job["parent_dispatch_id"]:
         parent = db.execute("SELECT trace FROM jobs WHERE id=?", (job["parent_dispatch_id"],)).fetchone()
         prior = json.loads(parent[0]) if parent else {}
@@ -127,6 +237,7 @@ def freeze(db, job, executor, retry):
        ON CONFLICT(id) DO UPDATE SET config=excluded.config,control=NULL""",
         (job["id"], json.dumps(request), json.dumps(opts)),
     )
+    return opts
 
 
 def command(owner, dispatch, attempt, goal, action):
@@ -154,7 +265,13 @@ def source_project(owner, cwd, source):
         return Path(_resolve_repo_identity(str(source))[1] or source)
     if not ws.scratch_session(ws.workspace_path(cwd), ws.scratch_root()):
         return Path(_resolve_repo_identity(str(cwd))[1] or cwd)
-    # For scratch chats use only an unambiguous, local, existing workspace.
+    folders = bound_folders(owner)
+    return Path(_resolve_repo_identity(str(folders[0]))[1] or folders[0]) if len(folders) == 1 else None
+
+
+def bound_folders(owner):
+    import dispatch_workspace as ws
+
     base = Path.home() / ".gemini"
     for app in ("antigravity", "antigravity-cli"):
         path = base / app / "conversation_summaries.db"
@@ -177,16 +294,16 @@ def source_project(owner, cwd, source):
                 uris = [
                     r.get("folderUri") for r in cfg["projectResources"]["resources"] if r.get("folderUri")
                 ]
-            if isinstance(uris, list) and len(uris) == 1:
-                u = urlsplit(uris[0])
+            folders = []
+            for uri in uris if isinstance(uris, list) else []:
+                u = urlsplit(uri)
                 if u.scheme == "file" and not u.netloc:
                     folder = Path(url2pathname(u.path))
-                    if (
-                        folder.is_absolute()
-                        and folder.is_dir()
-                        and not ws.scratch_session(folder, ws.scratch_root())
-                    ):
-                        return Path(_resolve_repo_identity(str(folder.resolve()))[1] or folder.resolve())
+                    if (folder.is_absolute() and folder.is_dir() and not ws.scratch_session(folder, ws.scratch_root())
+                            and folder.resolve() not in folders):
+                        folders.append(folder.resolve())
+            if folders:
+                return folders
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, AttributeError):
             continue
-    return None
+    return []

@@ -5,7 +5,7 @@ type CliStatus = {
   current: string; latest: string; minimum: string; below_minimum: boolean; has_update: boolean;
   supported: boolean; auto_enabled: boolean; separate: boolean;
   terminal: string; terminal_path: string; terminal_update: boolean; monitor_update: boolean;
-  standalone?: string; standalone_update?: boolean;
+  npm_update?: boolean; standalone?: string; standalone_update?: boolean;
   can_install: boolean; path_change: boolean; failed?: boolean; sync_failed?: boolean;
 };
 export type UpdateState = {
@@ -59,7 +59,8 @@ export function wireUpdates(call: Call) {
   let cliBusy = false;
   let cliMessage = '';
   const preferenceKey = 'ag_monitor_deferred_release';
-  const cliKey = 'ag_monitor_deferred_cli';
+  const cliKey = 'ag_monitor_skipped_cli_version';
+  const skip = document.getElementById('cli-skip') as HTMLButtonElement | null;
   try {
     deferredVersion = localStorage.getItem(preferenceKey) || '';
     deferredCli = localStorage.getItem(cliKey) || '';
@@ -68,7 +69,7 @@ export function wireUpdates(call: Call) {
   function cliOffer(): string {
     const cli = state.cli;
     if (!cli || (!cli.has_update && !cli.below_minimum)) return '';
-    return [cli.current, cli.terminal, cli.standalone || '', cli.latest || cli.minimum].join('/');
+    return cli.latest || cli.minimum;
   }
 
   function drawBadge(): void {
@@ -78,11 +79,12 @@ export function wireUpdates(call: Call) {
     document.getElementById('cli-footer')!.hidden = !version && !cli;
     document.getElementById('monitor-version')!.textContent = state.installed_version ? 'Monitor v' + state.installed_version : '';
     badge.disabled = checking || installing || cliBusy || !!waiting;
-    badge.dataset.tone = cli?.below_minimum ? 'old' : cli?.has_update ? 'new' : '';
+    const skipped = !!deferredCli && deferredCli === cliOffer();
+    badge.dataset.tone = cli?.below_minimum ? 'old' : !skipped && cli?.has_update ? 'new' : '';
     badge.title = tr("检查 Codex CLI 更新");
     document.getElementById('cli-version')!.textContent = 'Codex CLI ' + (version || tr("未检测到"));
     document.getElementById('cli-new')!.textContent = cliBusy ? tr("更新中…")
-      : cli?.terminal_update && !cli.monitor_update ? tr("终端有新版")
+      : skipped ? '' : cli?.terminal_update && !cli.monitor_update ? tr("终端有新版")
       : cli?.standalone_update && !cli.monitor_update ? tr("独立版有新版")
       : cli?.has_update ? tr("有新版") : cli?.below_minimum ? tr("需升级") : '';
   }
@@ -106,7 +108,7 @@ export function wireUpdates(call: Call) {
       details.push(tr("独立版 {0} 可更新到 {1}。", cli.standalone, cli.latest));
     }
     if (cli.separate && (cli.has_update || cli.auto_enabled)) details.push(tr("当前使用桌面端自带的 CLI。更新会升级独立版，Monitor 会优先使用较新的正式版。"));
-    if (!cli.supported && (cli.monitor_update || cli.below_minimum || !cli.current)) details.push(tr("请通过原安装方式更新 Codex CLI，并检查指定的路径。"));
+    if (!cli.supported && !cli.npm_update && (cli.monitor_update || cli.below_minimum || !cli.current)) details.push(tr("请通过原安装方式更新 Codex CLI，并检查指定的路径。"));
     if (cli.path_change) details.push(tr("点击同步会在用户 PATH 中将独立版移到桌面端 CLI 前面。"));
     if (!cli.terminal || (cli.terminal_update && (!cli.can_install || cli.failed))) {
       if (cli.terminal_path) details.push(tr("终端入口为 {0}。", cli.terminal_path));
@@ -117,7 +119,7 @@ export function wireUpdates(call: Call) {
     cliAuto!.checked = cli.auto_enabled;
     cliAuto!.disabled = cliBusy || checking;
     cliInstall!.hidden = !cli.can_install;
-    cliInstall!.textContent = cli.path_change
+    cliInstall!.textContent = cli.npm_update ? tr("通过 npm 更新") : cli.path_change
       ? cli.standalone_update === false ? tr("同步终端") : tr("更新并同步终端")
       : tr("更新 Codex CLI");
     cliInstall!.disabled = cliBusy || checking;
@@ -135,6 +137,10 @@ export function wireUpdates(call: Call) {
       document.getElementById('release-label')!.textContent = version ? tr("Monitor 有新版本")
         : cli?.has_update ? tr("Codex CLI 有新版") : tr("检查更新");
       document.getElementById('release-later')!.textContent = version || (cli && cliOffer()) ? tr("稍后再更新") : tr("关闭");
+      if (skip) {
+        skip.hidden = !cli || !cliOffer() || deferredCli === cliOffer();
+        skip.disabled = cliBusy;
+      }
       if (cli) drawCli(cli);
     }
     document.getElementById('release-current')!.textContent = version ? tr("当前 v") + state.installed_version
@@ -161,10 +167,8 @@ export function wireUpdates(call: Call) {
 
   function deferOffer(): void {
     if (channel === 'monitor') deferredVersion = state.available_version || '';
-    else deferredCli = cliOffer();
     try {
       if (channel === 'monitor') localStorage.setItem(preferenceKey, deferredVersion);
-      else localStorage.setItem(cliKey, deferredCli);
     } catch { /* Keep the choice for this panel. */ }
     offerPending = false;
     dialog.close();
@@ -209,7 +213,7 @@ export function wireUpdates(call: Call) {
     button.textContent = waiting ? tr("取消等待") : tr("查看更新");
   }
 
-  async function manageCli(action: 'enable' | 'disable' | 'install' | 'sync' | 'auto'): Promise<void> {
+  async function manageCli(action: 'npm' | 'enable' | 'disable' | 'install' | 'sync' | 'auto'): Promise<void> {
     if (cliBusy || installing || !state.cli || (action !== 'auto' && (!dialog.open || channel !== 'cli'))) return;
     cliBusy = true;
     cliMessage = '';
@@ -221,7 +225,7 @@ export function wireUpdates(call: Call) {
         localCli = result.cli.current;
       }
       if (result.waiting_for_tasks) cliMessage = tr("任务运行中，请在结束后重试。");
-      else if (action === 'install' || action === 'auto' || action === 'sync') {
+      else if (action === 'install' || action === 'npm' || action === 'auto' || action === 'sync') {
         if (state.cli.sync_failed) cliMessage = tr("独立版已更新，终端同步失败。请检查用户 PATH。");
         else if (state.cli.failed) cliMessage = tr("升级未完成，请检查安装权限和路径后重试。");
         else if (!state.cli.terminal || state.cli.terminal_update) cliMessage = tr("独立版已更新，终端默认版本仍需确认。");
@@ -278,6 +282,7 @@ export function wireUpdates(call: Call) {
           return;
         }
         if (!manual && !refreshPending && !next.reload_required && next.cli?.auto_enabled
+            && (!deferredCli || deferredCli !== cliOffer())
             && (next.cli.standalone_update ?? (next.cli.can_install && !next.cli.path_change))) {
           await manageCli('auto');
         }
@@ -285,8 +290,7 @@ export function wireUpdates(call: Call) {
 
       const monitorOffer = target !== 'cli' && next.available_version && !next.check_error
         && (manual || next.available_version !== deferredVersion);
-      const key = target !== 'monitor' && cliOffer();
-      const cliPrompt = target !== 'monitor' && state.cli && (manual || (key && key !== deferredCli));
+      const cliPrompt = manual && target === 'cli' && state.cli;
       // Show one update at a time. A pending CLI update remains on the badge.
       offerPending = !next.reload_required && !!(monitorOffer || cliPrompt);
       if (offerPending) {
@@ -349,8 +353,15 @@ export function wireUpdates(call: Call) {
     }
   };
   document.getElementById('release-later')!.onclick = deferOffer;
+  if (skip) skip.onclick = () => {
+    if (channel !== 'cli' || !dialog.open || !cliOffer() || cliBusy) return;
+    deferredCli = cliOffer();
+    try { localStorage.setItem(cliKey, deferredCli); } catch { /* Session only. */ }
+    deferOffer();
+    drawBadge();
+  };
   if (badge) badge.onclick = () => void check('cli', true);
-  if (cliInstall) cliInstall.onclick = () => void manageCli(state.cli?.path_change ? 'sync' : 'install');
+  if (cliInstall) cliInstall.onclick = () => void manageCli(state.cli?.npm_update ? 'npm' : state.cli?.path_change ? 'sync' : 'install');
   if (cliAuto) cliAuto.onchange = () => void manageCli(cliAuto.checked ? 'enable' : 'disable');
   dialog.oncancel = event => { event.preventDefault(); deferOffer(); };
   installButton.onclick = () => {

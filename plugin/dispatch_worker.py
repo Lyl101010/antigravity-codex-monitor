@@ -366,7 +366,10 @@ def run_dsh(job, trace, diagnostics, control=None):
                             title = names.for_dispatch(job["conversation"], cwd, job["prompt"])
                             group = options.get("group", "original")
                             source = dsh_options.source_project(job["conversation"], cwd, job.get("workspace_source")) if group == "project" else None
+                            if options.get("scratch"):
+                                source = trace.get("dsh_origin")
                             dsh_groups.enqueue(session, cwd, title, group=group, source=str(source or ""),
+                                imported=bool(options.get("imported")),
                                 target=options.get("target",""), name=options.get("name",""),
                                 conversation=job["conversation"], dispatch=job.get("id",""), resume=bool(job.get("resume")),
                                 chat=str(names.titles.get(job["conversation"]) or "")[:100],
@@ -637,6 +640,8 @@ def main(job_id, attempt=None):
                 trace["source_workdir"] = str(native_dir)
                 if job["executor"] == "dsh":
                     if not (dsh_native.descriptor() or dsh_native.available()):
+                        if config and config[0] and json.loads(config[0]).get("imported"):
+                            raise ValueError("DSH native resume requires Desktop or SDK-Preset")
                         job = dsh_handoff(job, trace)
             save(job, trace)
             job = dict(job)

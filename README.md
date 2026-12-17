@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md) · [🎮 在线交互试玩（免安装）](https://lyl101010.github.io/antigravity-codex-monitor/)
 
-[![Version](https://img.shields.io/badge/version-2.8.5-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.6-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#快速安装新用户)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#快速安装新用户)
 [![Windows、macOS 和 Linux 验证](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -93,7 +93,7 @@
 - **随时叫停、安全清理与面板内一键更新**<br>
   既可在任务行末 `⋮ → 立即终止本单` 叫停，也可直接在主对话让 AI 中止运行中或待派任务；已结束派单可在 `⋮` 菜单预览影响范围后一键永久清理。面板打开自动检查 GitHub 最新正式版（常开每 6 小时复查），只有你主动点击「**更新到 v…**」才会在当前任务跑完后下载安装。
 
-### 4. 会话复盘与 DSH 互通（v2.8.5）
+### 4. 会话复盘与 DSH 互通（v2.8.6）
 
 在历史列表里点击会话右侧的 **⋮**，可以 **复制 Session ID** 或 **导出完整子会话**。导出包含这段对话中同一执行器、同一原生 Session ID 的全部派单和续派。要把主对话和全部 Codex、DSH 派单打成一个 ZIP，点击面板顶部 **⋯ → 导出整个 Antigravity 对话**。
 
@@ -105,7 +105,11 @@
 
 **按项目聚合** 适合同一个项目开多个工作副本。支持该能力的 DSH 将新会话归属到主项目，实际工作目录仍指向所选副本。工作副本丢失或被替换时请先恢复原目录再续派。也可以按实际工作目录分组，选择已有工作区，或新建并命名分组。
 
-**整理历史派单** 可在各分组模式下独立使用。先预览，再确认执行。当前对话入口覆盖相关项目下的其他对话，全局入口覆盖所有项目。手动分组、运行中及来源不明的会话会跳过。DSH 离线时批次等待处理。整理保留原会话 ID、工作副本和原生工作区记录。支持 DSH 工作区订阅的远程客户端会自动刷新，按主项目显示已整理的历史会话。访客只能看到授权范围内的分组和会话。桌面端可切回原始工作区。若宿主接口不兼容，则保留原生列表。
+**管理 DSH 工作区** 支持为已有文件夹创建工作区、重命名和切换项目绑定。项目绑定优先于对话设置，可同时关联本项目的其他文件夹。DSH 桌面端负责创建和改名。工作副本会读取绑定工作区的 `AGENTS.md`，也可以从项目复制这份文件到所选工作区，覆盖前需要确认。未绑定项目的临时对话归到 Scratch。
+
+主对话可以用 `list_dsh_sessions` 查找项目内的原生会话，用 `read_dsh_session` 分页读取用户和助手的消息。`get_dispatch_status` 单独返回最新桌面消息。切到 DSH 后，向 `open_codex_monitor` 传入 `resume_session_id` 可以续接外部会话。留空 `cwd` 可沿用原目录。续派可显式指定模型、推理强度、审查权限和访问模式，模型覆盖遵循面板设置。送达状态不明时先核对原生记录，再决定是否继续。
+
+**整理历史派单** 可在各分组模式下独立使用。先预览，再确认执行。当前对话入口覆盖相关项目下的其他对话，全局入口覆盖所有项目。勾选「包含已手动分组的派单」可重新整理已确认来源的手动分组。运行中及来源不明的会话会跳过。DSH 离线时批次等待处理。整理保留原会话 ID、工作副本和原生工作区记录。支持 DSH 工作区订阅的远程客户端会自动刷新，按主项目显示已整理的历史会话。访客只能看到授权范围内的分组和会话。桌面端可切回原始工作区。若宿主接口不兼容，则保留原生列表。
 
 桌面桥接就绪后，派单直接交给 DSH 宿主。桌面关闭时，支持 SDK-Preset 的环境可以续派原生会话。旧版 headless 保留兼容能力。桌面端手动回复在会话中单独显示，不会触发派单回执。原生模式、审查权限和模型列表取决于实际执行环境。第三方模型需要在对应的 DSH 配置中可用。
 
@@ -223,7 +227,7 @@ python install.py verify
 
 **只装了微软商店版 Codex 时，更新桌面应用即可。** 桌面应用自带的 CLI 可能与独立版的最新版本不同。面板显示「有新版」时，无需为了这条提示另装 CLI。
 
-升级 Monitor 时，CLI 默认保持原样。对于保留标准启动入口的官方独立版，可点击「更新 Codex CLI」，或勾选「空闲时自动更新 Codex CLI 独立版」。启用后，打开面板及定期检查时会在没有运行中任务的情况下执行 `codex update`。桌面端自带的 CLI 不会被覆盖。使用 npm、Homebrew、自定义路径，或缺少标准启动入口的用户请用原安装方式更新。
+升级 Monitor 时，CLI 默认保持原样。对于保留标准启动入口的官方独立版，可点击「更新 Codex CLI」，或勾选「空闲时自动更新 Codex CLI 独立版」。启用后，打开面板及定期检查时会在没有运行中任务的情况下执行 `codex update`。桌面端自带的 CLI 不会被覆盖。支持识别的 npm 全局安装可点击「通过 npm 更新」。其他安装方式请沿用原渠道。CLI 提示只显示在底部，点击后可选择「跳过此版本」。
 
 弹窗会分别显示 Monitor 和终端默认的版本。Windows 用户 PATH 中，如果旧的桌面端 CLI 排在独立版前面，可点击「更新并同步终端」将独立版移到前面。独立版已是最新版时，按钮显示「同步终端」。自动更新保留 PATH 顺序。更新后请新开终端运行 `codex --version`。若仍显示旧版，用 `where.exe codex`（macOS 或 Linux 用 `type -a codex`）检查命令优先级。
 

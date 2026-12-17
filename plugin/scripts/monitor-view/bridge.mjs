@@ -1,3 +1,4 @@
+import { control } from '../dsh-management.mjs';
 import { catalog } from '../dsh-catalog.mjs';
 import { watchSessions } from './sync.mjs';
 import { createServer } from 'node:net';
@@ -67,7 +68,9 @@ export async function startBridge(ctx) {
               llm: ctx.get('llm'),
               agentDefaultModel: ctx.get('agentDefaultModel'),
             }).then((rows) => send({ type: 'models', rows }))
-          : runNative(ctx, req, send, controller.signal);
+          : ['sessions', 'read', 'inspect', 'workspace'].includes(req.action)
+            ? control(ctx, req, controller.signal).then((data) => send({ type: 'result', data }))
+            : runNative(ctx, req, send, controller.signal);
       action
         .then(
           () => send({ type: 'closed', ok: true }),

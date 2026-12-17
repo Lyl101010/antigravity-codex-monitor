@@ -169,7 +169,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 const isWebMode = window.parent === window;
 let demoMode = false;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.5' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.6' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -2340,7 +2340,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
         <div class="msg-row ${executorOnRight ? 'from-right' : 'from-left'}">
           <div class="msg-col ${executorOnRight ? 'exec-right-col' : 'codex-col'}">
             ${execSpeaker}
-            ${received.dsh_delivery==='unknown'?`<div class="dsh-native">${tr('等待确认派单状态')}</div>`:''}
+            ${received.dsh_delivery==='unknown'?`<div class="dsh-native">${tr('尚未确认送达，请先核对 DSH 记录，再决定是否继续。')}</div>`:''}
             ${received.dsh_observed?`<div class="dsh-external"><small>${tr('原生会话')} · ${esc(received.dsh_observed.status)}</small><p>${esc(received.dsh_observed.reply)}</p></div>`:''}
             ${received.dsh_agent ? `<div class="dsh-native">${esc([received.transport_kind==='dsh_desktop'?tr('DSH 桌面端'):'SDK-Preset',received.dsh_agent,received.dsh_permission].filter(Boolean).join(' · '))}</div>` : ''}
             ${parent && owned && app && received.goal ? goalTools(received, esc) : ''}

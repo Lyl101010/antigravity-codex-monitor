@@ -1067,6 +1067,7 @@ ${dshLicense}
       <p id="release-empty" class="choice-note" hidden>此版本的摘要暂缺，可查看完整发布说明。</p>
       <p id="release-major" class="choice-note" hidden></p>
       <div class="release-buttons">
+        <button type="button" class="release-later" id="cli-skip" hidden>跳过此版本</button>
         <button type="button" class="release-later" id="release-later">稍后再更新</button>
         <button type="button" class="release-install" id="release-install"></button>
       </div>

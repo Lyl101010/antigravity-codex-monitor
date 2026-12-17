@@ -110,7 +110,8 @@ def merge(group, sid, traces):
         and not turn.get("dsh_observed")
     ):
         turn["dsh_delivery"] = "unknown"
-        turn["can_continue"] = False
+        # Never replay automatically. A deliberate new reply still goes through the
+        # native busy/lease checks, even if a previous connection lost its receipt.
         turn.pop("compact_action", None)
     if snapshot.get("pressure") and snapshot.get("updated", 0) > (turn.get("dsh_context") or {}).get(
         "updated_ms", 0
@@ -216,7 +217,7 @@ def run(did, ticket):
             resume=sid,
             cwd=trace["workdir"],
             prompt="",
-            dsh_options=dict(group="project") if trace.get("dsh_origin") != trace["workdir"] else {},
+            dsh_options=dict(native_origin=trace.get("dsh_origin"), group="project"),
         )
         env = routing.codex_environment()
         with tempfile.TemporaryDirectory() as tmp:

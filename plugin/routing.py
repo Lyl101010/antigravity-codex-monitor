@@ -685,13 +685,40 @@ def check_resume(db, conversation, session, executor):
                          else localize("当前对话找不到该原生会话，请核对会话编号或新开任务"))
 
 
+def _native_resume(conversation, job_id, session, cwd):
+    """Validate an external DSH root before acquiring the write transaction."""
+    import dsh_native
+
+    if not re.fullmatch(r"session-[a-zA-Z0-9_-]{1,128}", session):
+        return {}
+    with connection() as db:
+        if db is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 20:
+            old = db.execute("SELECT request FROM dsh_tasks WHERE id=?", (job_id,)).fetchone()
+            if old:
+                frozen = json.loads(old[0])
+                return {k: frozen[k] for k in ("imported", "native_origin", "native_workdir") if k in frozen}
+            if db.execute("""SELECT 1 FROM jobs WHERE conversation=? AND executor='dsh' AND started IS NOT NULL
+                    AND (native_session_id=? OR json_extract(trace,'$.session_id')=? OR resume=?)""",
+                    (conversation, session, session, session)).fetchone():
+                return {}
+    info = dsh_native.query("inspect", session=session)
+    origin = pathlib.Path(info["cwd"])
+    workdir = pathlib.Path(info["workdir"])
+    if (info.get("session_id") != session or not origin.is_absolute() or not workdir.is_absolute()
+            or not origin.is_dir() or not workdir.is_dir()):
+        raise ValueError("Invalid DSH session directory")
+    if cwd and pathlib.Path(cwd).resolve() not in (origin.resolve(), workdir.resolve()):
+        raise ValueError("DSH session belongs to another directory. Use its original cwd or omit cwd.")
+    return dict(imported=True, native_origin=str(origin.resolve()), native_workdir=str(workdir.resolve()))
+
+
 def start_job(db, job_id, executor, *, retry=False, handing_off=""):
     import updates
     if updates.monitor.local_state()["reload_required"]:
         raise ValueError(localize("Monitor 已更新，请重新加载 Monitor MCP 后用原派单编号重试。"))
     job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
     policy, panel_model, effort, speed = conversation_settings(db, job["conversation"])
-    dsh_options.freeze(db, job, executor, retry)
+    options = dsh_options.freeze(db, job, executor, retry) or {}
     freeze_model(db, job, executor, retry, policy, panel_model)
     requested_dsh = job["requested_dsh_model"] if "requested_dsh_model" in job.keys() else None
     dsh_policy, dsh_panel_model, dsh_panel_effort, dsh_panel_allow = dsh_conversation_settings(db, job["conversation"])
@@ -699,11 +726,12 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
         if executor != "dsh":
             raise ModelPolicyError("model_requires_dsh", localize("本单指定了 DSH 模型，请切换到 DSH 或移除 DSH 模型参数。"))
         require_dsh_override(dsh_policy)
-    if not job["parent_dispatch_id"]:
+    if not job["parent_dispatch_id"] and not (executor == "dsh" and options.get("imported")):
         check_resume(db, job["conversation"], job["resume"], executor)
     if executor == "dsh" and not retry:
         launch_model = requested_dsh or (dsh_panel_model if dsh_policy == "allow_override" else None)
-        launch_effort = None if requested_dsh else dsh_panel_effort
+        direct_resume = job["resume"] and not job["parent_dispatch_id"]
+        launch_effort = None if requested_dsh or direct_resume or options.get("task_effort") else dsh_panel_effort
         requested_allow = job["requested_dsh_allow_subagents"] if "requested_dsh_allow_subagents" in job.keys() else None
         launch_allow = dsh_panel_allow if requested_allow is None else requested_allow
         db.execute("""INSERT INTO dsh_launch_settings(id,model,effort,allow_subagents)
@@ -736,7 +764,16 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
     effective_ws_mode = conversation_workspace_mode(db, job["conversation"])
     if effective_ws_mode == "auto" and requested_ws_mode == "worktree":
         effective_ws_mode = "worktree"
-    plan = claim_job_resources(db, dict(job, executor=executor, attempt_id=attempt, workspace_mode=effective_ws_mode),
+    launch = dict(job, executor=executor, attempt_id=attempt, workspace_mode=effective_ws_mode)
+    if options.get("imported"):
+        launch["cwd"] = options["native_workdir"]
+    if executor == "dsh" and job["parent_dispatch_id"] and job["mode"] == "write":
+        parent = db.execute("SELECT mode FROM jobs WHERE id=?", (job["parent_dispatch_id"],)).fetchone()
+        if parent and parent["mode"] == "read-only":
+            # A read may have run in the main repository. Plan the first write
+            # with normal Git isolation, keeping the actual reply lineage intact.
+            launch["parent_dispatch_id"] = None
+    plan = claim_job_resources(db, launch,
                                previous_plan, handing_off=handing_off, parallel_write=True)
     # The worker obtains its row after this write transaction commits.
     worker = subprocess.Popen([sys.executable, str(ROOT / "dispatch_worker.py"), job_id, attempt],
@@ -821,18 +858,19 @@ class ParentRevisionError(ValueError):
 
 def continue_dispatch(conversation, parent_dispatch_id, dispatch_id, reply, *, expected_parent_revision="",
                       origin="agent", effort=None, codex_speed=None, codex_model=None,
-                      dsh_model=None, dsh_allow_subagents=None):
+                      dsh_model=None, dsh_allow_subagents=None, dsh_permission=None, mode=None):
     reap_interrupted()
     with connection(True) as db:
         return _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, reply,
             expected_parent_revision=expected_parent_revision, origin=origin, effort=effort,
             codex_speed=codex_speed, codex_model=codex_model,
-            dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents)
+            dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents,
+            dsh_permission=dsh_permission, mode=mode)
 
 
 def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, reply, *, expected_parent_revision="",
                              origin="agent", effort=None, codex_speed=None, codex_model=None,
-                             dsh_model=None, dsh_allow_subagents=None, from_question=False):
+                             dsh_model=None, dsh_allow_subagents=None, dsh_permission=None, mode=None, from_question=False):
     import dispatch_status
     identity(conversation)
     identity(parent_dispatch_id)
@@ -854,6 +892,11 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
                         (parent_dispatch_id, conversation)).fetchone()
     if not parent:
         raise ValueError(localize("当前对话找不到该父派单"))
+    if mode is not None and (mode not in ("write", "read-only") or parent["executor"] != "dsh"):
+        raise ValueError("Invalid DSH continuation mode")
+    overrides = dsh_options.validate(None, None, None, permission=dsh_permission)
+    if effort is not None and parent["executor"] == "dsh":
+        overrides["task_effort"] = True
     if (effort is None and parent["executor"] == "codex" and parent["effort"] in ("max", "ultra", "persistent")
             and (codex_model != parent["requested_codex_model"] or
                  (not codex_model and parent["codex_model_source"] == "panel"))):
@@ -867,6 +910,10 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
                         requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,parent_dispatch_id FROM jobs WHERE id=?""",
                      (dispatch_id,)).fetchone()
     if old:
+        settings = db.execute("SELECT request FROM dsh_tasks WHERE id=?", (dispatch_id,)).fetchone()
+        prior_mode = db.execute("SELECT mode FROM jobs WHERE id=?", (dispatch_id,)).fetchone()[0]
+        if overrides != (json.loads(settings[0]) if settings else {}) or (mode and prior_mode != mode):
+            raise ValueError("Dispatch ID already used with different DSH options")
         recorded_parent = old["parent_dispatch_id"]
         same_parent = recorded_parent == parent_dispatch_id or (
             bool(recorded_parent) and _is_lineage_ancestor(db, conversation, parent_dispatch_id, recorded_parent)
@@ -912,7 +959,9 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
         requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,id,cwd,mode,resume,status,created,updated,panel_notified)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)""",
         (conversation, actual_parent_id, reply, origin, effort, codex_speed, codex_model, dsh_model, dsh_allow_flag,
-         dispatch_id, cwd, parent["mode"], session, stamp, stamp, int(origin == "agent")))
+         dispatch_id, cwd, mode or parent["mode"], session, stamp, stamp, int(origin == "agent")))
+    if overrides:
+        db.execute("INSERT INTO dsh_tasks(id,request) VALUES (?,?)", (dispatch_id, json.dumps(overrides)))
     # The insert trigger inherits the parent's event watch. A new child also needs a live receiver.
     import event_followup
     if event_followup.watched(db, dispatch_id) and not event_followup.available(db, conversation):
@@ -1521,6 +1570,8 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
     if mode not in ("write", "read-only") or effort not in EFFORTS:
         raise ValueError(localize("无效的任务模式或推理档位"))
     cwd = str(pathlib.Path(cwd).resolve()) if cwd else ""
+    if resume and resume.startswith("session-"):
+        options.update(_native_resume(conversation, job_id, resume, cwd))
     # Version probes can start external programs. They must not hold the job ledger's write lock.
     available = [key for key in EXECUTORS if executable(key)]
     unhealthy = {key for key in EXECUTORS if key not in available and discover_executable(key)}
