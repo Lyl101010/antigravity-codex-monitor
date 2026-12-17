@@ -1203,7 +1203,10 @@ if sys.argv[1] != 'child':
                 workers.append(process)
             return process
 
+        # The worker is a separate Python process. A mocked Path.home() here
+        # cannot prevent it from connecting to a live desktop bridge.
         with patch.dict(os.environ, ANTIGRAVITY_MONITOR_DSH_PATH=str(cli),
+                        DSH_HOME=str(self.path / "dsh-home"),
                         ANTIGRAVITY_MONITOR_CODEX_PATH=str(self.path/"missing"),
                         DSH_TEST_PYTHON=sys.executable, DSH_TEST_FIXTURE=str(fixture)), patch.object(subprocess, "Popen", launch):
             try:
