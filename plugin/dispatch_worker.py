@@ -18,6 +18,7 @@ from executables import npm_dsh_command
 from dsh_bridge import QuestionBridge, SteerBridge
 from interaction_io import stdout_queue
 import dispatch_log
+import dsh_desktop_providers
 import dsh_file_changes
 import dispatch_workspace
 import workspace_names
@@ -246,18 +247,21 @@ def run_dsh(job, trace, diagnostics, control=None):
     env["ANTIGRAVITY_MONITOR_DSH_MODEL_OVERRIDE"] = job.get("dsh_model") or ""
     env["ANTIGRAVITY_MONITOR_DSH_EFFORT_OVERRIDE"] = job.get("dsh_effort") or ""
     sandbox = routing.dispatch_sandbox(job["mode"])
-    args = [*dsh_command(cwd, env), "headless"]
-    if os.environ.get("ANTIGRAVITY_MONITOR_DSH_STORED_AUTH") == "1":
-        args += ["--patch", str(routing.ROOT / "dsh-stored-auth.yml")]
-    args += ["--patch", str(routing.ROOT / "dsh-effort.yml")]
-    if job.get("dsh_allow_subagents") == 0:
-        args += ["--patch", str(routing.ROOT / "dsh-no-subagent.yml")]
-    args += ["--json", "--permission-mode",
-             "danger-full-access" if sandbox == "full-access" else sandbox, "--approval-policy", "never"]
-    if job["resume"]:
-        args += ["--session-id", job["resume"]]
-    with (tempfile.TemporaryFile() as task, tempfile.TemporaryDirectory(prefix="dsh-questions-") as private,
+    with (dsh_desktop_providers.overlay_patch(env) as providers_patch,
+          tempfile.TemporaryFile() as task, tempfile.TemporaryDirectory(prefix="dsh-questions-") as private,
           (nullcontext(control) if control else dsh_control.live_run()) as (_, flag)):
+        args = [*dsh_command(cwd, env), "headless"]
+        if os.environ.get("ANTIGRAVITY_MONITOR_DSH_STORED_AUTH") == "1":
+            args += ["--patch", str(routing.ROOT / "dsh-stored-auth.yml")]
+        if providers_patch:
+            args += ["--patch", providers_patch]
+        args += ["--patch", str(routing.ROOT / "dsh-effort.yml")]
+        if job.get("dsh_allow_subagents") == 0:
+            args += ["--patch", str(routing.ROOT / "dsh-no-subagent.yml")]
+        args += ["--json", "--permission-mode",
+                 "danger-full-access" if sandbox == "full-access" else sandbox, "--approval-policy", "never"]
+        if job["resume"]:
+            args += ["--session-id", job["resume"]]
         bridge = QuestionBridge(private, job)
         steer_bridge = SteerBridge(private, job)
         env.update(AGCM_DSH_QDIR=private, AGCM_DSH_STEER_DIR=private, AGCM_DSH_ATTEMPT=job.get("attempt_id") or "",
