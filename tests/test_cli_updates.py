@@ -81,7 +81,11 @@ class CliUpdateTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--prefix")+1], str(prefix))
             self.probe["version"] = "codex-cli 0.177.3"
             return MagicMock(returncode=0)
-        with patch.object(cli.subprocess, "run", side_effect=upgrade) as run:
+        # Mock only the updater. Desktop detection uses its own subprocess
+        # for macOS Launch Services and must not be counted as an npm install.
+        with patch.object(cli, "subprocess", wraps=cli.subprocess) as child:
+            run = child.run
+            run.side_effect = upgrade
             self.assertTrue(cli.status("0.177.3")["npm_update"])
             with self.assertRaises(ValueError):
                 cli.manage("npm", "0.177.2")
