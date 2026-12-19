@@ -153,6 +153,23 @@ class InstallerRegressions(unittest.TestCase):
         for profile in profiles:
             self.assertEqual(profile.read_bytes(), before)
 
+    def test_empty_desktop_profile_keeps_bridge_revision_on_first_install(self):
+        desktop = self.terminal_dsh / "profiles/desktop"
+        desktop.mkdir(parents=True)
+        overlay = desktop / "cordis.patch.yml"
+        revision = "0123456789abcdef0123"
+        for original in (None, b"", b"# user settings\r\n", b"---\n# profile\n"):
+            with self.subTest(original=original):
+                if original is not None:
+                    overlay.write_bytes(original)
+                change = dsh_groups.desktop_change(self.target, revision=revision)
+                registered = change[2].decode()
+                self.assertIn(dsh_groups.PLUGIN_ENTRY_ID + "-" + revision, registered)
+                self.assertIn(f"/{dsh_groups.DESKTOP_DIR}/{revision}/monitor-view/host.mjs", registered)
+                self.assertTrue(registered.startswith((original or b"").decode()))
+                dsh_groups.publish_desktop(change)
+                self.assertEqual(dsh_groups.desktop_change(self.target, revision=revision)[2], change[2])
+
     def test_desktop_generation_rotation_and_removal(self):
         desktop = self.terminal_dsh / "profiles/desktop"
         desktop.mkdir(parents=True)

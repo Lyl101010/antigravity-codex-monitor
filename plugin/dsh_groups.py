@@ -322,7 +322,7 @@ def insert_desktop_group(text, plugin, newline, revision=""):
     prefix = text[:offset]
     if prefix and not prefix.endswith("\n"):
         prefix += newline
-    return insert_desktop_group(prefix + "[]" + newline + text[offset:], plugin, newline)
+    return insert_desktop_group(prefix + "[]" + newline + text[offset:], plugin, newline, revision)
 
 
 def _peer_content(text):
