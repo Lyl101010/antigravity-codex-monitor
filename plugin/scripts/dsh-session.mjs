@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdir, readFile, realpath, stat, writeFile, rename, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, isAbsolute } from 'node:path';
+import { basename, dirname, join, isAbsolute, relative, sep } from 'node:path';
 import { watchSteer } from './dsh-steer.mjs';
 import { watchChanges } from './dsh-file-changes.mjs';
 import { resolveModelTarget } from './dsh-effort.mjs';
@@ -12,6 +13,7 @@ import { bridgeQuestion } from './dsh-questions.mjs';
 export const home = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'antigravity-monitor');
 const valid = /^session-[a-zA-Z0-9_-]{1,128}$/;
 const busy = new Set();
+const switching = new AsyncLocalStorage();
 const text = (m) =>
   (m?.content || [])
     .filter((b) => b.type === 'text')
@@ -19,8 +21,12 @@ const text = (m) =>
     .join('\n');
 
 export async function publish(file, data) {
+  return publishBytes(file, JSON.stringify(data));
+}
+
+export async function publishBytes(file, data) {
   const tmp = file + '.' + randomUUID();
-  await writeFile(tmp, JSON.stringify(data), { mode: 0o600, flag: 'wx' });
+  await writeFile(tmp, data, { mode: 0o600, flag: 'wx' });
   try {
     await rename(tmp, file);
   } finally {
@@ -31,10 +37,56 @@ export async function publish(file, data) {
 export async function capabilities(ctx) {
   const agents = (await ctx.get('agentPresets').list()).filter((a) => !a.broken).map((a) => a.id);
   const permissions = [...ctx.get('permissionPresets').names];
-  return { agents, permissions, version: 1 };
+  if (!permissions.includes('read-only') && supportsReadOnly(ctx)) permissions.unshift('read-only');
+  return { agents, permissions, version: 1, projectProtocol: 7 };
 }
 
-async function identity(path) {
+function supportsReadOnly(ctx) {
+  return typeof ctx.get('sandboxPolicy')?.overrideOf === 'function' &&
+    typeof ctx.get('approval')?.overrideOf === 'function';
+}
+
+const ranks = new Map([['read-only', 0], ['workspace-write', 1], ['danger-full-access', 2]]);
+
+// Desktop can expose the native read-only sandbox without a preset of that name.
+// Use the same durable, session-scoped events as DSH's two policy setters.
+function applyAccess(ctx, session, r) {
+  const presets = ctx.get('permissionPresets');
+  const sandbox = ctx.get('sandboxPolicy');
+  const effective = () => sandbox.overrideOf(session) ?? sandbox.defaultMode;
+  const ceiling = r.permission === 'read-only' ? 'read-only' : r.sandbox;
+  const limit = ranks.get(ceiling);
+  if (limit === undefined) throw Error('Unknown DSH sandbox');
+  let desired = limit === 0 ? 'read-only' : r.permission || (!r.session ? ceiling : '');
+  if (desired && desired !== 'read-only') {
+    const requested = ranks.get(presets.resolve(desired).sandbox);
+    if (requested === undefined) throw Error('Unknown DSH permission sandbox');
+    if (requested > limit) desired = ceiling;
+  }
+  if (!desired && !(ranks.get(effective()) <= limit)) desired = ceiling;
+  const fallback = desired === 'read-only' && !presets.names.includes('read-only');
+  if (fallback) {
+    if (!supportsReadOnly(ctx)) throw Error('DSH cannot verify read-only access');
+    if (sandbox.overrideOf(session) !== 'read-only') session.append('sandbox/mode', { mode: 'read-only' });
+    const approval = ctx.get('approval');
+    if (approval.overrideOf(session) !== 'never') session.append('approval/policy', { policy: 'never' });
+  } else if (desired) {
+    if (!(ranks.get(presets.resolve(desired).sandbox) <= limit)) throw Error('DSH sandbox mismatch');
+    presets.set(session, desired);
+  }
+  const check = () => {
+    const actual = ranks.get(effective());
+    if (!(actual <= limit)) throw Error('DSH sandbox mismatch');
+    if (fallback && (sandbox.overrideOf(session) !== 'read-only' ||
+        ctx.get('approval').overrideOf(session) !== 'never')) throw Error('DSH read-only policy mismatch');
+    if (desired && !fallback && presets.current(session) !== desired) throw Error('Permission preset mismatch');
+    return actual === 0 ? 'read-only' : presets.current(session);
+  };
+  check();
+  return check;
+}
+
+export async function identity(path) {
   const dir = await realpath(path);
   const info = await stat(dir, { bigint: true });
   if (!info.isDirectory()) throw Error('Missing DSH worktree');
@@ -45,7 +97,7 @@ async function identity(path) {
   return { dir, dev: String(info.dev), ino: String(info.ino), git: git.trim() };
 }
 
-async function binding(id) {
+export async function binding(id) {
   if (!valid.test(id)) return;
   try {
     return JSON.parse(await readFile(join(home, 'bindings', id + '.json'), 'utf8'));
@@ -54,47 +106,232 @@ async function binding(id) {
   }
 }
 
-async function validate(expected, dir) {
-  const { shared, ...identityFields } = expected;
-  if (JSON.stringify(await identity(dir)) !== JSON.stringify(identityFields))
+export async function validate(expected, dir) {
+  const actual = await identity(dir);
+  if (Object.keys(actual).some(key => actual[key] !== expected[key]))
     throw Error('Monitor worktree changed. Reconnect the original checkout before continuing.');
 }
 
-// DSH loads local instruction files relative to its execution directory.
-// Carry the selected project's current instructions into a separate checkout
-// without writing into the checkout or changing the user's prompt/history.
-async function sharedInstructions(agent) {
-  const origin = agent.session.header.cwd;
-  if (!origin || !valid.test(agent.id)) return;
-  const saved = await binding(agent.id);
-  if (!saved?.shared || saved.shared !== origin) return;
-  const file = join(origin, 'AGENTS.md');
+// Only the authenticated worker can supply a checkoutSwitch. It has verified
+// the conversation's checkout path, Git registration and common repository.
+// Pin the exact new directory during wd.set without relaxing other accesses.
+async function setChecked(wd, agent, expected) {
+  const scope = { agent, expected };
   try {
-    if ((await realpath(file)) !== file || (await stat(file)).size > 1048576) return;
-    const source = await readFile(file, 'utf8');
-    const local = await readFile(join(saved.dir, 'AGENTS.md'), 'utf8').catch(() => '');
-    if (source.trim() && source !== local) return source;
-  } catch (e) {
-    if (e.code !== 'ENOENT') throw e;
+    await switching.run(scope, async () => {
+      await validate(expected, expected.dir);
+      await wd.set(agent, expected.dir);
+      await validate(expected, await wd.ensure(agent));
+    });
+  } finally {
+    scope.agent = null;
   }
+}
+
+async function verifyCheckout(agent, wd, r, current, header, expected) {
+  const { source, repo, target, git } = r.checkoutSwitch;
+  const { id, session } = agent;
+  const scope = relative(repo, source);
+  if (r.session !== id || !r.attempt || r.action !== 'run' || !r.worktree ||
+      !['workspace-write', 'danger-full-access'].includes(r.sandbox) || wd.host?.(session) ||
+      current !== source || header !== await realpath(r.origin) ||
+      !isAbsolute(repo) || !isAbsolute(target) || scope === '..' || scope.startsWith('..' + sep) ||
+      isAbsolute(scope) || join(target, scope) !== expected.dir ||
+      basename(dirname(target)) !== 'worktrees' || !/^[a-f0-9]{24}$/.test(basename(target)) ||
+      !git?.startsWith('gitdir: ') || (await identity(target)).git !== git)
+    throw Error('Unverified DSH checkout transition');
+  await assertSettled(id);
+}
+
+async function switchCheckout(ctx, agent, wd, r, current, header, expected) {
+  const { id, session } = agent;
+  // Recheck after model lookup and permission persistence, before wd.set.
+  if (await realpath(wd.get(session)) !== current) throw Error('DSH worktree changed');
+  await verifyCheckout(agent, wd, r, current, header, expected);
+  const file = join(home, 'bindings', id + '.json');
+  const originFile = join(home, 'origins', id + '.json');
+  const prior = await binding(id);
+  const raw = await readFile(originFile, 'utf8').catch(e => {
+    if (e.code !== 'ENOENT') throw e;
+  });
+  const marker = raw && JSON.parse(raw);
+  const original = await identity(current);
+  if (prior) await validate(prior, current);
+  if (marker?.checkout) await validate(marker.checkout, current);
+  if (!prior && !marker?.checkout && current !== header && !marker?.native)
+    throw Error('Cannot verify the original DSH checkout');
+  const memory = prior?.memoryOnly && prior.nativeOrigin === header ? prior.sourceIdentity :
+    marker?.memory?.origin === header ? marker.memory.identity : undefined;
+  const shared = memory?.dir || header;
+  const sourceIdentity = memory || (prior?.sourceIdentity?.dir === shared ?
+    prior.sourceIdentity : await identity(shared));
+  await validate(sourceIdentity, shared);
+  const next = {
+    ...expected, nativeOrigin: header, workspaceId: prior?.workspaceId,
+    shareWorkspace: true, memoryOnly: !!memory, shared, sourceIdentity,
+    skipLocal: prior?.skipLocal ?? marker?.skipLocal ?? (r.localFiles === false),
+  };
+  await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+  let markerUpdated = false, bindingUpdated = false;
+  const rollback = async () => {
+    if (await realpath(wd.get(session)) === expected.dir) {
+      await setChecked(wd, agent, original);
+      await ctx.get('sessions').flush(session);
+    }
+    await validate(original, wd.get(session));
+    if (bindingUpdated) {
+      if (prior) await publish(file, prior);
+      else await unlink(file);
+    }
+    if (markerUpdated) await publishBytes(originFile, raw);
+  };
+  try {
+    await setChecked(wd, agent, expected);
+    await ctx.get('sessions').flush(session);
+    await assertSettled(id);
+    if (marker) {
+      await publish(originFile, { ...marker, checkout: expected });
+      markerUpdated = true;
+    }
+    await publish(file, next);
+    bindingUpdated = true;
+    return rollback;
+  } catch (error) {
+    await rollback();
+    throw error;
+  }
+}
+
+const baseFiles = ['AGENTS.md', 'CLAUDE.md'];
+const localFiles = ['AGENTS.local.md', 'CLAUDE.local.md'];
+
+async function instructions(root, names) {
+  const result = new Map();
+  for (const name of names) {
+    const file = join(root, name);
+    try {
+      if (await realpath(file) !== file) continue;
+      const info = await stat(file);
+      if (!info.isFile() || info.size > 1048576) continue;
+      const data = (await readFile(file, 'utf8')).trim();
+      if (data && !result.has(data)) result.set(data, name);
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+  }
+  return result;
+}
+
+// Recover a missing checkout binding when a monitored session resumes. A
+// native move changes the header, never the physical checkout. An explicit
+// instructions-only choice is independent of that header until the next move.
+export async function reconcileBinding(agent, wd, request) {
+  const { id, session } = agent;
+  if (!valid.test(id) || ['subagent', 'side'].includes(session.header.origin) || wd.host?.(session)) return;
+  const prior = await binding(id);
+  let marker;
+  // Only registered Monitor sessions or an active dispatch can acquire a binding.
+  if ((!prior || (prior.memoryOnly && !prior.shared)) && (!request || request.session)) {
+    try {
+      marker = JSON.parse(await readFile(join(home, 'origins', id + '.json'), 'utf8'));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    if (!prior && !request && !(marker?.conversation && marker.dispatch) &&
+        !marker?.native && !marker?.memory && !marker?.unmanaged) return;
+  }
+  const root = await realpath(session.header.cwd);
+  const dir = await realpath(wd.get(session));
+  const checkout = prior || marker?.checkout;
+  if (checkout) await validate(checkout, dir);
+  if (!prior && dir === root && !marker?.memory) return;
+  const moved = !!prior?.nativeOrigin && prior.nativeOrigin !== root;
+  const explicit = prior && !moved && (prior.memoryOnly ??
+    (prior.nativeOrigin === root && prior.shared && prior.shared !== root &&
+      prior.sourceIdentity?.dir === prior.shared));
+  if (explicit && (prior.shared || prior.sourceIdentity?.dir === dir)) return prior;
+  const memory = marker?.memory?.origin === root ? marker.memory :
+    explicit && prior.sourceIdentity ? { source: prior.sourceIdentity.dir, identity: prior.sourceIdentity } : undefined;
+  const scratch = request?.scratch || marker?.scratch;
+  const share = !scratch && (prior?.shareWorkspace ?? !!(prior || marker || request?.shared || request?.monitorResume));
+  const source = memory ? memory.source : root;
+  const shared = share && dir !== source ? source : undefined;
+  if (prior && !moved && prior.nativeOrigin === root && prior.shared === shared &&
+      (!shared || prior.sourceIdentity?.dir === shared)) return prior;
+  const record = {
+    ...(checkout || await identity(dir)), nativeOrigin: root, shared, shareWorkspace: share, memoryOnly: !!memory,
+    workspaceId: moved ? undefined : prior?.workspaceId,
+    skipLocal: prior?.skipLocal ?? marker?.skipLocal ?? (request?.localFiles === false),
+    sourceIdentity: shared ? (memory?.identity || (prior?.sourceIdentity?.dir === shared
+      ? prior.sourceIdentity : await identity(shared))) : undefined,
+  };
+  await assertSettled(id);
+  await mkdir(join(home, 'bindings'), { recursive: true, mode: 0o700 });
+  await publish(join(home, 'bindings', id + '.json'), record);
+  return record;
+}
+
+export async function sharedInstructions(agent, wd, record) {
+  if (!valid.test(agent.id)) return;
+  const saved = record ?? await binding(agent.id);
+  if (!saved?.shared || !isAbsolute(saved.shared)) return;
+  const origin = await realpath(agent.session.header.cwd);
+  if (origin !== (saved.nativeOrigin || saved.shared)) return;
+  if (wd?.host?.(agent.session)) return;
+  await validate(saved, wd.get(agent.session));
+  if (saved.sourceIdentity) await validate(saved.sourceIdentity, saved.shared);
+  const names = saved.skipLocal ? baseFiles : [...baseFiles, ...localFiles];
+  const source = await instructions(saved.shared, names);
+  const local = await instructions(saved.dir, names);
+  const entries = [...source].filter(([data]) => !local.has(data));
+  if (!entries.length) return;
+  let remaining = 65536;
+  const sections = [];
+  // Give the most specific files priority under the native instruction budget.
+  for (const [data, name] of entries.reverse()) {
+    const bytes = Buffer.from(data);
+    const truncated = bytes.length > remaining;
+    const body = truncated ? bytes.subarray(0, remaining).toString('utf8').replace(/\uFFFD$/, '') : data;
+    sections.unshift('[' + name + ']\n' + body + (truncated ? '\n[truncated]' : ''));
+    remaining -= Math.min(remaining, bytes.length);
+  }
+  return sections.join('\n\n');
+}
+
+async function assertSettled(id) {
+  if (valid.test(id) && await stat(join(home, 'moving', id + '.json')).catch(e => {
+    if (e.code !== 'ENOENT') throw e;
+  })) throw Error('DSH migration pending. Reopen DSH before continuing.');
 }
 
 export function installGuard(ctx) {
   ctx.on('agent/pre-step', async ({ agent, step }, next) => {
     const decision = await next();
     if (step !== 1 || decision.kind === 'reject' || !decision.messages?.length) return decision;
-    const source = await sharedInstructions(agent);
-    if (!source) return decision;
+    await assertSettled(agent.id);
+    const saved = await reconcileBinding(agent, ctx.get('workingDirectory'));
+    if (!saved?.nativeOrigin && !saved?.shared) return decision;
+    const source = await sharedInstructions(agent, ctx.get('workingDirectory'), saved);
+    const withdrawn = 'No extra shared instructions apply. Disregard previous Monitor project instructions.';
+    // DSH stores injected context as user/message events. Avoid replaying
+    // an unchanged file forever, and explicitly retract a removed file.
+    const last = agent.session.snapshotEvents(0).findLast(e =>
+      e.type === 'compaction/summary' || (e.type === 'user/message' && e.data.source?.kind === 'monitor-project'));
+    const previous = last?.type === 'user/message' ? text(last.data) : '';
+    const content = source ? 'Current shared project instructions (replace prior shared instructions, work only in the assigned checkout)\\n' + source : withdrawn;
+    if ((!source && !previous) || previous === content) return decision;
     const instructions = {
       id: randomUUID(), role: 'user', source: { kind: 'monitor-project' },
-      content: [{ type: 'text', text: 'Shared project AGENTS.md (work only in the assigned checkout)\\n' + source }],
+      content: [{ type: 'text', text: content }],
     };
     return { ...decision, messages: [...decision.messages, instructions] };
   });
   ctx.on(
     'working-directory/access',
     async ({ agent, path }, next) => {
-      const expected = await binding(agent.id);
+      await assertSettled(agent.id);
+      const change = switching.getStore();
+      const expected = change?.agent === agent ? change.expected : await binding(agent.id);
       if (!expected) return next();
       const directory = path ?? ctx.get('workingDirectory').get(agent.session);
       await validate(expected, directory);
@@ -110,7 +347,7 @@ async function activate(ctx, r) {
   const presets = ctx.get('agentPresets');
   const agents = ctx.get('agents');
   const desktop = ctx.get('sessionController');
-  const origin = await realpath(r.origin || r.cwd);
+  const origin = r.session ? undefined : await realpath(r.origin || r.cwd);
   if (r.session && !valid.test(r.session)) throw Error('Invalid native session');
   if (desktop) {
     if (r.session) {
@@ -160,8 +397,10 @@ export async function runNative(ctx, r, send, signal) {
   if (!isAbsolute(r.cwd) || !r.request) throw Error('Invalid dispatch');
   const expected = await identity(r.cwd);
   if (r.session) {
+    await assertSettled(r.session);
     const saved = await binding(r.session);
-    if (saved) await validate(saved, r.cwd);
+    if (saved) await validate(saved, r.checkoutSwitch && saved.dir !== expected.dir ?
+      r.checkoutSwitch.source : r.cwd);
     if (busy.has(r.session)) throw Error('Session busy');
   }
   signal.throwIfAborted();
@@ -173,6 +412,8 @@ export async function runNative(ctx, r, send, signal) {
   if (busy.has(id) || agent.status !== 'idle' || agent.inbox?.nextTurn?.length) throw Error('Session busy');
   busy.add(id);
   const stops = [];
+  const wd = ctx.get('workingDirectory');
+  let undoCheckout, restoreReadOnly = false;
   let own = false,
     ended = false;
   const cancel = () => {
@@ -180,22 +421,24 @@ export async function runNative(ctx, r, send, signal) {
   };
   signal.addEventListener('abort', cancel, { once: true });
   try {
-    const wd = ctx.get('workingDirectory');
     const current = await realpath(wd.get(session));
     const header = await realpath(session.header.cwd);
-    if (current !== expected.dir && (current !== header || header !== (await realpath(r.origin || r.cwd))))
-      throw Error('Unexpected original DSH project. Refusing to switch directories.');
-    if (header !== expected.dir) {
-      if (!r.worktree) throw Error('Unverified worktree');
-      await mkdir(join(home, 'bindings'), { recursive: true, mode: 0o700 });
-      const prior = await binding(id);
-      const shared = prior ? prior.shared : r.shared && !r.session ? header : undefined;
-      await publish(join(home, 'bindings', id + '.json'), { ...expected, shared });
+    const changeCheckout = r.checkoutSwitch && current !== expected.dir;
+    if (changeCheckout) {
+      await verifyCheckout(agent, wd, r, current, header, expected);
+    } else {
+      if (current !== expected.dir && (current !== header || header !== (await realpath(r.origin || r.cwd))))
+        throw Error('Unexpected original DSH project. Refusing to switch directories.');
+      if (header !== expected.dir && !r.worktree && !(r.session && current === expected.dir))
+        throw Error('Unverified worktree');
     }
-    if (current !== expected.dir) await wd.set(agent, expected.dir);
-    await validate(expected, await wd.ensure(agent));
+    const prepareDirectory = async () => {
+      if (changeCheckout) undoCheckout = await switchCheckout(ctx, agent, wd, r, current, header, expected);
+      else if (current !== expected.dir) await wd.set(agent, expected.dir);
+      await validate(expected, await wd.ensure(agent));
+      await reconcileBinding(agent, wd, r);
+    };
     const presets = ctx.get('agentPresets');
-    const permission = ctx.get('permissionPresets');
     const agentName = presets.presetForSession(session) ?? presets.defaultId;
     if (r.agent && r.agent !== agentName) throw Error('DSH preset mismatch');
     if (
@@ -204,6 +447,7 @@ export async function runNative(ctx, r, send, signal) {
     )
       throw Error('Dispatch already accepted. Refresh the session.');
     if (r.action === 'compact') {
+      await prepareDirectory();
       stops.push(scopeCompaction(ctx, agent));
       if (
         !Number.isSafeInteger(r.afterSeq) ||
@@ -228,18 +472,6 @@ export async function runNative(ctx, r, send, signal) {
       send({ type: 'compacted', changed: !!result, seq: session.seq });
       return;
     }
-    const sandbox = ctx.get('sandboxPolicy');
-    let desired = r.permission || (!r.session ? r.sandbox : '');
-    const rank = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 };
-    const limit = rank[r.sandbox];
-    const requested = desired && permission.resolve(desired);
-    // An individual read-only dispatch always takes priority over wider defaults.
-    if (requested && rank[requested.sandbox] > limit) desired = r.sandbox;
-    if (desired) permission.set(session, desired);
-    const effective = () => sandbox.overrideOf(session) ?? sandbox.defaultMode;
-    if (!(rank[effective()] <= limit)) permission.set(session, r.sandbox);
-    if (!(rank[effective()] <= limit)) throw Error('DSH sandbox mismatch');
-    if (desired && permission.current(session) !== desired) throw Error('Permission preset mismatch');
     if (r.noSubagents)
       stops.push(
         agent.ctx
@@ -269,16 +501,14 @@ export async function runNative(ctx, r, send, signal) {
     stops.push(scopeCompaction(ctx, agent, target, info));
     agent.model.select({ ...target, ...(effort ? { reasoningEffort: effort } : {}) });
     const selected = agent.model.current() || target;
-    send({
-      type: 'session',
-      sessionId: id,
-      cwd: expected.dir,
-      agent: agentName,
-      permission: permission.current(session),
-      origin: header,
-      request: r.request,
-      seq: session.seq,
-    });
+    signal.throwIfAborted();
+    const sandbox = ctx.get('sandboxPolicy');
+    restoreReadOnly = (sandbox.overrideOf(session) ?? sandbox.defaultMode) === 'read-only';
+    const checkAccess = applyAccess(ctx, session, r);
+    await ctx.get('sessions').flush(session);
+    const permission = checkAccess();
+    if (changeCheckout && permission === 'read-only') throw Error('Read-only DSH cannot switch checkout');
+    await prepareDirectory();
     stops.push(watchChanges(ctx, agent, send));
     if (r.private && r.attempt) stops.push(watchSteer(ctx, r.private, r.attempt, agent, r.request));
     const ask = async (req, questions, approval = false) => {
@@ -294,7 +524,7 @@ export async function runNative(ctx, r, send, signal) {
         'approval/request',
         async (req, next) => {
           if (req.agent !== agent || !own || ended) return next();
-          if (!r.attempt || limit === 0) return 'rejected';
+          if (!r.attempt || permission === 'read-only') return 'rejected';
           const label = '允许本次操作';
           const answer = await ask(
             req,
@@ -326,8 +556,19 @@ export async function runNative(ctx, r, send, signal) {
       ),
     );
     await validate(expected, wd.get(session));
+    if (checkAccess() !== permission) throw Error('DSH permission changed before dispatch');
     signal.throwIfAborted();
     if (agent.status !== 'idle' || agent.inbox?.nextTurn?.length) throw Error('Session busy');
+    send({
+      type: 'session',
+      sessionId: id,
+      cwd: expected.dir,
+      agent: agentName,
+      permission,
+      origin: header,
+      request: r.request,
+      seq: session.seq,
+    });
     if (r.goal) {
       own = true;
       await driveGoal(ctx, agent, r.goal, r.prompt.replace(/^\/goal\s+/, ''), (type, data) =>
@@ -415,6 +656,22 @@ export async function runNative(ctx, r, send, signal) {
       throw Error(failure || 'Dispatch not confirmed. Check native history before retrying.');
     send({ type: 'final', sessionId: id, text: reply, reason, seq: endSeq });
     if (reason.kind !== 'completed') throw Error(failure || reason.error?.message || reason.kind);
+  } catch (error) {
+    // Revoke a provisional grant and revert the checkout before handoff.
+    // Never move a session that may already be executing a prompt.
+    if (!own && agent.status === 'idle' && !agent.inbox?.nextTurn?.length) {
+      try {
+        if (restoreReadOnly) {
+          applyAccess(ctx, session, { sandbox: 'read-only' });
+          await ctx.get('sessions').flush(session);
+        }
+      } finally {
+        await undoCheckout?.();
+      }
+      if (r.checkoutSwitch && await realpath(wd.get(session)) === r.checkoutSwitch.source)
+        send({ type: 'checkout_unchanged', request: r.request, cwd: r.checkoutSwitch.source });
+    }
+    throw error;
   } finally {
     signal.removeEventListener('abort', cancel);
     for (const stop of stops) stop();

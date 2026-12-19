@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English** · [🎮 Live Interactive Demo (No Install)](https://lyl101010.github.io/antigravity-codex-monitor/?lang=en)
 
-[![Version](https://img.shields.io/badge/version-2.8.6-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.7-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#quick-install-new-users)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#quick-install-new-users)
 [![Windows, macOS, and Linux verification](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -86,14 +86,14 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
 - **Parallel Dispatches & Isolated Git Worktrees**<br>
   - **Worktree** remains the default after installing or upgrading. A new worktree carries over uncommitted changes, deletions, new files and initialized submodules in the selected scope. Repositories without a first commit require Git 2.42 or later.
   - **In-place** edits the open project directly, so your IDE, local dependencies and dev server see changes immediately. Monitor asks you to wait if another task has a conflicting reservation.
-  - **Auto** can edit in place when idle and uses a worktree for concurrent writes or when the model requests isolation. Fixed choices take precedence. During an in-place write, a new worktree starts from committed files only. Wait for that task to finish if you need uncommitted files or submodules.
+  - **Auto** can edit in place when idle and uses a worktree for concurrent writes or when the model requests isolation. Antigravity can select Auto, In-place or Worktree for one new DSH write. Omitting the mode inherits the chat setting. A single task leaves that setting unchanged. Resumed sessions keep their directory and fixed Codex modes take precedence. During an in-place write, a new worktree starts from committed files only. Wait for that task to finish if you need uncommitted files or submodules.
   - Look for **In-place / Worktree** in the task header and history. Expand the workspace details to check the path. Continuing an existing task keeps its directory.
   - **Sparse checkouts** carry over newly included files when you dispatch to a newly selected directory in the same chat. Existing worktree edits, staged changes and deletions stay in place.
   - **Plain-folder concurrency**: Run concurrent tasks on distinct subdirectories/files in non-Git folders (e.g., `frontend/` vs `backend/`); no-workspace chats share one clean scratch directory across both executors.
 - **Instant Stop, Safe Cleanup & Opt-In In-Panel Updates**<br>
   Stop any running or queued dispatch from its row menu (**`⋮` → Stop task immediately**) or straight from chat (`cancel_monitor_dispatch`), and permanently delete finished dispatch sessions after reviewing a clear scope preview. Opening the panel checks GitHub Releases automatically (and every 6 hours while open), downloading only after you click **Update to v…** and waiting safely for active tasks to finish.
 
-### 4. Session review and DSH integration (v2.8.6)
+### 4. Session review and DSH integration (v2.8.7)
 
 In history, open **⋮** beside a session to **Copy Session ID** or **Export full session**. The export includes all dispatches and follow-ups in that chat with the same executor and native Session ID. Choose **⋯ → Export entire Antigravity chat** at the top of the panel to save the main transcript and all Codex and DSH dispatches to one ZIP.
 
@@ -101,21 +101,31 @@ Open `README.md` in the ZIP for the overview and `manifest.json` for parent IDs 
 
 The compact list shows one task with priority given to running work. Drag the divider to resize the expanded list. Wide and narrow panels remember separate heights. Double-click to reset.
 
-Open **Workspace → DSH groups & goals** or **New chat defaults**. Choose an available Agent preset and permission profile for new sessions. Resuming keeps the session preset and respects the task permission ceiling. Review one-time requests in the panel.
+Open **Workspace → DSH workspace and goals**. The Workspace tab controls folders, shared instructions and past sessions. Use Execution for the agent preset, permissions and goals. Switching tabs keeps your edits. Select an info button for details. Use **New chat defaults** for future chats. Resumed sessions keep their preset and respect the task permission limit.
 
-**Group by project** keeps new sessions under the main project on supported DSH hosts while work runs in the chosen checkout. If a checkout disappears or changes identity, restore it before resuming. Grouping by working directory, existing workspaces and named groups remain available.
+**Workspace location** lets you use the project folder, register an existing folder as a new workspace or select a DSH workspace. Use Browse to choose a folder or enter its absolute path. A rename affects all sessions in that workspace. Return to the project folder to unlink an external workspace. You can bind other folders from the same Antigravity project. Select **Review changes** to check the affected paths before confirming. Project settings take priority over new chat defaults. Temporary chats use Scratch.
 
-**Manage DSH workspaces** can create a workspace for an existing folder or rename it via DSH Desktop. A project binding takes precedence over chat settings and can cover other folders in the same Antigravity project. Isolated checkouts read the shared workspace AGENTS.md. Copying the project file to that workspace requires confirmation before replacing an existing file. Temporary chats without a project use Scratch.
+**Shared instructions** come from `AGENTS.md`, `CLAUDE.md`, `AGENTS.local.md` and `CLAUDE.local.md` in the selected workspace root by default. If the local files contain private instructions, uncheck the local files option before saving to exclude them from sharing and one-time copies. DSH still loads its own checkout instructions. Monitor skips identical content. A one-time copy lists replacements for confirmation. Edits in a checkout stay in that checkout.
+
+When a session resumes in Monitor or DSH Desktop, the plugin repairs missing or stale instruction bindings using the native workspace and keeps the original execution directory. An explicit instructions-only source stays in effect until the next move. The panel and `copy_dsh_project_memory` default to previewing the same four files. Copying requires confirmation.
 
 Use `list_dsh_sessions` and `read_dsh_session` to find native sessions and page through user and assistant messages. `get_dispatch_status` reports the latest desktop turn separately. Select DSH and pass `resume_session_id` to `open_codex_monitor` to resume an external session. Omit `cwd` to keep the original directory. Replies accept model, effort, permission and mode overrides within the configured limits. Check native history before retrying an unconfirmed delivery.
 
-Use **Group past tasks** in any grouping mode. Preview the batch and confirm. Chat settings cover related projects across chats. Global settings cover all projects. Opt in to include verified manual groups. Active sessions and sessions without a clear source stay in place. Offline batches wait for DSH Desktop. Grouping preserves session IDs, worktrees and native workspace records. Remote clients subscribed to the supported DSH workspace stream refresh automatically and show grouped history under the main project. Guests see only authorized workspaces and sessions. Desktop users can switch back to the original list. Hosts with an incompatible interface keep the native list.
+**Past sessions** default to **Move to the selected workspace** when DSH Desktop is connected and supports migration. Sessions already there refresh their instructions without rewriting logs. Select **Review changes** to check sessions. Expand a working folder to see the session ID. Uncheck any sessions to skip them. Choose **Leave unchanged** to apply settings only to new tasks or **Update shared instructions only** to change instructions without moving sessions.
+
+**Standalone native sessions** in the selected source are included by default, even if Monitor never resumed them. Change the source, exclude standalone sessions as a group, or select all, clear all and adjust individual sessions in the preview. Native sessions keep their identity without a Monitor badge. Moves preserve IDs, execution directories and uncommitted work. Close open sessions before retrying. Sessions with unverified sources or changed checkouts are skipped.
+
+Native moves require per-session JSONL storage (including Zstandard), write leases and a compatible registry. For other providers, try updating instructions only. Keep the original logs in `$DSH_HOME/antigravity-monitor/backups/moved/` private. Desktop and remote sidebars use native workspaces. Review and explicitly migrate any previous virtual groups. Restore missing or replaced checkouts before resuming.
+
+Monitor confirms each session separately. If the database write fails, Monitor restores that session’s previous workspace and instruction settings. Saved project settings and other successful moves stay in place. If recovery is pending, close the affected session, restart DSH and reload Monitor. Monitor checks the database to finish committed moves and undo uncommitted ones. Keep the backup and original checkout until recovery finishes.
 
 Monitor uses the connected DSH host when available and SDK-Preset when the desktop is offline and the profile is supported. Older installations retain the compatible headless path. Desktop messages appear separately and do not trigger dispatch receipts. Available presets, permissions and models depend on the active host. Third-party providers must be registered in that profile.
 
 Expand **Context** to review the usage estimate and capacity reported by DSH. Compact an idle session or queue and cancel a request while a task runs. Later user input invalidates a stale compaction request. Summarization may consume model credits. With a supported DSH compaction engine, Monitor limits the default summary length to the output budget reported by Magpie and adjusts the reserve if it would leave too little space for history. Per-model policies and dedicated summary models take precedence. If a model switch fails, check the task status before retrying.
 
-After upgrading, reload Monitor MCP and restart DSH Desktop. Changes to the desktop configuration create backups under DSH_HOME/antigravity-monitor/backups. Upgrades back up the existing dispatch database under CODEX_HOME/antigravity-monitor-backups. Keep these files private.
+After upgrading through the installer or panel, reload Monitor MCP and reopen the panel. DSH Desktop switches to the new bridge automatically when profile hot reload is enabled. Allow a few seconds. If DSH settings still show “Restart DSH”, fully quit and reopen DSH. The installer preserves your hot reload preference.
+
+Changes to the desktop configuration create backups under DSH_HOME/antigravity-monitor/backups. Upgrades back up the existing dispatch database under CODEX_HOME/antigravity-monitor-backups. Keep these files private.
 
 Ordinary tasks run one turn by default. Select **Long-term goal** or prefix a single DSH task with `/goal ` to use the native goal service on a supported DSH installation. The default limit is 10 rounds. Periodic reports start off disabled. Set a minute interval to report rounds and changed files when the original chat is idle in event mode or at the next check in timer mode. Reports combine undelivered file changes across intervals. The final receipt includes any remaining changes. Resuming a goal at its limit adds the chat's configured number of rounds. Pause and clear stop further rounds. The final receipt includes the phase and cumulative round count.
 

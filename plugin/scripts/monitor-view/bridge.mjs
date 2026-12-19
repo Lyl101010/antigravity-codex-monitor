@@ -4,7 +4,8 @@ import { watchSessions } from './sync.mjs';
 import { createServer } from 'node:net';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, unlink, utimes } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { home, capabilities, installGuard, publish, runNative } from '../dsh-session.mjs';
 
 export async function startBridge(ctx) {
@@ -84,7 +85,15 @@ export async function startBridge(ctx) {
   });
   const caps = await capabilities(ctx);
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
-  const info = { ...caps, port: server.address().port, key: key.toString('hex') };
+  const provider = ctx.get('sessionPersistence');
+  const nativeMove = typeof provider?.locate === 'function' &&
+    typeof provider?.acquireWriteLease === 'function' &&
+    typeof ctx.get('workspaceRegistry')?.indexHeader === 'function';
+  const info = { ...caps, nativeMove, port: server.address().port, key: key.toString('hex') };
+  // Report the generation that actually started, even if a later installer
+  // has already replaced the files on disk.
+  const revision = basename(dirname(dirname(fileURLToPath(import.meta.url))));
+  if (/^[a-f0-9]{20}$/.test(revision)) info.bridgeRevision = revision;
   const mine = async () => JSON.parse(await readFile(file, 'utf8')).key === info.key;
   let timer;
   ctx.effect(() => async () => {

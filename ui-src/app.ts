@@ -118,7 +118,6 @@ type Session = {
   turns: Turn[];
 };
 type DashboardState = {
-  history_queued?: number;
   supports_history_previews?: boolean;
   new_chat_defaults?: boolean;
   language?: Language;
@@ -169,7 +168,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 const isWebMode = window.parent === window;
 let demoMode = false;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.6' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.7' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -3951,9 +3950,8 @@ function wireControls(): void {
   const sessionActions = wireTaskTools({
     current:()=>state, find:replyTurn, escape:esc,
     save:async args=>{
-      let queued: number | undefined;
-      const ok = await submitSetting('save_global_defaults', args, data => { queued = data.history_queued; });
-      return ok ? {queued} : {error:modelError || tr("保存失败，请重试")};
+      const ok = await submitSetting('save_global_defaults', args);
+      return ok ? {} : {error:modelError || tr("保存失败，请重试")};
     },
     async call(name,args){
       if(!app)throw Error(tr("请在 Monitor 面板中打开"));

@@ -114,6 +114,59 @@ class ContinueTests(unittest.TestCase):
         self.assertNotEqual(Path(plan["directory"]), self.cwd)
         self.assertEqual(Path(plan["resume_source"]), self.cwd)
 
+    def frozen_permission(self, did):
+        with routing.connection() as db:
+            row = db.execute("SELECT config FROM dsh_tasks WHERE id=?", (did,)).fetchone()
+        return json.loads(row[0])["permission"]
+
+    def test_dsh_promotion_in_place_and_implicit_continuation(self):
+        self.parent("view", "dsh", "session-view")
+        routing.continue_dispatch("chat", "view", "answer", "answer")
+        self.assertEqual(self.job("answer")["mode"], "read-only")
+        self.assertNotEqual(self.frozen_permission("answer"), "workspace-write")
+        self.cwd = self.root / "other"
+        self.cwd.mkdir()
+        self.parent("inspect", "dsh", "session-edit")
+        routing.continue_dispatch("chat", "inspect", "edit", "edit", mode="write")
+        self.assertEqual(self.frozen_permission("edit"), "workspace-write")
+        self.assertTrue(routing.continue_dispatch("chat", "inspect", "edit", "edit", mode="write")["replayed"])
+
+    def test_direct_dsh_resume_only_promotes_an_explicit_write(self):
+        with patch.object(routing, "executable", side_effect=lambda name: "sdk" if name == "dsh" else None), \
+                patch.object(routing, "discover_executable", return_value=None):
+            for did, options, expected in [
+                ("inherit", {}, "read-only"),
+                ("view", dict(mode="read-only"), "read-only"),
+                ("edit", dict(mode="write"), "workspace-write"),
+                ("limited", dict(mode="write", dsh_permission="read-only"), "read-only"),
+            ]:
+                with self.subTest(did=did):
+                    folder = self.root / did
+                    folder.mkdir()
+                    self.cwd = folder
+                    sid = "session-" + did
+                    self.parent("old-" + did, "dsh", sid)
+                    args = dict(conversation="chat", job_id=did, prompt="same task", cwd="", resume=sid, **options)
+                    routing.prepare(**args)
+                    self.assertTrue(routing.prepare(**args)["replayed"])
+                    if did == "inherit":
+                        self.assertEqual(self.job(did)["mode"], "read-only")
+                    self.assertEqual(self.frozen_permission(did), expected)
+
+    def test_dsh_read_only_selection_is_not_a_temporary_turn_limit(self):
+        self.parent("protected", "dsh", "session-protected")
+        with routing.connection(True) as db:
+            db.execute("INSERT INTO dsh_tasks(id,request) VALUES (?,?)",
+                       ("protected", json.dumps(dict(permission="read-only"))))
+        routing.continue_dispatch("chat", "protected", "edit", "try", mode="write")
+        self.assertEqual(self.frozen_permission("edit"), "read-only")
+
+    def test_dsh_saved_read_only_blocks_wider_resume(self):
+        routing.save_global_defaults(conversation="chat", chat_dsh={"permission": "read-only"})
+        self.parent("view", "dsh", "session-view")
+        routing.continue_dispatch("chat", "view", "edit", "try", mode="write", dsh_permission="workspace-write")
+        self.assertEqual(self.frozen_permission("edit"), "read-only")
+
     def test_desktop_result_separate_from_dispatch(self):
         self.parent("first", "dsh", "session-native")
         folder = self.root / "antigravity-monitor/live"

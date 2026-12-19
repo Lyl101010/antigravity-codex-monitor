@@ -57,6 +57,27 @@ class DefaultsAndInPlaceTests(unittest.TestCase):
             "workspace_kind": "worktree" if plan.target else "in-place",
             "session_id": "native-" + did}, "completed")
 
+    def test_new_dsh_write_can_override_git_mode_without_changing_defaults(self):
+        routing.save_global_defaults(default_executor="dsh", workspace_mode="worktree")
+        routing.prepare("dsh", "fixed", "edit", str(self.repo), workspace_mode="in-place")
+        self.assertIsNone(self.plan("fixed").target)
+        self.finish("fixed")
+        # Old previews stored a disabled switch even for untouched chats.
+        with routing.connection(True) as db:
+            db.execute("""UPDATE dsh_preferences SET settings=json_set(
+                settings, '$.allow_workspace_override', json('false')) WHERE conversation='dsh'""")
+        for job, requested, checkout in [("here", "in-place", False), ("next", None, True), ("auto", "auto", False)]:
+            routing.prepare("dsh", job, "edit", str(self.repo), workspace_mode=requested)
+            self.assertEqual(self.plan(job).target is not None, checkout)
+            self.finish(job)
+        routing.save_global_defaults(conversation="dsh", chat_workspace_mode="in-place")
+        routing.prepare("dsh", "separate", "edit", str(self.repo), workspace_mode="worktree")
+        self.assertIsNotNone(self.plan("separate").target)
+        self.finish("separate")
+        routing.save_global_defaults(default_executor="codex", workspace_mode="worktree")
+        routing.prepare("codex", "unchanged", "edit", str(self.repo), workspace_mode="in-place")
+        self.assertIsNotNone(self.plan("unchanged").target)
+
     def test_fixed_settings_cannot_be_overridden_and_auto_is_advisory(self):
         routing.save_global_defaults(default_executor="codex")
         for mode, suggestion, isolated in [

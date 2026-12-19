@@ -20,6 +20,7 @@ import dsh_groups
 import dsh_context
 import dsh_native
 import dsh_history
+import dsh_project
 import dsh_options
 import routing
 import test_v284 as helpers
@@ -59,9 +60,22 @@ class DshHistory(unittest.TestCase):
         (self.cwd / "AGENTS.md").write_bytes(b"project")
         (destination / "AGENTS.md").write_bytes(b"local")
         args = ("room", str(self.cwd), "w")
-        confirm = dsh_options.copy_memory(*args, "")["confirm"]
+        for name in ("CLAUDE.md", "AGENTS.local.md", "CLAUDE.local.md"):
+            (self.cwd / name).write_text(name)
+        preview = dsh_options.copy_memory(*args, "")
+        self.assertEqual([f["name"] for f in preview["files"]], list(dsh_project.BASE + dsh_project.LOCAL))
+        self.assertEqual(len(dsh_options.copy_memory(*args, "", local_files=False)["files"]), 2)
+        self.assertEqual(len(dsh_options.copy_memory(*args, "", bundle=False)["files"]), 1)
+        self.assertEqual(len(list(destination.iterdir())), 1)
+        confirm = preview["confirm"]
         self.assertEqual((destination / "AGENTS.md").read_bytes(), b"local")
-        dsh_options.copy_memory(*args, confirm)
+        (self.cwd / "CLAUDE.local.md").write_text("changed")
+        again = dsh_options.copy_memory(*args, confirm)
+        self.assertNotEqual(again["confirm"], confirm)
+        self.assertEqual((destination / "AGENTS.md").read_bytes(), b"local")
+        dsh_options.copy_memory(*args, again["confirm"])
+        self.assertEqual((destination / "CLAUDE.local.md").read_text(), "changed")
+        self.assertEqual(len(list(destination.iterdir())), 4)
         self.assertEqual((destination / "AGENTS.md").read_bytes(), b"project")
         dsh_options.manage_workspace("switch", *args, "", "", "", False)
         self.assertEqual(dsh_options.workspace_info("another", str(self.cwd))["project_choice"]["target"], "w")
@@ -71,12 +85,14 @@ class DshHistory(unittest.TestCase):
         folder.mkdir(parents=True)
         for sid, did in [("auto","automatic"), ("chosen","chosen")]:
             (folder / ("session-" + sid + ".json")).write_text(json.dumps(dict(conversation="room", target="w", dispatch=did)))
-        self.assertEqual([r["session"] for r in dsh_history.plan("room")], ["session-auto"])
-        choices = dict(include_manual=True, destination=dict(group="existing", target="w"))
-        preview = dsh_history.manage("room", "", "preview", **choices)
-        self.assertEqual(preview["count"], 2)
-        with self.assertRaises(ValueError):
-            dsh_history.manage("room", "", "submit", preview["batch"])
+        self.assertEqual([r["session"] for r in dsh_history.plan("room", include_manual=False)], ["session-auto"])
+        self.assertEqual(len(dsh_history.plan("room")), 2)
+        draft = dict(choice="existing", target="w", title="Workspace", history="move", manual=True, native=False)
+        preview = dsh_project.configure("room", str(self.cwd), draft, {})
+        self.assertEqual(len(preview["items"]), 2)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            dsh_project.configure("room", str(self.cwd), dict(draft, manual=False), {},
+                                  action="apply", token=preview["token"])
         dsh_options.manage_workspace("unlink", *args, "", "", "", False)
         self.assertFalse(dsh_options.workspace_info("room", str(self.cwd))["project_choice"])
 
@@ -100,22 +116,23 @@ class DshHistory(unittest.TestCase):
         root.mkdir(parents=True)
         for sid in ("session-ok", "session-other"):
             (root / (sid + ".json")).write_text(
-                json.dumps(dict(target="project", conversation="private", chat="local"))
+                json.dumps(dict(target="project", conversation="private", chat="local", dispatch="first"))
             )
         js = """
 import {apply} from './plugin/scripts/monitor-view/host.mjs';
 import assert from 'node:assert/strict';
 let resource, stop;
 const grants=[];
-const web={get:()=>({snapshotFor:()=>({grants})}),effect:fn=>fn(),webServer:{register:spec=>{resource=spec.resource}}};
+const web={get:k=>k==='workspaceRegistry'?{list:()=>[{id:'project',sessionIds:['session-ok','session-other']}]}:
+  {snapshotFor:()=>({grants})},effect:fn=>fn(),webServer:{register:spec=>{resource=spec.resource}}};
 await apply({inject:(_,fn)=>fn(web),effect:fn=>{stop=fn()}});
 stop();
 assert.equal((await resource(null,{})).status,403);
 async function remote(){return (await resource(null,{principal:{kind:'guest'}})).json()}
 grants.push({resource:{kind:'session',id:'session-ok'},actions:['session.events']});
-assert.deepEqual((await remote()).assignments,[]);
+assert.deepEqual((await remote()).sources,{});
 grants.push({resource:{kind:'workspace',id:'project'},actions:['workspace.list']});
-assert.deepEqual(await remote(),{assignments:[['session-ok','project']],sources:{'session-ok':{target:'project'}}});
+assert.deepEqual(await remote(),{sources:{'session-ok':{}}});
 grants.length=0;
 assert.deepEqual((await remote()).sources,{});
 """
@@ -149,15 +166,14 @@ assert.deepEqual((await remote()).sources,{});
     def test_batch_preview_staleness_and_owner(self):
         self.add_history("a", "room", "session-a", self.cwd)
         self.add_history("b", "other", "session-b", self.cwd, placement="named")
-        preview = dsh_history.manage("room", "", "preview")
-        self.assertEqual((preview["count"], preview["skipped"]), (1, 1))
-        result = dsh_history.manage("room", "", "submit", preview["batch"])
-        self.assertEqual(dsh_history.manage("room", "", "status", result["batch"])["state"], "pending")
-        with self.assertRaises(ValueError):
-            dsh_history.manage("other", "", "status", result["batch"])
-        self.add_history("c", "other", "session-c", self.cwd)
-        with self.assertRaises(ValueError):
-            dsh_history.manage("room", "", "submit", preview["batch"])
+        draft = dict(choice="project", title=self.cwd.name, history="move", native=False, manual=True)
+        preview = dsh_project.configure("room", str(self.cwd), draft, {})
+        self.assertEqual(len(preview["items"]), 2)
+        for owner in ("other", "room"):
+            if owner == "room":
+                self.add_history("c", "other", "session-c", self.cwd)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                dsh_project.configure(owner, str(self.cwd), draft, {}, action="apply", token=preview["token"])
 
     def test_external_messages_never_update_monitor_result(self):
         f = dsh_groups.home() / "antigravity-monitor/live/session-x.json"

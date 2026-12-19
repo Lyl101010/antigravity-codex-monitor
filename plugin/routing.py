@@ -759,16 +759,25 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
         from dispatch_workspace import WorkspacePlan
         previous_plan = WorkspacePlan.from_record(previous_plan)
     requested_ws_mode = job["requested_workspace_mode"] if "requested_workspace_mode" in job.keys() else None
-    # Only Auto accepts a model suggestion. Even an in-place suggestion still
-    # needs the atomic busy check. The two fixed choices belong to the user.
+    # A new DSH write can override this launch only. Resumes keep their
+    # existing checkout and retries still use the recorded plan.
     effective_ws_mode = conversation_workspace_mode(db, job["conversation"])
-    if effective_ws_mode == "auto" and requested_ws_mode == "worktree":
+    if (executor == "dsh" and requested_ws_mode in WORKSPACE_MODES and job["mode"] == "write" and
+            not job["resume"] and not job["parent_dispatch_id"]):
+        effective_ws_mode = requested_ws_mode
+    elif effective_ws_mode == "auto" and requested_ws_mode == "worktree":
         effective_ws_mode = "worktree"
     launch = dict(job, executor=executor, attempt_id=attempt, workspace_mode=effective_ws_mode)
+    if executor == "dsh" and options.get("permission") == "read-only":
+        # Keep the submitted mode for receipt replays, but never plan a
+        # writable checkout for a task capped by a read-only preference.
+        launch["mode"] = "read-only"
+        if previous_plan and previous_plan.target and previous_plan.resume_source != previous_plan.directory:
+            previous_plan = None
     if options.get("imported"):
         launch["cwd"] = options["native_workdir"]
-    if executor == "dsh" and job["parent_dispatch_id"] and job["mode"] == "write":
-        parent = db.execute("SELECT mode FROM jobs WHERE id=?", (job["parent_dispatch_id"],)).fetchone()
+    if executor == "dsh" and job["parent_dispatch_id"] and launch["mode"] == "write":
+        parent = dsh_options.session_access(db, job["conversation"], job["resume"])
         if parent and parent["mode"] == "read-only":
             # A read may have run in the main repository. Plan the first write
             # with normal Git isolation, keeping the actual reply lineage intact.
@@ -856,6 +865,14 @@ class ParentRevisionError(ValueError):
     code = "stale_revision"
 
 
+def _matches_dsh_request(row, options):
+    # The resolved access mode is checked on jobs. Older receipts predate
+    # the explicit-write flag. A replay must never change a frozen permission.
+    saved = json.loads(row[0]) if row else {}
+    saved.pop("explicit_write", None)
+    return saved == options
+
+
 def continue_dispatch(conversation, parent_dispatch_id, dispatch_id, reply, *, expected_parent_revision="",
                       origin="agent", effort=None, codex_speed=None, codex_model=None,
                       dsh_model=None, dsh_allow_subagents=None, dsh_permission=None, mode=None):
@@ -912,7 +929,7 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
     if old:
         settings = db.execute("SELECT request FROM dsh_tasks WHERE id=?", (dispatch_id,)).fetchone()
         prior_mode = db.execute("SELECT mode FROM jobs WHERE id=?", (dispatch_id,)).fetchone()[0]
-        if overrides != (json.loads(settings[0]) if settings else {}) or (mode and prior_mode != mode):
+        if not _matches_dsh_request(settings, overrides) or (mode and prior_mode != mode):
             raise ValueError("Dispatch ID already used with different DSH options")
         recorded_parent = old["parent_dispatch_id"]
         same_parent = recorded_parent == parent_dispatch_id or (
@@ -954,12 +971,18 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
         cwd = _resolve_lineage_workdir(db, parent, trace) or cwd
     # start_job claims the session and workspace before spawning. A running head
     # produces the same structured lease conflict as any other dispatch.
+    if executor == "dsh" and mode is None:
+        prior = dsh_options.session_access(db, conversation, session)
+        if prior and prior["mode"] == "read-only":
+            mode = "read-only"
     stamp = now_ms()
     db.execute("""INSERT INTO jobs (conversation,parent_dispatch_id,prompt,origin,effort,requested_speed,
         requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,id,cwd,mode,resume,status,created,updated,panel_notified)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)""",
         (conversation, actual_parent_id, reply, origin, effort, codex_speed, codex_model, dsh_model, dsh_allow_flag,
          dispatch_id, cwd, mode or parent["mode"], session, stamp, stamp, int(origin == "agent")))
+    if executor == "dsh" and mode == "write":
+        overrides["explicit_write"] = True
     if overrides:
         db.execute("INSERT INTO dsh_tasks(id,request) VALUES (?,?)", (dispatch_id, json.dumps(overrides)))
     # The insert trigger inherits the parent's event watch. A new child also needs a live receiver.
@@ -1541,7 +1564,7 @@ def failed_before_launch(raw_trace):
     return message.startswith("Command '['git', '-C', ") and "'worktree', 'add', '--detach'" in message
 
 
-def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", resume="", codex_speed=None, codex_model=None, *, followup_mode="", dsh_model=None, dsh_allow_subagents=None, workspace_mode=None, dsh_mode=None, goal_rounds=None, report_minutes=None, dsh_agent=None, dsh_permission=None):
+def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resume="", codex_speed=None, codex_model=None, *, followup_mode="", dsh_model=None, dsh_allow_subagents=None, workspace_mode=None, dsh_mode=None, goal_rounds=None, report_minutes=None, dsh_agent=None, dsh_permission=None):
     import event_followup
     identity(conversation)
     identity(job_id)
@@ -1567,7 +1590,7 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
         raise ValueError(localize("工作目录须为绝对路径"))
     if cwd and not pathlib.Path(cwd).is_dir():
         raise ValueError(localize("找不到任务工作目录"))
-    if mode not in ("write", "read-only") or effort not in EFFORTS:
+    if mode not in (None, "write", "read-only") or effort not in EFFORTS:
         raise ValueError(localize("无效的任务模式或推理档位"))
     cwd = str(pathlib.Path(cwd).resolve()) if cwd else ""
     if resume and resume.startswith("session-"):
@@ -1581,13 +1604,21 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
         if event_followup.legacy_table(db):
             # The current server makes its own decision below, including explicit timers.
             db.execute("DELETE FROM event_upgrade_calls WHERE owner=? AND dispatch=? AND submitted=0", (conversation, job_id))
-        spec = (conversation, prompt, cwd, mode, effort, resume, codex_model, dsh_model, dsh_allow_flag, ws_mode)
         old = db.execute("""SELECT conversation,prompt,cwd,mode,coalesce((SELECT effort FROM dispatch_inputs WHERE id=jobs.id),effort),
                             resume,requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,requested_workspace_mode,status,executor,trace,parent_dispatch_id,requested_speed FROM jobs WHERE id=?""",
                          (job_id,)).fetchone()
+        dsh_resume = bool(resume and resume.startswith("session-"))
+        explicit_write = mode == "write"
+        if mode is None:
+            mode = "write"
+            if dsh_resume:
+                prior = old or dsh_options.session_access(db, conversation, resume)
+                if prior:
+                    mode = prior["mode"]
+        spec = (conversation, prompt, cwd, mode, effort, resume, codex_model, dsh_model, dsh_allow_flag, ws_mode)
         if old:
             frozen = db.execute("SELECT request FROM dsh_tasks WHERE id=?", (job_id,)).fetchone()
-            if options != (json.loads(frozen[0]) if frozen else {}):
+            if not _matches_dsh_request(frozen, options):
                 raise ValueError(localize("此派单 ID 的目标设置不同，请使用新编号"))
             input_speed = db.execute("SELECT speed FROM dispatch_inputs WHERE id=?", (job_id,)).fetchone()
             speed_changed = (input_speed[0] != codex_speed if input_speed is not None else
@@ -1607,6 +1638,8 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
             db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,requested_workspace_mode,status,created,updated,requested_speed)
                           VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)""", (job_id, *spec, stamp, stamp, codex_speed))
             db.execute("INSERT INTO dispatch_inputs(id,speed) VALUES (?,?)", (job_id, codex_speed))
+            if dsh_resume and explicit_write:
+                options["explicit_write"] = True
             if options:
                 db.execute("INSERT INTO dsh_tasks(id,request) VALUES (?,?)", (job_id, json.dumps(options)))
             if event_followup.requested_mode(followup_mode) in ("auto", "event"):

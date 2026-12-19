@@ -1159,7 +1159,7 @@ ${dshLicense}
       </div>
     </dialog>
     <dialog id="dispatch-tools" class="choice" aria-labelledby="tools-title">
-      <div class="choice-head"><h2 id="tools-title" tabindex="-1" autofocus></h2><form method="dialog"><button class="choice-later">关闭</button></form></div>
+      <div class="choice-head"><h2 id="tools-title" tabindex="-1" autofocus></h2><form method="dialog"><button class="choice-later" aria-label="关闭" title="关闭"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></form></div>
       <div id="tools-body"></div><p role="status" id="tools-message"></p>
     </dialog>
     <dialog id="workspace-dialog" class="choice" aria-labelledby="workspace-title" aria-describedby="workspace-note">
@@ -1177,7 +1177,7 @@ ${dshLicense}
           <span>始终 Worktree</span><small>在独立的 Git 工作副本中编辑。</small>
         </button>
       </div>
-      <button type="button" class="defaults-model-btn extra-link" data-dsh-options="chat">DSH 分组与长期目标</button>
+      <button type="button" class="defaults-model-btn extra-link" data-dsh-options="chat">DSH 工作区与长期目标</button>
       <p id="workspace-status" class="choice-notice" role="status" hidden></p>
     </dialog>
     <dialog id="defaults-dialog" class="choice" aria-labelledby="defaults-title">
@@ -1216,7 +1216,7 @@ ${dshLicense}
             <button type="button" class="defaults-model-btn" data-open-global-model="codex" aria-haspopup="dialog" aria-controls="model-settings">
               <span>Codex 默认模型 / 强度</span><small id="defaults-codex-summary">跟随配置 · 智能分档</small>
             </button>
-            <button type="button" class="defaults-model-btn" data-dsh-options="global">DSH 分组与长期目标</button>
+            <button type="button" class="defaults-model-btn" data-dsh-options="global">DSH 工作区与长期目标</button>
             <button type="button" class="defaults-model-btn" data-open-global-model="dsh" aria-haspopup="dialog" aria-controls="model-settings">
               <span>DSH 默认模型 / 强度</span><small id="defaults-dsh-summary">跟随配置 · 智能分档</small>
             </button>
@@ -1245,7 +1245,7 @@ ${dshLicense}
         ${fastControl("本单 Codex Fast")}
       </div>
       <p class="choice-note">本对话会记住选择，之后可在顶栏改派。</p>
-      <button type="button" class="extra-link defaults-model-btn" data-dsh-options="chat">DSH 分组与长期目标</button>
+      <button type="button" class="extra-link defaults-model-btn" data-dsh-options="chat">DSH 工作区与长期目标</button>
       <div id="choice-notice" class="choice-notice" role="status"></div>
       <div class="choice-footer">
         <button id="cancel-pending" type="button">${trashIcon}撤销这笔待派单</button>

@@ -7,12 +7,15 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 
 if __package__:
+    from ._yaml import Document, YAMLError
     from .monitor_language import localize
     from .codex_paths import dsh_home
     from .dispatch_log import retry_sharing
 else:
+    from _yaml import Document, YAMLError
     from monitor_language import localize
     from codex_paths import dsh_home
     from dispatch_log import retry_sharing
@@ -63,10 +66,68 @@ def request_title(workspace_id, previous, title):
 GROUP_START = "# BEGIN antigravity-codex-monitor workspace groups"
 GROUP_END = "# END antigravity-codex-monitor workspace groups"
 PLUGIN_ENTRY_ID = "antigravity-monitor-workspaces"
-if __package__:
-    from ._yaml import Document, YAMLError
-else:
-    from _yaml import Document, YAMLError
+REVISION = re.compile(r"[a-f0-9]{20}")
+DESKTOP_DIR = "desktop-bridge"
+
+
+def stage_desktop_bridge(staged):
+    """Give Cordis a fresh entry ID and Node a fresh URL for every local import."""
+    scripts = staged / "scripts"
+    files = sorted([*scripts.glob("dsh-*.mjs"), *(scripts / "monitor-view").glob("*")])
+    digest = hashlib.sha256()
+    content = {}
+    for path in files:
+        if not path.is_file() or path.suffix not in (".js", ".mjs", ".json"):
+            continue
+        rel = path.relative_to(scripts)
+        data = path.read_bytes()
+        digest.update(rel.as_posix().encode() + b"\0" + hashlib.sha256(data).digest())
+        content[rel] = data
+    if Path("monitor-view/host.mjs") not in content or Path("dsh-session.mjs") not in content:
+        raise ValueError("Missing Monitor desktop bridge")
+    revision = digest.hexdigest()[:20]
+    bundle = staged / DESKTOP_DIR
+    for rel, data in content.items():
+        path = bundle / revision / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    (bundle / "revision").write_text(revision, encoding="ascii")
+    return revision
+
+
+def installed_revision(plugin):
+    try:
+        value = (plugin / DESKTOP_DIR / "revision").read_text(encoding="ascii")
+    except FileNotFoundError:
+        return ""
+    if not REVISION.fullmatch(value):
+        raise ValueError("Invalid Monitor desktop bridge revision")
+    return value
+
+
+def bridge_descriptor(data_home):
+    path = data_home / "antigravity-monitor/bridge.json"
+    try:
+        if path.is_symlink() or (os.name != "nt" and path.stat().st_mode & 0o077):
+            return None
+        desc = json.loads(path.read_bytes())
+        if desc.get("version") == 1 and time.time() - path.stat().st_mtime < 15:
+            return desc
+    except (OSError, AttributeError, ValueError):
+        pass
+    return None
+
+
+def wait_for_revision(data_home, revision, timeout=10):
+    # The desktop watches its profile patch with a write-stability delay.
+    deadline = time.monotonic() + timeout
+    while True:
+        host = bridge_descriptor(data_home)
+        if host and host.get("bridgeRevision") == revision:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.15)
 
 
 def _parse(text):
@@ -96,7 +157,10 @@ def _entries(root):
         if children and children.id == "sequence":
             for item in children.value:
                 fields = _mapping(item)
-                if fields.get("id") and fields["id"].value == PLUGIN_ENTRY_ID:
+                key = fields.get("id")
+                if key and key.id == "scalar" and (key.value == PLUGIN_ENTRY_ID or (
+                        key.value.startswith(PLUGIN_ENTRY_ID + "-") and
+                        REVISION.fullmatch(key.value[len(PLUGIN_ENTRY_ID) + 1:]))):
                     yield row, children, item, getattr(fields.get("name"), "value", "")
 
 
@@ -195,11 +259,15 @@ def _clean(text):
     return marker.sub(lambda m: m[0] if any(a <= m.start() < b for a, b in spans) else "", text)
 
 
-def insert_desktop_group(text, plugin, newline):
+def insert_desktop_group(text, plugin, newline, revision=""):
     # Locate only the root collection. Keep the user's YAML entries, comments,
     # quoting and encoding intact, even when upgrading an older installation
     # whose Python environment has no YAML parser.
-    path = (plugin / "scripts/monitor-view/host.mjs").resolve().as_posix()
+    if revision and not REVISION.fullmatch(revision):
+        raise ValueError("Invalid Monitor desktop bridge revision")
+    name = PLUGIN_ENTRY_ID + ("-" + revision if revision else "")
+    base = plugin / DESKTOP_DIR / revision if revision else plugin / "scripts"
+    path = (base / "monitor-view/host.mjs").resolve().as_posix()
     offset = 0
     for line in text.splitlines(keepends=True):
         content = line.lstrip(" \t")
@@ -217,7 +285,7 @@ def insert_desktop_group(text, plugin, newline):
             entry = {
                 "insert": [
                     {
-                        "id": PLUGIN_ENTRY_ID,
+                        "id": name,
                         "name": path,
                         "inject": ["workspaceRegistry", "sessionController"],
                     }
@@ -239,7 +307,7 @@ def insert_desktop_group(text, plugin, newline):
             item = (
                 GROUP_START,
                 indent + "- insert:",
-                indent + f"    - id: {PLUGIN_ENTRY_ID}",
+                indent + f"    - id: {name}",
                 indent + "      name: " + json.dumps(path, ensure_ascii=False),
                 indent + "      inject: [workspaceRegistry, sessionController]",
                 GROUP_END,
@@ -254,7 +322,7 @@ def insert_desktop_group(text, plugin, newline):
     prefix = text[:offset]
     if prefix and not prefix.endswith("\n"):
         prefix += newline
-    return insert_desktop_group(prefix + "[]" + newline + text[offset:], plugin, newline)
+    return insert_desktop_group(prefix + "[]" + newline + text[offset:], plugin, newline, revision)
 
 
 def _peer_content(text):
@@ -274,7 +342,14 @@ def _peer_content(text):
     return tuple(snapshot(item, set()) for item in root.value) if root else ()
 
 
-def desktop_change(plugin, enable=True, *, data_home=None):
+def has_registration(raw):
+    if not raw:
+        return False
+    encoding = "utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
+    return next(_entries(_parse(raw.decode(encoding))), None) is not None
+
+
+def desktop_change(plugin, enable=True, *, data_home=None, revision=None):
     profile = (data_home if data_home is not None else home()) / "profiles" / "desktop"
     if not profile.is_dir():
         return False
@@ -301,7 +376,9 @@ def desktop_change(plugin, enable=True, *, data_home=None):
     clean = _clean(text)
     if not enable and clean == text:
         return patch, original, raw
-    result = insert_desktop_group(clean, plugin, newline) if enable else clean
+    if enable and revision is None:
+        revision = installed_revision(plugin)
+    result = insert_desktop_group(clean, plugin, newline, revision) if enable else clean
     if not enable and not any(s.strip() and not s.lstrip().startswith("#") for s in result.splitlines()):
         result = result.rstrip() + newline + "[]" + newline
     if len(list(_entries(_parse(result)))) != int(enable):

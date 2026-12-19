@@ -163,8 +163,8 @@ def _state_error(exc):
         "concurrency. Use max or ultra only when supported by the Codex model. "
         "Use persistent only for explicitly requested long-running tasks on a supported Codex model. "
         "Supply an exact model ID only when authorized and overrides are enabled. For Git writes, suggest "
-        "workspace_mode='worktree' for parallel or risky edits. Only Auto accepts suggestions and isolates "
-        "concurrent writes. Fixed panel choices take precedence. Pass followup_mode with "
+        "workspace_mode='worktree' for parallel or risky edits. Auto accepts suggestions and isolates "
+        "concurrent writes. New DSH writes can override the Git mode for one task. Fixed Codex modes take precedence. Pass followup_mode with "
         "dispatch_id and no prompt to switch an existing dispatch. Follow the receipt and bundled monitor-dispatch skill: "
         "event uses the Monitor sidecar, timer uses a host one-shot schedule."
     ),
@@ -181,7 +181,7 @@ def open_codex_monitor(
         str, Field(description="Task instructions to dispatch. Leave empty to open the panel or switch follow-up mode.")
     ] = "",
     cwd: Annotated[str, Field(description="Absolute workspace path for the task. Empty uses the configured default.")] = "",
-    mode: Annotated[str, Field(description="Task access mode: write or read-only.")] = "write",
+    mode: Annotated[Literal["read-only", "write"] | None, Field(description="Task access mode. New tasks default to write. Omit to preserve a read-only DSH session. Explicit write permits workspace writes within the user's permission settings.")] = None,
     effort: Annotated[str, Field(description="Executor reasoning effort for this task.")] = "medium",
     resume_session_id: Annotated[str, Field(description="Native ID to resume. For an explicitly selected external DSH root, use session-... and omit cwd to retain its directory.")] = "",
     codex_speed: Annotated[
@@ -200,7 +200,7 @@ def open_codex_monitor(
         bool | None, Field(description="DSH subagent permission for this dispatch. Null uses the saved setting.")
     ] = None,
     workspace_mode: Annotated[
-        str | None, Field(description="Suggestion for Git writes in Auto only. Use 'worktree' for parallel or risky work. 'in-place', 'auto' or null allow in-place edits only when idle. Fixed workspace settings are respected.")
+        str | None, Field(description="Git writes: suggest 'worktree' in Auto. New DSH writes can select 'auto', 'in-place' or 'worktree' for one task. Omit to inherit. Resumes keep their directory. Fixed Codex modes take precedence.")
     ] = None,
     dsh_agent: Annotated[str | None, Field(description="Optional DSH Agent preset ID for a new session.")] = None,
     dsh_permission: Annotated[str | None, Field(description="Explicitly authorized DSH permission preset for a new or resumed session, within mode limits.")] = None,
@@ -707,29 +707,26 @@ async def export_monitor_logs(
 
 
 @mcp.tool(
-    name="organize_dsh_history", title="整理历史派单 / Group past DSH tasks",
-    description="Panel only. Preview, submit or inspect a one-time DSH project grouping batch.",
+    name="configure_dsh_project", title="设置 DSH 项目工作区 / Configure DSH project",
+    description="Panel only. Preview a project binding, copy and optional historical memory update or native move. Apply the matching confirmed preview.",
     meta=APP_ONLY_META,
-    annotations={"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False,"openWorldHint":False},
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
 )
-def organize_dsh_history(
-    action: Annotated[Literal["preview","submit","status","retry"],Field(description="History operation.")],
-    conversation_id: Annotated[str,Field(description="Current conversation. Empty for all projects.")] = "",
-    cwd: Annotated[str,Field(description="Project hint for a new conversation.")] = "",
-    batch: Annotated[str,Field(description="Preview or submitted batch token.")] = "",
-    include_manual: Annotated[bool, Field(description="Explicitly include verified manually grouped sessions.")] = False,
-    group: Annotated[Literal["project", "existing", "named", "original"], Field(description="Destination grouping for the preview and submission.")] = "project",
-    target: Annotated[str, Field(description="Native workspace ID for existing grouping.")] = "",
-    name: Annotated[str, Field(description="Display label for named grouping.")] = "",
+def configure_dsh_project(
+    conversation_id: Annotated[str, Field(description="Current conversation.")],
+    cwd: Annotated[str, Field(description="Current project directory.")],
+    draft: Annotated[dict, Field(description="Workspace, copy, history and selection options.")],
+    options: Annotated[dict, Field(description="Conversation agent, permissions and goal limits.")],
+    action: Annotated[Literal["preview", "apply", "pick_folder"], Field(description="Browse for a folder, preview or confirm reviewed changes.")],
+    token: Annotated[str, Field(description="Preview digest required for apply.")] = "",
+    exclude: Annotated[list[str] | None, Field(description="Deselected session IDs.")] = None,
+    native_selection: Annotated[list[str] | None, Field(description="Optional subset of standalone DSH session IDs. Omit to include all reviewed candidates except exclusions.")] = None,
 ) -> CallToolResult:
-    import dsh_history
-    try:
-        data=dsh_history.manage(conversation_id, cwd, action, batch, include_manual=include_manual,
-                                destination=dict(group=group, target=target, name=name.strip()))
-        return CallToolResult(content=[],structuredContent=data)
-    except (OSError,ValueError,sqlite3.Error) as exc:
-        message=f"DSH history ({action}): {exc}"
-        return CallToolResult(content=[TextContent(type="text",text=message)],structuredContent={"error":message},isError=True)
+    import dsh_project
+    if action == "pick_folder":
+        return _dsh_result(lambda: dsh_project.pick_folder(conversation_id, cwd))
+    return _dsh_result(lambda: dsh_project.configure(conversation_id, cwd, draft, options,
+                       action=action, token=token, exclude=exclude or [], native_selection=native_selection))
 
 
 def _dsh_result(operation):
@@ -788,8 +785,10 @@ def list_dsh_workspaces(
     cwd: Annotated[str, Field(description="Optional project path for showing the current binding.")] = "",
 ) -> CallToolResult:
     import dsh_native
+    bridge = dsh_native.descriptor()
     return _dsh_result(lambda: {"workspaces": dsh_options.groups(), **dsh_native.catalog(),
-                               "bridge": bool(dsh_native.descriptor()),
+                               "native_move": bool(bridge and bridge.get("nativeMove")),
+                               "bridge": bool(bridge), "restart": bool(bridge and dsh_native.needs_restart(bridge)),
                                **dsh_options.workspace_info(conversation_id, cwd)})
 
 
@@ -815,17 +814,20 @@ def manage_dsh_workspace(
 
 @mcp.tool(
     name="copy_dsh_project_memory", title="复制项目记忆 / Copy project instructions",
-    description="Panel only. Copy AGENTS.md to a selected workspace, confirming any overwrite.",
+    description="Panel only. Preview a one-time copy of AGENTS.md, CLAUDE.md and their .local.md files. Pass the returned token to confirm the reviewed files. No ongoing sync.",
     meta=APP_ONLY_META,
     annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
 )
 def copy_dsh_project_memory(
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation.")],
-    cwd: Annotated[str, Field(description="Project containing the source AGENTS.md.")],
+    cwd: Annotated[str, Field(description="Source project directory for instruction files.")],
     target: Annotated[str, Field(description="Destination workspace ID.")],
-    previous: Annotated[str, Field(description="Confirmation token for replacing an existing file.")] = "",
+    previous: Annotated[str, Field(description="Preview token confirming the full list and any overwrites.")] = "",
+    bundle: Annotated[bool, Field(description="Copy the instruction bundle by default. Set false for AGENTS.md alone.")] = True,
+    local_files: Annotated[bool, Field(description="Include .local.md files in a bundle unless disabled.")] = True,
 ) -> CallToolResult:
-    return _dsh_result(lambda: dsh_options.copy_memory(conversation_id, cwd, target, previous))
+    return _dsh_result(lambda: dsh_options.copy_memory(conversation_id, cwd, target, previous,
+                                                       bundle=bundle, local_files=local_files))
 
 
 @mcp.tool(
@@ -1157,11 +1159,8 @@ def save_new_chat_models(
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def save_global_defaults(
-    dsh_defaults: Annotated[dict | None, Field(description="Global DSH grouping, execution mode and goal limits.")] = None,
-    chat_dsh: Annotated[dict | None, Field(description="DSH grouping, execution mode and goal limits for this chat.")] = None,
-    regroup_history: Annotated[
-        bool, Field(description="One-time opt-in to group past DSH sessions. Chat scope covers related projects. Defaults cover all projects.")
-    ] = False,
+    dsh_defaults: Annotated[dict | None, Field(description="Default DSH workspace, execution mode and goal limits.")] = None,
+    chat_dsh: Annotated[dict | None, Field(description="DSH workspace, execution mode and goal limits for this chat.")] = None,
     default_executor: Annotated[
         str | None, Field(description="Default executor for new chats: ask, codex, or dsh. Null preserves the saved value.")
     ] = None,
@@ -1177,28 +1176,10 @@ def save_global_defaults(
     conversation_id: Annotated[str, Field(description="Optional current Antigravity conversation ID to refresh panel context.")] = "",
     cwd: Annotated[str, Field(description="Optional workspace path for model discovery.")] = "",
 ) -> CallToolResult:
-    if regroup_history:
-        changes = [v for v in (dsh_defaults, chat_dsh) if v is not None]
-        if (len(changes) != 1 or changes[0].get("group") != "project"
-                or (chat_dsh is not None and not conversation_id)):
-            message = localize("请先选择按项目聚合，再整理历史派单。")
-            return CallToolResult(content=[TextContent(type="text", text=message)],
-                                  structuredContent={"error": message}, isError=True)
     result = _defaults_result(lambda: routing.save_global_defaults(
         default_executor=default_executor, workspace_mode=workspace_mode, codex_speed=codex_speed,
         conversation=conversation_id, chat_workspace_mode=chat_workspace_mode,
         dsh_defaults=dsh_defaults, chat_dsh=chat_dsh), conversation_id, cwd)
-    if regroup_history and not getattr(result, "is_error", getattr(result, "isError", False)):
-        import dsh_history
-        try:
-            count = dsh_history.enqueue(conversation_id, cwd) if chat_dsh is not None else dsh_history.enqueue()
-            payload = getattr(result, "structured_content", None)
-            if payload is None:
-                payload = result.structuredContent
-            payload["history_queued"] = count
-        except (OSError, ValueError, sqlite3.Error) as exc:
-            return CallToolResult(content=[TextContent(type="text", text=str(exc))],
-                                  structuredContent={"error": str(exc)}, isError=True)
     return result
 
 
@@ -1391,6 +1372,8 @@ def codex_monitor_html() -> str:
 
 if __name__ == "__main__":
     routing.migrate_existing_database()
+    import dsh_project
+    dsh_project.recover_pending()
     if "--enable-http" in sys.argv or os.environ.get("CODEX_MONITOR_ENABLE_HTTP") == "1":
         _start_embedded_http_server()
     mcp.run()
