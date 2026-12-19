@@ -1,6 +1,7 @@
 from contextlib import closing
 import json
 import os
+import shutil
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -100,6 +101,76 @@ print(json.dumps({'response':payload}))
 
     def journal_entries(self):
         return [json.loads(p.read_bytes())["payload"]["sendMessage"] for p in self.journal.glob("*.json")]
+
+    def test_duplicate_sidecar_exits_cleanly_without_replacing_listener(self):
+        owner = self.launch()
+        other = subprocess.run([sys.executable, str(self.plugin / "event_followup.py")],
+                               env=self.env, capture_output=True, timeout=10)
+        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertIsNone(owner.poll())
+        with routing.connection() as db:
+            rows = db.execute("SELECT pid FROM event_listeners WHERE owner='*'").fetchall()
+            self.assertEqual([row[0] for row in rows], [owner.pid])
+
+    def test_sidecar_loads_updated_dependency_in_place_once_and_preserves_queued_event(self):
+        import updates
+        import py_compile
+        target = self.root / 'plugin'
+        shutil.copytree(self.plugin, target, ignore=shutil.ignore_patterns('__pycache__'))
+        self.plugin = target
+        self.env['PYTHONPATH'] = str(target)
+        self.set_host("CASCADE_RUN_STATUS_RUNNING")
+        loader = target / 'monitor_source.py'
+        source, old_time = loader.read_bytes(), loader.stat()
+        loader.write_bytes(b"raise RuntimeError('stale bootstrap')".ljust(len(source)))
+        os.utime(loader, ns=(old_time.st_atime_ns, old_time.st_mtime_ns))
+        py_compile.compile(str(loader), doraise=True,
+                           invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+        loader.write_bytes(source)
+        os.utime(loader, ns=(old_time.st_atime_ns, old_time.st_mtime_ns))
+        entry = target / 'followup_hook.py'
+        marker = self.root / 'module-reloaded'
+        original = entry.read_bytes() + f"\nPath({str(marker)!r}).write_text('before')\n".encode()
+        entry.write_bytes(original)
+        py_compile.compile(str(entry), doraise=True,
+                           invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+        stamp = entry.stat()
+        proc = self.launch()
+        first = updates.runtime_build(target)
+        self.eventually(lambda: events.listener_status().get("loaded_build") == first)
+        self.assertTrue(events.register(self.owner, "first"))
+        routing.cancel_pending(self.owner, "first")
+        self.assertEqual(marker.read_text(), 'before')
+        with updates.install_lock(target):
+            entry.write_bytes(original.replace(b"'before'", b"'loaded'"))
+            os.utime(entry, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertEqual(entry.stat().st_size, stamp.st_size)
+            second = updates.runtime_build(target)
+            self.assertNotEqual(first, second)
+            time.sleep(3.6)
+            self.assertEqual(events.listener_status()["loaded_build"], first)
+            self.assertEqual(marker.read_text(), 'before')
+        self.eventually(lambda: events.listener_status().get("loaded_build") == second)
+        self.assertEqual(marker.read_text(), 'loaded')
+        self.assertEqual(events.listener_status()["pid"], proc.pid)
+        self.assertFalse(self.journal_entries())
+        self.set_host("CASCADE_RUN_STATUS_IDLE")
+        self.eventually(self.journal_entries)
+        entry.write_bytes(original)
+        os.utime(entry, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.eventually(lambda: events.listener_status().get("loaded_build") == first)
+        self.assertEqual(marker.read_text(), 'before')
+        self.assertIsNone(proc.poll())
+        self.assertEqual(len(self.journal_entries()), 1)
+        with routing.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM event_outbox").fetchone()[0], 0)
+
+    def test_listener_status_does_not_trust_stale_or_unrelated_pid(self):
+        with routing.connection(True) as db:
+            db.execute("INSERT INTO event_listeners VALUES ('*',12345,?)", (os.getpid(),))
+        for pid, port in ((os.getpid()+1, 12345), (os.getpid(), 23456)):
+            followup_hook.save(self.root / '.monitor-listener.json', dict(pid=pid,port=port,build='f'*24))
+            self.assertEqual(events.listener_status()["state"], "unconfirmed")
 
     def test_retained_server_arms_only_the_requested_conversation_and_dispatch(self):
         self.launch()

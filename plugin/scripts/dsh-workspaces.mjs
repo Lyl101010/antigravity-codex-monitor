@@ -48,7 +48,7 @@ async function drain(ctx, pending, failures, changed) {
         }
         if (ctx.workspaceRegistry.pinnedSessionIds.includes(session)) await ctx.workspaceRegistry.unpinSession(session);
         if (ctx.workspaceRegistry.archivedSessionIds.includes(session)) await ctx.workspaceRegistry.unarchiveSession(session);
-        for (const folder of ['origins','live']) {
+        for (const folder of ['origins','live','bindings']) {
           await unlink(join(dirname(pending),folder,session+'.json')).catch(e=>{if(e.code!=='ENOENT')throw e});
         }
         changed();

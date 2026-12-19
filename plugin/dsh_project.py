@@ -8,6 +8,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import uuid
 
 import dispatch_log
@@ -103,11 +104,18 @@ def copy_files(source, dest, files):
                     None if old is None else _hash(old)) != item["previous"]:
                 raise ValueError("Instructions changed. Preview again.")
             if old is None:
-                with path.open("xb") as out:
+                # Publish a complete file only if no one else has created it.
+                with tempfile.TemporaryDirectory(dir=dest, prefix=".monitor-copy-") as folder:
+                    tmp = Path(folder) / path.name
+                    with tmp.open("xb") as out:
+                        if out.write(raw) != len(raw):
+                            raise OSError("Incomplete instruction file")
+                        out.flush()
+                        os.fsync(out.fileno())
+                    os.link(tmp, path)
                     undo.append((path, old, raw))
-                    out.write(raw)
             else:
-                dsh_groups.atomic_write(path, raw)
+                dsh_groups.atomic_write(path, raw, expected=old)
                 undo.append((path, old, raw))
     except Exception:
         undo_copy(undo)
@@ -121,7 +129,7 @@ def undo_copy(undo):
             if old is None:
                 path.unlink()
             else:
-                dsh_groups.atomic_write(path, old)
+                dsh_groups.atomic_write(path, old, expected=raw)
 
 
 def _identity(path):
@@ -156,6 +164,11 @@ def _standalone(roots, workspaces, source, stats):
                    identity=_identity(directory))
 
 
+def _creation_receipt(owner, path):
+    key = _hash(json.dumps([owner, str(Path(path).resolve()), str(dsh_groups.home().resolve())]).encode())
+    return routing.database().parent / "monitor-workspace-retries" / (key + ".json")
+
+
 def _plan(owner, cwd, draft):
     if not owner or not isinstance(draft, dict):
         raise ValueError("Select a project first.")
@@ -180,14 +193,20 @@ def _plan(owner, cwd, draft):
         path = roots[0] if choice == "project" else Path(str(draft.get("folder") or ""))
         selected = next((w for w in workspaces if Path(w["path"]).resolve() == path.resolve()), None)
         if choice == "new" and selected:
-            raise ValueError("Workspace already exists. Select it under existing workspaces.")
+            # A previous registry create can outlive the local transaction.
+            # Only offer to reuse that exact workspace, with a *new* preview.
+            receipt = _creation_receipt(owner, path)
+            if (not receipt.is_file() or receipt.is_symlink() or
+                    json.loads(receipt.read_bytes()) != [selected["id"], selected["title"], _identity(path)]
+                    or draft.get("title") != selected["title"]):
+                raise ValueError("Workspace already exists. Select it under existing workspaces.")
     else:
         raise ValueError("Invalid workspace selection.")
     if not path.is_absolute() or not path.is_dir():
         raise ValueError("Select an existing absolute directory.")
     path = path.resolve(strict=True)
     title = draft.get("title")
-    if not isinstance(title, str) or not 1 <= len(title.strip()) <= 80 or not title.strip().isprintable():
+    if not isinstance(title, str) or not 1 <= len(title.strip().encode("utf-16-le")) // 2 <= 80 or not title.strip().isprintable():
         raise ValueError("Enter a workspace title (1–80 characters).")
     local = draft.get("local", True)
     files = files_to_copy(roots[0], path, instruction_names(local)) if draft.get("copy") else []
@@ -237,7 +256,8 @@ def _plan(owner, cwd, draft):
             items.extend(_standalone(roots, workspaces, draft.get("native_source"), stats))
     with routing.connection() as db:
         previous = [dsh_options.project_choice(db, root) for root in roots]
-    return dict(owner=owner, choice=choice, roots=list(map(str, roots)), previous=previous,
+        preferences = dsh_options.preferences(db, owner)
+    return dict(owner=owner, preferences=preferences, choice=choice, roots=list(map(str, roots)), previous=previous,
                 directories=[_identity(root) for root in [*roots, path]], path=str(path), selected=selected,
                 title=title.strip(), local=local, files=files, history=history, stats=stats, items=items)
 
@@ -247,7 +267,7 @@ def _commit(plan, options):
     selected = plan["selected"]
     path, title = plan["path"], plan["title"]
     roots = list(map(Path, plan["roots"]))
-    renamed = False
+    created = renamed = False
     undo = []
     try:
         if selected and selected["title"] != title:
@@ -257,6 +277,7 @@ def _commit(plan, options):
         elif not selected and (plan["choice"] != "project" or dsh_native.descriptor() or
                                title != roots[0].name or plan["history"] != "none" or len(roots) > 1):
             selected = dsh_native.query("workspace", operation="create", path=path, title=title)
+            created = True
             if Path(selected["path"]).resolve(strict=True) != Path(path):
                 raise ValueError("Unexpected DSH workspace directory")
         if selected and not any(w["id"] == selected["id"] and Path(w["path"]).resolve() == Path(path)
@@ -264,6 +285,8 @@ def _commit(plan, options):
             raise ValueError("Workspace changed. Refresh DSH workspaces.")
         undo = copy_files(roots[0], Path(path), plan["files"])
         with routing.connection(True) as db:
+            if dsh_options.preferences(db, plan["owner"]) != plan["preferences"]:
+                raise ValueError("Conversation settings changed. Review the preview again.")
             if [dsh_options.project_choice(db, root) for root in roots] != plan["previous"]:
                 raise ValueError("Project binding changed. Preview again.")
             dsh_options.save(db, plan["owner"], dict(options, group="project", target="", name=""))
@@ -277,10 +300,26 @@ def _commit(plan, options):
                 db.execute("INSERT OR REPLACE INTO dsh_preferences VALUES (?,?)", (key, json.dumps(settings)))
     except Exception:
         undo_copy(undo)
+        if created:
+            # A registry operation has already committed outside SQLite. Never
+            # remove a workspace that another client could have started using.
+            from monitor_language import localize
+            try:
+                record = _creation_receipt(plan["owner"], path)
+                record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                dsh_groups.atomic_write(record, json.dumps([selected["id"], title, _identity(Path(path))]).encode())
+            except (OSError, KeyError, ValueError):
+                raise ValueError(localize("工作区已创建，但绑定失败。请从已有工作区选择“{0}”重试。", title))
+            raise ValueError(localize("工作区“{0}”已创建，但绑定失败。请重新预览后确认。", title))
         if renamed:
             dsh_native.query("workspace", operation="rename", target=selected["id"],
                              previous=title, title=selected["title"])
         raise
+    if selected:
+        try:
+            _creation_receipt(plan["owner"], path).unlink(missing_ok=True)
+        except OSError as error:
+            print("Workspace linked, could not retire retry receipt:", error, file=sys.stderr)
     return selected
 
 
@@ -448,7 +487,7 @@ def configure(owner, cwd, draft, options, *, action="preview", token="", exclude
     proof = _hash(json.dumps([plan, options], ensure_ascii=False, sort_keys=True).encode())
     if action == "preview":
         previous_title = (plan["selected"] or {}).get("title")
-        return dict(token=proof, path=plan["path"], roots=plan["roots"], title=plan["title"],
+        return dict(token=proof, reuse=bool(plan["choice"] == "new" and plan["selected"]), path=plan["path"], roots=plan["roots"], title=plan["title"],
                     rename=previous_title if previous_title != plan["title"] else None,
                     files=plan["files"], stats=plan["stats"], items=[
                         {k: item.get(k) for k in ("session", "cwd", "manual", "imported", "dispatch",

@@ -3,7 +3,7 @@ import { catalog } from '../dsh-catalog.mjs';
 import { watchSessions } from './sync.mjs';
 import { createServer } from 'node:net';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { mkdir, readFile, unlink, utimes } from 'node:fs/promises';
+import { link, mkdir, readFile, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { home, capabilities, installGuard, publish, runNative } from '../dsh-session.mjs';
@@ -94,17 +94,74 @@ export async function startBridge(ctx) {
   // has already replaced the files on disk.
   const revision = basename(dirname(dirname(fileURLToPath(import.meta.url))));
   if (/^[a-f0-9]{20}$/.test(revision)) info.bridgeRevision = revision;
-  const mine = async () => JSON.parse(await readFile(file, 'utf8')).key === info.key;
-  let timer;
+  let broken;
+  const mine = async () => {
+    const raw = await readFile(file, 'utf8');
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch {}
+    if (typeof parsed?.key === 'string' && parsed.key && parsed.key !== info.key) return false;
+    if (parsed?.key === info.key && parsed.port === info.port && parsed.version === info.version) {
+      broken = undefined;
+      return true;
+    }
+    // A different host may be publishing. Require two identical observations
+    // and the same file we registered, then create exclusively as for ENOENT.
+    const current = await stat(file, {bigint:true});
+    const previous = broken;
+    broken = raw;
+    if (raw === previous && current.ino === registered?.ino && current.dev === registered.dev &&
+        !stopped && await readFile(file, 'utf8') === raw) {
+      await unlink(file);
+      throw Object.assign(Error('Damaged descriptor'), {code:'ENOENT'});
+    }
+    throw Error('Waiting for a complete descriptor');
+  };
+  let timer, stopped = false, refreshing = false, replaced = false;
+  const refresh = async () => {
+    if (stopped || refreshing || replaced) return;
+    refreshing = true;
+    try {
+      if (!(await mine())) {
+        // A different generation has taken over. Never reclaim its file.
+        replaced = true;
+        clearInterval(timer);
+      } else if (!stopped) {
+        await utimes(file, new Date(), new Date());
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT' || stopped) return;
+      // Republish a lost descriptor only if the destination is still absent.
+      // Link a finished private file so a concurrent reload always wins.
+      const tmp = file + '.' + randomBytes(12).toString('hex');
+      try {
+        await writeFile(tmp, JSON.stringify(info), { mode: 0o600, flag: 'wx' });
+        if (!stopped) {
+          await link(tmp, file);
+          registered = await stat(tmp, {bigint:true});
+          broken = undefined;
+        }
+      } finally {
+        await unlink(tmp).catch(() => {});
+      }
+    } finally {
+      refreshing = false;
+    }
+  };
+  let inflight, registered;
   ctx.effect(() => async () => {
+    stopped = true;
     clearInterval(timer);
     for (const socket of clients) socket.destroy();
     server.close();
+    await inflight;
     if (await mine().catch(() => false)) await unlink(file).catch(() => {});
   });
-  await publish(file, info);
-  timer = setInterval(async () => {
-    if (await mine().catch(() => false)) await utimes(file, new Date(), new Date()).catch(() => {});
+  inflight = publish(file, info).catch((error) => console.warn('Monitor bridge registration', error.code));
+  await inflight;
+  registered = await stat(file, {bigint:true}).catch(() => undefined);
+  if (stopped) return;
+  timer = setInterval(() => {
+    if (!refreshing) inflight = refresh().catch(() => {});
   }, 4000);
   timer.unref();
 }

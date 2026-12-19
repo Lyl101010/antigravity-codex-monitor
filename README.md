@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md) · [🎮 在线交互试玩（免安装）](https://lyl101010.github.io/antigravity-codex-monitor/)
 
-[![Version](https://img.shields.io/badge/version-2.8.7-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.8-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#快速安装新用户)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#快速安装新用户)
 [![Windows、macOS 和 Linux 验证](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -93,7 +93,7 @@
 - **随时叫停、安全清理与面板内一键更新**<br>
   既可在任务行末 `⋮ → 立即终止本单` 叫停，也可直接在主对话让 AI 中止运行中或待派任务；已结束派单可在 `⋮` 菜单预览影响范围后一键永久清理。面板打开自动检查 GitHub 最新正式版（常开每 6 小时复查），只有你主动点击「**更新到 v…**」才会在当前任务跑完后下载安装。
 
-### 4. 会话复盘与 DSH 互通（v2.8.7）
+### 4. 会话复盘与 DSH 互通（v2.8.8）
 
 在历史列表里点击会话右侧的 **⋮**，可以 **复制 Session ID** 或 **导出完整子会话**。导出包含这段对话中同一执行器、同一原生 Session ID 的全部派单和续派。要把主对话和全部 Codex、DSH 派单打成一个 ZIP，点击面板顶部 **⋯ → 导出整个 Antigravity 对话**。
 
@@ -124,6 +124,20 @@
 展开 **上下文** 可查看 DSH 上报的估算用量与上限。空闲时可手动压缩，运行中可排队或取消。收到新的用户输入后，过期的压缩请求会被拒绝。压缩可能消耗模型额度。使用支持的 DSH 原生压缩引擎时，Monitor 会按 Magpie 模型报告的输出预算限制默认摘要长度，并在默认预留空间过大时调整本次压缩预算。已配置的模型专用策略和独立摘要模型优先。切换失败时，请核对面板状态后再重试。
 
 通过安装器或面板升级后，重新加载 Monitor MCP 并打开面板即可。开启配置热重载的 DSH 桌面端会自动切换到新版桥接，通常需要几秒。若 DSH 设置仍提示“请重启 DSH”，请完整退出并重新打开 DSH。安装器会保留你对热重载的设置。
+
+即使版本号相同，Monitor 也会重新读取程序和面板文件，按内容判断是否需要重载。全局面板选“当前对话”时显示当前任务所属对话的记录，切回“全部历史”后恢复跨对话的派单提醒。手动选中的历史任务会保留为查看偏好。由反重力对话打开的绑定面板只处理该对话的待确认派单。独立任务可在“全部历史”中查看。
+
+如果无法验证 `plugin.json` 或读取运行文件，Monitor 会暂停新派单，历史记录仍可查看。请检查目录权限，并从匹配的安装包恢复损坏的文件。面板会自动复查。若仍提示重载，请重载 Monitor 插件并重新打开面板。启动时会直接读取加载器源码，无需手动清理 Python 缓存。
+
+事件通知服务会在两轮投递之间加载新代码。首次从不支持热更新的版本升级时，如果通知进程仍为旧版，请在插件详情的“自动化任务”中打开 Monitor event follow-up，空闲时点“重启”。启用本地网页预览后，可用 `http://127.0.0.1:18423/api/health` 查看 MCP 和通知服务各自加载的构建标识。
+
+如果更新时连接中断，请重载 Monitor 插件，再打开面板检查版本。更新包通过验证且恢复记录就绪后，即使首次从旧版升级时还没开始替换主体文件，Monitor 也会自动继续更新并检查 DSH 桥接路径。若有任务正在运行，Monitor 会等任务结束后自动切换到新版，无需再次重载。切换时不会重发已提交的工具调用。
+
+若下载、验证或恢复准备尚未完成，旧版仍可用，请重新点击更新。主记录损坏时会使用备用记录。两份记录都损坏时，会根据回退记录恢复旧版。用户移除或自行修改的桥接项会保留原样。
+
+恢复过程中，面板会显示等待状态，仍可读取历史。遇到文件冲突时，核对提示后可使用完整安装包执行 `python install.py install --force`。安装器会先把冲突文件备份到插件配置目录的 `plugin-backups/antigravity-codex-monitor/`。多个聊天共用一段原生会话时，请从“全部历史”核对涉及的聊天，再确认永久删除。
+
+续派请求省略 `dispatch_id` 时，相同父单和相同请求会复用回执。需要有意重复相同任务时，请提供新的子单编号。若工作区已在 DSH 创建但绑定失败，重新预览即可确认是否复用该目录。
 
 变更桌面配置时，原文件备份位于 DSH_HOME/antigravity-monitor/backups。升级前，已有任务数据库的备份保存在 CODEX_HOME/antigravity-monitor-backups。备份可能含私人配置和会话信息，请妥善保管。
 

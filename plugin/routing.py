@@ -7,6 +7,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from contextlib import closing, contextmanager
@@ -96,7 +97,7 @@ def worker_change_stamp():
 
 
 @contextmanager
-def connection(write=False):
+def connection(write=False, *, timeout=12):
     path = database()
     shared = _worker_db.get()
     reuse = shared is not None and shared[0] == path and not shared[1].in_transaction
@@ -108,7 +109,7 @@ def connection(write=False):
     else:
         if write:
             path.parent.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(path, timeout=12)
+        db = sqlite3.connect(path, timeout=timeout)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
     try:
@@ -117,7 +118,7 @@ def connection(write=False):
                 if not reuse and db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
                     # Concurrent first opens can both see DELETE. SQLite may report
                     # BUSY immediately when upgrading a read lock for this pragma.
-                    deadline = time.monotonic() + 12
+                    deadline = time.monotonic() + timeout
                     while True:
                         try:
                             db.execute("PRAGMA journal_mode=WAL").fetchone()
@@ -377,14 +378,14 @@ def identity(value):
     return value
 
 
-def migrate_existing_database():
+def migrate_existing_database(*, timeout=12):
     """Apply pending migrations before the first panel read, leaving verification read-only."""
     if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
         return
-    with connection() as db:
+    with connection(timeout=timeout) as db:
         needs_migration = db is not None and db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION
     if needs_migration:
-        with connection(write=True):
+        with connection(write=True, timeout=timeout):
             pass
 
 
@@ -714,7 +715,14 @@ def _native_resume(conversation, job_id, session, cwd):
 
 def start_job(db, job_id, executor, *, retry=False, handing_off=""):
     import updates
-    if updates.monitor.local_state()["reload_required"]:
+    status = updates.monitor.runtime_state()
+    if status.get("runtime_error") in ("recovering", "conflict"):
+        raise ValueError(localize("更新尚未完成，已暂停派单。请在面板中查看恢复状态。"))
+    if status.get("runtime_error") == "manifest":
+        raise ValueError(localize("Monitor 无法验证 plugin.json，已暂停新派单。请修复插件清单。"))
+    if status.get("runtime_error"):
+        raise ValueError(localize("Monitor 无法读取运行文件，已暂停新派单。请检查安装目录后重试。"))
+    if status["reload_required"]:
         raise ValueError(localize("Monitor 已更新，请重新加载 Monitor MCP 后用原派单编号重试。"))
     job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
     policy, panel_model, effort, speed = conversation_settings(db, job["conversation"])
@@ -790,6 +798,12 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=os.name != "nt",
                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    # A detached worker can outlive the MCP. While the MCP remains open,
+    # reap its children promptly even if there is never another dispatch.
+    try:
+        threading.Thread(target=worker.wait, name="monitor-worker-reaper", daemon=True).start()
+    except RuntimeError:
+        pass  # The worker is already launched. Do not roll its job back.
     trace = {"launch_pid": worker.pid, "workspace_plan": plan.record()}
     if handing_off:
         trace["wait_for_parent"] = handing_off
@@ -1474,10 +1488,10 @@ def submit_steer(conversation, dispatch_id, steer_id, message, *, delivery_mode=
 
 
 def claim_pending_steer(dispatch_id, attempt_id):
-    query = """SELECT s.* FROM dispatch_steers s JOIN jobs j ON j.id=s.dispatch_id
+    query = """SELECT s.*,s.rowid AS sequence FROM dispatch_steers s JOIN jobs j ON j.id=s.dispatch_id
             WHERE s.dispatch_id=? AND s.attempt_id=? AND s.attempt_id=coalesce(j.attempt_id,'')
             AND j.status='running' AND s.state='accepted'
-            ORDER BY s.created_ms, s.rowid LIMIT 1"""
+            ORDER BY s.rowid LIMIT 1"""
     args = (dispatch_id, attempt_id or "")
     with connection() as db:
         if db is None:
@@ -1490,7 +1504,7 @@ def claim_pending_steer(dispatch_id, attempt_id):
             return None
         db.execute("UPDATE dispatch_steers SET state='claimed',updated_ms=? WHERE steer_id=?", (now_ms(), row["steer_id"]))
         _touch_interaction(db, dispatch_id)
-        return dict(db.execute("SELECT * FROM dispatch_steers WHERE steer_id=?", (row["steer_id"],)).fetchone())
+        return dict(db.execute("SELECT * FROM dispatch_steers WHERE steer_id=?", (row["steer_id"],)).fetchone(), sequence=row["sequence"])
 
 
 def mark_steer_delivered(steer_id):
@@ -1911,12 +1925,16 @@ def _save_model_settings(executor, conversation, policy, model, effort, *, allow
             db.execute(f"UPDATE {table} SET speed=? WHERE {key}=?", (speed, value))
 
 
-def overview_conversation():
-    """A reopened global pane first recovers a pending dispatch, then the last dispatched job."""
+def overview_conversation(preferred=""):
+    """Offer the next pending dispatch before restoring a history selection."""
+    if preferred:
+        identity(preferred)
     with connection() as db:
-        row = db.execute("""SELECT conversation FROM jobs
+        row = db.execute("""SELECT conversation,status FROM jobs
             ORDER BY (status='pending') DESC, CASE WHEN status='pending' THEN created END ASC,
                      started DESC, rowid DESC LIMIT 1""").fetchone() if db is not None else None
+        if preferred and (not row or row[1] != 'pending'):
+            return preferred
         if row:
             return row[0]
     latest = max(legacy_dispatch.history(), key=lambda item: item.started, default=None)
@@ -2185,6 +2203,7 @@ def _turn_workspace_kind(row, trace):
 def merge_sessions(sessions, limit, requested, repo_identity, format_time, conversation="", *, summary_only=False,
                    resolve_continuations=True):
     import dispatch_status
+    import dsh_context
     with connection() as db:
         if db is None:
             return
@@ -2264,7 +2283,6 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
             if row["executor"] == "codex" and native and sid and row["native_turn_id"]:
                 codex_context.action_fields(fields, row, traces[did], now_ms())
             if row["executor"]=="dsh" and native and version>=16:
-                import dsh_context
                 dsh_context.fields(fields,row,traces[did])
             workdir = _resolve_lineage_workdir(db, row, traces[did])
             if (not resolve_continuations or not sid or row["status"] not in ("completed", "aborted", "failed")
@@ -2359,7 +2377,6 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                              updated_fmt=format_time(updated), status=status, turns=[turn], tokens_used=0))
     for (_, sid), group in dsh_groups.items():
         group.sort(key=lambda item: (item[1]["started"] or 0, item[1]["created"] or 0, item[0]))
-        import dsh_context
         dsh_context.merge(group,sid,traces)
         last_did, last_row, last_turn = group[-1]
         status = "running" if any(turn["status"] == "running" or turn.get("dsh_external_running")

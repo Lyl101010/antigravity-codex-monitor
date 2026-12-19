@@ -6,7 +6,6 @@ import subprocess
 import tempfile
 import uuid
 from functools import lru_cache
-from pathlib import Path
 
 import codex_context
 import dsh_groups
@@ -20,7 +19,7 @@ def _load(path, stamp):
     return json.loads(path.read_bytes())
 
 
-def live(owner, sid):
+def live(owner, sid, *, requests=None):
     if not re.fullmatch(r"session-[\w-]{1,128}", sid or ""):
         return {}
     p = dsh_groups.home() / "antigravity-monitor/live" / (sid + ".json")
@@ -43,6 +42,18 @@ def live(owner, sid):
             or type(data.get("updated", 0)) is not int
         ):
             return {}
+        if requests is not None:
+            # Native snapshots can span several chats. An external message
+            # following another chat's request belongs to that segment too.
+            visible = []
+            own = True
+            for entry in events:
+                rid = entry.get("request")
+                if rid and (rid.startswith("monitor-") or rid in requests):
+                    own = rid in requests
+                if own:
+                    visible.append(entry)
+            return dict(data, turns=visible)
         return data
     except (OSError, ValueError):
         pass
@@ -64,8 +75,8 @@ def external_boundary(snapshot, row, request_id):
 
 def merge(group, sid, traces):
     did, row, turn = group[-1]
-    snapshot = live(row["conversation"], sid)
     seen = {traces[did].get("dsh_request") for did, _, _ in group}
+    snapshot = live(row["conversation"], sid, requests=seen)
     # A late native receipt may repair a disconnected display, never trigger a second prompt.
     last = traces[did]
     events = snapshot.get("turns", [])
@@ -155,7 +166,7 @@ def request(owner, did, sid, tid, action):
         head = routing.native_session_head(db, "dsh", sid)
         trace = json.loads(row["trace"]) if row else {}
         expected = trace.get("dsh_request")
-        snapshot = live(owner, sid)
+        snapshot = live(owner, sid, requests={expected})
         boundary = external_boundary(snapshot, row, expected) if row and action == "start" else None
         if boundary:
             expected += "-" + str(boundary)
@@ -210,7 +221,7 @@ def run(did, ticket):
         head = routing.native_session_head(db, "dsh", sid)
         trace = json.loads(row["trace"])
     try:
-        if not head or head["id"] != did or not trace.get("dsh_end_seq"):
+        if row["status"] != "completed" or not head or head["id"] != did or not trace.get("dsh_end_seq"):
             raise ValueError(localize("会话已更新，请在最新任务中压缩"))
         job = dict(row)
         job.update(

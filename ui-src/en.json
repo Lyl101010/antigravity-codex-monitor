@@ -1,4 +1,11 @@
 {
+  "将继续绑定上次已创建的工作区。": "The workspace created on the last attempt will be linked.",
+  "该会话还关联其他对话。请在全部历史中核对删除范围。": "This session spans multiple chats. Review the deletion scope in All history.",
+  "涉及以下对话：{0}": " Affected chats: {0}",
+  "正在加载完整问题…": "Loading the full question…",
+  "查看完整问题并回复": "View full question and reply",
+  "更新恢复遇到冲突，已暂停派单。请使用完整安装包强制重装，冲突文件会先备份。": "Update recovery blocked. Dispatch paused. Force reinstall the full package to back up conflicts and repair.",
+  "更新等待任务结束或文件解锁，期间可查看历史。": "Waiting for tasks or locks before resuming the update. History is available.",
   "工作区位置": "Workspace location",
   "任务模式": "Task mode",
   "DSH 设置": "DSH settings",
@@ -433,6 +440,7 @@
   "已经是最新版 v": "Already up to date: v",
   "检查失败，请稍后再试。刚完成升级时，请先重新加载 Monitor MCP。": "Check failed. Try again later. If you just updated, reload Monitor MCP first.",
   "更新失败，请稍后重试。": "Update failed. Try again later.",
+  "更新时连接中断。请重载 Monitor 插件并重新打开面板，检查版本。": "Update connection lost. Reload Monitor, then reopen the panel to check the version.",
   "提醒暂未关闭，请稍后再试。": "Could not dismiss the notice. Try again.",
   "单向实时监控": "Live task monitor",
   "调度与实时监控": "Live dispatch & monitor",
@@ -558,6 +566,8 @@
   "涉及 {0} 个文件": "Changed {0} files",
   "共 {0} 笔": "{0} tasks",
   "已安装 v{0}。此面板仍连接升级前的服务。": "Installed v{0}. This panel is still connected to the previous server process.",
+  "无法验证 plugin.json，已暂停新派单。请修复插件清单。": "New dispatches paused. Check and repair plugin.json.",
+  "无法读取运行文件，已暂停新派单。请检查安装目录。": "New dispatches paused. Check the Monitor installation folder.",
   "已安装 v{0}。重新加载 Monitor MCP 或重启 Antigravity 后生效。": "Installed v{0}. Reload Monitor MCP or restart Antigravity to finish.",
   "任务还在运行。完成后将更新到 v{0}，等待期间请保持面板打开。": "Tasks are running. Keep this panel open to update to v{0} when they finish.",
   "允许调用子代理": "Allow subagents",
@@ -677,5 +687,6 @@
   "取消本次操作": "Cancel this action",
   "未加载 DSH 桌面桥接": "DSH Desktop bridge offline",
   "正在核对派单状态": "Checking dispatch status",
-  "DSH 桌面桥接已连接": "DSH Desktop bridge connected"
+  "DSH 桌面桥接已连接": "DSH Desktop bridge connected",
+  "请先选择属于反重力对话的任务。": "Select a task from an Antigravity chat first."
 }

@@ -1,8 +1,8 @@
 import { tr } from './language';
 import type { SessionTarget } from './task-tools';
 export type StopTarget = { dispatch_id: string; run_token: string; conversation_id: string; all_history: boolean };
-type Target = { title: string; session_id: string; dispatch_id: string; conversation_id: string; all_history: boolean; stop?: StopTarget; native?: SessionTarget };
-export type DeleteReply = { confirmation?: string; count?: number; native?: boolean; executor?: string; deleted?: boolean; dispatch_ids?: string[]; error?: string };
+type Target = { row: string; title: string; session_id: string; dispatch_id: string; conversation_id: string; all_history: boolean; stop?: StopTarget; native?: SessionTarget };
+export type DeleteReply = { owners?: string[]; blocked_shared?: boolean; confirmation?: string; count?: number; native?: boolean; executor?: string; deleted?: boolean; dispatch_ids?: string[]; error?: string };
 
 export function wireConversationMenu(find: (sid: string) => Target | undefined,
     request: (target: Target, confirmation: string) => Promise<DeleteReply>,
@@ -35,7 +35,7 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     if (!opener || opener.isConnected) return opener;
     const list = document.getElementById(opener.dataset.list!);
     return [...list?.querySelectorAll<HTMLButtonElement>('[data-more-session]') || []]
-      .find(button => button.dataset.moreSession === opener!.dataset.moreSession);
+      .find(button => button.dataset.row === opener!.dataset.row);
   }
   function hideMenu(restore = false) {
     confirmingStop = false;
@@ -58,7 +58,7 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
   function refresh() {
     if (menu!.hidden || !target) return;
     const run = target.stop;
-    const row = find(target.session_id);
+    const row = find(target.row);
     const current = row?.stop;
     const sameSession = !!target.native && target.native.native_session_id === row?.native?.native_session_id
       && target.native.conversation_id === row.native.conversation_id;
@@ -78,7 +78,7 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     const same = currentButton() === button && !menu!.hidden;
     hideMenu();
     if (same) return;
-    target = find(button.dataset.moreSession!);
+    target = find(button.dataset.row!);
     if (!target) return;
     opener = button;
     stopError.hidden = true;
@@ -162,11 +162,13 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     try {
       const plan = await request(chosen, '');
       if (!dialog!.open || target !== chosen) return;
+      if (plan.blocked_shared) throw Error(tr("该会话还关联其他对话。请在全部历史中核对删除范围。"));
       if (!plan.confirmation) throw Error(plan.error || tr("无法读取这段对话的派发记录"));
       revision = plan.confirmation;
       const records = (plan.count ?? 1) > 1 ? plan.count + tr(" 条派发记录") : tr("对应的派发记录");
       description.textContent = tr("将删除") + (plan.native ? tr("本机聊天文件及") : '') + records + tr('。')
         + (plan.native && plan.executor === 'codex' ? tr("如有派生的子对话，也会一并删除。") : '');
+      if (plan.owners?.length) description.textContent += tr("涉及以下对话：{0}", plan.owners.join(", "));
       confirm.disabled = false;
     } catch (e) {
       if (!dialog!.open || target !== chosen) return;

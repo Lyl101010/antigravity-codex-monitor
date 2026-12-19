@@ -202,7 +202,7 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
     const target = field('target') as HTMLButtonElement;
     const mode = field('mode') as HTMLButtonElement;
     const title = field('workspaceTitle') as HTMLInputElement;
-    const history = field('history');
+    const history = form.querySelector<HTMLButtonElement>('button[name=history]')!;
     history.value = 'none';
     const historyChoices = [
       {value:'none', label:tr('保持原样')},
@@ -513,6 +513,7 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
     function preview(data: any, draft: any) {
       const stats = data.stats;
       const rows = [`<div class="dsh-summary"><strong>${esc(data.title)}</strong>${line(data.path)}</div>`];
+      if (data.reuse) rows.push(line(tr('将继续绑定上次已创建的工作区。')));
       if (data.rename) rows.push(line(tr('将“{0}”重命名为“{1}”', data.rename, data.title)));
       if (data.roots.length !== 1 || data.roots[0] !== data.path)
         rows.push(`<div class="dsh-summary"><strong>${tr('关联的项目文件夹')}</strong>${data.roots.map(line).join('')}</div>`);
@@ -617,7 +618,10 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
             folder: folder(), local: box('local').checked, sync: box('sync').checked,
             copy: box('copy').checked, history: history.value, manual: true, imported: true,
             native: history.value !== 'none' && box('native').checked, native_source: source.value };
-          const args = { conversation_id: scope, cwd: project, draft, options };
+          // Preserve choices changed in another window before this preview.
+          const changed = Object.fromEntries(Object.entries(options).filter(
+            ([key,value]) => value !== (opt[key as keyof DshOptions] ?? '')));
+          const args = { conversation_id: scope, cwd: project, draft, options:changed };
           const data = await call('configure_dsh_project', { ...args, action: 'preview' });
           if (!currentDialog()) return;
           confirm = { token: String(data.token), args };

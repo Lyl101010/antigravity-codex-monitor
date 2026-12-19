@@ -1,4 +1,9 @@
 """Run one claimed dispatch outside the lifetime of its MCP panel."""
+if __name__ == "__main__":
+    from pathlib import Path
+    import runpy
+    runpy.run_path(str(Path(__file__).resolve().with_name("monitor_source.py")))["use_source"]()
+
 from monitor_language import localize
 from contextlib import ExitStack, nullcontext
 import json
@@ -93,8 +98,9 @@ def save(job, trace, status="running", *, native_session=None):
             if event_followup.watched(db, job["id"]):
                 db.execute("UPDATE event_watches SET dirty=1 WHERE dispatch=? AND owner=?", (job["id"], job["conversation"]))
         if status != "running":
+            status = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()[0]
             routing.release_resources(db, job["id"], attempt)
-            candidate = trace.get("_text_question")
+            candidate = trace.get("_text_question") if status == "completed" else None
             if candidate:
                 routing._record_question(db, job["conversation"], job["id"], None, attempt_id=attempt or "",
                     kind="text_question", source="text", source_event_key="final-text",
