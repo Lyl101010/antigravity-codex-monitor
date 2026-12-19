@@ -406,11 +406,16 @@ stop();console.log(JSON.stringify(seen));"""
                 patch.object(routing, "executable", return_value="fixture"):
             a = server.continue_monitor_dispatch("one","once",conversation_id="chat")
             b = server.continue_monitor_dispatch("one","once",conversation_id="chat")
-        self.assertFalse(a.isError or b.isError)
-        self.assertEqual(a.structuredContent["dashboard_error"], "readback")
-        first = a.structuredContent["dispatch_receipt"]
-        self.assertEqual(first["dispatch_id"], b.structuredContent["dispatch_receipt"]["dispatch_id"])
-        self.assertTrue(b.structuredContent["dispatch_receipt"]["replayed"])
+        # MCP 1.x and 2.x expose different Python attributes for the same wire fields.
+        initial_response, retry_response = (result.model_dump(by_alias=True) for result in (a, b))
+        for response in (initial_response, retry_response):
+            self.assertIs(response["isError"], False, response["content"])
+            self.assertEqual(response["structuredContent"]["dashboard_error"], "readback")
+        first = initial_response["structuredContent"]["dispatch_receipt"]
+        retry = retry_response["structuredContent"]["dispatch_receipt"]
+        self.assertEqual(first["dispatch_id"], retry["dispatch_id"])
+        self.assertIs(first["replayed"], False)
+        self.assertIs(retry["replayed"], True)
         self.assertEqual(c.launches, [first["dispatch_id"]])
 
     def test_answered_question_is_replaced_before_the_first_delivery(self):
