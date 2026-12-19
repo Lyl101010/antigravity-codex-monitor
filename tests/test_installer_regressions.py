@@ -153,6 +153,33 @@ class InstallerRegressions(unittest.TestCase):
         for profile in profiles:
             self.assertEqual(profile.read_bytes(), before)
 
+    def test_desktop_generation_rotation_and_removal(self):
+        desktop = self.terminal_dsh / "profiles/desktop"
+        desktop.mkdir(parents=True)
+        overlay = desktop / "cordis.patch.yml"
+        original = b"# user profile\n- id: hmr\n  disabled: true\n"
+        overlay.write_bytes(original)
+        dsh_groups.configure_desktop(self.target)
+        info = {"python": {"path": sys.executable}, "standalone_skill_conflict": False}
+        with patch.object(install, "DEFAULT_TARGET", self.target), patch.object(install, "doctor", return_value=info):
+            with patch.object(install.subprocess, "run", wraps=subprocess.run) as run:
+                install.install(self.args)
+                self.assertFalse(any("workspace_names.py" in str(call) for call in run.call_args_list))
+            revision = dsh_groups.installed_revision(self.target)
+            self.assertTrue(revision)
+            generated = self.target / dsh_groups.DESKTOP_DIR / revision
+            self.assertTrue((generated / "monitor-view/host.mjs").is_file())
+            self.assertEqual((generated / "dsh-session.mjs").read_bytes(),
+                             (self.target / "scripts/dsh-session.mjs").read_bytes())
+            registered = overlay.read_bytes()
+            self.assertIn((dsh_groups.PLUGIN_ENTRY_ID + "-" + revision).encode(), registered)
+            self.assertEqual(registered.count(dsh_groups.PLUGIN_ENTRY_ID.encode()), 1)
+            self.assertFalse(dsh_groups.wait_for_revision(self.terminal_dsh, revision, timeout=0))
+            install.install(self.args)
+            self.assertEqual(overlay.read_bytes(), registered)
+            install.uninstall(self.args)
+            self.assertEqual(overlay.read_bytes(), original)
+
     def test_running_jobs_block_uninstall_with_external_or_nested_history(self):
         for home in (self.history, self.target / "history"):
             with self.subTest(home=home):

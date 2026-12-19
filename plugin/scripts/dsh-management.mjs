@@ -8,7 +8,22 @@ function info(h) {
   return { session_id: h.id, cwd: h.cwd, created_at: h.createdAt, agent: h.agentPreset };
 }
 
-async function workspace(ctx, req) {
+async function workspace(ctx, req, signal) {
+  if (req.operation === 'headers') {
+    // A native move outside Monitor may have superseded both local hints.
+    const ids = new Set(req.sessions);
+    const rows = await ctx.get('sessionQuery').listSessions(signal);
+    return { origins: Object.fromEntries(rows.filter(({ header }) => root(header) && ids.has(header.id))
+      .map(({ header }) => [header.id, header.cwd])) };
+  }
+  if (req.operation === 'candidates') {
+    const { candidates } = await import('./dsh-transfer.mjs');
+    return candidates(ctx, req, signal);
+  }
+  if (req.operation === 'transfer' || req.operation === 'settle') {
+    const { transfer, settle } = await import('./dsh-transfer.mjs');
+    return req.operation === 'transfer' ? transfer(ctx, req) : settle(ctx, req);
+  }
   const registry = ctx.get('workspaceRegistry');
   const title = req.title?.trim();
   if (!registry || !title || title.length > 80 || /[\x00-\x1f]/.test(title))
@@ -31,7 +46,7 @@ async function workspace(ctx, req) {
 
 // Keep reads independent of agent activation, including for compressed and SQLite sessions.
 export async function control(ctx, req, signal) {
-  if (req.action === 'workspace') return workspace(ctx, req);
+  if (req.action === 'workspace') return workspace(ctx, req, signal);
   const query = ctx.get('sessionQuery');
   const offset = req.offset ?? 0, limit = req.limit ?? 30;
   if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100)

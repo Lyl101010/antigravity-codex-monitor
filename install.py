@@ -399,7 +399,9 @@ def install_locked(args, target, config=None, *, protected=()):
                                                 os.environ.get('ANTIGRAVITY_MONITOR_FOLLOWUP_MODE', 'auto'))
     service_env = monitor_env(monitor, target)
     desktop_home = dsh_home(service_env, cwd=target, resolve=False)
-    change = dsh_groups.desktop_change(target, data_home=desktop_home) if target == DEFAULT_TARGET.resolve() else None
+    change = None
+    live_desktop = False
+    first_registration = False
     def finish():
         if expected:
             verify(argparse.Namespace(target_dir=target, python=py['path'], panel_only=True))
@@ -417,6 +419,11 @@ def install_locked(args, target, config=None, *, protected=()):
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=f'.{target.name}-') as staging:
         staged = Path(staging)/'plugin'
         shutil.copytree(ROOT/'plugin', staged, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        if target == DEFAULT_TARGET.resolve() and (desktop_home/'profiles/desktop').is_dir():
+            revision = dsh_groups.stage_desktop_bridge(staged)
+            change = dsh_groups.desktop_change(target, data_home=desktop_home, revision=revision)
+            first_registration = bool(change and not dsh_groups.has_registration(change[1]))
+            live_desktop = bool(dsh_groups.bridge_descriptor(desktop_home))
         # Keep the legacy name available only if it isn't already registered by
         # the user. The real Monitor workflow always has its own stable name.
         if info['standalone_skill_conflict']:
@@ -490,7 +497,12 @@ def install_locked(args, target, config=None, *, protected=()):
         if backup:
             shutil.rmtree(backup)
     grouped = bool(change)
-    if grouped:
+    # Hold the existing dispatch gate through the desktop's configuration reload.
+    # Disabled HMR is a supported setting. Keep the new registration for next boot.
+    if grouped and live_desktop and not dsh_groups.wait_for_revision(desktop_home, revision):
+        warning = localize("Monitor 已安装，DSH 尚未加载新版桥接。请重启 DSH 桌面端。")
+    # Rotating a bridge entry must not rename historical workspaces.
+    if first_registration:
         try:
             subprocess.run([py['path'], str(target / 'workspace_names.py')], check=True, env=service_env, cwd=target)
         except (OSError, subprocess.SubprocessError) as exc:
@@ -537,9 +549,9 @@ def verify(args):
         tools = request(2,'tools/list',{})
         listed = {tool['name']: tool for tool in tools['tools']}
         names = set(listed)
-        panel_tools = {'export_monitor_logs', 'copy_dsh_project_memory', 'control_dsh_goal', 'save_new_chat_models', 'save_global_defaults', 'save_workspace_mode',
+        panel_tools = {'export_monitor_logs', 'configure_dsh_project', 'copy_dsh_project_memory', 'control_dsh_goal', 'save_new_chat_models', 'save_global_defaults', 'save_workspace_mode',
                        'save_dsh_model_settings', 'save_codex_model_settings', 'set_codex_model_policy', 'set_default_codex_model', 'set_next_codex_effort',
-                       'cancel_pending_dispatch', 'get_monitor_text', 'manage_codex_cli_update', 'compact_codex_context','compact_dsh_context','organize_dsh_history','approve_dsh_action'}
+                       'cancel_pending_dispatch', 'get_monitor_text', 'manage_codex_cli_update', 'compact_codex_context','compact_dsh_context','approve_dsh_action'}
         required = {'open_codex_monitor', 'get_codex_state', 'get_dispatch_status', 'get_monitor_events', 'cancel_monitor_dispatch', 'delete_monitor_chat',
                     'confirm_monitor_dispatch', 'continue_monitor_dispatch', 'steer_monitor_dispatch', 'reply_to_monitor_question', 'set_monitor_executor', 'set_codex_dispatch_speed',
                     'list_dsh_sessions', 'read_dsh_session', 'list_dsh_workspaces', 'manage_dsh_workspace',

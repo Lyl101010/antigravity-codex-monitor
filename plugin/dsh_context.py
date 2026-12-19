@@ -223,11 +223,9 @@ def run(did, ticket):
         with tempfile.TemporaryDirectory() as tmp:
             args, body = dsh_native.prepare(job, {}, tmp, env, action="compact")
             data = json.loads(body)
-            data.update(
-                afterSeq=item.get("afterSeq", trace["dsh_end_seq"]),
-                origin=trace.get("dsh_origin") or job["cwd"],
-            )
-            data["worktree"] = Path(data["origin"]) != Path(data["cwd"])
+            # prepare() has already checked the latest binding, including a
+            # completed migration that supersedes the historical trace.
+            data["afterSeq"] = item.get("afterSeq", trace["dsh_end_seq"])
             proc = subprocess.run(
                 args,
                 cwd=job["cwd"],

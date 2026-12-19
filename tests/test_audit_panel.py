@@ -62,14 +62,18 @@ class BrowserAudit(unittest.TestCase):
         prefix = PAGE.split("async function run(){", 1)[0].replace("  const name=data.params?.name;", """
   const name=data.params?.name;
   const args=data.params?.arguments;
-  if(name==='organize_dsh_history')return reply(data.id,args.action==='preview'?{state:'preview',batch:'p',count:2,skipped:1}:{state:'done',success:2,skipped:0,failed:0});
-  if(name==='manage_dsh_workspace'){
-    if(args.operation==='create' || args.operation==='rename')
-      return reply(data.id,{id:'w',title:args.title,path:args.path});
-    return reply(data.id,{target:args.operation==='switch'?'w':''});
+  if(name==='configure_dsh_project'){
+    if(args.action==='pick_folder')return reply(data.id,{path:'/test/new-folder'});
+    projectWrites.push(args);
+    if(args.action==='preview')return reply(data.id,{token:'proof',path:'/test/repo',title:args.draft.title,
+      roots:['/test/project','/test/other'],files:[{name:'AGENTS.md',change:'overwrite'}],stats:{busy:1,manual:0,imported:0,unavailable:1},
+      items:[{session:'session-old',dispatch:'old',cwd:'/worktree',imported:true},
+        {session:'session-failed',dispatch:'failed',cwd:'/other'},
+        {session:'session-independent',standalone:true,imported:true,cwd:'/test/from',title:'Original chat'}]});
+    return reply(data.id,{saved:true,copied:['AGENTS.md'],path:'/test/repo',
+      results:[{session:'session-failed',reason:'ledger_rollback'}],success:1,skipped:1,failed:1});
   }
-  if(name==='copy_dsh_project_memory')return reply(data.id,args.previous?{copied:true}:{confirm:'proof',path:'/test/repo/AGENTS.md'});
-  if(name==='list_dsh_workspaces')return reply(data.id,{project_path:'/test/project',agents:['standard','ptc'],permissions:['read-only','workspace-write'],workspaces:[{id:'w',title:'Demo',path:'/test/repo'}]});
+  if(name==='list_dsh_workspaces')return reply(data.id,{project_path:'/test/project',folders:['/test/project','/test/other'],bridge:true,agents:['standard','ptc'],permissions:['read-only','workspace-write'],workspaces:[{id:'w',title:'Demo',path:'/test/repo'}]});
   if(name==='save_global_defaults'||name==='save_workspace_mode'){
     writes.push({name,args});
     if(failSave)return post({id:data.id,result:{isError:true,content:[],structuredContent:{error:'Retry workspace'}}});
@@ -444,17 +448,18 @@ run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.re
 </script>'''
 
 DEFAULTS_PANEL = r'''
-let writes=[];
+let writes=[],projectWrites=[];
 async function run(){
   frame.src='panel.html';
   await until(()=>q('#chat-feed .round-pair'),'initial panel');
   const hit=async selector=>{
     const el=q(selector);
-    el.scrollIntoView({block:'nearest'});await wait(35);
-    const r=el.getBoundingClientRect();
-    check(!el.disabled && r.width && r.left>=0 && r.right<=frame.clientWidth+.5 &&
-      el.contains(doc().elementFromPoint(r.left+r.width/2,r.top+r.height/2)),
-      'not clickable at '+frame.clientWidth+' '+selector);
+    el.scrollIntoView({block:'nearest'});
+    await until(()=>{
+      const r=el.getBoundingClientRect();
+      return !el.disabled && r.width && r.left>=0 && r.right<=frame.clientWidth+.5 &&
+        el.contains(doc().elementFromPoint(r.left+r.width/2,r.top+r.height/2));
+    }, 'not clickable at '+frame.clientWidth+' '+selector);
     el.click();
   };
   const open=async()=>{
@@ -498,6 +503,7 @@ async function run(){
     check(q('#defaults-body').scrollWidth<=q('#defaults-body').clientWidth+1,'defaults overflow '+width);
     if(width===320 || width===360 || width===1100){
       await hit('[data-dsh-options=global]');
+      await until(()=>!q('#dsh-group').disabled && !q('#dsh-agent').disabled,'loaded DSH presets');
       const pick=async(key,value)=>{
         const trigger='#dsh-'+key;
         await hit(trigger);
@@ -507,21 +513,12 @@ async function run(){
         await hit(trigger+'-options [data-value="'+value+'"]');
         check(menu.hidden && q(trigger).value===value,'selection '+key);
       };
-      check(q('#dsh-group').textContent===(language==='en'?'Group by working directory':'按实际工作目录分组'),'working directory label');
-      const note=q('#group-hint').textContent;
-      check(!q('#history-action').hidden,'history available with original grouping');
-      await hit('#regroup-history');
-      await until(()=>q('#history-status').textContent.includes('2'),'history preview');
-      await hit('#regroup-history');
-      await until(()=>q('#history-status').textContent.includes('0'),'history result');
+      check(q('#dsh-group').value==='project','project default');
+      check(q('#workspace-tools').hidden,'project writes unavailable in global defaults');
       await pick('agent','ptc');await pick('permission','read-only');
-      await pick('group','project');
-      check(q('#group-hint').textContent!==note,'project explanation');
       const tag=q('#dsh-group .picker-badge');
       check(tag.textContent===(language==='en'?'Recommended':'推荐') && tag.parentElement.scrollWidth<=tag.parentElement.clientWidth+1,'recommended badge');
-      check(!q('#history-action').hidden,'independent history action');
       await pick('group','existing');
-      check(!q('#history-action').hidden,'keep history action on switching');
       await until(()=>!q('#dsh-target').disabled,'load existing workspaces');
       check(q('#tools-body .primary').disabled,'choose a workspace before saving');
       await pick('target','w');
@@ -549,27 +546,78 @@ async function run(){
     check(q('#workspace-title').textContent===(language==='en'?'Workspace for this chat':'当前对话的工作区'),'workspace title');
     check(q('[data-chat-ws=worktree]').getAttribute('aria-pressed')==='true','current workspace');
     check(q('#workspace-dialog').scrollWidth<=q('#workspace-dialog').clientWidth+1,'workspace dialog overflow');
-    if(width===360||width===1100){
+    if([320,360,480,481,780,781,1100].includes(width)){
       await hit('#workspace-dialog [data-dsh-options=chat]');
       await until(()=>q('#dsh-target small')?.textContent==='/test/repo','load DSH workspace');
-      await hit('#workspace-tools summary');
-      check(q('#workspace-tools summary').textContent===(language==='en'?'Manage DSH workspaces':'管理 DSH 工作区'),'workspace tools language');
-      check(q('#workspace-tools').scrollWidth<=q('#workspace-tools').clientWidth+1,'workspace controls overflow');
-      q('#workspace-tools input[name=title]').value='Renamed';
-      await hit('[data-workspace=rename]');
-      await until(()=>q('#dsh-target').textContent.includes('Renamed'),'rename workspace');
-      await hit('[data-workspace=switch]');
-      await until(()=>q('#project-binding').textContent.includes('Renamed'),'link workspace');
-      await hit('[data-workspace=copy]');
-      await until(()=>q('#dsh-workspace-status').textContent.includes('/test/repo/AGENTS.md'),'confirm copy');
-      await hit('[data-workspace=copy]');
-      await until(()=>q('#dsh-workspace-status').textContent.includes(language==='en'?'synced':'已同步'),'copied');
-      await hit('[data-workspace=unlink]');
-      await until(()=>!q('#project-binding').textContent,'unlink workspace');
-      await hit('[data-workspace=create]');
-      await until(()=>q('#dsh-workspace-status').textContent.includes(language==='en'?'selected':'已选中'),'create workspace');
-      await hit('#history-action input[name=manual]');
-      await hit('#dispatch-tools .choice-later');
+      const n=projectWrites.length;
+      const choose=async (k,v)=>{await hit('#dsh-'+k);await hit('#dsh-'+k+'-options [data-value="'+v+'"]')};
+      check(q('#tools-title').textContent===(language==='en'?'DSH settings':'DSH 设置'),'workspace language');
+      check(q('#dsh-run').hidden && !q('#dsh-workspace').hidden, 'workspace first');
+      check(q('#dsh-instructions').hidden && q('#history-hint').hidden, 'notes collapsed by default');
+      await hit('[aria-controls=dsh-instructions]');
+      check(!q('#dsh-instructions').hidden && q('#dsh-instructions').textContent.includes('AGENTS.local.md'),'instruction files');
+      await hit('[aria-controls=dsh-instructions]');
+      const tabsTop=q('#dsh-tabs').getBoundingClientRect().top;
+      await hit('#tab-execution');
+      check(Math.abs(q('#dsh-tabs').getBoundingClientRect().top-tabsTop)<2,'stable tabs');
+      check(q('#dsh-workspace').hidden && !q('#dsh-run').hidden,'execution tab');
+      await choose('agent','standard');
+      await choose('mode','goal');
+      check(!q('.goal-fields').hidden,'goal controls');
+      await choose('mode','normal');
+      await hit('#tab-workspace');
+      check(q('#dsh-agent').value==='standard' && q('#dsh-history').value==='move','tab preserves draft');
+      check(q('#tools-body .primary').textContent===(language==='en'?'Review changes':'预览更改'),'review action');
+      check(q('#workspace-tools').scrollWidth<=q('#workspace-tools').clientWidth+1,'workspace overflow');
+      check(q('#dsh-history').value==='move','preview history even for the current workspace');
+      await hit('#tools-body .primary');
+      await until(()=>!q('#dsh-review').hidden,'preview unchanged workspace');
+      check(q('#dsh-review').textContent.includes(language==='en'?'Standard':'标准模式'),'show changed execution settings');
+      check(projectWrites.at(-1).action==='preview'&&projectWrites.at(-1).draft.history==='move','preview without applying');
+      await hit('#dsh-back');
+      await choose('group','new');
+      check(q('input[name=folder]').offsetWidth>0,'create form visible');
+      await hit('#dsh-browse');
+      await until(()=>q('#dsh-folder').value==='/test/new-folder','folder selected');
+      check(q('#dsh-history').value==='move','preview migration on changing workspace');
+      check(!q('input[name=allow_workspace_override]'),'per-task Git needs no permission switch');
+      await choose('history','none');
+      await choose('group','project');
+      check(q('#dsh-history').value==='none','explicit new tasks only survives a change');
+      check(q('#dsh-destination').textContent.includes('/test/project'),'unlink draft');
+      await choose('group','existing');
+      q('#workspace-tools input[name=workspaceTitle]').value='Renamed';
+      for (const name of ['copy','sync'])await hit('#workspace-tools input[name='+name+']');
+      await choose('history','move');
+      check(q('#workspace-tools input[name=native]').checked && q('#workspace-tools input[name=local]').checked,
+        'default local instructions and native sessions');
+      await choose('source','w');
+      check(projectWrites.length===n+1,'editing a draft caused a write');
+      await hit('#tools-body .primary');
+      await until(()=>!q('#dsh-review').hidden,'preview visible');
+      check(q('#dsh-review').textContent.includes('AGENTS.md')&&q('#dsh-review').textContent.includes('/worktree'),'confirm details');
+      check(q('#dsh-review').scrollWidth<=q('#dsh-review').clientWidth+1,'preview overflow');
+      check(q('#tools-body .primary').textContent===(language==='en'?'Overwrite and save':'确认覆盖并保存'),'overwrite prompt');
+      await hit('#dsh-back'); await hit('#tools-body .primary');
+      await until(()=>!q('#dsh-review').hidden,'updated preview');
+      const all = '#dsh-review input[data-select-all]';
+      check(q(all).checked && q('#dsh-review input[data-native]').checked,'default bulk native selection');
+      await hit(all);
+      check(!q('#dsh-review input[data-session]:checked'),'deselect all sessions');
+      await hit(all);
+      check(!q('#dsh-review input[data-session]:not(:checked)'),'reselect all sessions');
+      await hit('#dsh-review input[data-session]');
+      check(q(all).indeterminate,'partial selection');
+      await hit('#tools-body .primary');
+      await until(()=>q('#dsh-review').textContent.includes(language==='en'?'Copied':'已复制'),'copy result');
+      check(q('#dsh-review').textContent.includes(language==='en'?'were restored':'已恢复这条会话'),'rollback result');
+      check(q('#dsh-review').scrollWidth<=q('#dsh-review').clientWidth+1,'rollback message overflow');
+      const request=projectWrites.at(-1);
+      check(request.action==='apply'&&request.options.agent==='standard'&&request.draft.title==='Renamed'&&request.draft.local&&request.draft.imported&&
+        request.draft.manual&&request.draft.sync&&request.token==='proof'&&request.exclude[0]==='session-old'&&
+        !('allow_workspace_override' in request.options)&&request.draft.native&&request.draft.native_source==='w'&&
+        request.native_selection[0]==='session-independent','reviewed changes');
+      await hit('#tools-body .primary');
     }
     await hit('[data-chat-ws="in-place"]');
     await until(()=>!q('#workspace-dialog').open,'save workspace');
