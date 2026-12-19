@@ -103,6 +103,19 @@ class DesktopAccess(unittest.TestCase):
             self.proc.terminate()
         self.proc.wait(timeout=15)
 
+    def test_live_bridge_recreates_missing_descriptor_without_restart(self):
+        profile = dsh_groups.home()
+        path = profile / "antigravity-monitor/bridge.json"
+        original = dsh_native.descriptor()
+        path.unlink()
+        for _ in range(100):
+            if dsh_native.descriptor():
+                break
+            time.sleep(.1)
+        self.assertIsNone(self.proc.poll())
+        self.assertEqual(dsh_native.descriptor(), original)
+        self.assertIsInstance(dsh_native.query("sessions", limit=1), dict)
+
     def test_desktop_reloads_old_entry_then_changed_dependency(self):
         routing.prepare("room", "initial", "Read", str(self.cwd), mode="read-only")
         sid = self.wait("initial")["session_id"]

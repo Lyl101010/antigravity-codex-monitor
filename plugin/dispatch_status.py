@@ -142,7 +142,7 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
                   updated_ms=job["updated"])
     if native and job["executor"] == "dsh":
         import dsh_context
-        turns = dsh_context.live(conversation, native).get("turns", [])
+        turns = dsh_context.live(conversation, native, requests={job["dsh_request"]}).get("turns", [])
         # Keep the dispatch outcome stable. A native message is separate context.
         if turns:
             latest = turns[-1]
@@ -162,16 +162,17 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
                   latest_question_reply=job["latest_question_reply"])
     if terminal:
         length = job["reply_length"] if job["reply"] else len(reply)
-        if paged:
-            part = job["reply_page"] if job["reply"] else reply[final_message_offset:final_message_offset + final_message_limit]
-            result.update(final_message=part, final_message_offset=final_message_offset,
-                          final_message_length=length, has_more=final_message_offset + len(part) < length)
-        else:
-            result["final_message"] = reply[:4000]
-        if length > 4000 or paged and result["has_more"]:
-            result["truncated"] = True
-            result["final_message_length"] = length
+        result["final_message"] = reply[:4000]
+        if length > 4000:
+            result.update(truncated=True, final_message_length=length)
         if job["status"] == "failed" and job["last_note"]:
             result["error_detail"] = job["last_note"]
+    # The optimistic lock covers the dispatch, not the particular page requested.
     result["revision"] = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
+    if terminal and paged:
+        part = job["reply_page"] if job["reply"] else reply[final_message_offset:final_message_offset + final_message_limit]
+        result.update(final_message=part, final_message_offset=final_message_offset,
+                      final_message_length=length, has_more=final_message_offset + len(part) < length)
+        if result["has_more"]:
+            result["truncated"] = True
     return result

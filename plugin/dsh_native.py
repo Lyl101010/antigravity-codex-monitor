@@ -12,6 +12,10 @@ import sys
 import time
 import uuid
 
+if __name__ == "__main__":
+    import runpy
+    runpy.run_path(str(Path(__file__).resolve().with_name("monitor_source.py")))["use_source"]()
+
 ROOT = Path(__file__).resolve().parent
 PROJECT_PROTOCOL = 7
 FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -239,6 +243,19 @@ def prepare(job, trace, private, env, *, action="run"):
             saved = json.loads((root / "bindings" / name).read_bytes())
         except FileNotFoundError:
             saved = {}
+        # Older in-place sessions may only have a queued desktop registration.
+        for folder in ("bindings", "origins", "pending"):
+            try:
+                marker = saved if folder == "bindings" else json.loads((root / folder / name).read_bytes())
+            except FileNotFoundError:
+                continue
+            if isinstance(marker.get("skipLocal"), bool):
+                opts["skip_local"] = marker["skipLocal"]
+                break
+        else:
+            with routing.connection() as db:
+                choices = [dsh_options.project_choice(db, p) for p in projects]
+            opts["skip_local"] = any(c.get("skip_local") for c in choices) or not any(choices)
         if saved.get("nativeOrigin"):
             origin = saved["nativeOrigin"]
             if saved.get("workspaceId"):

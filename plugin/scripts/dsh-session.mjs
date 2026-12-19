@@ -244,7 +244,8 @@ export async function reconcileBinding(agent, wd, request) {
   const dir = await realpath(wd.get(session));
   const checkout = prior || marker?.checkout;
   if (checkout) await validate(checkout, dir);
-  if (!prior && dir === root && !marker?.memory) return;
+  // Persist the first dispatch's sharing decision even before a checkout switch.
+  if (!prior && dir === root && !marker?.memory && typeof request?.localFiles !== 'boolean') return;
   const moved = !!prior?.nativeOrigin && prior.nativeOrigin !== root;
   const explicit = prior && !moved && (prior.memoryOnly ??
     (prior.nativeOrigin === root && prior.shared && prior.shared !== root &&

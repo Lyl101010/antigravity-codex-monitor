@@ -1,3 +1,26 @@
+if __name__ == "__main__":
+    from pathlib import Path
+    _root = Path(__file__).resolve().parent
+    # A first, interrupted upgrade may still be publishing its helper files.
+    if (_root / "monitor_source.py").is_file():
+        # The bootstrap itself must not come from a timestamp-matched .pyc.
+        import runpy
+        runpy.run_path(str(_root / "monitor_source.py"))["use_source"]()
+    _boot = _root / "_monitor_boot"
+    if _boot.resolve() == _boot and (_boot / ".owned").is_file():
+        try:
+            from _monitor_boot import install_recovery
+        except ImportError:  # Another host just finished the update.
+            import install_recovery
+    else:
+        import install_recovery
+    _recovery = install_recovery.enter(_root, __file__)
+    if _recovery in ("resumed", "restored", "idle") and not install_recovery.pending(_root):
+        # This interpreter read its entry point before the commit or rollback.
+        import runpy
+        runpy.run_path(__file__, run_name="__main__")
+        raise SystemExit(0)
+
 from monitor_language import localize, preferred_language, save_language
 import asyncio
 import hashlib
@@ -124,6 +147,7 @@ def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, se
     if deck_conversation:
         dashboard_server_loader.add_conversation_tasks(state, deck_conversation, max(0, min(limit, 200)), session_id, dispatch_id, preview_history=preview_history)
     state["supports_history_previews"] = True
+    state["supports_overview_owner"] = True
     if preview_history and not dispatch_id:
         dashboard_server_loader.history_previews(state, session_id)
     state.update(context or {})
@@ -258,7 +282,7 @@ def continue_monitor_dispatch(
     ],
     reply: Annotated[str, Field(description="User follow-up to send to the finished dispatch's native session.")],
     dispatch_id: Annotated[
-        str, Field(description="Child dispatch ID to reuse for retries of this reply. Empty generates a new ID.")
+        str, Field(description="Child dispatch ID to reuse for retries of this reply. Empty derives a stable ID from the parent and reply. Use an explicit new ID to repeat the same reply.")
     ] = "",
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
     expected_parent_revision: Annotated[
@@ -281,7 +305,12 @@ def continue_monitor_dispatch(
     mode: Annotated[Literal["read-only", "write"] | None, Field(description="Only for an explicitly authorized DSH access change. Omit to inherit.")] = None,
     dsh_permission: Annotated[str | None, Field(description="Explicit DSH permission preset within mode limits.")] = None,
 ) -> CallToolResult:
-    child = dispatch_id or uuid.uuid4().hex
+    # Retries after a lost response must resolve to the original transaction,
+    # even when that child is already the new native head.
+    child = dispatch_id or "reply-" + hashlib.sha256(json.dumps([
+        conversation_id, parent_dispatch_id, reply, expected_parent_revision, origin, effort,
+        codex_speed, codex_model, dsh_model, dsh_allow_subagents, dsh_permission, mode,
+    ]).encode()).hexdigest()
     return _route_result(lambda: routing.continue_dispatch(conversation_id, parent_dispatch_id, child, reply,
         expected_parent_revision=expected_parent_revision, origin=origin, effort=effort, codex_speed=codex_speed,
         codex_model=codex_model, dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents,
@@ -472,12 +501,13 @@ def get_codex_state(
         bool, Field(description="Include current-conversation tasks alongside the search or all-history results.")
     ] = False,
     preview_history: Annotated[bool, Field(description="Return lightweight closed history items outside the focused session.")] = False,
+    overview_owner: Annotated[str, Field(description="Preferred chat in the unbound overview when no task needs a choice.")] = "",
 ) -> CallToolResult:
     try:
         if refresh_executors:
             import executables
             executables.refresh()
-        cid = conversation_id or (routing.overview_conversation() if all_history else "")
+        cid = conversation_id or (routing.overview_conversation(overview_owner) if all_history else "")
         context = _panel_context(cid, cwd) or {}
         scope = "" if all_history else cid
         limit = _state_limit(limit, scope)
@@ -489,13 +519,15 @@ def get_codex_state(
         deck = cid if include_conversation_tasks and (all_history or query) else ""
         if preview_history:
             context["supports_history_previews"] = True
+        runtime = updates.monitor.runtime_state(poll=True)
         fp = _fingerprint(limit, session_id, dispatch_id, [context, deck] if deck else context, scope)
         if fp == last_fingerprint:
-            payload = {"language": preferred_language(), "changed": False, "fingerprint": fp, "server_time_ms": int(time.time() * 1000)}
+            payload = {"language": preferred_language(), "changed": False, "fingerprint": fp,
+                       "server_time_ms": int(time.time() * 1000), "runtime": runtime}
             if _payload_size(payload) > MAX_PAYLOAD_BYTES:
                 raise ValueError("Dashboard payload exceeds its byte budget")
             return CallToolResult(content=[TextContent(type="text", text="unchanged")], structuredContent=payload)
-        state = _compact_state(limit=limit, session_id=session_id, dispatch_id=dispatch_id, fingerprint=fp, context=context,
+        state = _compact_state(limit=limit, session_id=session_id, dispatch_id=dispatch_id, fingerprint=fp, context={**context, "runtime": runtime},
                                conversation=scope, query=query, empty=not cid and not all_history, deck_conversation=deck,
                                preview_history=preview_history)
     except Exception as exc:
@@ -898,7 +930,7 @@ def get_monitor_events(
     try:
         scope = "" if all_history else routing.identity(conversation_id)
         snapshot = dashboard_server_loader.build_state(1, session_id, dispatch_id, conversation=scope)
-        page = event_page(snapshot, session_id, turn_id, before, MAX_PAYLOAD_BYTES)
+        page = event_page(snapshot, session_id, turn_id, before, MAX_PAYLOAD_BYTES, dispatch_id)
         return CallToolResult(content=[TextContent(type="text", text="history")], structuredContent=page)
     except Exception as exc:
         return _state_error(exc)
@@ -951,6 +983,8 @@ def _dispatch_message(receipt, route):
 
 
 def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", followup_mode=""):
+    receipt = None
+    context = {}
     try:
         if not conversation_id:
             raise ValueError(localize("缺少当前反重力对话的 conversation_id。请在工具参数中补上当前对话 ID 后重试；提交任务时沿用原 dispatch_id。"))
@@ -969,7 +1003,19 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", foll
         target = receipt["dispatch_id"] if receipt else focus_dispatch_id
         state = _compact_state(context=context, dispatch_id=target, conversation=conversation_id,
                                opened_at_ms=routing.now_ms() if focus_dispatch_id else None)
-    except (ValueError, OSError, sqlite3.Error) as exc:
+    except Exception as exc:
+        if receipt:
+            # The transaction is already committed. Keep the acknowledgement
+            # independent of every optional dashboard/readback operation.
+            state = dict(conversation_id=conversation_id, dispatch_receipt=receipt,
+                         dashboard_error=str(exc)[:400] or type(exc).__name__)
+            for key in ("followup_mode", "followup_artifact", "followup_fallback"):
+                if context and key in context:
+                    state[key] = context[key]
+            message = _dispatch_message(receipt, None) + " " + localize("派单已登记，面板读取失败。请刷新面板，勿重复提交。")
+            return CallToolResult(content=[TextContent(type="text", text=message)], structuredContent=state)
+        if not isinstance(exc, (ValueError, OSError, sqlite3.Error)):
+            raise
         message = str(exc)
         error = {"error": message}
         if isinstance(exc, (routing.ModelPolicyError, routing.ResourceConflictError, routing.ParentRevisionError)):
@@ -979,7 +1025,7 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", foll
             error["conflicts"] = exc.conflicts
         return CallToolResult(content=[TextContent(type="text", text=message)], structuredContent=error, isError=True)
     if receipt:
-        message = _dispatch_message(receipt, state["route_executor"])
+        message = _dispatch_message(receipt, state.get("route_executor"))
         if state.get("followup_mode") == "event":
             message += " Monitor sidecar will notify this conversation. No timer or listener command is needed."
         elif "followup_artifact" in state:
@@ -1370,10 +1416,27 @@ def codex_monitor_html() -> str:
     return APP_HTML_PATH.read_text(encoding="utf-8")
 
 
-if __name__ == "__main__":
-    routing.migrate_existing_database()
+def _startup_history(attempt=0):
+    # An exclusive database lock must not turn a reload into a failed MCP
+    # handshake. Writers also check the schema inside their transaction.
+    try:
+        routing.migrate_existing_database(timeout=.2)
+    except (sqlite3.OperationalError, ValueError) as error:
+        if attempt < 12:
+            retry = threading.Timer(min(10, .5 * 2**attempt), _startup_history, (attempt+1,))
+            retry.daemon = True
+            retry.start()
+        else:
+            print(f"Monitor history migration deferred: {error}", file=sys.stderr)
+        return
     import dsh_project
     dsh_project.recover_pending()
+
+
+if __name__ == "__main__":
+    if _recovery not in ("busy", "deferred"):
+        updates.repair_desktop(PLUGIN_ROOT)
+        _startup_history()
     if "--enable-http" in sys.argv or os.environ.get("CODEX_MONITOR_ENABLE_HTTP") == "1":
         _start_embedded_http_server()
     mcp.run()

@@ -25,13 +25,26 @@ def home():
     return dsh_home(resolve=False)
 
 
-def atomic_write(path, content):
+_UNSET = object()
+
+
+def atomic_write(path, content, *, expected=_UNSET):
     fd, name = tempfile.mkstemp(dir=path.parent)
     tmp = Path(name)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(content)
-        retry_sharing(os.replace, tmp, path)
+        def replace():
+            # A sharing violation can last longer than a user edit.
+            if expected is not _UNSET:
+                try:
+                    current = path.read_bytes()
+                except FileNotFoundError:
+                    current = None
+                if path.is_symlink() or current != expected:
+                    raise ValueError(f"File changed during write: {path}")
+            os.replace(tmp, path)
+        retry_sharing(replace)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -70,8 +83,7 @@ REVISION = re.compile(r"[a-f0-9]{20}")
 DESKTOP_DIR = "desktop-bridge"
 
 
-def stage_desktop_bridge(staged):
-    """Give Cordis a fresh entry ID and Node a fresh URL for every local import."""
+def _bridge_files(staged):
     scripts = staged / "scripts"
     files = sorted([*scripts.glob("dsh-*.mjs"), *(scripts / "monitor-view").glob("*")])
     digest = hashlib.sha256()
@@ -85,7 +97,12 @@ def stage_desktop_bridge(staged):
         content[rel] = data
     if Path("monitor-view/host.mjs") not in content or Path("dsh-session.mjs") not in content:
         raise ValueError("Missing Monitor desktop bridge")
-    revision = digest.hexdigest()[:20]
+    return digest.hexdigest()[:20], content
+
+
+def stage_desktop_bridge(staged):
+    """Give Cordis a fresh entry ID and Node a fresh URL for every local import."""
+    revision, content = _bridge_files(staged)
     bundle = staged / DESKTOP_DIR
     for rel, data in content.items():
         path = bundle / revision / rel
@@ -349,11 +366,47 @@ def has_registration(raw):
     return next(_entries(_parse(raw.decode(encoding))), None) is not None
 
 
+def interrupted_registration(plugin, data_home):
+    """Recover older releases that could publish plugin.json before registering DSH.
+
+    Only replace an exact, installer-generated entry for this installation.
+    An absent, customized, disabled or foreign entry is not an invitation to
+    install anything. Never point DSH at a partial or modified generation.
+    """
+    patch = data_home / "profiles/desktop/cordis.patch.yml"
+    revision = installed_revision(plugin)
+    if not revision or not patch.is_file() or patch.is_symlink():
+        return None
+    raw = patch.read_bytes()
+    encoding = "utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
+    entries = list(_entries(_parse(raw.decode(encoding))))
+    if len(entries) != 1:
+        return None
+    fields = _mapping(entries[0][2])
+    old = fields["id"].value.removeprefix(PLUGIN_ENTRY_ID).removeprefix("-")
+    if old == revision:
+        return None
+    previous = desktop_change(plugin, data_home=data_home, revision=old)
+    if not previous or previous[1] != raw or previous[2] != raw:
+        return None
+    expected, files = _bridge_files(plugin)
+    if revision != expected:
+        return None
+    for rel, data in files.items():
+        path = plugin / DESKTOP_DIR / revision / rel
+        if path.resolve() != path or not path.is_file() or path.read_bytes() != data:
+            return None
+    change = desktop_change(plugin, data_home=data_home, revision=revision)
+    return change if change and change[1] == raw else None
+
+
 def desktop_change(plugin, enable=True, *, data_home=None, revision=None):
     profile = (data_home if data_home is not None else home()) / "profiles" / "desktop"
     if not profile.is_dir():
         return False
     patch = profile / "cordis.patch.yml"
+    if patch.is_symlink():
+        raise ValueError("Refusing to replace a linked desktop profile")
     original = patch.read_bytes() if patch.exists() else None
     raw = original or b""
     bom, encoding = next(
@@ -373,6 +426,32 @@ def desktop_change(plugin, enable=True, *, data_home=None, revision=None):
     except UnicodeError as exc:
         raise ValueError(localize("请将 DSH 配置保存为 UTF-8 或带 BOM 的 UTF-16：{0}", patch)) from exc
     newline = "\r\n" if "\r\n" in text else "\n"
+    # Versioned registrations have an exact generator-owned path. Unversioned
+    # legacy patches may have been reformatted by DSH (including flow YAML).
+    for row, _, item, name in _entries(_parse(text)):
+        fields = _mapping(item)
+        generation = fields["id"].value.removeprefix(PLUGIN_ENTRY_ID).removeprefix("-")
+        inject = fields.get("inject")
+        if inject is not None and (inject.id != "sequence" or
+                [node.value for node in inject.value] != ["workspaceRegistry", "sessionController"]):
+            return False
+        if generation:
+            expected = plugin / DESKTOP_DIR / generation / "monitor-view/host.mjs"
+            if not inject or not isinstance(name, str) or Path(name) != expected:
+                return False
+        elif inject and isinstance(name, str) and name.replace("\\", "/").endswith("/monitor-view/host.mjs"):
+            # An unversioned registration can point at the source installation
+            # performing an explicit relocation. Do not adopt another directory.
+            trusted = {plugin, Path(__file__).resolve().parent}
+            if Path(name) not in {p / "scripts/monitor-view/host.mjs" for p in trusted}:
+                return False
+    if enable:
+        # Additional settings (including disabled, config and conditions)
+        # belong to the user. Do not normalize them into an enabled entry.
+        for row, _, item, _ in _entries(_parse(text)):
+            fields = _mapping(item)
+            if set(fields) - {"id", "name", "inject"} or set(_mapping(row)) - {"insert"}:
+                return False
     clean = _clean(text)
     if not enable and clean == text:
         return patch, original, raw
@@ -403,7 +482,7 @@ def publish_desktop(change):
                 atomic_write(backup, original)
             if backup.read_bytes() != original or patch.read_bytes() != original:
                 raise RuntimeError("cordis.patch.yml: backup or source changed")
-        atomic_write(patch, result)
+        atomic_write(patch, result, expected=original)
     return True
 
 

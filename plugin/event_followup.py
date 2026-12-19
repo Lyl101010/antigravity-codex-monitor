@@ -1,9 +1,43 @@
 """Wake the owning Antigravity conversation on a committed Monitor transition."""
-from contextlib import closing
+if __name__ in ("__main__", "<run_path>"):
+    from pathlib import Path
+    _loader = Path(__file__).resolve().with_name("monitor_source.py")
+    if _loader.is_file():
+        import runpy
+        runpy.run_path(str(_loader))["use_source"]()
+
+if __name__ == "__main__":
+    from pathlib import Path
+    _root = Path(__file__).resolve().parent
+    _boot = _root / "_monitor_boot"
+    if _boot.resolve() == _boot and (_boot / ".owned").is_file():
+        try:
+            from _monitor_boot import install_recovery
+        except ImportError:  # Another host just finished the update.
+            import install_recovery
+    else:
+        import install_recovery
+    _recovery = install_recovery.enter(_root, __file__)
+    if _recovery == "busy":
+        # Do not import application modules from the middle of a live swap.
+        import time
+        while install_recovery.pending(_root) and _root in install_recovery._workers:
+            time.sleep(.25)
+        _recovery = "idle" if not install_recovery.pending(_root) else "deferred"
+    if _recovery == "deferred":
+        raise SystemExit("Monitor update incomplete. Repair the installation and reload the listener.")
+    if _recovery in ("resumed", "restored", "idle") and not install_recovery.pending(_root):
+        # This interpreter read its entry point before the commit or rollback.
+        import runpy
+        runpy.run_path(__file__, run_name="__main__")
+        raise SystemExit(0)
+
+from contextlib import ExitStack, closing
 import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import socket
 import sqlite3
@@ -11,6 +45,7 @@ import subprocess
 import sys
 import time
 
+import dispatch_log
 from dispatch_log import locked
 import followup_hook
 import routing
@@ -121,11 +156,33 @@ def register(conversation, dispatch):
         return register_in_transaction(db, conversation, dispatch)
 
 
-def listener_ready(db):
+def listener_ready(db, *, check_record=True):
     if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='event_listeners'").fetchone():
         return False
-    listener = db.execute("SELECT pid FROM event_listeners WHERE owner='*'").fetchone()
-    return bool(listener and routing.worker_alive(listener[0]))
+    listener = db.execute("SELECT pid,port FROM event_listeners WHERE owner='*'").fetchone()
+    if not listener or not routing.worker_alive(listener[0]):
+        return False
+    if not check_record:
+        return True
+    try:
+        record = json.loads((routing.database().parent / ".monitor-listener.json").read_bytes())
+    except FileNotFoundError:
+        return True  # A pre-registration-file sidecar may still own this ledger.
+    except (OSError, ValueError):
+        return False
+    if not isinstance(record, dict) or record.get("pid") != listener[0] or record.get("port") != listener[1]:
+        return False
+    # Both files can be stale if Windows recycled the recorded process ID.
+    lease = routing.database().parent / ".monitor-event-sidecar.lock"
+    if not lease.is_file():
+        return False
+    try:
+        with locked(lease, wait=False):
+            return False
+    except dispatch_log.LockBusy:
+        return True
+    except OSError:
+        return False
 
 
 def available(db, conversation):
@@ -295,7 +352,8 @@ def accepted(events_dir, owner, prompt):
         if path.suffix == ".json":
             try:
                 entry = json.loads(path.read_bytes())
-                if not entry.get("error") and entry.get("payload", {}).get("sendMessage") == expected:
+                payload = entry.get("payload") if isinstance(entry, dict) else None
+                if isinstance(payload, dict) and not entry.get("error") and payload.get("sendMessage") == expected:
                     return True
             except (OSError, ValueError) as exc:
                 unreadable = exc
@@ -340,7 +398,9 @@ def deliver_one(owner, agentapi, events_dir):
                               text=True, encoding="utf-8", errors="replace", timeout=60)
     if response.returncode:
         raise RuntimeError(f"agentapi exited {response.returncode} for event {event_id}")
-    delivered = json.loads(response.stdout).get("response", {}).get("sendMessage")
+    reply = json.loads(response.stdout)
+    payload = reply.get("response") if isinstance(reply, dict) else None
+    delivered = payload.get("sendMessage") if isinstance(payload, dict) else None
     if delivered != {"recipientId": owner, "content": prompt}:
         raise ValueError(f"Unconfirmed agentapi response for event {event_id}")
     acknowledge(event_id)
@@ -357,45 +417,174 @@ def process_owner(owner, idle_since, agentapi, events_dir):
     now = time.monotonic()
     if now - idle_since.setdefault(owner, now) < .75:
         return
-    if not pending:
-        with routing.connection(True) as db:
+    with routing.connection(True) as db:
+        if pending:
+            # Supersede only unsent question reminders. Anything previously
+            # attempted must be reconciled against the host journal first.
+            for dispatch, event, previous in db.execute("""SELECT w.dispatch,o.id,w.delivered
+                    FROM event_watches w JOIN event_outbox o USING(dispatch)
+                    WHERE w.owner=? AND w.dirty AND o.attempted_ms=0""", (owner,)).fetchall():
+                if not previous or json.loads(previous)[1] != "awaiting_user":
+                    continue
+                import dispatch_status
+                latest = dispatch_status.summary(owner, dispatch, db=db, reconcile=False)
+                signature = [latest["attempt_id"], latest["interaction_state"],
+                             {q["question_id"]: q["revision"] for q in latest["pending_questions"]}]
+                if signature != json.loads(previous):
+                    db.execute("DELETE FROM event_outbox WHERE id=? AND attempted_ms=0", (event,))
+                    db.execute("UPDATE event_watches SET delivered='' WHERE dispatch=?", (dispatch,))
+            pending = db.execute("""SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch)
+                                    WHERE owner=? LIMIT 1""", (owner,)).fetchone()
+        if not pending:
             stage(db, owner, artifacts)
     deliver_one(owner, agentapi, events_dir)
     idle_since.pop(owner, None)
 
 
-def serve(agentapi, events_dir):
+def listener_status():
+    """Read the generation published by the lock holder, never infer it from disk."""
+    try:
+        with routing.connection(timeout=.15) as db:
+            if not listener_ready(db, check_record=False):
+                return {"state": "inactive"}
+            pid, port = db.execute("SELECT pid,port FROM event_listeners WHERE owner='*'").fetchone()
+        status = dict(state="unconfirmed", pid=pid)
+        try:
+            record = json.loads((routing.database().parent / ".monitor-listener.json").read_bytes())
+            if (isinstance(record, dict) and record.get("pid") == pid and record.get("port") == port
+                    and isinstance(record.get("build"), str) and len(record["build"]) == 24):
+                status.update(state="registered", loaded_build=record["build"])
+        except (ValueError, OSError):
+            pass  # Legacy listener, or a startup in progress.
+        return status
+    except (OSError, sqlite3.Error, TypeError):
+        return {"state": "unavailable"}
+
+
+def _listener_generation(previous):
+    """Reload between deliveries, under the installation lock and the existing listener lease."""
+    import importlib
+    import updates
+
+    root = Path(__file__).resolve().parent
+    if not (root / "plugin.json").is_file() or updates._updating(root):
+        return None
+    build = updates.runtime_build(root)
+    if not build or build == previous:
+        return None
+    with updates.install_lock(root, timeout=.05):
+        if updates._updating(root) or not updates.installed_version(root):
+            return None
+        build = updates.runtime_build(root)
+        if not build or build == previous:
+            return None
+        # Only this single-threaded App sidecar replaces its own Python modules.
+        # The outer loop keeps the same process, UDP socket and exclusive lock.
+        def local(name, module):
+            path = getattr(module, "__file__", None)
+            return name != "__main__" and path and Path(path).is_relative_to(root)
+
+        old = {k: v for k, v in sys.modules.copy().items() if local(k, v)}
+        try:
+            for name in old:
+                sys.modules.pop(name, None)
+            importlib.invalidate_caches()
+            loaded = runpy.run_path(str(root / "event_followup.py"))
+            handler = loaded.get("_listen")
+            if not callable(handler):
+                raise ValueError("Restart the Monitor sidecar to load this older version")
+            if updates._updating(root) or updates.runtime_build(root) != build:
+                raise BlockingIOError("Monitor changed while the listener was loading")
+            return handler, build
+        except BaseException:
+            for name, module in sys.modules.copy().items():
+                if local(name, module):
+                    sys.modules.pop(name, None)
+            sys.modules.update(old)
+            raise
+
+
+def _listen(sock, agentapi, events_dir, build):
+    # The journal and SQLite outbox survive generation changes. Never reload
+    # between sending a notification and recording its acknowledgement.
+    try:
+        followup_hook.save(routing.database().parent / ".monitor-listener.json",
+                           dict(pid=os.getpid(), port=sock.getsockname()[1], build=build))
+    except OSError as exc:
+        print(f"Monitor listener status unavailable: {exc}", file=sys.stderr)
     idle_since = {}
+    recover_at = 0
+    check_at = time.monotonic() + 3
+    while True:
+        if time.monotonic() >= check_at:
+            try:
+                replacement = _listener_generation(build)
+                if replacement:
+                    return replacement
+            except BlockingIOError:
+                pass  # An installer is still committing. Keep the old loop alive.
+            except Exception as exc:
+                print(f"Monitor listener reload deferred: {exc}", file=sys.stderr, flush=True)
+                check_at = time.monotonic() + 60
+                continue
+            check_at = time.monotonic() + 3
+        if time.monotonic() >= recover_at:
+            routing.reap_interrupted()
+            recover_at = time.monotonic() + 60
+        with routing.connection() as db:
+            owners = [r[0] for r in db.execute("""SELECT owner FROM event_watches WHERE dirty=1
+                UNION SELECT owner FROM event_outbox JOIN event_watches USING(dispatch)""")]
+            # Older writers did not signal the socket after a commit.
+            active_legacy = legacy_table(db) and db.execute("""SELECT 1 FROM event_upgrade_calls u
+                LEFT JOIN jobs j ON j.id=u.dispatch AND j.conversation=u.owner
+                WHERE (u.submitted=0 AND u.created>=?) OR j.status IN ('pending','running') LIMIT 1""",
+                (routing.now_ms()-120000,)).fetchone()
+        for owner in owners:
+            try:
+                process_owner(owner, idle_since, agentapi, events_dir)
+            except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
+                print(f"Monitor delivery pending for {owner}: {exc}", file=sys.stderr, flush=True)
+        sock.settimeout(.35 if owners or active_legacy else 3)
+        try:
+            sock.recv(1024)
+        except socket.timeout:
+            pass
+
+
+def serve(agentapi, events_dir):
+    directory = routing.database().parent
+    directory.mkdir(parents=True, exist_ok=True)
+    # Two host windows may launch the same listener on reload. The lock
+    # owner alone delivers the outbox. A second launch is a successful no-op.
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(locked(directory / ".monitor-event-sidecar.lock", timeout=.5))
+        except OSError as exc:
+            # The previous dispatch_log can still be loaded mid-upgrade.
+            if not isinstance(exc, getattr(dispatch_log, "LockBusy", ())):
+                raise
+            return
+        _serve_locked(agentapi, events_dir)
+
+
+def _serve_locked(agentapi, events_dir):
+    import updates
+    build = updates.monitor.loaded_build
+    if globals().get("_recovery") in ("busy", "deferred"):
+        build = ""  # The helper can finish an interrupted install after startup.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 0))
         with routing.connection(True) as db:
             install_schema(db)
+            # Publish the lease data before another process can observe this PID.
+            followup_hook.save(routing.database().parent / ".monitor-listener.json",
+                               dict(pid=os.getpid(), port=sock.getsockname()[1], build=build))
             db.execute("INSERT OR REPLACE INTO event_listeners VALUES ('*',?,?)",
                        (sock.getsockname()[1], os.getpid()))
-        recover_at = time.monotonic()
+        handler = _listen
         try:
             while True:
-                if time.monotonic() >= recover_at:
-                    routing.reap_interrupted()
-                    recover_at = time.monotonic() + 60
-                with routing.connection() as db:
-                    owners = [r[0] for r in db.execute("""SELECT owner FROM event_watches WHERE dirty=1
-                        UNION SELECT owner FROM event_outbox JOIN event_watches USING(dispatch)""")]
-                    # A still-loaded v2.4.6 writer does not signal the socket after a commit.
-                    active_legacy = legacy_table(db) and db.execute("""SELECT 1 FROM event_upgrade_calls u
-                        LEFT JOIN jobs j ON j.id=u.dispatch AND j.conversation=u.owner
-                        WHERE (u.submitted=0 AND u.created>=?) OR j.status IN ('pending','running') LIMIT 1""",
-                        (routing.now_ms()-120000,)).fetchone()
-                for owner in owners:
-                    try:
-                        process_owner(owner, idle_since, agentapi, events_dir)
-                    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                        print(f"Monitor delivery pending for {owner}: {exc}", file=sys.stderr, flush=True)
-                sock.settimeout(.35 if owners or active_legacy else 60)
-                try:
-                    sock.recv(1024)
-                except socket.timeout:
-                    pass
+                handler, build = handler(sock, agentapi, events_dir, build)
         finally:
             with routing.connection(True) as db:
                 db.execute("DELETE FROM event_listeners WHERE owner='*' AND pid=?", (os.getpid(),))
@@ -407,7 +596,4 @@ if __name__ == "__main__":
     agentapi = shutil.which("agentapi")
     if not data_dir.is_absolute() or not agentapi:
         sys.exit("Monitor event follow-up must run as an Antigravity App sidecar.")
-    directory = routing.database().parent
-    directory.mkdir(parents=True, exist_ok=True)
-    with locked(directory / ".monitor-event-sidecar.lock", wait=False):
-        serve(agentapi, data_dir.parent / "events")
+    serve(agentapi, data_dir.parent / "events")

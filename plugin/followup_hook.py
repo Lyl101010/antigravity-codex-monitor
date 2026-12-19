@@ -1,4 +1,9 @@
 """Deliver the selected dispatch's receipt on a native Antigravity timer wake."""
+if __name__ == "__main__":
+    from pathlib import Path
+    import runpy
+    runpy.run_path(str(Path(__file__).resolve().with_name("monitor_source.py")))["use_source"]()
+
 from monitor_language import localize
 from contextlib import nullcontext
 import hashlib
@@ -189,7 +194,7 @@ def deliver(event, emit=None):
             use_server_home()
             import event_followup
             with routing.connection() as db:
-                if event_followup.watched(db, dispatch) and db.execute(
+                if event_followup.watched(db, dispatch) and event_followup.listener_ready(db) and db.execute(
                     "SELECT 1 FROM event_watches WHERE dispatch=? AND owner=?", (dispatch, conversation)).fetchone():
                     return {"decision": "deny", "reason": "Monitor is already delivering events for this dispatch."}
         return {"decision": "allow"}
@@ -203,7 +208,10 @@ def deliver(event, emit=None):
                     if job[0] == conversation:
                         import event_followup
                         if event_followup.watched(db, dispatch):
-                            return {}  # A late timer registration cannot override the selected event mode.
+                            if event_followup.listener_ready(db):
+                                return {}  # A late timer must not override a healthy listener.
+                            db.execute("DELETE FROM event_outbox WHERE dispatch=? AND attempted_ms=0", (dispatch,))
+                            db.execute("DELETE FROM event_watches WHERE dispatch=? AND owner=?", (dispatch, conversation))
                         register_directory(db, conversation, artifacts)
                     watches.mkdir(mode=0o700, exist_ok=True)
                     with locked(watches / ".lock"):
@@ -373,7 +381,6 @@ def read_watches(artifacts, watches, conversation, target, *, after_emit=None):
     markers = list(watches.glob("*.json"))
     response = {}
     import dispatch_status
-    import event_followup
     with routing.connection() as db:
         event_dispatches = ({row[0] for row in db.execute("SELECT dispatch FROM event_watches WHERE owner=?",
                                                          (conversation,))}

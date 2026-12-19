@@ -34,7 +34,7 @@ class CliUpdateTests(unittest.TestCase):
                                      ANTIGRAVITY_MONITOR_CODEX_PATH=""))
         root = self.home / "monitor"
         root.mkdir()
-        (root / "plugin.json").write_text('{"version":"2.7.2"}')
+        (root / "plugin.json").write_text(json.dumps({"name": updates.NAME, "version": "2.7.2"}))
         (root / "mcp_config.json").write_text('{}')
         self.mock(patch.object(updates, "monitor", updates.MonitorUpdates(root)))
         self.mock(patch.object(cli, "_checked", float("-inf")))

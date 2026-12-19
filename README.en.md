@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English** · [🎮 Live Interactive Demo (No Install)](https://lyl101010.github.io/antigravity-codex-monitor/?lang=en)
 
-[![Version](https://img.shields.io/badge/version-2.8.7-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.8-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#quick-install-new-users)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#quick-install-new-users)
 [![Windows, macOS, and Linux verification](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -93,7 +93,7 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
 - **Instant Stop, Safe Cleanup & Opt-In In-Panel Updates**<br>
   Stop any running or queued dispatch from its row menu (**`⋮` → Stop task immediately**) or straight from chat (`cancel_monitor_dispatch`), and permanently delete finished dispatch sessions after reviewing a clear scope preview. Opening the panel checks GitHub Releases automatically (and every 6 hours while open), downloading only after you click **Update to v…** and waiting safely for active tasks to finish.
 
-### 4. Session review and DSH integration (v2.8.7)
+### 4. Session review and DSH integration (v2.8.8)
 
 In history, open **⋮** beside a session to **Copy Session ID** or **Export full session**. The export includes all dispatches and follow-ups in that chat with the same executor and native Session ID. Choose **⋯ → Export entire Antigravity chat** at the top of the panel to save the main transcript and all Codex and DSH dispatches to one ZIP.
 
@@ -124,6 +124,20 @@ Monitor uses the connected DSH host when available and SDK-Preset when the deskt
 Expand **Context** to review the usage estimate and capacity reported by DSH. Compact an idle session or queue and cancel a request while a task runs. Later user input invalidates a stale compaction request. Summarization may consume model credits. With a supported DSH compaction engine, Monitor limits the default summary length to the output budget reported by Magpie and adjusts the reserve if it would leave too little space for history. Per-model policies and dedicated summary models take precedence. If a model switch fails, check the task status before retrying.
 
 After upgrading through the installer or panel, reload Monitor MCP and reopen the panel. DSH Desktop switches to the new bridge automatically when profile hot reload is enabled. Allow a few seconds. If DSH settings still show “Restart DSH”, fully quit and reopen DSH. The installer preserves your hot reload preference.
+
+Monitor checks the contents of runtime and panel files even when the version stays the same. In the global panel, **This chat** follows the displayed task's Antigravity conversation. Switching back to **All history** restores dispatch prompts across chats and keeps your manual selection as a viewing preference. A panel opened for a specific chat handles dispatch choices only for that chat. **All history** also shows standalone tasks.
+
+If Monitor cannot verify `plugin.json` or read its runtime files, it pauses new dispatches and keeps history accessible. Check directory permissions and restore damaged files from the matching package. The panel checks again automatically. If the reload notice remains, reload the plugin and reopen the panel. The loader reads its own source at startup, so there is no need to clear the Python cache.
+
+The notification service loads updated code between deliveries. Older listeners may need a one-time restart. When idle, open **Automations** in the plugin details, select **Monitor event follow-up** and click **Restart**. With web preview enabled, `http://127.0.0.1:18423/api/health` reports the builds loaded by MCP and the listener separately.
+
+If the connection drops during an update, reload Monitor and reopen the panel to check the version. Once the package is verified and the recovery records are ready, Monitor resumes the update and checks the DSH bridge path. This works even on the first upgrade from an older version, before the main files are replaced. If a task is running, Monitor switches to the new version automatically once it finishes. You do not need to reload again. The switch does not resend submitted tool calls.
+
+If the download, verification or recovery preparation was incomplete, the previous version remains available. Click update again to retry. If the main record is damaged, Monitor uses the backup. If both are damaged, it uses the rollback record to restore the previous version. Monitor leaves removed or customized bridge entries alone.
+
+During recovery the panel keeps history available. If it reports a file conflict, review the warning and run `python install.py install --force` from the full package. The installer backs up conflicting files under `plugin-backups/antigravity-codex-monitor/` in the host configuration directory. To delete a native session shared across chats, review all affected chats in All history and confirm the scope.
+
+An identical continuation request to the same parent without a `dispatch_id` reuses its receipt. Supply a fresh child ID to deliberately repeat a request. If the desktop created a workspace but linking failed, preview again to review reuse of the existing directory.
 
 Changes to the desktop configuration create backups under DSH_HOME/antigravity-monitor/backups. Upgrades back up the existing dispatch database under CODEX_HOME/antigravity-monitor-backups. Keep these files private.
 
