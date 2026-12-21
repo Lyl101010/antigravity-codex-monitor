@@ -36,7 +36,12 @@ class Notifications(unittest.TestCase):
             return alerts.enqueue(db,'first','try','session-a',source,dict(message=message,**kw))
 
     def send(self):
-        alerts.deliver(self.owner,self.brain/self.owner,str(self.agentapi),self.journal)
+        # Match the sidecar's path spelling. macOS HOME may use /var while
+        # the fixture's resolved temporary directory starts with /private/var.
+        status, artifacts = events.host_state(self.owner)
+        self.assertEqual(status, 'CASCADE_RUN_STATUS_IDLE')
+        self.assertEqual(artifacts.resolve(), self.brain / self.owner)
+        alerts.deliver(self.owner, artifacts, str(self.agentapi), self.journal)
 
 
     def test_review_scope_is_explicit_bounded_and_versioned(self):
