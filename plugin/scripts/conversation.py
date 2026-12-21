@@ -84,6 +84,12 @@ def bind(event, server_name='antigravity-codex-monitor_monitor'):
         changes = {key: value for key, value in scoped.items() if args.get(key) != value}
         if changes:
             result["overwrite"] = changes
+    if isinstance(locals().get('scoped'), dict) and any(scoped.get(k) is not None for k in (
+            'receipt_policy','notify_mode','watch_request','watch_revision')):
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root))
+        import dsh_alerts
+        dsh_alerts.attest(event, scoped)
     return result
 
 

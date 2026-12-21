@@ -1,16 +1,17 @@
 import { tr } from './language';
 import type { SessionTarget } from './task-tools';
 export type StopTarget = { dispatch_id: string; run_token: string; conversation_id: string; all_history: boolean };
-type Target = { row: string; title: string; session_id: string; dispatch_id: string; conversation_id: string; all_history: boolean; stop?: StopTarget; native?: SessionTarget };
+type Target = { watchTarget?:string; row: string; title: string; session_id: string; dispatch_id: string; conversation_id: string; all_history: boolean; stop?: StopTarget; native?: SessionTarget };
 export type DeleteReply = { owners?: string[]; blocked_shared?: boolean; confirmation?: string; count?: number; native?: boolean; executor?: string; deleted?: boolean; dispatch_ids?: string[]; error?: string };
 
 export function wireConversationMenu(find: (sid: string) => Target | undefined,
     request: (target: Target, confirmation: string) => Promise<DeleteReply>,
     deleted: (target: Target, ids: string[]) => void, requestStop: (run: StopTarget) => Promise<void>,
-    copySession?: (sid: string) => Promise<void>, exportSession?: (target: SessionTarget) => void) {
+    copySession?: (sid: string) => Promise<void>, exportSession?: (target: SessionTarget) => void, inspect?:(id:string,button:HTMLElement)=>void) {
   const menu = document.getElementById('conversation-menu');
   const dialog = document.getElementById('delete-dialog') as HTMLDialogElement | null;
   if (!menu || !dialog) return;
+  const watch = menu.querySelector<HTMLButtonElement>('#menu-watch-task');
   const copy = menu.querySelector<HTMLButtonElement>('[data-copy-session]')!;
   const save = menu.querySelector<HTMLButtonElement>('[data-export-session]')!;
   const separator = menu.querySelector<HTMLElement>('[role="separator"]')!;
@@ -64,7 +65,14 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
       && target.native.conversation_id === row.native.conversation_id;
     copy.hidden = !sameSession || !copySession;
     save.hidden = !sameSession || !exportSession;
-    separator.hidden = copy.hidden && save.hidden;
+    if(watch){
+      watch.hidden=!inspect || !row?.watchTarget || row.watchTarget!==target.watchTarget;
+      watch.onclick=()=>{
+        const id=target?.watchTarget, button=currentButton();
+        if(id && button && target && find(target.row)?.watchTarget===id){hideMenu(true);inspect?.(id,button)}
+      };
+    }
+    separator.hidden = copy.hidden && save.hidden && (!watch || watch.hidden);
     // Keep the run the user opened, even if a new turn starts in the same row.
     const live = !!run && !!current && run.run_token === current.run_token && run.dispatch_id === current.dispatch_id
       && run.conversation_id === current.conversation_id && run.all_history === current.all_history;

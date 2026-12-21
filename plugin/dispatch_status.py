@@ -154,6 +154,9 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
                     truncated=len(latest.get("prompt", "")) > 2000 or len(latest.get("reply", "")) > 4000)
                 if latest.get("status") == "running":
                     result.update(can_resume=False, resume_unavailable_reason="DSH session busy")
+    if job["executor"] == "dsh":
+        with (nullcontext(db) if db is not None else routing.connection()) as policy_db:
+            result.update(routing.dsh_alerts.public(policy_db, dispatch_id))
     if job["goal"]:
         result["goal"] = json.loads(job["goal"])
     pending = job["pending_questions"]

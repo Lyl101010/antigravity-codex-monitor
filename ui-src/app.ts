@@ -2,6 +2,7 @@ import {
   App,
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
+import { openInspection, renderInspection, type Inspection } from './inspection';
 import { bindPicker, positionPicker, togglePicker } from './picker';
 import { wireDeckSize } from './deck-size';
 import { wireTaskTools, goalTools, type DshOptions, type Goal } from './task-tools';
@@ -130,6 +131,7 @@ type DashboardState = {
   history_keys?: [string, string, string][];
   write_sandbox?: string;
   configured_fast?: boolean | null;
+  dsh_inspection?: Inspection;
   conversation_id?: string;
   route_executor?: Executor | null;
   followup_mode?: FollowupMode;
@@ -171,7 +173,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 const isWebMode = window.parent === window;
 let demoMode = false;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.8' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.9' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -251,6 +253,36 @@ let historyConversation = '';
 function panelConversation(): string {
   return hostConversation || historyConversation || viewedConversation || '';
 }
+function currentScopeOwner(): string {
+  if (hostConversation) return hostConversation;
+  // Overview may auto-select a task. A standalone task never inherits the last chat.
+  const selected = state.sessions?.find(s => rowKey(s) === selectedKey);
+  return (state.pending_choice ? state.conversation_id :
+    selected ? selected.conversation_id : (viewedConversation ?? state.conversation_id)) || '';
+}
+
+function setHistoryScope(all: boolean, afterSync?: () => void): void {
+  if (choiceBusy) { syncHistoryScopes(); return; }
+  const target = all ? '' : currentScopeOwner();
+  if (!all && !target) {
+    syncHistoryScopes();
+    releasePanel?.showHint(tr("请先选择属于反重力对话的任务。"));
+    return;
+  }
+  historyConversation = hostConversation ? '' : target;
+  allHistory = all;
+  syncHistoryScopes();
+  stateEpoch++; lastFingerprint = ''; pinnedTarget = null;
+  void pollNow(afterSync);
+}
+
+function switchToInspection(target: string): void {
+  if (!target || !allHistory || currentScopeOwner() !== target || !app || demoMode || isWebMode) return;
+  setHistoryScope(false, () => {
+    if (!allHistory && panelConversation() === target && state.conversation_id === target) openInspection();
+  });
+}
+
 let deferredDispatch = '';
 const confirmingDispatches = new Map<string, Executor>();
 const dispatchedChoices = new Set<string>();
@@ -1346,6 +1378,19 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     toolbarFast.title = unknown ? tr("跟随项目配置，当前速度待确认。点击开启 Fast。") : speedHint(fast, enabled);
     toolbarFast.setAttribute('aria-label', toolbarFast.title);
   }
+  const owner = state.conversation_id;
+  const inspectOwner = app && !demoMode && bound && !allHistory && owner && (!hostConversation || hostConversation === owner) ? owner : '';
+  renderInspection(inspectOwner, inspectOwner ? state.dsh_inspection : undefined, language === 'en', async (action,id,revision,data) => {
+    if (!app || !owner || state.conversation_id !== owner || allHistory || (hostConversation && hostConversation!==owner)) throw Error();
+    const result = await app.callServerTool({name:'control_dsh_watch', arguments:{
+      conversation_id:owner, watch_id:id, watch_revision:revision, action,data,
+    }}, {timeout:260000});
+    if(action!=='inspect'){lastFingerprint='';void pollNow()}
+    const reply=result.structuredContent as any;
+    if (result.isError) throw Error(reply?.error||'');
+    return reply;
+  }, app && !demoMode && !isWebMode && allHistory && !state.new_chat_defaults
+    ? {target:currentScopeOwner(), select:switchToInspection} : undefined);
   const hideAccess = !app || state.write_sandbox !== 'full-access';
   const fullAccess = document.getElementById('full-access-note');
   if (fullAccess) fullAccess.hidden = hideAccess;
@@ -2429,6 +2474,9 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           <summary><span>${canSteer(received) ? tr("插队补充") : tr("回复并继续")}</span><small></small></summary>
           <form class="reply-compose" data-parent="${esc(parent)}">
           <textarea rows="2" required data-editor="reply:${esc(parent)}" maxlength="1000000" aria-label="${tr("回复本轮")}" placeholder="${tr("写下给执行器的回复…")}"></textarea>
+          ${executor==='dsh' && app && !allHistory && !demoMode && received.continue_revision && !canSteer(received) &&
+            received.conversation_id===state.conversation_id ? `<label class="receipt-choice">${language==='en'?'Receipt':'本次回执'}
+            <select data-receipt><option value="">${language==='en'?'Inherit':'继承父单'}</option><option value="normal">${language==='en'?'Normal':'正常通知'}</option><option value="silent">${language==='en'?'Silent':'静默完成'}</option></select></label>` : ''}
           <div class="reply-actions"><small></small><button type="submit">${tr("回复并继续")}</button></div>
           <p role="alert" hidden></p></form></details>` : ''}</div>`;
     });
@@ -2576,6 +2624,7 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
   const conversation = next.conversation_id || '';
   const reset = conversation !== (state.conversation_id || '');
   if (reset) {
+    receiptDrafts.clear();
     deckExpanded = false;
     deckFolded = undefined;
     // Never carry an open settings dialog to another chat.
@@ -2877,7 +2926,7 @@ function startPanelTimers() {
   scheduleClock();
 }
 
-async function pollNow(): Promise<void> {
+async function pollNow(afterSync?: () => void): Promise<void> {
   if (demoMode) return;
   const epoch = stateEpoch;
   const localeAtRequest = languageRevision;
@@ -2951,6 +3000,7 @@ async function pollNow(): Promise<void> {
     }
     quietPolls = data.changed === false ? Math.min(6, quietPolls + 1) : 0;
     applyIncoming(next, check?.focusOnStart === false);
+    if (epoch === stateEpoch && data.changed !== false) afterSync?.();
     if (selectedKey !== requestedRow && state.sessions?.some(s => rowKey(s) === selectedKey && s.history_preview)) {
       window.setTimeout(() => { if (epoch === stateEpoch) void pollNow(); }, 0);
     }
@@ -3074,6 +3124,7 @@ function wireOverflowMenu(): void {
     close(true);
     // A check can disable its own button before this click bubbles up.
     if (button.disabled) return;
+    if (button.id === 'inspection-entry') { openInspection(); return; }
     if (button.id === 'menu-detect') {
       refreshExecutors = true; lastFingerprint = ''; void pollNow();
     } else if (button.dataset.target) {
@@ -3826,6 +3877,7 @@ async function sendQuestion(form: HTMLFormElement): Promise<void> {
   }
 }
 
+const receiptDrafts = new Map<string,string>();
 const steerNotices = new Map<string, string>();
 
 function canSteer(turn?: Turn): boolean {
@@ -3840,6 +3892,12 @@ function syncReply(form: HTMLFormElement): void {
   const draft = replyDrafts.get(parent);
   const input = form.querySelector('textarea')!;
   const text = draft?.text || '';
+  const choice=form.querySelector<HTMLSelectElement>('[data-receipt]');
+  if(choice){
+    choice.disabled=!!draft?.sending;
+    choice.value=receiptDrafts.get(parent)||'';
+    choice.onchange=()=>{receiptDrafts.set(parent,choice.value)};
+  }
   const drawer = form.closest<HTMLDetailsElement>('.reply-drawer');
   if (drawer) {
     drawer.querySelector('summary small')!.textContent = text ? tr("草稿") : '';
@@ -3926,12 +3984,23 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
       if (!response.ok) throw Error(result?.error || tr("发送失败，请重试"));
     } else {
       if (!app || !connected) throw Error(tr("面板尚未连接，请稍后重试"));
-      const response = await app.callServerTool({name:'continue_monitor_dispatch', arguments:args});
+      const policy=form.querySelector<HTMLSelectElement>('[data-receipt]')?.value;
+      if(policy){
+        const {conversation_id,origin,...fields}=args;
+        const grant=await app.callServerTool({name:'control_dsh_watch',arguments:{
+          conversation_id,watch_id:'',watch_revision:0,action:'override',data:{...fields,receipt_policy:policy}
+        }},{timeout:260000});
+        if(grant.isError || !(grant.structuredContent as any)?.confirmed || conversation_id!==state.conversation_id) {
+          throw Error(language==='en'?'Receipt confirmation cancelled.':'本次回执设置未确认。');
+        }
+      }
+      const response = await app.callServerTool({name:'continue_monitor_dispatch', arguments:policy?{...args,receipt_policy:policy}:args});
       result = response.structuredContent as ReplyResult;
       if (response.isError) throw Error(result?.error || tr("发送失败，请重试"));
     }
     if (result?.dispatch_receipt?.dispatch_id !== args.dispatch_id) throw Error(result?.error || tr("未收到匹配的派单回执，请重试"));
     replyDrafts.delete(parent);
+    receiptDrafts.delete(parent);
     if (hostConversation && hostConversation !== args.conversation_id) return;
     turn.can_continue = false;
     pinnedTarget = {dispatchId:args.dispatch_id};
@@ -3959,6 +4028,7 @@ function wireFollowupHint() {
   const tip = document.getElementById('followup-tip');
   if (!bar || !button || !tip) return;
   let pinned = false;
+  const shortcut = document.getElementById('inspection-shortcut')!;
   const position = () => {
     if (tip.hidden) return;
     const anchor = button.getBoundingClientRect();
@@ -3971,6 +4041,8 @@ function wireFollowupHint() {
   window.addEventListener('resize', position);
   const show = (visible: boolean) => {
     if (visible) {
+      shortcut.hidden = !pinned || !!document.getElementById('inspection-entry')?.hidden;
+      tip.setAttribute('role',shortcut.hidden?'tooltip':'group');
       tip.hidden = false;
       tip.showPopover();
       position();
@@ -3983,7 +4055,10 @@ function wireFollowupHint() {
   };
   button.addEventListener('pointerenter', event => { if (event.pointerType !== 'touch') show(true); });
   button.addEventListener('focus', () => show(true));
-  button.addEventListener('blur', () => show(false));
+  button.addEventListener('blur', e => {if(e.relatedTarget!==shortcut)show(false)});
+  shortcut.addEventListener('pointerdown',e=>e.preventDefault());
+  shortcut.addEventListener('blur',()=>show(false));
+  shortcut.onclick=()=>{show(false);openInspection(state.dsh_inspection?.watch?1:0,'',button)};
   button.addEventListener('click', () => { pinned = !pinned; show(pinned); });
   bar.addEventListener('pointerleave', () => {
     if (!pinned && !button.matches(':focus-visible')) show(false);
@@ -4150,7 +4225,9 @@ function wireControls(): void {
       dispatch_id:source.dispatch_id!,
       conversation_id:source.conversation_id!,
     };
-    return {...scope, row:sid, session_id:session.session_id, dispatch_id:did, title:taskTitle(session), stop, native};
+    const watchTarget=app && !scope.all_history && turn?.conversation_id===scope.conversation_id &&
+      (!hostConversation || hostConversation===scope.conversation_id) ? turn?.dispatch_id : undefined;
+    return {...scope, row:sid, session_id:session.session_id, dispatch_id:did, title:taskTitle(session), stop, native,watchTarget};
   }, async ({session_id, dispatch_id, conversation_id, all_history}, confirmation) => {
     const args = {session_id, dispatch_id, conversation_id, all_history, confirmation};
     let result: DeleteReply | undefined;
@@ -4171,7 +4248,8 @@ function wireControls(): void {
     lastFingerprint = '';
     render();
     void pollNow();
-  }, requestStop, sessionActions?.copySession, app ? sessionActions?.exportSession : undefined);
+  }, requestStop, sessionActions?.copySession, app ? sessionActions?.exportSession : undefined,
+    (id,button)=>openInspection(1,id,button));
   const codexIcon = document.getElementById('route-codex-icon');
   if (codexIcon) codexIcon.innerHTML = MINI_OPENAI_SVG;
   document.addEventListener?.('click', event => {
@@ -4338,26 +4416,7 @@ function wireControls(): void {
   syncHistoryScopes();
   for (const scope of scopes) {
     scope.disabled = isWebMode;
-    scope.onchange = () => {
-      if (choiceBusy) { syncHistoryScopes(); return; }
-      if (scope.value === 'current' && !hostConversation) {
-        // An overview can auto-select a task without ever calling selectSession.
-        // Never infer a standalone run's owner from the most recent chat.
-        const selected = state.sessions?.find(s => rowKey(s) === selectedKey);
-        const owner = state.pending_choice ? state.conversation_id :
-          selected ? selected.conversation_id : (viewedConversation ?? state.conversation_id);
-        if (!owner) {
-          syncHistoryScopes();
-          releasePanel?.showHint(tr("请先选择属于反重力对话的任务。"));
-          return;
-        }
-        historyConversation = owner;
-      } else historyConversation = '';
-      allHistory = scope.value === 'all';
-      syncHistoryScopes();
-      stateEpoch++; lastFingerprint = ''; pinnedTarget = null;
-      void pollNow();
-    };
+    scope.onchange = () => setHistoryScope(scope.value === 'all');
   }
   const refreshBtn = document.getElementById('refresh-btn');
   if (refreshBtn) {

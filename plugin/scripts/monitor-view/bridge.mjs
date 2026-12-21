@@ -1,3 +1,4 @@
+import { scheduleCapable } from '../dsh-alerts.mjs';
 import { control } from '../dsh-management.mjs';
 import { catalog } from '../dsh-catalog.mjs';
 import { watchSessions } from './sync.mjs';
@@ -89,7 +90,7 @@ export async function startBridge(ctx) {
   const nativeMove = typeof provider?.locate === 'function' &&
     typeof provider?.acquireWriteLease === 'function' &&
     typeof ctx.get('workspaceRegistry')?.indexHeader === 'function';
-  const info = { ...caps, nativeMove, port: server.address().port, key: key.toString('hex') };
+  const info = { ...caps, monitorAlerts:1, monitorSchedule:scheduleCapable(ctx)?1:0, nativeMove, port: server.address().port, key: key.toString('hex') };
   // Report the generation that actually started, even if a later installer
   // has already replaced the files on disk.
   const revision = basename(dirname(dirname(fileURLToPath(import.meta.url))));
