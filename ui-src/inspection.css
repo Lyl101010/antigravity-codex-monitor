@@ -1,0 +1,64 @@
+#more-menu #inspection-entry {display:flex;align-items:center;white-space:nowrap;gap:7px}
+#more-wrap:has(#inspection-entry:not([hidden])){display:block}
+#inspection-entry small{margin-left:auto;font-size:11px;color:var(--clay);overflow:hidden;text-overflow:ellipsis}
+#followup-help {position:relative}
+#followup-help[data-monitoring]::after{content:"";position:absolute;top:1px;right:1px;width:6px;height:6px;border-radius:50%;background:#2674ef;box-shadow:0 0 0 1px var(--surface)}
+#inspection-shortcut{display:block;margin-top:6px;padding:6px 0;border:0;border-top:1px solid var(--border);color:var(--clay);background:none;font:inherit;cursor:pointer;width:100%;text-align:left}
+#inspection-shortcut[hidden],#inspection-dialog [hidden],#menu-watch-task[hidden]{display:none!important}
+#inspection-dialog{box-sizing:border-box;position:fixed;inset:0 0 0 auto;margin:0;width:min(432px,100vw);height:100%;height:100dvh;max-width:100%;max-height:100%;padding:0;border:0;border-left:1px solid var(--border,#d5dfec);background:var(--surface,#fff);color:var(--ink,#152033);box-shadow:-10px 0 38px #07163320;font:13px/1.55 var(--sans);overflow:hidden;overflow-wrap:anywhere}
+#inspection-dialog:not([open]){display:none!important}
+#inspection-dialog[open]{display:flex;flex-direction:column}
+#inspection-dialog::backdrop{background:rgb(15 28 52/.28)}
+[data-theme="dark"] #inspection-dialog::backdrop{background:rgb(0 0 0/.5)}
+#inspection-dialog *{box-sizing:border-box}
+#inspection-dialog :is(button,select,input){font:inherit;color:inherit;accent-color:var(--clay);min-width:0}
+#inspection-dialog :is(button,select,input[type=search]),.receipt-choice select{border:1px solid var(--border,#d5dfec);background:var(--surface,#fff);color:var(--ink,#152033);border-radius:9px;min-height:34px;padding:6px 10px;cursor:pointer}
+#inspection-dialog :is(button,select,input):focus-visible{outline:2px solid var(--clay);outline-offset:1px}
+#inspection-dialog button:hover:enabled{background:var(--surface-warm)}
+#inspection-dialog :disabled{opacity:.55;cursor:default}
+#inspection-dialog :is(h2,h3,p){margin:0}
+#inspection-dialog h2{font:600 17px/1.5 var(--sans)}
+#inspection-dialog h3{font-size:14px}
+#inspection-dialog :is(small,p){color:var(--ink-2);font-size:12px}
+#inspection-dialog p{margin:5px 0 10px;white-space:pre-wrap}
+#inspection-dialog .iw-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+#inspection-dialog .iw-top{flex:none;padding:16px 18px 0;border-bottom:1px solid var(--border)}
+#inspection-dialog #iw-close{width:34px;height:34px;flex:none;background:var(--surface-subtle);padding:0;border-radius:50%;font-size:20px;line-height:1}
+#inspection-dialog nav{display:flex;gap:16px;margin-top:10px}
+#inspection-dialog nav button{background:none;border:none;border-bottom:2px solid transparent;border-radius:0;padding:7px 1px 9px;color:var(--ink-2);font-size:13px}
+#inspection-dialog nav [aria-pressed=true]{border-color:var(--clay);color:var(--clay);font-weight:600}
+#iw-content{min-height:0;flex:1;overflow:auto;overscroll-behavior:contain;padding:18px}
+#inspection-dialog section+section{border-top:1px solid var(--border);margin-top:16px;padding-top:15px}
+#inspection-dialog .iw-choice{display:flex;align-items:flex-start;gap:10px;border:1px solid var(--border);padding:12px;margin:9px 0;border-radius:11px;cursor:pointer}
+#inspection-dialog .iw-choice:has(:checked){border-color:var(--clay);background:var(--surface-subtle)}
+#inspection-dialog .iw-choice small{display:block;margin-top:4px}
+#inspection-dialog input:is([type=checkbox],[type=radio]){width:16px;height:16px;margin:2px 0;flex:none;cursor:pointer}
+#inspection-dialog .iw-pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+#inspection-dialog :is(.iw-pair input,.iw-pair select){width:100%;display:block;margin-top:5px}
+#inspection-dialog input[type=search]{width:100%;cursor:text;margin:8px 0}
+#inspection-dialog .iw-list{max-height:184px;overflow:auto;border:1px solid var(--border);border-radius:9px}
+#inspection-dialog .iw-list label{cursor:pointer;display:flex;align-items:center;gap:8px;padding:8px 10px}
+#inspection-dialog .iw-list label+label{border-top:1px solid var(--border-soft)}
+#inspection-dialog .iw-list label:has(:checked){background:var(--surface-subtle)}
+#inspection-dialog .iw-list span{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#inspection-dialog .iw-list small{display:block;text-overflow:ellipsis;overflow:hidden}
+#inspection-dialog .iw-list em{font:inherit;font-size:11px;color:var(--ink-2);max-width:30%}
+#inspection-dialog .iw-hint{padding:10px 12px;background:var(--surface-subtle);border-radius:10px;margin-top:12px}
+#inspection-dialog .iw-tags button{padding:2px 6px;min-height:25px;font-size:11px;margin:4px 4px 0 0;max-width:100%;overflow-wrap:anywhere}
+#inspection-dialog details{padding:10px 0;border-bottom:1px solid var(--border)}
+#inspection-dialog summary{cursor:pointer}
+#inspection-dialog .iw-options label{display:block;margin:10px 0}
+#inspection-dialog .iw-options .iw-row{display:flex;align-items:flex-start}
+#inspection-dialog .iw-options textarea{display:block;box-sizing:border-box;width:100%;min-width:0;max-width:100%;min-height:54px;resize:vertical;padding:7px;margin-top:5px;border:1px solid var(--border);border-radius:8px;background:var(--surface,#fff);color:inherit;font:inherit}
+#inspection-dialog .iw-options small{display:block;overflow-wrap:anywhere}
+#iw-foot{padding:12px 18px;border-top:1px solid var(--border);background:var(--surface,#fff);max-height:40%;overflow:auto;flex:none}
+#iw-foot:has(#iw-status:empty):has(#iw-actions:empty){display:none}
+#iw-status:not(:empty){font-size:12px;max-height:68px;overflow:auto;margin-bottom:6px;color:var(--ink-2)}
+#iw-actions{display:flex;justify-content:flex-end;gap:7px;flex-wrap:wrap}
+#inspection-dialog .iw-primary,#inspection-dialog .iw-primary:hover:enabled{background:#1558d6;border-color:#1558d6;color:white}
+#inspection-dialog .iw-bad{color:var(--crimson)}
+.receipt-choice{font:12px var(--sans);color:var(--ink-2);display:flex;align-items:center;gap:6px;margin-top:6px}
+.receipt-choice select{min-height:26px;padding:4px;font:inherit}
+@media(max-width:480px){#inspection-dialog{width:100vw;border:none}#inspection-dialog .iw-top{padding:12px 14px 0}#iw-content,#iw-foot{padding:12px 14px}}
+@media(max-width:330px){#inspection-dialog .iw-pair{grid-template-columns:1fr}#inspection-dialog nav{gap:10px}}
+@media(max-height:460px){#inspection-dialog .iw-top{padding-top:4px}#inspection-dialog nav{margin-top:0}#iw-foot{padding-block:6px}}

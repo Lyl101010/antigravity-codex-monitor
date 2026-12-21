@@ -2,6 +2,7 @@
 from monitor_language import localize
 import json
 import os
+import dsh_alerts
 import pathlib
 import re
 import sqlite3
@@ -727,6 +728,7 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
     job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
     policy, panel_model, effort, speed = conversation_settings(db, job["conversation"])
     options = dsh_options.freeze(db, job, executor, retry) or {}
+    dsh_alerts.check_start(db, job, executor, options)
     freeze_model(db, job, executor, retry, policy, panel_model)
     requested_dsh = job["requested_dsh_model"] if "requested_dsh_model" in job.keys() else None
     dsh_policy, dsh_panel_model, dsh_panel_effort, dsh_panel_allow = dsh_conversation_settings(db, job["conversation"])
@@ -824,6 +826,8 @@ def _dispatch_receipt(db, conversation, job_id, *, replayed):
                      (conversation, job_id)).fetchone()
     native = row["native_session_id"]
     receipt = {**dict(row), "resume_session_id": native, "can_resume": bool(native), "replayed": replayed}
+    if row["executor"] == "dsh" or row["status"] == "pending":
+        receipt.update(dsh_alerts.public(db, job_id))
     if row["executor"] == "dsh":
         value = db.execute("SELECT json_extract(trace,'$.goal') FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
         if value:
@@ -889,19 +893,19 @@ def _matches_dsh_request(row, options):
 
 def continue_dispatch(conversation, parent_dispatch_id, dispatch_id, reply, *, expected_parent_revision="",
                       origin="agent", effort=None, codex_speed=None, codex_model=None,
-                      dsh_model=None, dsh_allow_subagents=None, dsh_permission=None, mode=None):
+                      dsh_model=None, dsh_allow_subagents=None, dsh_permission=None, mode=None, alerts=None):
     reap_interrupted()
     with connection(True) as db:
         return _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, reply,
             expected_parent_revision=expected_parent_revision, origin=origin, effort=effort,
             codex_speed=codex_speed, codex_model=codex_model,
             dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents,
-            dsh_permission=dsh_permission, mode=mode)
+            dsh_permission=dsh_permission, mode=mode, alerts=alerts)
 
 
 def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, reply, *, expected_parent_revision="",
                              origin="agent", effort=None, codex_speed=None, codex_model=None,
-                             dsh_model=None, dsh_allow_subagents=None, dsh_permission=None, mode=None, from_question=False):
+                             dsh_model=None, dsh_allow_subagents=None, dsh_permission=None, mode=None, from_question=False, alerts=None):
     import dispatch_status
     identity(conversation)
     identity(parent_dispatch_id)
@@ -941,6 +945,7 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
                         requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,parent_dispatch_id FROM jobs WHERE id=?""",
                      (dispatch_id,)).fetchone()
     if old:
+        dsh_alerts.replay(db, dispatch_id, alerts)
         settings = db.execute("SELECT request FROM dsh_tasks WHERE id=?", (dispatch_id,)).fetchone()
         prior_mode = db.execute("SELECT mode FROM jobs WHERE id=?", (dispatch_id,)).fetchone()[0]
         if not _matches_dsh_request(settings, overrides) or (mode and prior_mode != mode):
@@ -999,6 +1004,7 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
         overrides["explicit_write"] = True
     if overrides:
         db.execute("INSERT INTO dsh_tasks(id,request) VALUES (?,?)", (dispatch_id, json.dumps(overrides)))
+    dsh_alerts.bind(db, conversation, dispatch_id, alerts, parent=actual_parent_id)
     # The insert trigger inherits the parent's event watch. A new child also needs a live receiver.
     import event_followup
     if event_followup.watched(db, dispatch_id) and not event_followup.available(db, conversation):
@@ -1578,7 +1584,7 @@ def failed_before_launch(raw_trace):
     return message.startswith("Command '['git', '-C', ") and "'worktree', 'add', '--detach'" in message
 
 
-def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resume="", codex_speed=None, codex_model=None, *, followup_mode="", dsh_model=None, dsh_allow_subagents=None, workspace_mode=None, dsh_mode=None, goal_rounds=None, report_minutes=None, dsh_agent=None, dsh_permission=None):
+def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resume="", codex_speed=None, codex_model=None, *, followup_mode="", dsh_model=None, dsh_allow_subagents=None, workspace_mode=None, dsh_mode=None, goal_rounds=None, report_minutes=None, dsh_agent=None, dsh_permission=None, alerts=None):
     import event_followup
     identity(conversation)
     identity(job_id)
@@ -1631,6 +1637,7 @@ def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resum
                     mode = prior["mode"]
         spec = (conversation, prompt, cwd, mode, effort, resume, codex_model, dsh_model, dsh_allow_flag, ws_mode)
         if old:
+            dsh_alerts.replay(db, job_id, alerts)
             frozen = db.execute("SELECT request FROM dsh_tasks WHERE id=?", (job_id,)).fetchone()
             if not _matches_dsh_request(frozen, options):
                 raise ValueError(localize("此派单 ID 的目标设置不同，请使用新编号"))
@@ -1658,6 +1665,8 @@ def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resum
                 db.execute("INSERT INTO dsh_tasks(id,request) VALUES (?,?)", (job_id, json.dumps(options)))
             if event_followup.requested_mode(followup_mode) in ("auto", "event"):
                 event_followup.register_in_transaction(db, conversation, job_id)
+        if not old and alerts:
+            dsh_alerts.bind(db, conversation, job_id, alerts, followup_mode=followup_mode)
         request = executor_request(db, conversation)
         if request:
             target, confirmed = request
@@ -1680,6 +1689,10 @@ def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resum
                 require_dsh_override(dsh_conversation_settings(db, conversation)[0])
             return _dispatch_receipt(db, conversation, job_id, replayed=True)
         effective = effective_executor(route, available, conversation_default_executor(db, conversation))
+        # In Ask mode the panel is the only way to choose the first executor.
+        # Keep the policy on the pending job. check_start revalidates DSH and Sidecar.
+        if alerts and not effective and alerts.get("notify") == "watch":
+            raise ValueError("Choose DSH on a regular dispatch before starting a watch.")
         if effective and effective == route:
             start_job(db, job_id, route)
         elif effective:

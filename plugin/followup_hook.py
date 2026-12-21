@@ -140,6 +140,11 @@ def remove_receipts(db, group):
         if IDENTITY.fullmatch(entry.owner) and IDENTITY.fullmatch(dispatch):
             by_owner.setdefault(entry.owner, []).append(dispatch)
     indexed = has_directory_index(db)
+    alert_ids = {}
+    if routing.dsh_alerts.exists(db):
+        for did in group:
+            alert_ids[did] = [r[0] for r in db.execute("SELECT id FROM monitor_alert WHERE dispatch=?",(did,))
+                              if IDENTITY.fullmatch(r[0])]
     for owner, dispatches in by_owner.items():
         directories = {root.resolve() / owner for root in roots}
         if indexed:
@@ -148,6 +153,9 @@ def remove_receipts(db, group):
         for directory in directories:
             if not directory.is_absolute() or directory.name != owner or directory.resolve() != directory:
                 continue
+            for did in dispatches:
+                for nid in alert_ids.get(did,()):
+                    remove_owned_json(directory / f"monitor-alert-{nid}.json","notify_id",nid)
             watches = directory / ".monitor-followup"
             if not watches.exists() and not watches.is_symlink():
                 for dispatch in dispatches:
@@ -194,7 +202,7 @@ def deliver(event, emit=None):
             use_server_home()
             import event_followup
             with routing.connection() as db:
-                if event_followup.watched(db, dispatch) and event_followup.listener_ready(db) and db.execute(
+                if event_followup.watched(db, dispatch) and (event_followup.listener_ready(db) or routing.dsh_alerts.requires_events(db, dispatch)) and db.execute(
                     "SELECT 1 FROM event_watches WHERE dispatch=? AND owner=?", (dispatch, conversation)).fetchone():
                     return {"decision": "deny", "reason": "Monitor is already delivering events for this dispatch."}
         return {"decision": "allow"}
@@ -208,7 +216,7 @@ def deliver(event, emit=None):
                     if job[0] == conversation:
                         import event_followup
                         if event_followup.watched(db, dispatch):
-                            if event_followup.listener_ready(db):
+                            if event_followup.listener_ready(db) or routing.dsh_alerts.requires_events(db, dispatch):
                                 return {}  # A late timer must not override a healthy listener.
                             db.execute("DELETE FROM event_outbox WHERE dispatch=? AND attempted_ms=0", (dispatch,))
                             db.execute("DELETE FROM event_watches WHERE dispatch=? AND owner=?", (dispatch, conversation))

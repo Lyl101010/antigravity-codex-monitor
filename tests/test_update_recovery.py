@@ -572,7 +572,7 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(recovery, '_complete', side_effect=PermissionError('watcher')):
             with self.assertRaises(PermissionError):
                 self.reinstall()
-        self.assertEqual(updates.installed_version(self.target), '2.8.8')
+        self.assertEqual(updates.installed_version(self.target), '2.8.9')
         self.assertEqual(recovery.startup(self.target), 'resumed')
         self.check()
 

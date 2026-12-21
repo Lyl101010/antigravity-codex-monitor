@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English** · [🎮 Live Interactive Demo (No Install)](https://lyl101010.github.io/antigravity-codex-monitor/?lang=en)
 
-[![Version](https://img.shields.io/badge/version-2.8.8-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.9-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#quick-install-new-users)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#quick-install-new-users)
 [![Windows, macOS, and Linux verification](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -299,6 +299,26 @@ python3 install.py uninstall --lang en
 Removes the installed plugin directory and its managed DSH desktop workspace group. When `CODEX_HOME` or `DSH_HOME` lives inside the plugin directory, upgrades and uninstall keep the data subtree and MCP settings in place, list the retained paths, and support reinstalling in the same location.
 
 ---
+
+### DSH silent receipts and alerts
+
+Open **⋯ → DSH receipts & watches** in the current chat, or click the bell or clock. Under Receipts, select Silent, save and confirm locally. The setting applies only to new DSH tasks in this chat. Explicit task choices take precedence. Existing tasks and Codex keep their current behavior. Replies inherit the parent policy unless you override it in the reply form.
+
+On the Watch tab, enable desktop watches for this chat, select tasks and enter the interval, duration and optional stale threshold. Choose Create watch and confirm locally. The task menu can preselect a target. Edit, pause, resume or stop a plan in the same tab. Alerts shows the last eight entries. Closing the drawer leaves the plan running.
+
+These options are off by default. With DSH selected in the Antigravity App and the global Monitor sidecar enabled, use `receipt_policy="silent"` to save ordinary results without waking the chat. Questions, approvals, errors and Goal reports retain their usual handling. Continuations inherit the receipt policy unless reset to `normal`. Native `notify_mode="turn"` alerts need separate local confirmation and last for one turn.
+
+By default, a read-only watch shares only the IDs, status and update times of 1–5 selected tasks in the same chat. The default is every five minutes for two hours, with a 24-hour maximum. Watches consume DSH quota. Use the panel to pause, resume or stop. The isolated SDK preview requires `ANTIGRAVITY_MONITOR_WATCH_SDK=1` in both Monitor and sidecar environments and separate DSH authentication. Desktop scheduling is off by default. The panel does not change the MCP configuration. An existing `ANTIGRAVITY_MONITOR_WATCH_DESKTOP` environment setting takes precedence (1 enables it, 0 disables it). Keep the supported DSH desktop app online. Never paste credentials into chat. An unavailable confirmation dialog, event channel or compatible runtime prevents activation.
+
+Select DSH for a task first. Then ask “Check task A every 5 minutes for one hour. Alert me on failure, cancellation or 15 minutes without a running task update. Otherwise stay silent.” Review the task IDs and duration locally. A stale timestamp suggests a possible stall. Watches cannot read target transcripts, operate external programs or approve actions.
+
+Use `mode="read-only"`, `dsh_mode="normal"`, `receipt_policy="silent"`, `notify_mode="watch"` and `watch_request={"action":"create","dispatches":["A"],"interval_minutes":5,"duration_minutes":60,"stale_minutes":15}`. Replace A with a real dispatch ID. Stale alerts default to off (0). One watch per chat. Continue with the current `watch_revision` and `action="update"` to change tasks, interval or threshold. Start a new plan to extend the time limit.
+
+Open **Progress, logs and response** to compare task objectives, recent progress and result excerpts against a review rule. Check training, build or pipeline logs with or without tasks. Select up to three local UTF-8 files. DSH receives at most 12 lines and 1,200 characters per file. Choose only non-sensitive data approved for DSH. Reauthorize replaced files. Extended mode supports up to 12 tasks in this chat and seven days.
+
+Diagnosis is the default. Opt in to verified corrections so the original chat can adjust or redispatch an affected task within existing permissions. Watches remain read-only and approvals still apply.
+
+Optional `watch_request` fields include `include_progress: true`, `review` (400 characters), `logs` (absolute paths ending in .log, .txt, .csv, .json or .jsonl), `response: "supervise"` and `extended: true`. Pass `dispatches: []` for logs only. Updates retain omitted fields. Clear sources with `logs: []` or reset to `response: "diagnose"`. Pausing, stopping or expiry stops reads. The SDK accepts a dedicated `DEEPSEEK_API_KEY` or explicit opt-in to the native DSH credential provider with `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1` in both processes.
 
 ## How It Works & Local Data
 

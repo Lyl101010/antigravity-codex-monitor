@@ -108,7 +108,7 @@
 #more-btn{font-size:19px;line-height:1}
 @media(min-width:781px){
   #more-wrap:has(#menu-export-all:not([hidden])) { display:block; }
-  #more-menu button:not(#menu-export-all,#menu-detect) { display:none; }
+  #more-menu button:not(#menu-export-all,#menu-detect,#inspection-entry) { display:none; }
 }
 #more-menu{position:absolute;z-index:10;right:0;top:calc(100% + 5px);width:min(226px,calc(100vw - 24px));max-height:calc(100vh - 90px);overflow-y:auto;overscroll-behavior:contain;padding:5px;background:var(--surface);color:var(--ink);border:1px solid var(--border);border-radius:13px;box-shadow:0 8px 22px #0002}
 #more-menu[hidden],#more-menu [hidden]{display:none!important}

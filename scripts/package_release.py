@@ -14,11 +14,17 @@ INPUTS = ("plugin", "install.py", "requirements.txt", "INSTALL_SKILL.md", "INSTA
 HELPERS = {"plugin/install_recovery.py", "plugin/mcp_handoff.py", "plugin/monitor_source.py"}
 
 
+WATCH_FILES = {"plugin/dsh_watch.py", "plugin/dsh_alerts.py", "plugin/dsh-watch.yml",
+               "plugin/scripts/dsh-alerts.mjs"}
+
+
 def package_tree(root, archive, prefix):
     # Local candidates include tracked files plus exactly the new runtime
     # modules, never arbitrary untracked files or local MCP configuration.
     raw = subprocess.check_output(["git", "ls-files", "-z", "--", *INPUTS], cwd=root)
     names = set(raw.decode().strip("\0").split("\0")) | HELPERS
+    if tuple(map(int, json.loads((root / "plugin/plugin.json").read_bytes())["version"].split("."))) >= (2, 8, 9):
+        names |= WATCH_FILES
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
         for name in sorted(names):
             path = root / name
@@ -65,6 +71,8 @@ def main():
                 raise ValueError("Inconsistent release archive")
             if tuple(map(int, manifest["version"].split("."))) >= (2, 8, 8):
                 required = HELPERS | {"plugin/dispatch_worker.py", "plugin/ui/app.html", "plugin/messages.en.json"}
+                if tuple(map(int, manifest["version"].split("."))) >= (2, 8, 9):
+                    required |= WATCH_FILES
                 for rel in required:
                     if not bundle.getinfo(prefix + rel).file_size:
                         raise ValueError(f"Missing release file: {rel}")

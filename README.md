@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md) · [🎮 在线交互试玩（免安装）](https://lyl101010.github.io/antigravity-codex-monitor/)
 
-[![Version](https://img.shields.io/badge/version-2.8.8-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.9-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#快速安装新用户)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#快速安装新用户)
 [![Windows、macOS 和 Linux 验证](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -306,6 +306,26 @@ python install.py uninstall
 默认移除插件安装目录与自动登记的 DSH 桌面分组。若你将 `CODEX_HOME` 或 `DSH_HOME` 设在插件目录内，卸载与升级都会自动保留数据子目录与 MCP 配置并打印保留路径，方便日后原位重装。
 
 ---
+
+### DSH 静默回执与异常提醒
+
+在当前对话面板右上角打开 **⋯ → DSH 回执与巡检**。也可以点铃铛或时钟进入。回执页选择“静默完成”，点击保存并在本机确认。设置仅对当前聊天的新 DSH 派单生效，单笔明确指定的设置优先。正在执行的任务和 Codex 不变。续派默认继承父单，可在“回复并继续”单独改选。
+
+在“巡检计划”中启用本对话的桌面巡检，选中任务后填写检查间隔、授权时长和可选的无更新阈值。点击“创建巡检”并核对本机确认窗口。单笔任务的更多菜单也能预选目标。计划运行后可修改、暂停、恢复或停止。“提醒记录”显示最近 8 条。关闭抽屉不会停止计划。
+
+新参数默认关闭。反重力 App 已启用全局 Monitor Sidecar 并选定 DSH 后，可以要求“这单正常完成时保持安静，有问题再提醒我”。`receipt_policy="silent"` 只跳过普通成功唤醒，保留结果、追问、审批、失败与 Goal 报告。续派继承静默设置，可用 `normal` 恢复。单轮异常提醒需另选 `notify_mode="turn"` 并在本机确认。
+
+定时巡检默认仅查看同一聊天内 1 至 5 笔指定任务的编号、状态和更新时间。默认每 5 分钟检查一次，持续 2 小时，最长 24 小时。只作诊断，使用 DSH 额度。巡检面板可暂停、恢复或停止。SDK 预览需在 Monitor 和 Sidecar 的启动环境显式设置 `ANTIGRAVITY_MONITOR_WATCH_SDK=1`，并由本机提供 DSH 自己的认证。桌面巡检默认关闭。面板授权不修改 MCP 配置。若启动环境已设置 `ANTIGRAVITY_MONITOR_WATCH_DESKTOP`，沿用该配置，1 表示启用，0 表示停用。保持受支持的 DSH 桌面端在线。不要把密钥发给模型。缺少确认窗口、事件通道或受支持的运行时会拒绝启用。
+
+例如，先在当前聊天派一单，选择 DSH。再说“让 DSH 每 5 分钟检查任务 A，持续一小时。失败、中止或运行中 15 分钟无更新时提醒我，其他时候保持安静。” 核对本机确认窗口中的任务编号和时限。可续派修改对象、周期或无更新阈值。巡检不扫描聊天全文、不操作外部程序，也不会替你批准操作。任务更新时间只用于提示可能停滞。
+
+工具参数为 `mode="read-only"`、`dsh_mode="normal"`、`receipt_policy="silent"`、`notify_mode="watch"` 和 `watch_request={"action":"create","dispatches":["A"],"interval_minutes":5,"duration_minutes":60,"stale_minutes":15}`。将 A 替换为实际派单编号。无更新提醒默认关闭，用 0 关闭。每个聊天同时限一个计划。续派修改时带上最新 `watch_revision` 和 `action="update"`，延长时限需重新创建。
+
+打开“进展、日志与异常处置”，可按需让 DSH 对照任务目标、最近进展及结果片段，判断偏离目标、重复失败等问题。可以单独检查训练、构建或流水线输出的本地日志。每次最多 3 个 UTF-8 文本文件，每个只取末尾最多 12 行、1200 字符。仅选择允许发送给 DSH 的非敏感数据。文件被替换后需重新确认。扩展模式支持同一聊天最多 12 笔任务、最长 7 天。
+
+默认由原聊天核查并诊断。选择“允许原对话核实后纠偏或续派”后，反重力可在已有用户授权内调整任务或重新派单。巡检本身只读，原有审批仍然生效。
+
+在 `watch_request` 中可选用 `include_progress: true`、`review`（最多 400 字）、`logs`（绝对路径数组，支持 .log、.txt、.csv、.json、.jsonl）、`response: "supervise"` 或 `extended: true`。只看日志时传 `dispatches: []`。修改时省略字段沿用旧值，传 `logs: []` 取消日志，`response: "diagnose"` 恢复只诊断。停止、暂停或到期后不再读取。SDK 可用独立的 `DEEPSEEK_API_KEY`，或在两个进程中明确开启 `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1`，由 DSH 原生凭据提供程序认证。
 
 ## 背后是怎么跑的？
 

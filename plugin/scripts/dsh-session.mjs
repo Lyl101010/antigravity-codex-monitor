@@ -1,3 +1,4 @@
+import { foreignTurnInput, enableTurn, watchNative, orphanWatch } from './dsh-alerts.mjs';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdir, readFile, realpath, stat, writeFile, rename, unlink } from 'node:fs/promises';
@@ -307,6 +308,7 @@ async function assertSettled(id) {
 
 export function installGuard(ctx) {
   ctx.on('agent/pre-step', async ({ agent, step }, next) => {
+    if (orphanWatch(agent)) return {kind:'reject'};
     const decision = await next();
     if (step !== 1 || decision.kind === 'reject' || !decision.messages?.length) return decision;
     await assertSettled(agent.id);
@@ -509,6 +511,10 @@ export async function runNative(ctx, r, send, signal) {
     await ctx.get('sessions').flush(session);
     const permission = checkAccess();
     if (changeCheckout && permission === 'read-only') throw Error('Read-only DSH cannot switch checkout');
+    if (r.action === 'monitor_watch') {
+      if (current !== expected.dir || r.session || r.goal) throw Error('Invalid dedicated watch');
+      return await watchNative(ctx,agent,r,send,signal,checkAccess);
+    }
     await prepareDirectory();
     stops.push(watchChanges(ctx, agent, send));
     if (r.private && r.attempt) stops.push(watchSteer(ctx, r.private, r.attempt, agent, r.request));
@@ -637,6 +643,14 @@ export async function runNative(ctx, r, send, signal) {
         if (['request/context', 'assistant/message', 'turn/end'].includes(type)) usage(ctx, session, send);
       }),
     );
+    if (r.notifyTurn) {
+      let mixed = false;
+      stops.push(ctx.on('session/event', (s,event) => {
+        if (s === session && event.type === 'user/message' &&
+            foreignTurnInput(event.data.source, r.request)) mixed = true;
+      }));
+      stops.push(enableTurn(agent, send, () => own && accepted && !ended && !mixed && !signal.aborted));
+    }
     const content = [{ type: 'text', text: r.prompt }];
     own = true;
     const controller = ctx.get('sessionController');
