@@ -456,10 +456,13 @@ def _chat_evidence(owner):
     import run_models
     if not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', owner):
         return None
-    brain = run_models.brain_roots()[0]
-    store = brain.parent / 'conversations'
-    index = brain.parent / 'conversation_summaries.db'
     try:
+        # macOS may spell HOME through /var -> /private/var. Canonicalize
+        # that prefix only, keeping the no-links checks below HOME intact.
+        home = Path.home()
+        brain = home.resolve(strict=True) / run_models.brain_roots()[0].relative_to(home)
+        store = brain.parent / 'conversations'
+        index = brain.parent / 'conversation_summaries.db'
         identity = []
         for path in (brain,store,index):
             if path.is_symlink() or path.resolve(strict=True) != path.absolute():
@@ -484,7 +487,7 @@ def _chat_evidence(owner):
         if not indexed and not present(folder) and not any(present(store/(owner+suffix))
                 for suffix in ('.db','.db-wal','.db-shm','.pb')):
             return False,json.dumps(identity)
-    except (OSError,RuntimeError,sqlite3.Error):
+    except (OSError,RuntimeError,ValueError,sqlite3.Error):
         pass
     return None
 

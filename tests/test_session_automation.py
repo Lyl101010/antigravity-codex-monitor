@@ -44,6 +44,21 @@ class SessionDelivery(unittest.TestCase):
     def send(self):
         auto.deliver(self.owner,events.host_state(self.owner)[1],str(self.agentapi),self.journal)
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX home aliases')
+    def test_home_alias_does_not_allow_linked_chat_storage(self):
+        store=self.brain.parent/'conversations'
+        store.mkdir()
+        (store/(self.owner+'.db')).touch()
+        original=auto._chat_evidence(self.owner)
+        self.assertTrue(original and original[0])
+        alias=self.root/'home-alias'
+        alias.symlink_to(self.root, target_is_directory=True)
+        with patch.dict(os.environ, HOME=str(alias)):
+            self.assertEqual(auto._chat_evidence(self.owner),original)
+            real=store.rename(store.with_name('moved'))
+            store.symlink_to(real, target_is_directory=True)
+            self.assertIsNone(auto._chat_evidence(self.owner))
+
     def test_confirmed_app_removal_revokes_only_original_recipient(self):
         store=self.brain.parent/'conversations'
         store.mkdir()
