@@ -1,6 +1,7 @@
 import { visibleBadges } from './remote.mjs';
 import { recoverTransfers } from '../dsh-transfer.mjs';
 import { startBridge } from './bridge.mjs';
+import { installAutomation } from '../dsh-automation.mjs';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -54,6 +55,7 @@ export async function apply(ctx) {
     if (changed) cache = undefined;
   });
   // Preset discovery must run after the Cordis loader settles.
+  if (ctx.get?.('loader') && ctx.get('schedule') && ctx.get('agents'))installAutomation(ctx,'desktop');
   if (ctx.get?.('loader'))
     void ctx
       .get('loader')

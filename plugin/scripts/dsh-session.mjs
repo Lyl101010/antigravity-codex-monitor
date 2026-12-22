@@ -1,4 +1,5 @@
 import { foreignTurnInput, enableTurn, watchNative, orphanWatch } from './dsh-alerts.mjs';
+import { attachAutomation } from './dsh-automation.mjs';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdir, readFile, realpath, stat, writeFile, rename, unlink } from 'node:fs/promises';
@@ -346,7 +347,18 @@ export function installGuard(ctx) {
   );
 }
 
-async function activate(ctx, r) {
+const sdkHandles=new WeakMap();
+const releasing=new WeakSet();
+export async function releaseIdleSdk(agent) {
+  const handle=sdkHandles.get(agent);
+  if(!handle || releasing.has(agent) || busy.has(agent.session.id) || agent.status!=='idle' ||
+      agent.inbox.nextTurn.length || agent.inbox.nextStep.length)return;
+  releasing.add(agent);
+  await handle.dispose();
+  sdkHandles.delete(agent);
+}
+
+export async function activate(ctx, r) {
   const presets = ctx.get('agentPresets');
   const agents = ctx.get('agents');
   const desktop = ctx.get('sessionController');
@@ -363,6 +375,9 @@ async function activate(ctx, r) {
   }
   const agentOptions = ctx.get('agentDefaultModel').currentSelection();
   if (r.session) {
+    const existing=agents.get?.(r.session);
+    if(existing && releasing.has(existing))throw Error('DSH session is being released');
+    if(existing)return existing;
     const obs = await ctx.get('sessionQuery').observeSession(r.session);
     try {
       if (obs.header.origin === 'subagent' || !obs.header.cwd) throw Error('Invalid DSH root');
@@ -376,6 +391,7 @@ async function activate(ctx, r) {
         await presets.mount(scope, presets.presetForSession(agent.session) ?? undefined);
       },
     });
+    sdkHandles.set(handle.agent,handle);
     return handle.agent;
   }
   const agentPreset = (await presets.resolve(r.agent || undefined)).id;
@@ -387,6 +403,7 @@ async function activate(ctx, r) {
       await presets.mount(scope, agentPreset);
     },
   });
+  sdkHandles.set(handle.agent,handle);
   return handle.agent;
 }
 
@@ -643,6 +660,8 @@ export async function runNative(ctx, r, send, signal) {
         if (['request/context', 'assistant/message', 'turn/end'].includes(type)) usage(ctx, session, send);
       }),
     );
+    const releaseAutomation=attachAutomation(ctx,agent,r,expected,agentName);
+    if(releaseAutomation)stops.push(releaseAutomation);
     if (r.notifyTurn) {
       let mixed = false;
       stops.push(ctx.on('session/event', (s,event) => {

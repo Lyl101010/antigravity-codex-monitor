@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { notifier } from '../plugin/scripts/dsh-alerts.mjs';
 import { canReview, orphanWatch, reportable, foreignTurnInput, enableTurn, nextTiming, scheduleCapable, watchNative } from '../plugin/scripts/dsh-alerts.mjs';
 import { mkdtemp, rm, writeFile, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -33,6 +34,29 @@ assert.equal(await notify.execute(data,{agent,callId:'two'}),'rejected');
 assert.equal(sent.length,1);
 assert.equal(sent[0].sessionId,'session-test');
 remove();
+assert.equal(tools.size,0);
+let activeRun={};
+const stopSession=notifier(agent,()=>true,undefined,()=>activeRun);
+const persistent=tools.get('notify_commander');
+assert.equal(await persistent.execute(data,exec),'queued');
+assert.equal(await persistent.execute(data,exec),'merged');
+activeRun={};
+assert.equal(await persistent.execute(data,exec),'queued');
+activeRun=null;
+assert.equal(await persistent.execute(data,exec),'rejected');
+stopSession();
+// A program entry alone (or a same-name binding from another context) is insufficient.
+const ptc = {...registry, get:name=>name==='run_code'?{name}:undefined};
+const viewer = {...agent, ctx:{get:()=>ptc}};
+for (const bindings of [undefined, [], [{name:'notify_commander'}]]) {
+  ptc.selectBaseRoot=()=>bindings && {bindings:()=>bindings};
+  assert.throws(()=>enableTurn(viewer,()=>{},()=>true),/does not expose/);
+  assert.equal(tools.size,0);
+}
+ptc.selectBaseRoot=()=>({bindings:a=>a===viewer?[...tools.values()]:[]});
+const releasePtc=enableTurn(viewer,()=>{},()=>true);
+assert.equal(tools.size,1);
+releasePtc();
 assert.equal(tools.size,0);
 assert.equal(scheduleCapable({get(){throw Error()}}),false);
 assert.throws(()=>nextTiming(1,1000000,0));

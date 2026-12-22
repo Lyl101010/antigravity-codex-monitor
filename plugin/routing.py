@@ -29,7 +29,9 @@ DEFAULT_EXECUTORS = ("ask", "codex", "dsh")
 WORKSPACE_MODES = ("auto", "in-place", "worktree")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
-SCHEMA_VERSION = 20
+CODEX_TRANSPORTS = ("app-server", "exec")
+TRANSPORT_ENV = "ANTIGRAVITY_MONITOR_CODEX_TRANSPORT"
+SCHEMA_VERSION = 21
 
 
 def now_ms():
@@ -327,6 +329,10 @@ def _ensure_schema(db):
     if db.execute("PRAGMA user_version").fetchone()[0] < 20:
         dsh_options.migrate(db)
         db.execute("PRAGMA user_version=20")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 21:
+        if "codex_transport" not in {row["name"] for row in db.execute("PRAGMA table_info(global_defaults)")}:
+            db.execute("ALTER TABLE global_defaults ADD COLUMN codex_transport TEXT")
+        db.execute("PRAGMA user_version=21")
     db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
 
 
@@ -572,6 +578,15 @@ def normalize_bool_flag(value):
     return int(value)
 
 
+def codex_transport(db):
+    # Until the user saves a choice, keep existing environment-based installations working.
+    if db is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 21:
+        row = db.execute("SELECT codex_transport FROM global_defaults WHERE id=1").fetchone()
+        if row and row[0] in CODEX_TRANSPORTS:
+            return row[0]
+    return "exec" if os.environ.get(TRANSPORT_ENV) == "exec" else "app-server"
+
+
 def global_defaults(db):
     if db is None or db.execute("PRAGMA user_version").fetchone()[0] < 17:
         return "ask", "worktree"
@@ -714,7 +729,7 @@ def _native_resume(conversation, job_id, session, cwd):
     return dict(imported=True, native_origin=str(origin.resolve()), native_workdir=str(workdir.resolve()))
 
 
-def start_job(db, job_id, executor, *, retry=False, handing_off=""):
+def start_job(db, job_id, executor, *, retry=False, handing_off="", panel_receipt=None):
     import updates
     status = updates.monitor.runtime_state()
     if status.get("runtime_error") in ("recovering", "conflict"):
@@ -728,7 +743,7 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
     job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
     policy, panel_model, effort, speed = conversation_settings(db, job["conversation"])
     options = dsh_options.freeze(db, job, executor, retry) or {}
-    dsh_alerts.check_start(db, job, executor, options)
+    dsh_alerts.check_start(db, job, executor, options, retry=retry, panel_receipt=panel_receipt)
     freeze_model(db, job, executor, retry, policy, panel_model)
     requested_dsh = job["requested_dsh_model"] if "requested_dsh_model" in job.keys() else None
     dsh_policy, dsh_panel_model, dsh_panel_effort, dsh_panel_allow = dsh_conversation_settings(db, job["conversation"])
@@ -794,9 +809,13 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
             launch["parent_dispatch_id"] = None
     plan = claim_job_resources(db, launch,
                                previous_plan, handing_off=handing_off, parallel_write=True)
+    # Snapshot the transport for this attempt before the worker waits for the commit.
+    worker_env = codex_environment()
+    if executor == "codex":
+        worker_env[TRANSPORT_ENV] = codex_transport(db)
     # The worker obtains its row after this write transaction commits.
     worker = subprocess.Popen([sys.executable, str(ROOT / "dispatch_worker.py"), job_id, attempt],
-                     env=codex_environment(),
+                     env=worker_env,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=os.name != "nt",
                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -1737,8 +1756,8 @@ def previous_executor(db, conversation):
     return "codex" if legacy_dispatch.conversation_launches(conversation) else None
 
 
-def start_selected(db, conversation, executor, job_id):
-    start_job(db, job_id, executor)
+def start_selected(db, conversation, executor, job_id, *, panel_receipt=None):
+    start_job(db, job_id, executor, panel_receipt=panel_receipt)
     db.execute("INSERT OR REPLACE INTO routes VALUES (?,?)", (conversation, executor))
 
 
@@ -1768,7 +1787,7 @@ def cancel_pending(conversation, job_id, *, reason=""):
         return _dispatch_receipt(db, conversation, job_id, replayed=False)
 
 
-def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_speed=None):
+def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_speed=None, panel_receipt=None):
     identity(conversation)
     if executor not in EXECUTORS:
         raise ValueError(localize("请选择 Codex 或 DSH"))
@@ -1776,6 +1795,17 @@ def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_
         raise ValueError(localize("请仅为这笔 Codex 派单选择随配置、标准或 Fast"))
     if conversation_speed is not None and (not job_id or conversation_speed not in CODEX_SPEEDS):
         raise ValueError(localize("请选择随配置、标准或 Fast"))
+    if panel_receipt is not None:
+        import dsh_watch
+        if executor != 'dsh' or not job_id or panel_receipt not in ('normal','silent'):
+            raise ValueError('Invalid pending DSH receipt.')
+        with connection() as db:
+            pending = db and db.execute("SELECT status FROM jobs WHERE id=? AND conversation=?",
+                                        (identity(job_id),conversation)).fetchone()
+        if not pending:
+            raise ValueError('DSH dispatch unavailable.')
+        if pending['status']=='pending':
+            dsh_watch.confirm(f"本单 DSH 回执 / This dispatch only\n{conversation}\n{job_id}\n{panel_receipt}")
     available = executable(executor)
     reap_interrupted()
     with launch_transaction(job_id) as db:
@@ -1801,7 +1831,7 @@ def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_
                 db.execute("UPDATE jobs SET requested_speed=? WHERE id=?", (codex_speed, job_id))
             if conversation_speed is not None:
                 _write_speed(db, conversation, conversation_speed)
-            start_selected(db, conversation, executor, job_id)
+            start_selected(db, conversation, executor, job_id, panel_receipt=panel_receipt)
             return _dispatch_receipt(db, conversation, job_id, replayed=False)
         # Commit a failed switch before reporting it. A caller ignoring the
         # error must not send its next task to the previous or default executor.
@@ -1868,7 +1898,8 @@ def save_workspace_mode(conversation, workspace_mode):
 
 
 def save_global_defaults(*, default_executor=None, workspace_mode=None, codex_speed=None,
-                         conversation="", chat_workspace_mode=None, dsh_defaults=None, chat_dsh=None):
+                         conversation="", chat_workspace_mode=None, dsh_defaults=None, chat_dsh=None,
+                         dsh_receipt=None, receipt_revision=None, codex_transport=None):
     if conversation or chat_workspace_mode is not None or chat_dsh is not None:
         identity(conversation)
     if default_executor is not None and default_executor not in DEFAULT_EXECUTORS:
@@ -1877,7 +1908,20 @@ def save_global_defaults(*, default_executor=None, workspace_mode=None, codex_sp
         raise ValueError(localize("无效的工作区模式，请选择 auto、in-place 或 worktree"))
     if codex_speed is not None and codex_speed not in CODEX_SPEEDS:
         raise ValueError(localize("请选择随配置、标准或 Fast"))
+    if codex_transport is not None and codex_transport not in CODEX_TRANSPORTS:
+        raise ValueError(localize("Codex 传输模式须为 app-server 或 exec"))
+    if dsh_receipt is not None:
+        import dsh_watch
+        if dsh_receipt not in ('normal','silent') or type(receipt_revision) is not int:
+            raise ValueError('Invalid global DSH receipt.')
+        with connection() as db:
+            if dsh_watch.preferences(db,'')['global_revision'] != receipt_revision:
+                raise ValueError('Refresh receipt settings.')
+        dsh_watch.confirm(f"全局 DSH 默认回执 / Global DSH receipts\n{dsh_receipt}\n"
+                          "所有继承全局设置的对话，限新派单 / New dispatches in all inheriting chats.")
     with connection(True) as db:
+        if dsh_receipt is not None:
+            dsh_watch.set_global_receipt(db, dsh_receipt, receipt_revision)
         # Capture the bound chat's old defaults before updating the machine-wide
         # values. Both parts of one Save click commit or roll back together.
         if chat_workspace_mode is not None or chat_dsh is not None:
@@ -1890,6 +1934,8 @@ def save_global_defaults(*, default_executor=None, workspace_mode=None, codex_sp
             db.execute("UPDATE conversation_settings SET workspace_mode=? WHERE conversation=?",
                        (chat_workspace_mode, conversation))
         db.execute("INSERT OR IGNORE INTO global_defaults(id) VALUES (1)")
+        if codex_transport is not None:
+            db.execute("UPDATE global_defaults SET codex_transport=? WHERE id=1", (codex_transport,))
         if default_executor is not None:
             db.execute("UPDATE global_defaults SET default_executor=? WHERE id=1", (default_executor,))
         if workspace_mode is not None:
@@ -1964,6 +2010,8 @@ def context_with_cli(conversation):
         identity(conversation)
     route = pending = None
     with connection() as db:
+        import dsh_watch
+        receipt_defaults = dsh_watch.preferences(db, '')
         opts = dsh_options.preferences(db, conversation)
         defaults = dsh_options.preferences(db, "")
         route = saved_executor(db, conversation) if conversation else None
@@ -1974,6 +2022,7 @@ def context_with_cli(conversation):
                          (conversation,)).fetchone() if version >= 13 else None
         dsh_policy, dsh_model, dsh_effort, dsh_allow_subagents = dsh or ("inherit_only", None, None, 1)
         default_exec, default_ws_mode = global_defaults(db)
+        transport = codex_transport(db)
         ws_mode = conversation_workspace_mode(db, conversation) if conversation else default_ws_mode
         global_codex = {"policy": "inherit_only", "model": None, "effort": None, "speed": "inherit"}
         global_dsh = {"policy": "inherit_only", "model": None, "effort": None, "allow_subagents": True}
@@ -2030,6 +2079,11 @@ def context_with_cli(conversation):
                  {dsh_sub_field} AS requested_dsh_allow_subagents, {workspace_field} AS requested_workspace_mode,
                  id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, effort, {speed_field} AS codex_speed, {followup_mode_column(db)} FROM jobs
                  WHERE conversation=? AND status='pending' ORDER BY created,rowid LIMIT 1""", (conversation,)).fetchone()
+        if pending:
+            pending = dict(pending)
+            explicit = dsh_alerts.explicit_receipt(dsh_alerts.policy(db, pending['dispatch_id']))
+            if explicit:
+                pending['receipt_policy'] = explicit
     executors, cli = _availability_with_cli()
     available = [key for key, info in executors.items() if info["available"]]
     scope = {"conversation_id": conversation} if conversation else {"new_chat_defaults": True}
@@ -2041,6 +2095,9 @@ def context_with_cli(conversation):
             "default_executor": default_exec, "workspace_mode": ws_mode, "default_workspace_mode": default_ws_mode,
             "dsh_options": opts, "dsh_defaults": defaults,
             "global_defaults": {"default_executor": default_exec, "workspace_mode": default_ws_mode,
+                                "codex_transport": transport,
+                                "dsh_receipt":receipt_defaults['global_policy'],
+                                "receipt_revision":receipt_defaults['global_revision'],
                                 "codex": global_codex, "dsh": global_dsh},
             "pending_choice": dict(pending) if pending else None, "executors": executors}, cli
 

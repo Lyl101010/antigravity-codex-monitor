@@ -69,39 +69,17 @@
 .shell .round-pair .reply-card .rich-body :not(pre)>code {color:var(--accent-text,var(--clay));background:var(--clay-soft)}
 
 /* Receipt and watch drawer */
-#inspection-dialog {background:var(--canvas);box-shadow:-6px 0 26px #0001}
-[data-theme=dark] #inspection-dialog {color-scheme:dark}
-#inspection-dialog .iw-top,#inspection-dialog #iw-foot {background:var(--canvas);border-color:var(--border-soft)}
-#inspection-dialog #iw-close {background:var(--surface-warm);color:var(--ink-2);border-color:transparent}
-#inspection-dialog #iw-close:hover {color:var(--ink);background:var(--border)}
-#inspection-dialog .iw-top nav {isolation:isolate;position:relative;width:100%;gap:16px;border-radius:11px}
-#inspection-dialog nav::before {content:"";position:absolute;inset:-2px -3px;border-radius:12px;background:var(--surface-warm);z-index:-1}
-#inspection-dialog .iw-top {border-bottom-color:transparent}
-#inspection-dialog .iw-top nav button[aria-pressed] {flex:1;padding-inline:0;position:relative;border-color:transparent;background:transparent;border-radius:9px;color:var(--ink-2)}
-#inspection-dialog .iw-top nav button[aria-pressed=true] {color:var(--ink)}
-#inspection-dialog .iw-top nav button[aria-pressed=false]:hover {color:var(--ink);background:var(--surface-subtle)}
-#inspection-dialog :is(.iw-choice,.iw-list) {border-radius:14px;background:var(--surface);border-color:transparent;box-shadow:var(--shadow-sm)}
-#inspection-dialog .iw-choice:has(:checked) {background:var(--surface);border-color:var(--clay)}
 #inspection-dialog .iw-list label:hover {background:var(--surface-warm)}
 #inspection-dialog .iw-list input {border-radius:50%;appearance:none;border:1px solid var(--ink-3);background:var(--surface)}
 #inspection-dialog .iw-list input:checked {background:var(--action);border-color:var(--action)}
 #inspection-dialog .iw-list input:checked::after {content:"";display:block;width:4px;height:8px;border:solid var(--on-action);border-width:0 2px 2px 0;transform:translate(4px,1px) rotate(45deg)}
 #inspection-dialog .iw-tags button {border-radius:20px;background:var(--clay-soft);border-color:transparent;color:var(--accent-text,var(--clay))}
-#inspection-dialog section+section,#inspection-dialog details {border-color:var(--border-soft)}
 #inspection-dialog input[type=search] {background:var(--surface-warm);border-color:transparent;border-radius:10px}
 #inspection-dialog :is(input,textarea)::placeholder {color:var(--ink-2)}
 #inspection-dialog .iw-pair input[type=number] {background:var(--surface);border:1px solid var(--border-soft);box-shadow:var(--shadow-sm);color:var(--ink);font-weight:550;border-radius:9px;padding:2px 9px;font-variant-numeric:tabular-nums}
 #inspection-dialog .iw-options summary {font-weight:550}
-#inspection-dialog .iw-hint {background:var(--surface-warm)}
-#inspection-dialog #iw-actions button {border-radius:999px}
-#inspection-dialog #iw-actions button.iw-primary {background:#1558d6;border-color:transparent;color:white;box-shadow:0 2px 5px #1558d625}
 #inspection-dialog #iw-content [data-operation=disable] {background:none;border-color:transparent;color:var(--ink-2);text-decoration:none}
 #inspection-dialog #iw-content [data-operation=disable]:hover {color:var(--ink)}
-#inspection-dialog #iw-actions button.iw-primary:hover:enabled {background:#104ec3}
-#inspection-dialog #iw-actions button.iw-primary:active:enabled {background:#0d43a8}
-#inspection-dialog .iw-top nav::after {content:"";position:absolute;top:0;bottom:0;left:0;width:calc((100% - 32px)/3);border-radius:9px;background:var(--surface);box-shadow:0 1px 4px #0002;z-index:-1}
-#inspection-dialog nav:has(button:nth-child(2)[aria-pressed=true])::after {transform:translateX(calc(100% + 16px))}
-#inspection-dialog nav:has(button:nth-child(3)[aria-pressed=true])::after {transform:translateX(calc(200% + 32px))}
 #inspection-dialog .iw-list label:has(:checked) {background:var(--clay-soft)}
 #inspection-dialog .iw-list em {display:flex;align-items:center;gap:5px}
 #inspection-dialog .iw-list em::before {content:"";width:5px;height:5px;border-radius:50%;background:var(--state-color,var(--ink-3))}
@@ -113,7 +91,6 @@
 
 @media(prefers-reduced-motion:no-preference) {
   #inspection-dialog button,.shell #language-btn,.shell #workspace-btn,.shell #codex-quota-btn {transition:background-color .16s,color .16s,border-color .16s}
-  #inspection-dialog .iw-top nav::after {transition:transform .24s cubic-bezier(.2,.8,.2,1)}
   #inspection-dialog .iw-list input:checked::after {animation:trail-check .18s ease-out}
   .shell details.trace-drawer[open]>.trace-body {animation:trail-in .21s ease-out}
   .shell .trace-body>.step::after {transition:background .15s,box-shadow .15s}
@@ -125,5 +102,4 @@
 @media (forced-colors:active) {
   #inspection-dialog .iw-list input {appearance:auto}
   #inspection-dialog .iw-list input::after {display:none}
-  #inspection-dialog .iw-top nav button[aria-pressed=true] {border-color:Highlight}
 }

@@ -1,4 +1,5 @@
 import { scheduleCapable } from '../dsh-alerts.mjs';
+import { installAutomation } from '../dsh-automation.mjs';
 import { control } from '../dsh-management.mjs';
 import { catalog } from '../dsh-catalog.mjs';
 import { watchSessions } from './sync.mjs';
@@ -9,12 +10,14 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { home, capabilities, installGuard, publish, runNative } from '../dsh-session.mjs';
 
-export async function startBridge(ctx) {
+export async function startBridge(ctx, role='desktop') {
   if (!ctx.on || !ctx.get?.('agents') || !ctx.get('agentPresets') || !ctx.get('workingDirectory')) return;
   installGuard(ctx);
-  await watchSessions(ctx);
+  if(role==='desktop')await watchSessions(ctx);
   await mkdir(home, { recursive: true, mode: 0o700 });
-  const file = join(home, 'bridge.json'),
+  const automation=installAutomation(ctx,role);
+  const instance=automation.instance;
+  const file = join(home,role==='desktop'?'bridge.json':'sdk-bridge.json'),
     key = randomBytes(32);
   const clients = new Set(),
     used = new Set();
@@ -64,7 +67,8 @@ export async function startBridge(ctx) {
       }
       socket.setTimeout(0);
       const action =
-        req.action === 'models'
+        req.action === 'automationReview' ? automation.review(req).then(data=>send({type:'result',data})) :
+        req.action === 'automationEdit' ? automation.edit(req) : req.action === 'models'
           ? catalog({
               get: (key) => ctx.get(key),
               llm: ctx.get('llm'),
@@ -90,7 +94,7 @@ export async function startBridge(ctx) {
   const nativeMove = typeof provider?.locate === 'function' &&
     typeof provider?.acquireWriteLease === 'function' &&
     typeof ctx.get('workspaceRegistry')?.indexHeader === 'function';
-  const info = { ...caps, monitorAlerts:1, monitorSchedule:scheduleCapable(ctx)?1:0, nativeMove, port: server.address().port, key: key.toString('hex') };
+  const info = { ...caps, role, instance, automation:1, monitorAlerts:1, monitorSchedule:scheduleCapable(ctx)?1:0, nativeMove, port: server.address().port, key: key.toString('hex') };
   // Report the generation that actually started, even if a later installer
   // has already replaced the files on disk.
   const revision = basename(dirname(dirname(fileURLToPath(import.meta.url))));

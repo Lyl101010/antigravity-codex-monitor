@@ -46,6 +46,8 @@ from pathlib import Path
 point = sys.argv[1]
 prepare = rec._prepare_boot
 def prepared(*args):
+    if os.environ.get('MONITOR_TEST_ZIP_EPOCH') == '1':
+        os.utime(args[1] / 'server.py', (315504000, 315504000))
     prepare(*args)
     if point == 'prepared':
         os._exit(83)
@@ -132,6 +134,10 @@ class RecoveryTests(unittest.TestCase):
         recovery.startup(self.target)
         self.assertFalse(updates.repair_desktop(self.target))
         self.assertEqual(stamp, self.overlay.stat().st_mtime_ns)
+
+    def test_recovery_reader_accepts_pre_1980_extracted_files(self):
+        with patch.dict(os.environ, MONITOR_TEST_ZIP_EPOCH='1'):
+            self.interrupt('prepared')
 
     def test_kill_during_copy_and_reload_real_mcp(self):
         self.interrupt('server.py')
@@ -572,7 +578,7 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(recovery, '_complete', side_effect=PermissionError('watcher')):
             with self.assertRaises(PermissionError):
                 self.reinstall()
-        self.assertEqual(updates.installed_version(self.target), '2.8.9')
+        self.assertEqual(updates.installed_version(self.target), '2.8.10')
         self.assertEqual(recovery.startup(self.target), 'resumed')
         self.check()
 

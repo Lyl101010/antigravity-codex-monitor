@@ -175,11 +175,14 @@ export function apply(ctx) {
                                 _, stderr = host.communicate(timeout=5)
                     self.assertEqual(host.returncode, 0, stderr.decode("utf8", "replace"))
                     rows = [json.loads(line) for line in (project / "rows.jsonl").read_text("utf8").splitlines()]
-                    self.assertTrue(any(row["sessionId"] == second and not row["blank"] and Path(row["cwd"]) == project
-                                        for row in rows), stderr.decode("utf8", "replace"))
+                    # macOS can report /private/var for a project opened through /var.
+                    current = [(row["blank"], row["cwd"]) for row in rows if row["sessionId"] == second]
+                    self.assertTrue(any(not blank and cwd and project.samefile(cwd) for blank, cwd in current),
+                                    (current, str(project), stderr.decode("utf8", "replace")))
                     registry = json.loads((dsh_groups.home() / "storages/workspace.json").read_text("utf8"))
                     groups = [group for group in registry["tables"]["workspaces"].values() if session in group["sessionIds"]]
-                    self.assertEqual([(Path(g["path"]), g["title"]) for g in groups], [(project, "派单校验 🌲")])
+                    self.assertEqual([g["title"] for g in groups], ["派单校验 🌲"])
+                    self.assertTrue(project.samefile(groups[0]["path"]))
                     self.assertIn(second, groups[0]["sessionIds"], stderr.decode("utf8", "replace"))
                     self.assertEqual(list(pending.glob("*.json")), [])
             finally:
