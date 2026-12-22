@@ -151,12 +151,14 @@ type DashboardState = {
   dsh_defaults?: DshOptions;
   dsh_options?: DshOptions;
   global_defaults?: {
+    dsh_receipt?: 'normal' | 'silent';
+    receipt_revision?: number;
     default_executor: 'ask' | Executor;
     workspace_mode: WorkspaceMode;
     codex: { policy: 'inherit_only' | 'allow_override'; model: string | null; effort: string | null; speed: CodexSpeed };
     dsh: { policy: 'inherit_only' | 'allow_override'; model: string | null; effort: string | null; allow_subagents: boolean };
   };
-  pending_choice?: { dispatch_id: string; prompt: string; followup_mode?: FollowupMode; cwd?: string; mode?: string; effort?: string; requested_codex_model?: string | null; codex_speed?: CodexSpeed | null } | null;
+  pending_choice?: { dispatch_id: string; prompt: string; receipt_policy?: 'normal' | 'silent'; followup_mode?: FollowupMode; cwd?: string; mode?: string; effort?: string; requested_codex_model?: string | null; codex_speed?: CodexSpeed | null } | null;
   executors?: Availability;
   generated_at?: string;
   server_time_ms?: number;
@@ -173,7 +175,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 const isWebMode = window.parent === window;
 let demoMode = false;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.9' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.10' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -218,6 +220,7 @@ type QuestionDraft = {address: QuestionAddress; question?: PendingQuestion; answ
   sending: boolean; error: string; receipt?: QuestionReceipt};
 const questionDrafts = new Map<string, QuestionDraft>();
 let choiceSpeedDraft: {dispatchId: string; fast: boolean} | undefined;
+let pendingReceipt: {owner:string; id:string; value:string} | undefined;
 const editorPositions = new Map<string, {editor: string; start: number; end: number; direction: HTMLTextAreaElement['selectionDirection']}>();
 
 let state: DashboardState =
@@ -1401,6 +1404,45 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const waiting = !!pending && bound;
   const sendingTo = pending && confirmingDispatches.get(pending.dispatch_id);
   const verifying = !!pending && choiceChecks.has(pending.dispatch_id);
+  const nextReceipt = document.getElementById('route-receipt') as HTMLButtonElement | null;
+  const pref = state.dsh_inspection?.preferences;
+  const effectiveReceipt = pref?.next_policy || pref?.policy || state.global_defaults?.dsh_receipt || 'normal';
+  const silent = effectiveReceipt === 'silent';
+  const normalLabel = language==='en' ? 'Normal' : '正常通知';
+  const silentLabel = language==='en' ? 'Silent' : '静默完成';
+  if (nextReceipt) {
+    nextReceipt.hidden = !inspectOwner || !showRoute || route!=='dsh' || !state.global_defaults?.dsh_receipt;
+    nextReceipt.disabled = choiceBusy;
+    nextReceipt.dataset.silent = String(silent);
+    nextReceipt.querySelector('span')!.textContent = language==='en' ? (silent?'Silent':'Receipts') : (silent?'静默':'回执');
+    nextReceipt.title = (language==='en'?'Next DSH receipt · ':'下一单 DSH 回执 · ')+(silent?silentLabel:normalLabel);
+    nextReceipt.setAttribute('aria-label',nextReceipt.title);
+    nextReceipt.onclick = () => openInspection(0,'',nextReceipt,true);
+  }
+  if (!pending || pendingReceipt?.owner !== owner || pendingReceipt?.id !== pending.dispatch_id) pendingReceipt=undefined;
+  const picker = document.getElementById('pending-receipt-value') as HTMLSelectElement | null;
+  if (picker) {
+    const visible = !!(waiting && inspectOwner && !requested && available.includes('dsh') && state.global_defaults?.dsh_receipt);
+    document.getElementById('pending-receipt')!.hidden = !visible;
+    const timer = pending?.followup_mode==='timer';
+    const needsEvents = timer && pref?.next_policy==='silent';
+    picker.options[0].textContent = (language==='en'?'Inherit · ':'继承 · ')+
+      (silent && (!timer || needsEvents) ? silentLabel : normalLabel);
+    picker.querySelector<HTMLOptionElement>('option[value=silent]')!.disabled = timer;
+    picker.value = pending?.receipt_policy || pendingReceipt?.value || '';
+    picker.disabled = !visible || choiceBusy || !!sendingTo || verifying || !!pending?.receipt_policy;
+    picker.onchange = () => {
+      if (owner && pending) pendingReceipt = {owner,id:pending.dispatch_id,value:picker.value};
+      render();
+    };
+    const hint = document.getElementById('pending-receipt-hint')!;
+    hint.hidden = !visible || !(pref?.next_policy && picker.value || pending?.receipt_policy || timer && silent);
+    hint.textContent = timer && silent && !picker.value ? (needsEvents ?
+      (language==='en'?'Silent needs App events. Choose Normal for this task to continue.':'静默需要 App 事件。请选择本单正常通知后继续。') :
+      (language==='en'?'Timer follow-up keeps normal delivery.':'定时检查仍按正常方式跟进。')) : pref?.next_policy ?
+      (language==='en'?'This choice overrides and consumes the next DSH setting.':'本单指定优先，派给 DSH 后清除下一单设置。') :
+      (language==='en'?'Receipt specified by this dispatch.':'派单已指定回执方式。');
+  }
   (document.getElementById('cancel-pending') as HTMLButtonElement).disabled = !waiting || choiceBusy || !!sendingTo || verifying;
   if (!pending) deferredDispatch = '';
   const show = waiting && !sendingTo && !verifying && deferredDispatch !== pending!.dispatch_id;
@@ -1419,7 +1461,8 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     const key = (btn.dataset.pick || btn.dataset.routePick) as Executor;
     const info = state.executors?.[key];
     btn.disabled = !bound || choiceBusy || !!(btn.dataset.pick && (sendingTo || verifying))
-      || info?.available === false || !!(btn.dataset.pick === 'dsh' && requested);
+      || info?.available === false || !!(btn.dataset.pick === 'dsh' && (requested ||
+          (pending?.followup_mode==='timer' && pref?.next_policy==='silent' && picker && !picker.value)));
     if (btn.dataset.routePick) {
       btn.setAttribute('aria-pressed', String(route === key));
       btn.dataset.unavailable = String(info?.available === false);
@@ -1473,8 +1516,10 @@ async function confirmDispatch(executor: Executor): Promise<void> {
   try {
     const response = await app.callServerTool({name:'confirm_monitor_dispatch', arguments:{
       dispatch_id:id, executor, conversation_id:conversation, ...speed, ...preference,
+      ...(executor==='dsh' && !pending.receipt_policy && pendingReceipt?.owner===conversation &&
+          pendingReceipt.id===id && pendingReceipt.value ? {dsh_receipt:pendingReceipt.value} : {}),
       ...(conversation === hostConversation && hostCatalogCwd ? {cwd:hostCatalogCwd} : {}),
-    }});
+    }}, {timeout:260000});
     const data = response.structuredContent;
     if (response.isError || !isDashboardState(data) || data.conversation_id !== conversation
         || data.focus_dispatch_id !== id || data.pending_choice?.dispatch_id === id) {
@@ -1532,7 +1577,7 @@ async function submitSetting(name: string, args: Record<string, unknown>, saved?
   try {
     const callArgs = { ...args, ...(conversation ? {conversation_id: conversation} : {}),
       ...(conversation && conversation === hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}) };
-    const res = await app.callServerTool({ name, arguments: callArgs });
+    const res = await app.callServerTool({ name, arguments: callArgs },args.dsh_receipt?{timeout:260000}:undefined);
     if (request !== settingRequest || conversation !== state.conversation_id) return false;
     const result = res.structuredContent;
     const data = defaults && !conversation && result && typeof result === 'object'
@@ -3162,7 +3207,8 @@ let toolbarModelExecutor: Executor = 'codex';
 let dialogModelExecutor: Executor = 'codex';
 let dialogGlobalDefaults = false;
 let openModelSettingsFn: ((executor: Executor, pending?: string, empty?: boolean, globalDefaults?: boolean) => void) | null = null;
-type DefaultsDraft = { default_executor?: 'ask' | Executor; workspace_mode?: WorkspaceMode; codex_speed?: CodexSpeed };
+type DefaultsDraft = { default_executor?: 'ask' | Executor; workspace_mode?: WorkspaceMode; codex_speed?: CodexSpeed;
+  dsh_receipt?: 'normal'|'silent'; receipt_revision?: number };
 let defaultsDraft: DefaultsDraft = {};
 
 function emptyModelExecutors(): Executor[] {
@@ -3684,6 +3730,12 @@ function syncDefaultsDialog(): void {
   const curExec = defaultsDraft.default_executor ?? g?.default_executor ?? state.default_executor ?? 'ask';
   const curWs = defaultsDraft.workspace_mode ?? g?.workspace_mode ?? state.default_workspace_mode ?? 'worktree';
   const curSpeed = defaultsDraft.codex_speed ?? g?.codex?.speed ?? 'inherit';
+  const section = document.getElementById('defaults-receipts');
+  if (section) section.hidden = !g?.dsh_receipt;
+  for(const b of dialog.querySelectorAll<HTMLButtonElement>('[data-default-receipt]')){
+    b.setAttribute('aria-pressed',String(b.dataset.defaultReceipt===(defaultsDraft.dsh_receipt??g?.dsh_receipt)));
+    b.disabled=choiceBusy;
+  }
   for (const btn of dialog.querySelectorAll<HTMLButtonElement>('[data-default-exec]')) {
     const val = btn.dataset.defaultExec!;
     btn.setAttribute('aria-pressed', String(val === curExec));
@@ -3735,6 +3787,13 @@ function wireDefaultsDialog(): void {
   };
   dialog.addEventListener('click', event => {
     const target = event.target as Element;
+    const receiptBtn = target.closest<HTMLButtonElement>('[data-default-receipt]');
+    if(receiptBtn && !receiptBtn.disabled){
+      defaultsDraft.dsh_receipt=receiptBtn.dataset.defaultReceipt as 'normal'|'silent';
+      defaultsDraft.receipt_revision ??= state.global_defaults?.receipt_revision;
+      syncDefaultsDialog();
+      return;
+    }
     const execBtn = target.closest<HTMLButtonElement>('[data-default-exec]');
     if (execBtn && !execBtn.disabled) {
       defaultsDraft.default_executor = execBtn.dataset.defaultExec as 'ask' | Executor;
@@ -3771,6 +3830,10 @@ function wireDefaultsDialog(): void {
       const savedWs = g?.workspace_mode ?? state.default_workspace_mode ?? 'worktree';
       const savedSpeed = g?.codex?.speed ?? 'inherit';
       const globalChanges: Record<string, unknown> = {};
+      if(defaultsDraft.dsh_receipt && defaultsDraft.dsh_receipt!==g?.dsh_receipt){
+        globalChanges.dsh_receipt=defaultsDraft.dsh_receipt;
+        globalChanges.receipt_revision=defaultsDraft.receipt_revision;
+      }
       if (defaultsDraft.default_executor && defaultsDraft.default_executor !== savedExec) {
         globalChanges.default_executor = defaultsDraft.default_executor;
       }

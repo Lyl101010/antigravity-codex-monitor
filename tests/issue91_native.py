@@ -17,17 +17,25 @@ import followup_hook
 import routing
 
 
-def run(minutes=0, turn=False, accelerate=False):
+def run(minutes=0, turn=False, accelerate=False, preset=''):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory, \
             ThreadingHTTPServer(("127.0.0.1",0),MockDshMessagesHandler) as peer:
         root = Path(directory).resolve()
         peer.requests = []
         def answer(server,request):
-            print("MODEL", [t.get("name") for t in request.get("tools",[])],flush=True)
+            names = [t.get("name") for t in request.get("tools",[])]
+            print("MODEL", names,flush=True)
+            if not turn:
+                assert sorted(names) == ['monitor_status', 'notify_commander']
             n = len(server.requests)+(1 if turn else 0)
             if n==1:
                 return dict(tool_use=dict(id='check',name='monitor_status',input={}))
             if n==2:
+                if turn and preset == 'ptc':
+                    assert 'run_code' in names and 'notify_commander' not in names
+                    return dict(tool_use=dict(id='notify',name='run_code',input={
+                        'code':'inspect(await tools.notify_commander({message:"offline fixture failed"}))',
+                        'description':'Verify scoped notification binding'}))
                 return dict(tool_use=dict(id='notify',name='notify_commander',input={'message':'offline fixture failed'}))
             return 'OK'
         peer.on_stream=answer
@@ -54,7 +62,7 @@ def run(minutes=0, turn=False, accelerate=False):
         if (run)""").replace('const ok = !run.invalid',"""console.error('end',event.data.reason?.kind);
       const ok = !run.invalid""")
                     f.write_text(js,encoding='utf-8')
-                req=dict(action='monitor_watch',watchId='a'*32,cwd=str(root),request='monitor-test',
+                req=dict(action='monitor_watch',agent=preset,watchId='a'*32,cwd=str(root),request='monitor-test',
                          sandbox='read-only',permission='read-only',model=None,effort='low',noSubagents=True)
                 if turn:
                     req.update(action='run',notifyTurn=True,prompt='Report the observed problem.',attempt='a')
@@ -110,9 +118,11 @@ def run(minutes=0, turn=False, accelerate=False):
                             version+=1
                             lease(action,version)
                         if turn:
-                            assert 'monitor_alert' in seen and 'final' in seen
+                            assert seen.count('monitor_alert') == 1 and 'final' in seen
                         else:
                             assert seen.count('watch_ack')==5 and (not minutes or 'watch_end' in seen)
+                            if minutes:
+                                assert seen.count('watch_alert') == 1
                         assert proc.wait(timeout=8)==0
                     finally:
                         if proc.poll() is None:
@@ -123,4 +133,5 @@ def run(minutes=0, turn=False, accelerate=False):
 
 if __name__=='__main__':
     import sys
-    run(minutes=5 if 'live' in sys.argv else 1 if 'quick' in sys.argv else 0,turn='turn' in sys.argv,accelerate='quick' in sys.argv)
+    run(minutes=5 if 'live' in sys.argv else 1 if 'quick' in sys.argv else 0,turn='turn' in sys.argv,
+        accelerate='quick' in sys.argv,preset=next((p for p in ['standard','ptc'] if p in sys.argv), ''))

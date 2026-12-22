@@ -336,12 +336,15 @@ def prepare(job, trace, private, env, *, action="run"):
         body["checkoutSwitch"] = switch
     if opts.get("mode") == "goal" and action == "run":
         body["goal"] = dict(rounds=opts["rounds"], dir=str(private), resume_goal=opts.get("resume_goal"))
+    if action=="run" and not body.get("goal"):
+        import dsh_automation
+        host=dsh_automation.prepare(job,body,host)
     if host:
         body["host"] = host
         args = [sys._base_executable, "-I", __file__]
     else:
         args = sdk_args(env, cwd)
-    trace.update(transport_kind="dsh_desktop" if host else "dsh_sdk_preset", dsh_delivery="prepared")
+    trace.update(transport_kind="dsh_desktop" if host and host.get('role')!='sdk' else "dsh_sdk_preset", dsh_delivery="prepared")
     return args, json.dumps(body, ensure_ascii=False).encode()
 
 

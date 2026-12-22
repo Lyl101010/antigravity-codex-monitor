@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md) · [🎮 在线交互试玩（免安装）](https://lyl101010.github.io/antigravity-codex-monitor/)
 
-[![Version](https://img.shields.io/badge/version-2.8.9-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.10-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#快速安装新用户)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#快速安装新用户)
 [![Windows、macOS 和 Linux 验证](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -309,23 +309,21 @@ python install.py uninstall
 
 ### DSH 静默回执与异常提醒
 
-在当前对话面板右上角打开 **⋯ → DSH 回执与巡检**。也可以点铃铛或时钟进入。回执页选择“静默完成”，点击保存并在本机确认。设置仅对当前聊天的新 DSH 派单生效，单笔明确指定的设置优先。正在执行的任务和 Codex 不变。续派默认继承父单，可在“回复并继续”单独改选。
+选中 DSH 后，点派单栏的铃铛可以只设置下一单。在 **⋯ → DSH 回执与定时** 里可以设置当前聊天，或选择跟随全局。全局回执在“新对话默认配置”里，影响所有选择跟随的聊天，包括已有聊天。保存时需在本机确认。旧版已保存的聊天选择会保留。
 
-在“巡检计划”中启用本对话的桌面巡检，选中任务后填写检查间隔、授权时长和可选的无更新阈值。点击“创建巡检”并核对本机确认窗口。单笔任务的更多菜单也能预选目标。计划运行后可修改、暂停、恢复或停止。“提醒记录”显示最近 8 条。关闭抽屉不会停止计划。
+待确认派单可以单独选择回执。单笔明确值优先，其次是下一单、当前聊天、全局默认，未设置时正常通知。即使单笔明确指定，成功派给 DSH 后也会清除匹配的下一单设置。取消、派单失败、重试、Codex 和续派不消耗它。运行中的任务不变。续派继承父单，可在“回复并继续”单独改选。静默需要 App 事件服务，定时检查仍按原方式跟进。
 
-新参数默认关闭。反重力 App 已启用全局 Monitor Sidecar 并选定 DSH 后，可以要求“这单正常完成时保持安静，有问题再提醒我”。`receipt_policy="silent"` 只跳过普通成功唤醒，保留结果、追问、审批、失败与 Goal 报告。续派继承静默设置，可用 `normal` 恢复。单轮异常提醒需另选 `notify_mode="turn"` 并在本机确认。
+在「通知与定时」里查看当前聊天绑定的 DSH 会话、实际宿主、预设和计划。全局或聊天可设置主动通知默认值。会话可以继承、允许或禁止。禁止优先于允许。撤销后待发提醒失效，定时计划仍会运行并消耗额度，请在同一页暂停或停止。
 
-定时巡检默认仅查看同一聊天内 1 至 5 笔指定任务的编号、状态和更新时间。默认每 5 分钟检查一次，持续 2 小时，最长 24 小时。只作诊断，使用 DSH 额度。巡检面板可暂停、恢复或停止。SDK 预览需在 Monitor 和 Sidecar 的启动环境显式设置 `ANTIGRAVITY_MONITOR_WATCH_SDK=1`，并由本机提供 DSH 自己的认证。桌面巡检默认关闭。面板授权不修改 MCP 配置。若启动环境已设置 `ANTIGRAVITY_MONITOR_WATCH_DESKTOP`，沿用该配置，1 表示启用，0 表示停用。保持受支持的 DSH 桌面端在线。不要把密钥发给模型。缺少确认窗口、事件通道或受支持的运行时会拒绝启用。
+删除原聊天前，请先停止不再需要的计划。事件服务确认本机聊天索引、会话数据库和聊天目录持续缺失至少一分钟后，会撤销该聊天的通知授权并清除待发正文。暂时离线或只有索引缺失时不会清理。消息不会转交给其他聊天。复制会话或打开侧边会话不会继承原会话的计划管理权限。
 
-例如，先在当前聊天派一单，选择 DSH。再说“让 DSH 每 5 分钟检查任务 A，持续一小时。失败、中止或运行中 15 分钟无更新时提醒我，其他时候保持安静。” 核对本机确认窗口中的任务编号和时限。可续派修改对象、周期或无更新阈值。巡检不扫描聊天全文、不操作外部程序，也不会替你批准操作。任务更新时间只用于提示可能停滞。
+可以直接说「每五分钟检查这个项目的训练日志，连续两次失败才提醒我，训练结束就停止」。普通 DSH 会话用原生 `schedule_create` 创建指向 `this_session` 的计划。使用 `schedule_list`、`schedule_view` 和 `schedule_edit` 查询或修改本会话的计划。编辑需要最新版本。要求 DSH 读回任务编号和下次触发时间。只让它访问已批准的目录，不要在提示词中放凭据。
 
-工具参数为 `mode="read-only"`、`dsh_mode="normal"`、`receipt_policy="silent"`、`notify_mode="watch"` 和 `watch_request={"action":"create","dispatches":["A"],"interval_minutes":5,"duration_minutes":60,"stale_minutes":15}`。将 A 替换为实际派单编号。无更新提醒默认关闭，用 0 关闭。每个聊天同时限一个计划。续派修改时带上最新 `watch_revision` 和 `action="update"`，延长时限需重新创建。
+`notify_mode="session"` 请求在本机确认跨回合提醒，含定时回合。省略则继承已有权限。`turn` 只允许一轮，`off` 只关闭本轮。默认只核查，允许处理也受用户已有权限限制。描述通知条件时，可要求调用 `notify_commander`。默认 `info` 只记录，`warning` 和 `error` 请求唤醒。`delivery="wake"` 或 `"record"` 可以单独指定。事件服务只向原聊天发固定提示，正文保存在受限附件里。请将内容作为待核查的外部信息。
 
-打开“进展、日志与异常处置”，可按需让 DSH 对照任务目标、最近进展及结果片段，判断偏离目标、重复失败等问题。可以单独检查训练、构建或流水线输出的本地日志。每次最多 3 个 UTF-8 文本文件，每个只取末尾最多 12 行、1200 字符。仅选择允许发送给 DSH 的非敏感数据。文件被替换后需重新确认。扩展模式支持同一聊天最多 12 笔任务、最长 7 天。
+桌面端和常驻 SDK 的计划分库存储。原宿主离线时请恢复该宿主，避免重复建计划。SDK 使用原有 DSH 凭据配置，需支持原生 Schedule 和 Node SQLite。常驻调度与通知使用本机 DSH 目录下的 `antigravity-monitor`。已有只读巡检可暂停、恢复、修改和停止，不能延长原到期时间。迁移时先暂停并确认停投，在普通会话核对权限、创建并读回新计划，再停止旧巡检。若创建时连接中断，请在「通知与定时」展开对应会话，选择「核对创建结果」。核对原生编号后再关联，避免重复创建。
 
-默认由原聊天核查并诊断。选择“允许原对话核实后纠偏或续派”后，反重力可在已有用户授权内调整任务或重新派单。巡检本身只读，原有审批仍然生效。
-
-在 `watch_request` 中可选用 `include_progress: true`、`review`（最多 400 字）、`logs`（绝对路径数组，支持 .log、.txt、.csv、.json、.jsonl）、`response: "supervise"` 或 `extended: true`。只看日志时传 `dispatches: []`。修改时省略字段沿用旧值，传 `logs: []` 取消日志，`response: "diagnose"` 恢复只诊断。停止、暂停或到期后不再读取。SDK 可用独立的 `DEEPSEEK_API_KEY`，或在两个进程中明确开启 `ANTIGRAVITY_MONITOR_DSH_STORED_AUTH=1`，由 DSH 原生凭据提供程序认证。
+降级前，在插件包目录使用相同的 DSH_HOME 和 CODEX_HOME 执行 `python plugin/dsh_automation.py status`。核对清单、先暂停旧巡检。确认希望暂停全部受管计划并撤销通知后执行 `python plugin/dsh_automation.py pause-and-revoke`。失败时先恢复原宿主并核对未确认项。重新升级后用 `enable-host` 解除停用，计划和授权须分别手动恢复。
 
 ## 背后是怎么跑的？
 

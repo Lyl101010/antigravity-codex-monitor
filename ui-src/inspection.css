@@ -1,4 +1,16 @@
 #more-menu #inspection-entry {display:flex;align-items:center;white-space:nowrap;gap:7px}
+#route-receipt:not([hidden]){display:inline-flex;align-items:center;justify-content:center;justify-self:start;gap:4px;flex:none;min-height:26px;min-width:26px;padding:3px 5px;border:1px solid var(--border);background:var(--surface);color:var(--ink-2);border-radius:8px;font:12px var(--sans);cursor:pointer}
+#route-receipt svg{height:15px;width:15px}
+#route-receipt[data-silent=true]{position:relative;color:var(--clay);background:var(--surface-warm)}
+#route-receipt[data-silent=true] svg{opacity:.55}
+#route-receipt[data-silent=true]::after{content:'';width:18px;height:1.5px;transform:rotate(-45deg);background:currentColor;position:absolute;left:4px;align-self:center}
+@media(max-width:780px){#route-receipt{order:3;grid-column:2;grid-row:2}#route-receipt span{display:none}}
+#pending-receipt{flex-wrap:wrap;justify-content:space-between;margin:8px 0}
+#pending-receipt select{max-width:100%;min-height:32px;padding:5px 8px}
+#pending-receipt[hidden],#defaults-receipts[hidden],#pending-receipt-hint[hidden]{display:none!important}
+#inspection-dialog .iw-scope{display:flex;gap:6px;margin-bottom:14px}
+#inspection-dialog .iw-scope button{flex:1;font:inherit}
+#inspection-dialog .iw-scope [aria-pressed=true]{background:var(--surface-warm);border-color:var(--clay);color:var(--ink)}
 #more-wrap:has(#inspection-entry:not([hidden])){display:block}
 #inspection-entry small{margin-left:auto;font-size:11px;color:var(--clay);overflow:hidden;text-overflow:ellipsis}
 #followup-help {position:relative}
@@ -17,6 +29,12 @@
 #inspection-dialog button:hover:enabled{background:var(--surface-warm)}
 #inspection-dialog :disabled{opacity:.55;cursor:default}
 #inspection-dialog :is(h2,h3,p){margin:0}
+#iw-content .iw-session{padding-block:12px;border-top:1px solid var(--border)}
+#iw-content .iw-session :is(select,textarea){width:100%;max-width:100%;margin-block:5px}
+#iw-content .iw-session textarea{display:block;min-height:66px;resize:vertical;background:var(--surface);font:inherit;color:inherit;border:1px solid var(--border);border-radius:8px;padding:8px}
+#iw-content .iw-session button{margin:4px 6px 2px 0}
+#iw-content .iw-session summary{cursor:pointer;font-weight:600;overflow-wrap:anywhere}
+#iw-content .iw-session p{margin-block:5px;white-space:pre-wrap}
 #inspection-dialog h2{font:600 17px/1.5 var(--sans)}
 #inspection-dialog h3{font-size:14px}
 #inspection-dialog :is(small,p){color:var(--ink-2);font-size:12px}

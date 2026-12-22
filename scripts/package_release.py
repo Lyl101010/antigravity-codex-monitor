@@ -16,6 +16,8 @@ HELPERS = {"plugin/install_recovery.py", "plugin/mcp_handoff.py", "plugin/monito
 
 WATCH_FILES = {"plugin/dsh_watch.py", "plugin/dsh_alerts.py", "plugin/dsh-watch.yml",
                "plugin/scripts/dsh-alerts.mjs"}
+SESSION_FILES = {"plugin/dsh_automation.py","plugin/dsh-resident.yml","plugin/scripts/dsh-automation.mjs",
+                 "plugin/scripts/dsh-storage.mjs","plugin/scripts/dsh-resident.mjs"}
 
 
 def package_tree(root, archive, prefix):
@@ -23,6 +25,8 @@ def package_tree(root, archive, prefix):
     # modules, never arbitrary untracked files or local MCP configuration.
     raw = subprocess.check_output(["git", "ls-files", "-z", "--", *INPUTS], cwd=root)
     names = set(raw.decode().strip("\0").split("\0")) | HELPERS
+    if tuple(map(int, json.loads((root / "plugin/plugin.json").read_bytes())["version"].split("."))) >= (2, 8, 10):
+        names |= SESSION_FILES
     if tuple(map(int, json.loads((root / "plugin/plugin.json").read_bytes())["version"].split("."))) >= (2, 8, 9):
         names |= WATCH_FILES
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
@@ -30,7 +34,8 @@ def package_tree(root, archive, prefix):
             path = root / name
             if path.is_symlink() or path.resolve() != path or not path.is_file():
                 raise ValueError(f"Invalid package input: {name}")
-            info = zipfile.ZipInfo(prefix + name)
+            # Leave room for timezone conversion by Windows ZIP extractors.
+            info = zipfile.ZipInfo(prefix + name, date_time=(2000, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             mode = 0o755 if name.endswith(".sh") else 0o644
             info.external_attr = (stat.S_IFREG | mode) << 16
@@ -73,6 +78,8 @@ def main():
                 required = HELPERS | {"plugin/dispatch_worker.py", "plugin/ui/app.html", "plugin/messages.en.json"}
                 if tuple(map(int, manifest["version"].split("."))) >= (2, 8, 9):
                     required |= WATCH_FILES
+                if tuple(map(int, manifest["version"].split("."))) >= (2, 8, 10):
+                    required |= SESSION_FILES
                 for rel in required:
                     if not bundle.getinfo(prefix + rel).file_size:
                         raise ValueError(f"Missing release file: {rel}")

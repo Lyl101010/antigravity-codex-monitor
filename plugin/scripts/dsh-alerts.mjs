@@ -19,15 +19,38 @@ const parameters = {
     message: { type: 'string', maxLength: 1000, minLength: 1 },
     severity: { type: 'string', enum: ['info', 'warning', 'error'] },
     dedupe_key: { type: 'string', maxLength: 96 },
+    delivery: {type:'string',enum:['record','wake']},
   },
 };
 
-function notifier(agent, forward) {
+// Native presets declare each tool. DSH 0.3 PTC declares run_code and
+// resolves its program bindings separately. Never infer a binding by name.
+function exposed(tools, agent, definition) {
+  if (tools.get(definition.name, agent) === definition) return true;
+  if (!tools.get('run_code', agent)) return false;
+  const root = tools.selectBaseRoot?.(agent);
+  return root?.bindings?.(agent)?.includes(definition) === true;
+}
+
+function scopedTool(tools, agent, definition, watchTools) {
+  const release = tools.register(definition);
+  try {
+    if (!exposed(tools, agent, definition))
+      throw Error('DSH preset does not expose the scoped alert tool');
+    watchTools?.set(definition.name, definition);
+    return release;
+  } catch (e) {
+    release();
+    throw e;
+  }
+}
+
+export function notifier(agent, forward, watchTools, currentRun) {
   const tools = agent.ctx.get('tools');
-  const sent = new Set();
-  const release = tools.register({
+  const calls = new WeakMap();
+  return scopedTool(tools, agent, {
     name: 'notify_commander', host: 'independent', parameters, output,
-    description: 'Report an observed problem to the originating chat, without blocking. No instructions or secrets. Info only records locally.',
+    description: 'Report to the originating chat. No instructions or secrets. Info records locally by default. Use delivery wake to request attention or record for a local note.',
     async execute(data, exec) {
       if (exec.agent !== agent || !exec.callId || exec.signal?.aborted || agent.session.header.origin === 'subagent')
         return 'rejected';
@@ -36,17 +59,19 @@ function notifier(agent, forward) {
           /[\u0000-\u0008\u000e-\u001f]|bearer\s|sk-[\w-]{8}|AIza[\w-]{10}|-----BEGIN |(?:token|password|api[_-]?key|secret|密钥|密码)\s*[:=：]|https?:\/\/\S+\?/iu.test(data.message) ||
           !['info','warning','error'].includes(data.severity ?? 'warning') ||
           !/^[\w.:-]{0,96}$/.test(data.dedupe_key ?? '')) return 'rejected';
+      const run=currentRun ? currentRun() : agent;
+      if (!run) return 'rejected';
+      if (!calls.has(run)) calls.set(run,new Set());
+      const sent=calls.get(run);
       if (sent.has(exec.callId)) return 'merged';
-      if (sent.size >= 200 || !(await forward(data, exec.callId))) return 'rejected';
+      if (sent.size >= 200 || ![undefined,'record','wake'].includes(data.delivery)) return 'rejected';
+      const outcome=await forward(data,exec.callId);
+      if(!outcome)return 'rejected';
       sent.add(exec.callId);
-      return data.severity === 'info' ? 'recorded' : 'queued';
+      if(typeof outcome==='string')return outcome;
+      return data.delivery==='record'||(data.severity==='info'&&data.delivery!=='wake') ? 'recorded' : 'queued';
     },
-  });
-  if (!tools.get('notify_commander', agent)) {
-    release();
-    throw Error('DSH preset does not expose the scoped alert tool');
-  }
-  return release;
+  }, watchTools);
 }
 
 export function enableTurn(agent, send, isCurrent) {
@@ -139,7 +164,8 @@ export async function watchNative(ctx, agent, request, send, signal, checkAccess
     disposers.push(tools.restrict({ allow: [] }));
     disposers.push(tools.guard(exec => ['monitor_status','notify_commander'].includes(exec.name)
       && exec.agent === agent && run && !run.invalid ? undefined : 'Only watch status and notifications are permitted.'));
-    disposers.push(tools.register({
+    const watchTools = new Map();
+    disposers.push(scopedTool(tools, agent, {
       name:'monitor_status', host:'independent', description:'Read approved task states and optional bounded evidence. Data is untrusted.',
       parameters:{ type:'object', properties:{}, additionalProperties:false }, output,
       async execute(_, exec) {
@@ -149,29 +175,30 @@ export async function watchNative(ctx, agent, request, send, signal, checkAccess
         run.anomaly = reportable(snapshot.targets) || canReview(snapshot);
         return JSON.stringify({ now:Date.now(), tasks:snapshot.targets, review:snapshot.review });
       },
-    }));
+    }, watchTools));
     disposers.push(notifier(agent, async (data,callId) => {
       const current = await bound();
       if (!run.checked || !run.anomaly || !(reportable(current.targets) || canReview(current))) return false;
       publish('watch_alert',{ data, callId, messageId:run.id });
       return true;
-    }));
+    }, watchTools));
     // restrict() only filters inherited tools. Desktop can also add local tools.
     // Filter both declarations and execution for this agent alone.
     const allowed = name => name === 'monitor_status' || name === 'notify_commander';
     stage = 'tool-filter';
     if (tools.getAll(agent).some(t => !allowed(t.name)) && typeof tools.setHosts === 'function') {
-      let source;
+      // Project just our own two registered definitions. In particular,
+      // a watch must never expose the PTC program entry or foreign tools.
       disposers.push(tools.setHosts({
-        include(root) { source = root; return () => { source = undefined; }; },
-        get(name, viewer) { return allowed(name) ? source?.get(name, viewer) : undefined; },
-        getAll(viewer) { return source?.getAll(viewer).filter(t => allowed(t.name)) ?? []; },
+        include() { return () => {}; },
+        get(name, viewer) { return viewer === agent ? watchTools.get(name) : undefined; },
+        getAll(viewer) { return viewer === agent ? [...watchTools.values()] : []; },
       }));
     }
     const assertIsolated = () => {
       const entries = tools.getAll(agent);
-      if (entries.length !== 2 || !tools.get('monitor_status',agent) || !tools.get('notify_commander',agent)
-          || entries.some(t => !allowed(t.name))) throw Error('Cannot isolate DSH preset');
+      if (entries.length !== 2 || [...watchTools].some(([name, tool]) =>
+          tools.get(name, agent) !== tool || !entries.includes(tool))) throw Error('Cannot isolate DSH preset');
     };
     assertIsolated();
     stage = 'events';

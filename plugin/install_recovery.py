@@ -325,7 +325,9 @@ def _prepare_boot(root, staged, plan, reverse, undo):
     shutil.copytree(staged / '_yaml', folder / '_yaml', ignore=shutil.ignore_patterns('__pycache__'))
     # Host discovery must never see a second unpacked manifest here.
     # This image is independent of which live file replacement got interrupted.
-    with zipfile.ZipFile(folder / "reader.zip", "x", zipfile.ZIP_DEFLATED) as reader:
+    # Extraction in a different time zone can move a DOS epoch timestamp
+    # into 1979. Clamp the reader's metadata without changing source files.
+    with zipfile.ZipFile(folder / "reader.zip", "x", zipfile.ZIP_DEFLATED, strict_timestamps=False) as reader:
         for path in staged.rglob("*"):
             rel = path.relative_to(staged)
             if path.is_file() and rel.parts[0] not in ("desktop-bridge", "mcp_config.json") and "__pycache__" not in rel.parts:

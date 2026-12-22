@@ -395,7 +395,7 @@ def panel(owner):
         return {}
     with routing.connection() as db:
         pref = preferences(db,owner)
-        saved = {'preferences':pref,'watch':None,'alerts':[]} if pref['revision'] else None
+        saved = {'preferences':pref,'watch':None,'alerts':[]} if pref['revision'] or pref['global_revision'] else None
         if not dsh_alerts.exists(db):
             return {'dsh_inspection':saved} if saved else {}
         w = db.execute("SELECT id FROM monitor_watch WHERE owner=? ORDER BY rowid DESC LIMIT 1",
@@ -666,11 +666,42 @@ def tick():
 
 
 def preferences(db, owner):
-    if db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE name='monitor_watch_preferences'").fetchone():
-        row = db.execute("SELECT policy,desktop,revision FROM monitor_watch_preferences WHERE owner=?", (owner,)).fetchone()
-        if row:
-            return dict(policy=row[0],desktop=bool(row[1]),revision=row[2])
-    return dict(policy='normal',desktop=False,revision=0)
+    # Empty owner is the installation default. A pre-2.8.10 chat row is an
+    # explicit choice, including normal. Reads never install or migrate tables.
+    rows, next_policy = {}, None
+    if db is not None:
+        tables = {r[0] for r in db.execute("""SELECT name FROM sqlite_master WHERE type='table'
+                  AND name IN ('monitor_watch_preferences','monitor_next_receipt')""")}
+        if 'monitor_watch_preferences' in tables:
+            rows = {r[0]: tuple(r[1:]) for r in db.execute("""SELECT owner,policy,desktop,revision
+                    FROM monitor_watch_preferences WHERE owner IN ('',?)""", (owner,))}
+        if owner and 'monitor_next_receipt' in tables:
+            row = db.execute("SELECT policy FROM monitor_next_receipt WHERE owner=?", (owner,)).fetchone()
+            next_policy = row[0] if row else None
+    default, _, global_revision = rows.get('', ('normal', 0, 0))
+    choice, desktop, revision = rows.get(owner, ('inherit', 0, 0))
+    return dict(policy=default if choice=='inherit' else choice, choice=choice,
+                desktop=bool(desktop), revision=revision, next_policy=next_policy,
+                global_policy=default, global_revision=global_revision)
+
+
+def _store(db, owner, choice, desktop, revision):
+    db.execute("""CREATE TABLE IF NOT EXISTS monitor_watch_preferences(
+         owner TEXT PRIMARY KEY, policy TEXT NOT NULL, desktop INTEGER NOT NULL, revision INTEGER NOT NULL)""")
+    db.execute("INSERT OR REPLACE INTO monitor_watch_preferences VALUES(?,?,?,?)",
+               (owner, choice, desktop, revision+1))
+
+
+def set_global_receipt(db, value, revision):
+    if value not in ('normal','silent') or type(revision) is not int or preferences(db,'')['global_revision'] != revision:
+        raise ValueError('Refresh receipt settings.')
+    _store(db, '', value, False, revision)
+
+
+def consume_next(db, owner):
+    # Called in the launch transaction. Invalidate a draft opened before launch.
+    db.execute("DELETE FROM monitor_next_receipt WHERE owner=?", (owner,))
+    db.execute("UPDATE monitor_watch_preferences SET revision=revision+1 WHERE owner=?", (owner,))
 
 
 def dsh_selected(db, owner):
@@ -703,18 +734,21 @@ def panel_capabilities(db, owner):
 
 def save_preferences(owner, version, changes):
     import event_followup
-    if set(changes) not in ({'policy'}, {'desktop'}):
+    if not owner or set(changes) not in ({'policy'}, {'next_policy'}, {'desktop'}):
         raise ValueError("Invalid preference.")
     with routing.connection() as db:
         info = panel_capabilities(db,owner)
     if info['revision']!=version:
         raise ValueError('Refresh settings.')
-    if 'policy' in changes:
-        value=changes['policy']
-        if value not in ('normal','silent') or (value=='silent' and not info['events']):
+    if 'desktop' not in changes:
+        single = 'next_policy' in changes
+        value = changes['next_policy' if single else 'policy']
+        if value not in ('normal','silent','inherit') or (value=='silent' and not info['events']):
             raise ValueError('App events unavailable.')
-        label = ('正常通知 / Normal receipts' if value=='normal' else '静默完成 / Silent success')
-        label += '\n仅影响当前对话之后新建的 DSH 任务 / New DSH tasks in this chat only.'
+        label = {'normal':'正常通知 / Normal receipts', 'silent':'静默完成 / Silent success',
+                 'inherit':'跟随默认 / Inherit'}[value]
+        label += ('\n仅当前对话下一笔新 DSH 派单 / Next new DSH task in this chat only.' if single else
+                  '\n当前对话的新 DSH 派单 / New DSH tasks in this chat.')
     else:
         enabled=changes['desktop']
         if type(enabled) is not bool or info['locked'] or (enabled and not (info['ready'] and info['events'])):
@@ -729,10 +763,14 @@ def save_preferences(owner, version, changes):
         if changes.get('desktop') is False and exists(db) and db.execute(
                 "SELECT 1 FROM monitor_watch WHERE owner=? AND state NOT IN ('expired','stopped','failed')",(owner,)).fetchone():
             raise ValueError("Stop the active watch first.")
-        db.execute("""CREATE TABLE IF NOT EXISTS monitor_watch_preferences(
-             owner TEXT PRIMARY KEY, policy TEXT NOT NULL, desktop INTEGER NOT NULL, revision INTEGER NOT NULL)""")
-        db.execute("INSERT OR REPLACE INTO monitor_watch_preferences VALUES(?,?,?,?)",
-                   (owner,changes.get('policy',info['policy']),changes.get('desktop',info['desktop']),version+1))
+        _store(db, owner, changes.get('policy',info['choice']), changes.get('desktop',info['desktop']), version)
+        if 'next_policy' in changes:
+            db.execute("""CREATE TABLE IF NOT EXISTS monitor_next_receipt(
+                        owner TEXT PRIMARY KEY, policy TEXT NOT NULL CHECK(policy IN ('normal','silent')))""")
+            if value=='inherit':
+                db.execute("DELETE FROM monitor_next_receipt WHERE owner=?", (owner,))
+            else:
+                db.execute("INSERT OR REPLACE INTO monitor_next_receipt VALUES(?,?)", (owner,value))
         return preferences(db,owner)
 
 

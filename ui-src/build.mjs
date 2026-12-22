@@ -930,6 +930,7 @@ ${dshLicense}
             <span class="fast-word">Fast</span>${fastTrack()}
           </button><button type="button" class="speed-reset" data-reset-speed hidden title="恢复跟随 Codex 速度配置" aria-label="恢复跟随 Codex 速度配置">${toolbarIcon('M3.5 4.5v4h4M4 8a6.4 6.4 0 1 1 .9 6.1')}</button>
         </span></span>
+        <button type="button" id="route-receipt" hidden aria-haspopup="dialog" aria-controls="inspection-dialog">${toolbarIcon('M4.5 8a5.5 5.5 0 0 1 11 0c0 3.5.8 4.6 1.8 5.9H2.7C3.7 12.6 4.5 11.5 4.5 8ZM8 16a2.2 2.2 0 0 0 4 0')}<span></span></button>
         <div class="route-settings">
           <button id="model-settings-btn" type="button" aria-haspopup="dialog" aria-controls="model-settings" hidden>
             <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="m10 2 7 4v8l-7 4-7-4V6Zm-7 4 7 4 7-4m-7 4v8"/></svg>
@@ -1222,6 +1223,14 @@ ${dshLicense}
             <button type="button" data-default-speed="fast" aria-pressed="false">Fast</button>
           </div>
         </section>
+        <section id="defaults-receipts" class="model-section" aria-labelledby="defaults-receipt-label" hidden>
+          <div class="model-field-heading"><span id="defaults-receipt-label">DSH 全局默认回执</span></div>
+          <div class="defaults-seg" role="group" aria-labelledby="defaults-receipt-label">
+            <button type="button" data-default-receipt="normal">正常通知</button>
+            <button type="button" data-default-receipt="silent">静默完成</button>
+          </div>
+          <small class="model-note">对继承全局设置的聊天生效。静默仅跳过事件模式的普通成功通知。</small>
+        </section>
         <section class="model-section" aria-labelledby="defaults-models-label">
           <div class="model-field-heading"><span id="defaults-models-label">默认模型与思考强度</span></div>
           <div class="defaults-model-links">
@@ -1245,6 +1254,10 @@ ${dshLicense}
       <h2 id="choice-title" tabindex="-1" autofocus>这次任务派给谁？</h2>
       <p id="choice-summary" class="choice-summary"></p>
       <div id="choice-followup"></div>
+      <label id="pending-receipt" class="receipt-choice" hidden>本单 DSH 回执<select id="pending-receipt-value">
+        <option value=""></option><option value="normal">正常通知</option><option value="silent">静默完成</option>
+      </select></label>
+      <small class="model-note" id="pending-receipt-hint" hidden></small>
       <p id="choice-model" class="choice-note" hidden></p>
       <p id="choice-worktree" class="choice-note" hidden></p>
       <div class="choice-actions">

@@ -51,7 +51,7 @@ def public(db, dispatch):
 def options(receipt_policy=None, notify_mode=None, watch_request=None, watch_revision=None):
     if all(x is None for x in (receipt_policy, notify_mode, watch_request, watch_revision)):
         return None
-    if receipt_policy not in (None, 'normal', 'silent') or notify_mode not in (None, 'off', 'turn', 'watch'):
+    if receipt_policy not in (None, 'normal', 'silent') or notify_mode not in (None, 'off', 'turn', 'session', 'watch'):
         raise ValueError("Invalid Monitor receipt or notification mode.")
     if watch_request is not None:
         if not isinstance(watch_request, dict) or notify_mode not in (None, 'watch'):
@@ -63,6 +63,8 @@ def options(receipt_policy=None, notify_mode=None, watch_request=None, watch_rev
 
 
 def digest(value):
+    if isinstance(value,dict) and '_grant' in value:
+        value={k:v for k,v in value.items() if k!='_grant'}
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False, separators=(',', ':')).encode()).hexdigest()
 
 
@@ -121,7 +123,9 @@ def authorize(args):
         raise ValueError("This option needs the updated Antigravity App hook and original conversation.") from exc
     finally:
         claimed.unlink(missing_ok=True)
-    if spec['notify'] in ('turn','watch'):
+    if spec['notify']=='watch' and spec['watch'].get('action')=='create':
+        raise ValueError('Use a normal DSH session and ask it to schedule checks in this session. Only existing watches can be managed.')
+    if spec['notify'] in ('turn','watch','session'):
         import dsh_watch
         with routing.connection() as db:
             old = policy(db, args.get('dispatch_id'))
@@ -129,7 +133,10 @@ def authorize(args):
                 return spec
             if not event_followup.available(db, owner):
                 raise ValueError("Start the App sidecar before enabling DSH notifications.")
-            message = dsh_watch.review(db, owner, args, spec)
+            message = None if spec['notify']=='session' else dsh_watch.review(db, owner, args, spec)
+        if spec['notify']=='session':
+            import dsh_automation
+            spec['_grant']=dsh_automation.request_scope(owner,args)
         if message:
             dsh_watch.confirm(message)
     return spec
@@ -148,10 +155,16 @@ def bind(db, owner, dispatch, requested, *, parent=None, followup_mode=''):
         return
     opts = requested or {}
     mode = opts.get('receipt') or (inherited['policy'] if inherited else 'normal')
-    if not parent and not opts.get('receipt') and opts.get('notify') in ('turn','watch'):
+    if not parent and not opts.get('receipt') and opts.get('notify') == 'watch':
         import dsh_watch
         mode = dsh_watch.preferences(db, owner)['policy']
     notify = opts.get('notify') or 'off'
+    if notify=='session':
+        if '_grant' not in opts:
+            raise ValueError('Confirm session access in the original App conversation.')
+        db.execute("""CREATE TABLE IF NOT EXISTS monitor_session_requests(
+             dispatch TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,scope TEXT,stamp TEXT)""")
+        db.execute('INSERT INTO monitor_session_requests VALUES(?,?,?)',(dispatch,*opts['_grant']))
     watch = inherited['watch'] if inherited else None
     if watch and notify != 'watch':
         raise ValueError("Use a versioned watch operation on this dedicated session.")
@@ -171,24 +184,54 @@ def requires_events(db, dispatch):
     return bool(p and (p['policy'] == 'silent' or p['notify'] != 'off'))
 
 
-def check_start(db, job, executor, options=None):
+def explicit_receipt(p):
+    if not p:
+        return None
+    # A notification-only request leaves receipt selection to the launch.
+    if p['notify'] in ('turn', 'off','session') and p['request'] == digest(options(notify_mode=p['notify'])):
+        return None
+    return p['policy']
+
+
+def freeze_receipt(db, job, p, panel_receipt):
+    import dsh_watch
+    import event_followup
+    owner, did = job['conversation'], job['id']
+    prefs = dsh_watch.preferences(db, owner)
+    explicit = explicit_receipt(p)
+    if panel_receipt and explicit and panel_receipt != explicit:
+        raise ValueError('This dispatch already specifies a DSH receipt policy.')
+    once = prefs['next_policy']
+    mode = explicit or panel_receipt or once or prefs['policy']
+    if once:
+        dsh_watch.consume_next(db, owner)
+    # Timer-only dispatches retain their existing follow-up behavior for
+    # defaults. Never silently downgrade an explicit one-shot request.
+    if mode == 'silent' and not event_followup.watched(db, did):
+        if explicit or panel_receipt or once:
+            raise ValueError('Silent receipts require App events. Choose normal or enable the sidecar.')
+        mode = 'normal'
+    if p:
+        if mode != p['policy']:
+            db.execute('UPDATE monitor_receipt_policy SET policy=? WHERE dispatch=?', (mode, did))
+    elif mode == 'silent' or panel_receipt or once:
+        install(db)
+        db.execute("""INSERT INTO monitor_receipt_policy(dispatch,policy,notify,request)
+                      VALUES(?,?,'off',?)""", (did, mode, digest(None)))
+    else:
+        return None
+    return policy(db, did)
+
+
+def check_start(db, job, executor, options=None, *, retry=False, panel_receipt=None):
     p = policy(db, job['id'])
     if executor == 'dsh' and job['resume'] and not (p and p['watch']):
         import dsh_watch
         if dsh_watch.exists(db) and db.execute(
                 "SELECT 1 FROM monitor_watch WHERE session=?", (job['resume'],)).fetchone():
             raise ValueError("Use a versioned watch operation on the dedicated session.")
-    # Freeze a conversation default only after the actual executor is selected.
-    # Explicit policy, parent inheritance and timer-only jobs take precedence.
-    if not p and executor=='dsh' and not job['parent_dispatch_id'] and not job['resume']:
-        import dsh_watch
-        import event_followup
-        owner = job['conversation']
-        if dsh_watch.preferences(db,owner)['policy']=='silent' and event_followup.watched(db,job['id']):
-            install(db)
-            db.execute("""INSERT INTO monitor_receipt_policy(dispatch,policy,notify,request)
-                          VALUES(?,'silent','off',?)""",(job['id'],digest(None)))
-            p=policy(db,job['id'])
+    if executor=='dsh' and not retry and not job['parent_dispatch_id'] and not (p and p['watch']):
+        p = freeze_receipt(db, job, p, panel_receipt)
     if not p:
         return
     if executor != 'dsh':
@@ -196,7 +239,7 @@ def check_start(db, job, executor, options=None):
     import event_followup
     if p['notify'] != 'off' and (options or {}).get('mode')=='goal':
         raise ValueError("Use a normal DSH turn for alerts and watches.")
-    if p['notify']=='turn':
+    if p['notify'] in ('turn','session'):
         import dsh_native
         host = dsh_native.descriptor()
         if (host and (host.get('monitorAlerts') != 1 or dsh_native.needs_restart(host))) or (
@@ -254,7 +297,7 @@ def enqueue(db, dispatch, attempt, session, source, data, *, watch=None, generat
     job = db.execute("SELECT * FROM jobs WHERE id=?", (dispatch,)).fetchone()
     if (not p or not job or not session or job['executor'] != 'dsh' or job['attempt_id'] != attempt
             or job['native_session_id'] != session or not source or not isinstance(data, dict)
-            or set(data) - {'severity','message','dedupe_key'}):
+            or set(data) - {'severity','message','dedupe_key','delivery'} or data.get('delivery') not in (None,'record','wake')):
         raise ValueError("Unbound DSH notification.")
     if watch:
         import dsh_watch
@@ -284,7 +327,7 @@ def enqueue(db, dispatch, attempt, session, source, data, *, watch=None, generat
         db.execute("UPDATE monitor_alert SET repeats=repeats+1 WHERE id=?", (old[0],))
         return old[0]
     nid = secrets.token_hex(16)
-    state = 'recorded' if severity == 'info' else 'queued'
+    state = 'recorded' if data.get('delivery')=='record' or (severity=='info' and data.get('delivery')!='wake') else 'queued'
     db.execute("""INSERT INTO monitor_alert(id,dispatch,attempt,session,source,scope,watch,generation,
                   severity,body,fault,created,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                (nid, dispatch, attempt, session, source, scope, watch, generation, severity, body, fault, now, state))

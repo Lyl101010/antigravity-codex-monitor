@@ -221,6 +221,13 @@ class ReleaseGates(unittest.TestCase):
 
     def test_shared_session_view_and_local_delete_are_scoped(self):
         c = self.fixture()
+        # dashboard was imported before the fixture switched CODEX_HOME.
+        # Keep the global deck independent of real sessions on the test host.
+        home = routing.codex_home()
+        paths = patch.multiple(dashboard, CODEX_HOME=home, STATE_DB=home/"state.sqlite",
+                               SESSIONS_DIR=home/"sessions", DISPATCH_LOG=home/"codex-worker-dispatches.json")
+        paths.start()
+        self.addCleanup(paths.stop)
         sid = "session-shared"
         for owner in "AB":
             c.add_history("job"+owner, owner, sid, c.cwd)

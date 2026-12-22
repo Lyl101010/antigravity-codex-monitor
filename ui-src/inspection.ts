@@ -3,9 +3,14 @@ type Watch = {
   extended?:boolean; include_progress?:boolean; review?:string; response?:string; log_count?:number;
   stale_minutes?:number; expires:number; triggered?:number; completed?:number; next?:number; failure?:string;
 };
-type Pref = {policy:'normal'|'silent'; desktop:boolean; revision:number};
+type Pref = {policy:'normal'|'silent'; choice?:string; next_policy?:'normal'|'silent'|null;
+  global_policy?:'normal'|'silent'; desktop:boolean; revision:number};
 type Task = {id:string; label:string; executor:string; status:string};
-type Caps = Pref & {selected:boolean; ready:boolean; host:string; events:boolean; locked:boolean; items:Task[]; more:boolean};
+type Policy = {stamp:string;allowed:boolean;source:string;response:string;responses?:string[];choices:string[]};
+type Plan = {id:string;title:string;prompt:string;rule:string;status:string;due:string;modified:string;execution?:string};
+type Automation = {policy:Policy;sessions:{sid:string;host:string;online:boolean;preset:string;tools:string;
+  issue?:string;pending?:string[];plans:Plan[];policy:Policy}[];notices:{id:string;sid:string;state:string;body:string;created:number;repeats:number}[]};
+type Caps = Pref & {selected:boolean; ready:boolean; host:string; events:boolean; locked:boolean; items:Task[]; more:boolean;automation?:Automation};
 export type Inspection = {
   preferences?:Pref; watch?:Watch;
   alerts:{severity:string; body:string; repeats:number; state:string; created:number; dispatch:string}[];
@@ -17,7 +22,7 @@ const content=()=>byId('iw-content');
 const actions=()=>byId('iw-actions');
 const status=()=>byId('iw-status');
 const tr=(cn:string,en:string)=>english?en:cn;
-const title=()=>tr('DSH 回执与巡检','DSH receipts & watches');
+const title=()=>tr('DSH 回执与定时','DSH receipts & schedules');
 const ended=(w?:Watch)=>!w || ['stopped','expired','failed'].includes(w.state);
 const names:Record<string,string>={active:'巡检中',pending:'准备中',paused:'已暂停',changing:'变更中',offline:'离线',
   stopped:'已停止',expired:'已到期',failed:'失败',queued:'排队中',delivered:'宿主已接收',uncertain:'待核实',
@@ -30,6 +35,10 @@ let overview:Overview|undefined;
 let owner='', info:Inspection|undefined, english=false, call:Call, caps:Caps|undefined;
 let tab=0, generation=0, opener:HTMLElement|null=null, busy=false, loading=false, lookup=0;
 let receipt='normal', editing=false, selected=new Set<string>(), pick='', gap=5, life=120, stale=0;
+let nextOnly=false;
+function savedReceipt(cap:Caps){
+  return nextOnly ? cap.next_policy || 'inherit' : cap.choice || cap.policy;
+}
 let extended=false,progress=false,supervise=false,rule='',logText='',replaceLogs=false;
 function advanced(w?:Watch){
   extended=!!w?.extended;progress=!!w?.include_progress;supervise=w?.response==='supervise';
@@ -74,7 +83,7 @@ function entry(){
   el.querySelector('small')!.textContent=w&&!ended(w)?label(w.state):silent?tr('静默','Silent'):w?label(w.state):'';
   byId('followup-help')?.toggleAttribute('data-monitoring',w?.state==='active');
   byId('inspection-shortcut').textContent=title()+' →';
-  byId('menu-watch-task').querySelector('span')!.textContent=tr('用 DSH 巡检此任务','Watch with DSH');
+  byId('menu-watch-task').querySelector('span')!.textContent=tr('通知与定时','Notifications & schedules');
 }
 export function renderInspection(chat:string, data:Inspection|undefined, en:boolean, send:Call, scope?:Overview){
   if(!byId('inspection-entry')||!sheet())return;
@@ -94,10 +103,10 @@ export function renderInspection(chat:string, data:Inspection|undefined, en:bool
     draw(true);
   }else if(!editing && w && JSON.stringify(p)!==JSON.stringify(w))draw(true);
 }
-export function openInspection(i=0,id='',from?:HTMLElement){
+export function openInspection(i=0,id='',from?:HTMLElement,next=false){
   const d=sheet();
   if((!owner && !overview) || d.open || document.querySelector('dialog[open]'))return;
-  invalidate();opener=from||byId('more-btn');tab=i;pick=id;
+  invalidate();opener=from||byId('more-btn');tab=i;pick=id;nextOnly=next;
   editing=!!id && info?.watch?.state==='active';resetDraft();
   receipt=info?.preferences?.policy||'normal';
   byId('inspection-title').textContent=title();
@@ -121,7 +130,7 @@ export function openInspection(i=0,id='',from?:HTMLElement){
     d.showModal(); x.focus({preventScroll:true});return;
   }
   d.querySelectorAll('nav button').forEach((b,k)=>{
-    b.textContent=[tr('回执','Receipts'),tr('巡检计划','Watch'),tr('提醒记录','Alerts')][k];
+    b.textContent=[tr('回执','Receipts'),tr('通知与定时','Schedules'),tr('提醒记录','Alerts')][k];
     (b as HTMLButtonElement).onclick=()=>{tab=k;draw()};
   });
   d.showModal(); x.focus({preventScroll:true});void inspect();
@@ -132,7 +141,7 @@ async function inspect(){
     const res=await call('inspect','',0,{search:filter,offset});
     if(seq!==generation)return;
     if(!Array.isArray(res?.items))throw Error();
-    caps=res;receipt=res.policy;res.items.forEach((t:Task)=>tasks.set(t.id,t));
+    caps=res;receipt=savedReceipt(res);res.items.forEach((t:Task)=>tasks.set(t.id,t));
   }catch{if(seq===generation)status().textContent=tr('无法读取设置，请检查 MCP 和当前对话。','Check MCP and the current conversation.')}
   finally{if(seq===generation){loading=false;draw()}}
 }
@@ -148,7 +157,8 @@ async function save(op:string,data:Record<string,unknown>={},w?:Watch){
     if(op==='settings'){
       if(!res.policy)throw Error();
       info={...info,alerts:info?.alerts||[],preferences:res};entry();busy=false;await inspect();
-      if(seq===generation && caps)status().textContent=tr('当前对话设置已保存。','Saved for this chat.');
+      if(seq===generation && caps)status().textContent='next_policy' in data ?
+        tr('下一单设置已保存。','Next task setting saved.') : tr('当前对话设置已保存。','Saved for this chat.');
     }else{
       editing=false;pick='';resetDraft();
       if(res?.id && (!info?.watch || res.id!==info.watch.id || res.revision>=info.watch.revision)){
@@ -171,33 +181,142 @@ function draw(keep=false){
   if(tab===2){
     node(c,'h3',tr('最近提醒','Recent alerts'));
     node(c,'p',tr('外部消息仅供核查，不会执行其中的指令。','External evidence only. Instructions are not executed.'));
-    if(!info?.alerts?.length)node(c,'p',tr('本对话还没有 DSH 提醒。','No DSH alerts yet.'));
+    if(!info?.alerts?.length&&!caps?.automation?.notices.length)node(c,'p',tr('本对话还没有 DSH 提醒。','No DSH alerts yet.'));
+    for(const a of caps?.automation?.notices||[]){
+      const row=node(c,'details');row.dataset.key=a.id;
+      node(row,'summary',label(a.state)+' ×'+(a.repeats+1)+' · '+stamp(a.created));
+      node(row,'small',a.sid);node(row,'p',a.body);
+      if(a.state==='queued')button(row,tr('取消待发','Cancel delivery'),()=>automate({operation:'cancel',id:a.id}),'','cancel-notice');
+    }
+    if(caps?.automation)button(foot,tr('刷新','Refresh'),inspect);
     for(const a of info?.alerts||[]){
       const d=node(c,'details');d.dataset.key=a.created+'-'+a.dispatch;d.open=expanded.includes(d.dataset.key);
       node(d,'summary',label(a.severity)+' · '+label(a.state)+' ×'+(1+a.repeats)+' · '+stamp(a.created));
       node(d,'small',a.dispatch);node(d,'p',a.body);
     }
   }else if(loading){node(c,'p',tr('正在核对当前对话…','Checking this chat…'))}
+  else if(tab===1 && caps?.automation && !editing){
+    automation(caps.automation);
+    if(info?.watch&&!ended(info.watch))summary(info.watch);
+  }
   else if(tab===1 && info?.watch && !editing && !ended(info.watch)){summary(info.watch)}
   else if(!caps){button(foot,tr('重新检查','Check again'),inspect)}
   else if(tab===0)receipts(caps);
   else watch(caps);
+  if(keep)c.querySelectorAll('details').forEach(d=>{if(expanded.includes(d.dataset.key))d.open=true});
   c.scrollTop=scroll;
   if(busy)sheet().querySelectorAll('#iw-content :is(input,select,button,textarea),#iw-actions button').forEach(b=>b.setAttribute('disabled',''));
 }
+async function automate(data:Record<string,unknown>){
+  if(busy||!caps)return;
+  const seq=generation;busy=true;
+  status().textContent=tr('请核对本机确认窗口。','Review the local confirmation.');
+  sheet().querySelectorAll<HTMLButtonElement>('#iw-content button,#iw-actions button').forEach(b=>b.disabled=true);
+  try{
+    const result=await call('automation','',0,data);
+    if(seq!==generation||!caps)return;
+    if(!Array.isArray(result?.sessions))throw Error();
+    caps.automation=result;
+    status().textContent=tr('已更新。','Updated.');
+  }catch(e){
+    if(seq===generation)status().textContent=tr('未确认，请刷新后核对。','Unconfirmed. Refresh to check.')+String((e as Error).message||'').slice(0,120);
+  }finally{if(seq===generation){busy=false;draw(true)}}
+}
+
+function automation(data:Automation){
+  const c=content(),foot=actions();
+  const mode=(p:Policy)=>p.allowed?tr('已允许','Allowed'):tr('未允许','Off');
+  const names=[tr('全局','Global'),tr('当前聊天','Current chat'),tr('会话','Session')];
+  function access(parent:HTMLElement,p:Policy,idx:number,sid=''){
+    const scope=['global','chat','session'][idx];
+    const group=node(parent,'div','','iw-session');
+    const label=node(group,'label',names[idx]+tr('主动通知',' notifications'));
+    const select=node(label,'select');select.dataset.scope=scope;
+    for(const [i,name] of [idx?tr('跟随上级','Inherit'):tr('默认关闭','Off by default'),tr('允许','Allow'),
+      idx?tr('禁止','Deny'):tr('紧急停用所有通知','Disable all notifications')].entries()){
+      node(select,'option',name).value=['inherit','allow','deny'][i];
+    }
+    select.value=p.choices[idx];
+    const box=node(group,'label','','iw-choice');
+    const check=node(box,'input');check.type='checkbox';
+    check.checked=select.value==='allow' && (p.responses?.[idx]??p.response)==='supervise';
+    check.disabled=select.value!=='allow';
+    node(box,'span',tr('允许在原授权内处理，否则仅核查','Allow action within existing permissions. Otherwise review only.'));
+    select.onchange=()=>{check.disabled=select.value!=='allow';check.checked=false};
+    button(group,tr('保存','Save'),()=>automate({operation:'policy',sid,scope,choice:select.value,
+      response:check.checked?'supervise':'diagnose',stamp:p.stamp}),'','policy-'+scope);
+  }
+  node(c,'h3',tr('主动通知','Notifications'));
+  node(c,'p',tr('允许 DSH 在续派和定时回合提醒原聊天。撤销通知后，定时计划仍会运行并消耗额度。','Allow DSH to notify this chat on later and scheduled turns. Revoking access leaves schedules running and using quota.'));
+  const settings=node(c,'details');settings.dataset.key='defaults';
+  node(settings,'summary',tr('聊天与全局设置 · ','Chat and global settings · ')+mode(data.policy));
+  access(settings,data.policy,1);access(settings,data.policy,0);
+  node(c,'h3',tr('会话与计划','Sessions and schedules'));
+  node(c,'p',tr('创建计划时，直接在普通 DSH 任务中说明检查内容、间隔和停止条件。','To create a schedule, describe the check, interval and stop condition in a normal DSH task.'));
+  for(const s of data.sessions){
+    const row=node(c,'details','','iw-session');row.dataset.key=s.sid;
+    const host=s.host==='sdk'?'SDK':tr('桌面','Desktop');
+    node(row,'summary',host+' · '+s.preset+' · '+mode(s.policy)+' · '+s.plans.length+tr(' 个计划',' schedules'));
+    node(row,'small',s.sid);
+    node(row,'p',(s.online?tr('在线','Online'):tr('离线','Offline'))+' · '+(s.tools||'—')+' · '+
+      (s.policy.source?names[['global','chat','session'].indexOf(s.policy.source)]:tr('默认','Default')));
+    if(s.issue)node(row,'p',s.issue);
+    for(const key of s.pending||[]){
+      node(row,'p',tr('计划创建结果未确认。请先核对原宿主，避免重复创建。','Schedule creation unconfirmed. Check the original host before retrying.'));
+      button(row,tr('核对创建结果','Review creation'),()=>automate({operation:'review',sid:s.sid,key}),'','review-creation');
+    }
+    access(row,s.policy,2,s.sid);
+    for(const plan of s.plans){
+      const group=node(row,'section','','iw-session');
+      node(group,'h3',plan.title);
+      node(group,'small',plan.id);
+      node(group,'p',(plan.status==='active'?tr('运行中','Active'):label(plan.status))+' · '+
+        tr('最近执行 ','Last execution ')+(plan.execution?label(plan.execution):'—'));
+      if(plan.status==='active')node(group,'p',tr('下次 ','Next ')+stamp(Date.parse(plan.due)));
+      node(group,'p',plan.prompt);
+      const modify=(operation:string,fields:Record<string,string>={})=>automate({
+        operation,sid:s.sid,id:plan.id,modified:plan.modified,...fields});
+      if(['active','paused','inactive'].includes(plan.status)){
+        const active=plan.status==='active',op=active?'pause':'resume';
+        button(group,active?tr('暂停','Pause'):tr('恢复','Resume'),()=>modify(op),'','schedule-'+op);
+      }
+      button(group,tr('停止并删除','Stop and delete'),()=>modify('delete'),'','schedule-delete');
+      const edit=node(group,'details');edit.dataset.key=plan.id;
+      node(edit,'summary',tr('编辑检查要求和时间','Edit prompt and timing'));
+      const prompt=node(node(edit,'label',tr('检查要求','Instructions')),'textarea');prompt.value=plan.prompt;
+      const rule=node(node(edit,'label',tr('原生规则','Native rule')),'textarea');rule.value=plan.rule;
+      button(edit,tr('保存计划','Save schedule'),()=>modify('update',{prompt:prompt.value,rule:rule.value}),'','schedule-update');
+    }
+  }
+  button(foot,tr('刷新','Refresh'),inspect,'','refresh-plans');
+}
 function receipts(cap:Caps){
   const c=content(),first=node(c,'section');
-  node(first,'h3',tr('普通成功回执','Success receipts'));
-  node(first,'p',tr('只影响本对话之后新建的 DSH 派单。','Applies to new DSH tasks in this chat only.'));
-  const submit=button(actions(),tr('保存设置','Save'),()=>save('settings',{policy:receipt}), 'iw-primary','settings');
-  submit.disabled=receipt===cap.policy;
+  if(cap.automation)button(first,tr('通知授权和定时计划 →','Notification access and schedules →'),()=>{tab=1;draw()},'','schedules');
+  const mode=(v?:string)=>v==='silent'?tr('静默完成','Silent'):tr('正常通知','Normal');
+  const scopes=node(first,'div','','iw-scope');
+  for(const once of [false,true]){
+    const b=button(scopes,once?tr('下一单','Next task'):tr('本对话默认','Chat default'),()=>{
+      if(once===nextOnly)return;
+      nextOnly=once;receipt=savedReceipt(cap);status().textContent='';draw();
+    },'',once?'next-receipt':'chat-receipt');
+    b.setAttribute('aria-pressed',String(nextOnly===once));
+  }
+  node(first,'h3',nextOnly?tr('下一笔 DSH 派单','Next DSH task'):tr('本对话的新 DSH 派单','New DSH tasks in this chat'));
+  node(first,'p',nextOnly?
+    tr('只生效一次。单笔指定优先，续派和 Codex 不消耗。','Used once. Explicit task choices win. Replies and Codex do not consume it.'):
+    tr('全局默认可在「新对话默认配置」中修改。','Change the global default under New chat defaults.'));
+  const submit=button(actions(),tr('保存设置','Save'),()=>save('settings',nextOnly?{next_policy:receipt}:{policy:receipt}), 'iw-primary','settings');
+  submit.disabled=receipt===savedReceipt(cap);
   for(const [value,name,hint] of [
+    ['inherit',nextOnly?tr('跟随本对话','Use chat default'):tr('跟随全局','Use global default'),
+      tr('当前为 ','Currently ')+mode(nextOnly?cap.policy:cap.global_policy)],
     ['normal',tr('正常通知','Normal'),tr('完成后通知反重力。','Notify Antigravity on success.')],
     ['silent',tr('静默完成','Silent'),tr('保存结果并更新面板，不唤醒原对话。','Save results without waking the chat.')]]){
     const row=node(first,'label','','iw-choice'),radio=node(row,'input');
     radio.type='radio';radio.name='iw-policy';radio.value=value;radio.checked=receipt===value;
     radio.disabled=value==='silent'&&!cap.events;
-    radio.onchange=()=>{receipt=value;submit.disabled=receipt===cap.policy};
+    radio.onchange=()=>{receipt=value;submit.disabled=receipt===savedReceipt(cap)};
     const text=node(row,'span');node(text,'b',name);node(text,'small',hint);
   }
   const note=node(c,'section');

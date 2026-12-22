@@ -47,6 +47,7 @@ import time
 
 import dispatch_log
 import dsh_alerts
+import dsh_automation
 from dispatch_log import locked
 import followup_hook
 import routing
@@ -445,6 +446,11 @@ def process_owner(owner, idle_since, agentapi, events_dir):
             "SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch) WHERE owner=?", (owner,)).fetchone()
     if alert:
         dsh_alerts.deliver(owner, artifacts, agentapi, events_dir)
+    elif not pending and owner in dsh_automation.owners():
+        with routing.connection() as db:
+            if db.execute("SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch) WHERE owner=?",(owner,)).fetchone():
+                return
+        dsh_automation.deliver(owner,artifacts,agentapi,events_dir)
     else:
         deliver_one(owner, agentapi, events_dir)
     idle_since.pop(owner, None)
@@ -559,6 +565,11 @@ def _listen(sock, agentapi, events_dir, build):
                 LEFT JOIN jobs j ON j.id=u.dispatch AND j.conversation=u.owner
                 WHERE (u.submitted=0 AND u.created>=?) OR j.status IN ('pending','running') LIMIT 1""",
                 (routing.now_ms()-120000,)).fetchone()
+        try:
+            dsh_automation.tick()
+            owners.extend(x for x in dsh_automation.owners() if x not in owners)
+        except (ValueError,OSError,RuntimeError,sqlite3.Error) as exc:
+            print(f"Monitor schedule check deferred: {exc}",file=sys.stderr,flush=True)
         for owner in owners:
             try:
                 process_owner(owner, idle_since, agentapi, events_dir)
