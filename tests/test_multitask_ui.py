@@ -17,6 +17,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 def chromium():
     candidates = [shutil.which(name) for name in ('chromium', 'google-chrome', 'chrome', 'msedge')]
+    if sys.platform == 'darwin':
+        for app in ('Google Chrome', 'Chromium', 'Microsoft Edge'):
+            candidates.append(Path('/Applications') / (app + '.app') / 'Contents/MacOS' / app)
     for base in ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA'):
         for name in ('Google/Chrome/Application/chrome.exe', 'Microsoft/Edge/Application/msedge.exe'):
             candidates.append(Path(os.environ.get(base, '')) / name)

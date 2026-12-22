@@ -47,17 +47,10 @@ def main():
         config = PLUGIN / 'dsh-resident.yml'
         desktop = root / 'default.yml'
         desktop.write_text("""
-- id: sdk-app-startup
-  disabled: true
-- id: sdk-jsonrpc-server
-  disabled: true
-- id: schedule
-  disabled: false
-  inject: [agents, sessions, storageDomain, sessionPersistence]
 - insert:
     - id: test-default-domain
-      name: """ + json.dumps(Path(__file__).with_name('native_domain.mjs').resolve().as_posix()) + """
-      inject: [schedule, loader, sessionProjections, sessionQuery, sandboxPolicy, agents, sessions, agentDefaultModel, agentPresets, permissionPresets, workingDirectory, llm]
+      name: """ + json.dumps((PLUGIN / 'scripts/monitor-view/host.mjs').as_posix()) + """
+      inject: [workspaceRegistry, sessionController]
 """, encoding='utf8')
         bad = root / 'shared.yml'
         bad.write_text('- id: storage-domain\n  config:\n    backend: json\n    routes:\n      schedule: json\n')
@@ -82,8 +75,11 @@ def main():
             env.update(DEEPSEEK_BASE_URL=f'http://127.0.0.1:{server.server_port}', DEEPSEEK_API_KEY=uuid.uuid4().hex,
                        NO_PROXY='localhost,127.0.0.1', HTTP_PROXY='http://127.0.0.1:1', HTTPS_PROXY='http://127.0.0.1:1',
                        DO_NOT_TRACK='1', DSH_TELEMETRY='0')
-            args = ['node', str(Path(sys.argv[1]).resolve()), 'sdk-preset', '--patch',
-                    str(config if role == 'sdk' else desktop)]
+            args = ['node', str(Path(sys.argv[1]).resolve())]
+            if role == 'sdk':
+                args += ['sdk-preset', '--patch', str(config)]
+            else:
+                args += ['web', '--patch', str(desktop), '--no-open', '--port', '0']
             if override:
                 args.extend(['--patch', str(override)])
             log = root / (uuid.uuid4().hex + '.log')

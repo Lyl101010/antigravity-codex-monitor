@@ -54,6 +54,21 @@ jobs:
       - run: npm run build
         working-directory: ui-src
       - run: git diff --exit-code -- plugin/ui/app.html
+      - name: Require the browser tests on macOS
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/issue-94-v2.8.10-ci'
+        run: |
+          if ! PYTHONPATH=tests python -c 'from test_multitask_ui import chromium; assert chromium()'; then
+            export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/browsers"
+            npm ci --prefix .github/native-ci --ignore-scripts --no-audit --no-fund
+            .github/native-ci/node_modules/.bin/playwright-core install --only-shell chromium
+            exe="$(find "$PLAYWRIGHT_BROWSERS_PATH" -type f \( -name chrome-headless-shell -o -name headless_shell \) -print -quit)"
+            test -x "$exe"
+            mkdir -p "$RUNNER_TEMP/browser-bin"
+            ln -s "$exe" "$RUNNER_TEMP/browser-bin/chromium"
+            echo "$RUNNER_TEMP/browser-bin" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP/browser-bin:$PATH"
+          fi
+          PYTHONPATH=tests python -c 'import subprocess; from test_multitask_ui import chromium; subprocess.run([chromium(), "--version"], check=True)'
       - run: python -m unittest discover -s tests -q
       - name: Install and verify the packaged MCP server
         shell: bash
@@ -93,12 +108,19 @@ jobs:
       - run: npm ci --prefix .github/native-ci --ignore-scripts --no-audit --no-fund
       - name: Check DSH scheduler ownership and crash recovery
         run: python -u tests/native_schedulers.py .github/native-ci/node_modules/@deepseek-ai/dsh/lib/bin.js
+      - name: Check Codex model resumption with a loopback provider
+        working-directory: tests
+        run: |
+          export PATH="$GITHUB_WORKSPACE/.github/native-ci/node_modules/.bin:$PATH"
+          codex --version
+          python -c 'import test_codex_resume_model as c; assert c.executables.executable("codex")'
+          python -m unittest -v test_codex_resume_model
       - name: Run the DSH-dependent regressions with a loopback provider
         if: success() || failure()
         working-directory: tests
         run: |
           export PATH="$GITHUB_WORKSPACE/.github/native-ci/node_modules/.bin:$PATH"
-          command -v dsh
+          python -c 'import test_dsh_effort as d; assert d.routing.executable("dsh")'
           python -m unittest -v test_dsh_checkout.ReadToWrite test_dsh_effort.DshEffortTests \
             test_issue42_dsh_controls.Issue42ControlsTests.test_real_dsh_subagent_toggle_and_live_steer \
             test_issue86.NativeTransfer test_issue91.Notifications.test_sdk_watcher_real_worker_and_control \
