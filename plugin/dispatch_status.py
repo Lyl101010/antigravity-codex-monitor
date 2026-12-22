@@ -31,13 +31,14 @@ def _job(conversation, dispatch_id, db=None, *, page=None):
                 coalesce(json_extract(trace,'$.worker'), json_extract(trace,'$.launch_pid')) AS pid,
                 substr(json_extract(trace,'$.final_message'),1,4001) AS reply,
                 length(json_extract(trace,'$.final_message')) AS reply_length, {page_sql} AS reply_page,
+                substr(json_extract(trace,'$.error_detail'),1,600) AS error_detail,
                 substr(json_extract(trace,'$.events[#-1].text'),1,600) AS last_note,
                 json_extract(trace,'$.event_store') AS journal
                 FROM jobs WHERE id=? AND conversation=?""", (*(page or ()), dispatch_id, conversation)).fetchone()
             if row:
                 job = dict(row)
                 job.update(routing.interaction_snapshot(db, dispatch_id, job["attempt_id"], version))
-                if job["status"] == "failed" and job["journal"]:
+                if job["status"] == "failed" and job["journal"] and not job["error_detail"]:
                     note = db.execute("""SELECT substr(json_extract(event,'$.text'),1,600) FROM job_events
                         WHERE job_id=? AND json_extract(event,'$.kind')='commentary'
                         ORDER BY seq DESC LIMIT 1""", (dispatch_id,)).fetchone()
@@ -168,8 +169,8 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
         result["final_message"] = reply[:4000]
         if length > 4000:
             result.update(truncated=True, final_message_length=length)
-        if job["status"] == "failed" and job["last_note"]:
-            result["error_detail"] = job["last_note"]
+        if job["status"] == "failed" and (detail := job["error_detail"] or job["last_note"]):
+            result["error_detail"] = detail
     # The optimistic lock covers the dispatch, not the particular page requested.
     result["revision"] = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
     if terminal and paged:

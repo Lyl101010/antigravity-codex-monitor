@@ -78,6 +78,8 @@
   默认「**跟随配置**」走本机 CLI 默认模型或环境变量，从服务端拦住 AI 擅自换模。在顶栏点「**Codex 模型**」或「**DSH 模型**」切到「**自定义**」后，可从本机实时模型目录为当前对话指定模型与思考档位，也支持按单传入 `codex_model` 或跨供应商 `dsh_model`（`provider/model`）。切换顶栏的 **Fast** 开关可调整当前对话的速度。手动调整后，点开关旁的回转箭头可恢复跟随 Codex 配置。DSH 模型弹层内置对话级 **「允许调用子代理」** 开关（亦支持按单 `dsh_allow_subagents` 覆盖）。
 - **事件驱动的原对话自动跟进**<br>
   在 Antigravity 标准插件目录安装或升级时，默认启用内置 **Followup Sidecar**：任务完成、失败、中止或等待回答时，等原聊天空闲后自动回传回执；切去别的聊天或关掉面板都不影响投递，等待期间**零模型轮询、无 20 次上限**（详见 [Sidecar 配置说明](https://antigravity.google/docs/sidecars/#user-configuration-configjson)）。若当前环境暂不支持 Sidecar，会自动降级为宿主 `schedule` 定时跟进（每单最多检查 20 次）。
+
+  Windows 中文用户名无需更改系统代码页。通知优先使用宿主提供的 `ANTIGRAVITY_AGENTAPI_EXE`，也能从标准 UTF-8 批处理入口定位原生程序。若普通回执仍积压，可查看 `sidecar.log` 中对应事件的退出码和错误摘要。
 - **开箱即用的主动派单分工规则**<br>
   启用插件后，新对话自动加载内置协作规则：Antigravity 默认担任架构师、验收官与总结撰写者，遇到功能实现、重构、写脚本、补单测、批处理、绘图与方案评审会**默认主动派单**给 Codex 或 DSH，无需每次提醒；1–3 行微小改动直接完成，你说「你直接改」「先讲方案」或「暂停」时严格遵从。
 
@@ -173,7 +175,8 @@ Monitor 使用内置的 `monitor-dispatch` 技能。安装器会保留独立的 
 > - **同时装了多个版本？** 在 Windows、macOS 和 Linux 上，Monitor 会比较检测到的桌面端内置 CLI 和官方独立版。读取模型和派单都优先使用最新的可用正式版。只有预发布版可用时，Monitor 会选用它。手动设置的 `ANTIGRAVITY_MONITOR_CODEX_PATH` 和自定义 PATH 入口优先。若手动指定的商店路径已失效，清除旧设置后重启 Monitor MCP。
 > - **需要单独安装 CLI 时**，可参考 [Codex CLI 官方安装指南](https://developers.openai.com/codex/cli/)。
 > - **macOS 和 Linux 用户**可运行 `python3 install.py doctor` 查看实际选用的 CLI。Monitor 会查找 `Codex.app` 内的 CLI，也能通过 Linux 的 `codex-desktop.desktop` 等启动项定位桌面端。
-> - **登录态与桌面端会话同步**：Monitor 复用本机 Codex 登录状态。派单通过 `codex app-server` 创建原生会话，可在 Codex 桌面端的对应项目或「Monitor 派单」分组里打开。
+> - **登录态与桌面端会话同步**：Monitor 复用本机 Codex 登录状态。派单默认通过 `codex app-server` 创建原生会话，可在 Codex 桌面端的对应项目或「Monitor 派单」分组里打开。
+> - **Codex 传输模式**：在「新对话默认配置」中选择 `app-server`（默认）或 `exec`，点击「保存」。如果同一服务商下命令行派单成功而 app-server 报错，可试用 `exec`，此模式不支持运行中插话。选择保存在 `CODEX_HOME` 下的 Monitor 数据库中，升级后保留，对所有对话之后启动的 Codex 派单和续派生效。未在面板指定时沿用 `ANTIGRAVITY_MONITOR_CODEX_TRANSPORT`。失败回执的 `error_detail` 优先显示本轮具体错误。
 
 <details>
 <summary><strong>🔑 使用 DeepSeek Harness（DSH）？点这里看凭据与便携版路径配置</strong></summary>

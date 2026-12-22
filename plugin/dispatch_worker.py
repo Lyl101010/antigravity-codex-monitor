@@ -482,7 +482,7 @@ def run_codex(job, trace, diagnostics):
     cli = routing.executable("codex")
     if not cli:
         raise ValueError(localize("找不到 Codex 启动程序"))
-    if os.environ.get("ANTIGRAVITY_MONITOR_CODEX_TRANSPORT") != "exec":
+    if os.environ.get(routing.TRANSPORT_ENV) != "exec":
         import codex_app_server
         return codex_app_server.run(cli, job, trace, diagnostics, sys.modules[__name__])
     import model_catalog
@@ -559,6 +559,8 @@ def run_codex(job, trace, diagnostics):
             if code:
                 trace["events"].append(dict(kind="commentary", ts="",
                     text=error_message or localize("Codex CLI 退出，状态码 {0}。", code)))
+                if error_message:
+                    trace["error_detail"] = error_message[:600]
     if code in (130, 137, 143, -1073741510, 3221225786) or code < 0:
         return "aborted"
     return "completed" if code == 0 else "failed"

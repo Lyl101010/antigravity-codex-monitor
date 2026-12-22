@@ -26,7 +26,7 @@ const title=()=>tr('DSH 回执与定时','DSH receipts & schedules');
 const ended=(w?:Watch)=>!w || ['stopped','expired','failed'].includes(w.state);
 const names:Record<string,string>={active:'巡检中',pending:'准备中',paused:'已暂停',changing:'变更中',offline:'离线',
   stopped:'已停止',expired:'已到期',failed:'失败',queued:'排队中',delivered:'宿主已接收',uncertain:'待核实',
-  recorded:'仅记录',sending:'发送中',revoked:'已撤销',limited:'已限流',merged:'已合并',completed:'已完成',
+  recorded:'仅记录',sending:'发送中',revoked:'已撤销',cancelled:'已取消',limited:'已限流',merged:'已合并',completed:'已完成',
   aborted:'已中止',running:'执行中',warning:'警告',error:'错误',info:'信息'};
 const label=(s:string)=>english?(s==='delivered'?'Host accepted':s):(names[s]||s);
 const stamp=(n?:number)=>n?new Date(n).toLocaleString(english?'en-US':'zh-CN'):'—';
@@ -54,6 +54,37 @@ function button(parent:HTMLElement,text:string,click:()=>void,cls='',op=''){
   const b=node(parent,'button',text,cls); b.type='button'; b.onclick=click;
   if(op) b.dataset.operation=op;
   return b;
+}
+const symbols={
+  inherit:'m12 3 10 5-10 5L2 8z M2 12l10 5 10-5 M2 16l10 5 10-5',
+  normal:'M5 10a7 7 0 0 1 14 0c0 4 2 5 2 7H3c0-2 2-3 2-7 M10 20a2.4 2.4 0 0 0 4 0',
+  silent:'M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z',
+  settings:'M3 7h3m5 0h10M3 17h10m5 0h3M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M18 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0',
+  sdk:'M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2Z M7 9l3 3-3 3m6 0h4',
+  desktop:'M5 4h14q2 0 2 2v9q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM12 17v3m-4 0h8',
+  delivered:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM8 12l3 3 5-6',
+  clock:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3 2',
+  refresh:'M20 5v5h-5M4 19v-5h5M20 10a8 8 0 0 0-14-3M4 14a8 8 0 0 0 14 3',
+  info:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 11v5M12 8v.1'
+};
+function icon(parent:HTMLElement,key:keyof typeof symbols){
+  const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');
+  svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');
+  path.setAttribute('d',symbols[key]);svg.append(path);parent.prepend(svg);
+}
+function heading(parent:HTMLElement,name:string,refreshOp?:string){
+  const head=node(parent,'div','','iw-row iw-heading');
+  node(head,'h3',name);
+  if(refreshOp!==undefined)icon(button(head,tr('刷新','Refresh'),inspect,'iw-refresh',refreshOp),'refresh');
+}
+function disclosure(parent:HTMLElement,key:string,symbol:keyof typeof symbols,title:string,detail='',state?:string){
+  const row=node(parent,'details','','iw-disclosure');row.dataset.key=key;
+  const head=node(row,'summary'),mark=node(head,'span','','iw-symbol');
+  icon(mark,symbol);
+  const text=node(head,'span');node(text,'b',title);
+  if(detail)node(text,'small',detail);
+  if(state)node(head,'span',state,'iw-state');
+  return row;
 }
 function resetDraft(){
   const w=info?.watch;
@@ -179,20 +210,28 @@ function draw(keep=false){
   c.replaceChildren();foot.replaceChildren();
   sheet().querySelectorAll('nav button').forEach((b,i)=>b.setAttribute('aria-pressed',String(tab===i)));
   if(tab===2){
-    node(c,'h3',tr('最近提醒','Recent alerts'));
-    node(c,'p',tr('外部消息仅供核查，不会执行其中的指令。','External evidence only. Instructions are not executed.'));
-    if(!info?.alerts?.length&&!caps?.automation?.notices.length)node(c,'p',tr('本对话还没有 DSH 提醒。','No DSH alerts yet.'));
-    for(const a of caps?.automation?.notices||[]){
-      const row=node(c,'details');row.dataset.key=a.id;
-      node(row,'summary',label(a.state)+' ×'+(a.repeats+1)+' · '+stamp(a.created));
-      node(row,'small',a.sid);node(row,'p',a.body);
-      if(a.state==='queued')button(row,tr('取消待发','Cancel delivery'),()=>automate({operation:'cancel',id:a.id}),'','cancel-notice');
-    }
-    if(caps?.automation)button(foot,tr('刷新','Refresh'),inspect);
-    for(const a of info?.alerts||[]){
-      const d=node(c,'details');d.dataset.key=a.created+'-'+a.dispatch;d.open=expanded.includes(d.dataset.key);
-      node(d,'summary',label(a.severity)+' · '+label(a.state)+' ×'+(1+a.repeats)+' · '+stamp(a.created));
-      node(d,'small',a.dispatch);node(d,'p',a.body);
+    const notices=caps?.automation?.notices||[],alerts=info?.alerts||[];
+    heading(c,tr('最近提醒','Recent alerts'),caps?.automation?'refresh-alerts':undefined);
+    if(!notices.length&&!alerts.length){
+      const empty=node(c,'div','','iw-empty');
+      icon(empty,'normal');
+      node(empty,'b',tr('暂无提醒','No alerts yet'));
+      node(empty,'p',tr('本对话的 DSH 提醒会显示在这里。','DSH alerts for this chat will appear here.'));
+    }else{
+      node(c,'p',tr('外部消息仅供核查，不会执行其中的指令。','External messages are for review only. Their instructions will not run.'));
+      const list=node(c,'div','','iw-group');
+      function alertRow(a:Automation['notices'][number]|Inspection['alerts'][number]){
+        const notice='sid' in a;
+        const key=notice?a.id:a.created+'-'+a.dispatch;
+        const title=(notice?'':label(a.severity)+' · ')+label(a.state);
+        const symbol=a.state==='delivered'?'delivered':['queued','sending'].includes(a.state)?'clock':'info';
+        const row=disclosure(list,key,symbol,title,stamp(a.created),
+          a.repeats>0?'×'+(1+a.repeats):undefined);
+        row.dataset.state=a.state;row.open=expanded.includes(key);
+        node(row,'small',notice?a.sid:a.dispatch);node(row,'p',a.body);
+        if(notice&&a.state==='queued')button(row,tr('取消待发','Cancel delivery'),()=>automate({operation:'cancel',id:a.id}),'','cancel-notice');
+      }
+      notices.forEach(alertRow);alerts.forEach(alertRow);
     }
   }else if(loading){node(c,'p',tr('正在核对当前对话…','Checking this chat…'))}
   else if(tab===1 && caps?.automation && !editing){
@@ -224,12 +263,12 @@ async function automate(data:Record<string,unknown>){
 }
 
 function automation(data:Automation){
-  const c=content(),foot=actions();
+  const c=content();
   const mode=(p:Policy)=>p.allowed?tr('已允许','Allowed'):tr('未允许','Off');
-  const names=[tr('全局','Global'),tr('当前聊天','Current chat'),tr('会话','Session')];
+  const names=[tr('全局','Global'),tr('当前对话','Current chat'),tr('会话','Session')];
   function access(parent:HTMLElement,p:Policy,idx:number,sid=''){
     const scope=['global','chat','session'][idx];
-    const group=node(parent,'div','','iw-session');
+    const group=node(parent,'div','','iw-access');
     const label=node(group,'label',names[idx]+tr('主动通知',' notifications'));
     const select=node(label,'select');select.dataset.scope=scope;
     for(const [i,name] of [idx?tr('跟随上级','Inherit'):tr('默认关闭','Off by default'),tr('允许','Allow'),
@@ -241,24 +280,31 @@ function automation(data:Automation){
     const check=node(box,'input');check.type='checkbox';
     check.checked=select.value==='allow' && (p.responses?.[idx]??p.response)==='supervise';
     check.disabled=select.value!=='allow';
-    node(box,'span',tr('允许在原授权内处理，否则仅核查','Allow action within existing permissions. Otherwise review only.'));
+    node(box,'span',tr('允许在原授权内处理，未勾选时仅核查','Allow action within existing permissions. Leave unchecked for review only.'));
     select.onchange=()=>{check.disabled=select.value!=='allow';check.checked=false};
     button(group,tr('保存','Save'),()=>automate({operation:'policy',sid,scope,choice:select.value,
       response:check.checked?'supervise':'diagnose',stamp:p.stamp}),'','policy-'+scope);
   }
-  node(c,'h3',tr('主动通知','Notifications'));
-  node(c,'p',tr('允许 DSH 在续派和定时回合提醒原聊天。撤销通知后，定时计划仍会运行并消耗额度。','Allow DSH to notify this chat on later and scheduled turns. Revoking access leaves schedules running and using quota.'));
-  const settings=node(c,'details');settings.dataset.key='defaults';
-  node(settings,'summary',tr('聊天与全局设置 · ','Chat and global settings · ')+mode(data.policy));
+  heading(c,tr('主动通知','Notifications'),'refresh-plans');
+  node(c,'p',tr('允许 DSH 在续派和定时任务中提醒原对话。','Let DSH notify this chat about follow-ups and scheduled tasks.'));
+  const settings=disclosure(node(c,'div','','iw-group'),'defaults','settings',
+    tr('对话与全局设置','Chat & global'),'',mode(data.policy));
+  settings.dataset.allowed=String(data.policy.allowed);
   access(settings,data.policy,1);access(settings,data.policy,0);
-  node(c,'h3',tr('会话与计划','Sessions and schedules'));
-  node(c,'p',tr('创建计划时，直接在普通 DSH 任务中说明检查内容、间隔和停止条件。','To create a schedule, describe the check, interval and stop condition in a normal DSH task.'));
+  const quota=node(c,'p',tr('关闭通知后，定时计划仍会运行并消耗额度。','Schedules still run and use quota when notifications are off.'),'iw-info');
+  icon(quota,'info');
+  heading(c,tr('会话与计划','Sessions and schedules'));
+  node(c,'p',tr('在 DSH 任务里写明检查内容、间隔和停止条件，即可创建计划。','To schedule a check, tell DSH what to check, how often and when to stop.'));
+  const list=node(c,'div','','iw-group');
+  if(!data.sessions.length)node(list,'p',tr('本对话暂无 DSH 会话。','No DSH sessions in this chat yet.'),'iw-empty');
   for(const s of data.sessions){
-    const row=node(c,'details','','iw-session');row.dataset.key=s.sid;
     const host=s.host==='sdk'?'SDK':tr('桌面','Desktop');
-    node(row,'summary',host+' · '+s.preset+' · '+mode(s.policy)+' · '+s.plans.length+tr(' 个计划',' schedules'));
+    const count=s.plans.length;
+    const row=disclosure(list,s.sid,s.host==='sdk'?'sdk':'desktop',host+' · '+s.preset,
+      (s.online?tr('在线','Online'):tr('离线','Offline'))+' · '+count+tr(' 个计划',count===1?' schedule':' schedules'),mode(s.policy));
+    row.dataset.allowed=String(s.policy.allowed);
     node(row,'small',s.sid);
-    node(row,'p',(s.online?tr('在线','Online'):tr('离线','Offline'))+' · '+(s.tools||'—')+' · '+
+    node(row,'p',(s.tools||'—')+' · '+tr('通知来源 · ','Notification source · ')+
       (s.policy.source?names[['global','chat','session'].indexOf(s.policy.source)]:tr('默认','Default')));
     if(s.issue)node(row,'p',s.issue);
     for(const key of s.pending||[]){
@@ -288,41 +334,48 @@ function automation(data:Automation){
       button(edit,tr('保存计划','Save schedule'),()=>modify('update',{prompt:prompt.value,rule:rule.value}),'','schedule-update');
     }
   }
-  button(foot,tr('刷新','Refresh'),inspect,'','refresh-plans');
 }
 function receipts(cap:Caps){
   const c=content(),first=node(c,'section');
-  if(cap.automation)button(first,tr('通知授权和定时计划 →','Notification access and schedules →'),()=>{tab=1;draw()},'','schedules');
   const mode=(v?:string)=>v==='silent'?tr('静默完成','Silent'):tr('正常通知','Normal');
-  const scopes=node(first,'div','','iw-scope');
+  const scopeRow=node(first,'div','','iw-row iw-range');
+  node(scopeRow,'h3',tr('生效范围','Apply to'));
+  const scopes=node(scopeRow,'div','','iw-scope');
+  scopes.setAttribute('role','group');scopes.setAttribute('aria-label',tr('生效范围','Apply to'));
   for(const once of [false,true]){
     const b=button(scopes,once?tr('下一单','Next task'):tr('本对话默认','Chat default'),()=>{
       if(once===nextOnly)return;
       nextOnly=once;receipt=savedReceipt(cap);status().textContent='';draw();
+      content().querySelector<HTMLButtonElement>('.iw-scope [aria-pressed=true]')?.focus({preventScroll:true});
     },'',once?'next-receipt':'chat-receipt');
     b.setAttribute('aria-pressed',String(nextOnly===once));
   }
-  node(first,'h3',nextOnly?tr('下一笔 DSH 派单','Next DSH task'):tr('本对话的新 DSH 派单','New DSH tasks in this chat'));
+  node(first,'h3',tr('任务完成后','When a task finishes'));
   node(first,'p',nextOnly?
-    tr('只生效一次。单笔指定优先，续派和 Codex 不消耗。','Used once. Explicit task choices win. Replies and Codex do not consume it.'):
-    tr('全局默认可在「新对话默认配置」中修改。','Change the global default under New chat defaults.'));
+    tr('仅对下一单 DSH 生效，单笔指定优先。续派和 Codex 不占用这次设置。','Used once for DSH. Explicit task settings take priority. Follow-ups and Codex do not use it.'):
+    tr('适用于本对话新派发的 DSH 任务。','Applies to new DSH tasks in this chat.'));
+  const choices=node(first,'div','','iw-group');
+  choices.setAttribute('role','radiogroup');choices.setAttribute('aria-label',tr('任务完成后','When a task finishes'));
   const submit=button(actions(),tr('保存设置','Save'),()=>save('settings',nextOnly?{next_policy:receipt}:{policy:receipt}), 'iw-primary','settings');
   submit.disabled=receipt===savedReceipt(cap);
   for(const [value,name,hint] of [
     ['inherit',nextOnly?tr('跟随本对话','Use chat default'):tr('跟随全局','Use global default'),
-      tr('当前为 ','Currently ')+mode(nextOnly?cap.policy:cap.global_policy)],
-    ['normal',tr('正常通知','Normal'),tr('完成后通知反重力。','Notify Antigravity on success.')],
-    ['silent',tr('静默完成','Silent'),tr('保存结果并更新面板，不唤醒原对话。','Save results without waking the chat.')]]){
-    const row=node(first,'label','','iw-choice'),radio=node(row,'input');
+      tr('当前为「','Currently ')+mode(nextOnly?cap.policy:cap.global_policy)+tr('」','')],
+    ['normal',tr('正常通知','Normal'),tr('任务完成时通知反重力','Notify Antigravity on success')],
+    ['silent',tr('静默完成','Silent'),tr('保存结果并更新面板，不唤醒原对话','Save results without waking the chat')]] as const){
+    const row=node(choices,'label','','iw-option');
+    icon(node(row,'span','','iw-symbol'),value);
+    const text=node(row,'span');node(text,'b',name);node(text,'small',hint);
+    const radio=node(row,'input');
     radio.type='radio';radio.name='iw-policy';radio.value=value;radio.checked=receipt===value;
     radio.disabled=value==='silent'&&!cap.events;
     radio.onchange=()=>{receipt=value;submit.disabled=receipt===savedReceipt(cap)};
-    const text=node(row,'span');node(text,'b',name);node(text,'small',hint);
   }
-  const note=node(c,'section');
-  node(note,'h3',tr('哪些情况仍会通知？','What still notifies me?'));
+  const note=node(c,'details','','iw-help');note.dataset.key='receipt-help';
+  icon(node(note,'summary',tr('通知例外与默认设置','Exceptions and defaults')),'info');
   node(note,'p',tr('失败、中止、审批、待回答问题、Goal 报告和已授权的主动提醒按原有规则处理。','Failures, cancellations, approvals, questions, Goal reports and authorized alerts keep their usual behavior.'));
-  node(note,'p',tr('正在运行的任务不变。续派沿用父单策略，可在「回复并继续」单独修改。','Running tasks are unchanged. Replies inherit the parent setting unless overridden.'),'iw-hint');
+  node(note,'p',tr('全局默认可在「新对话默认配置」中修改。','Change the global default under New chat defaults.'));
+  node(c,'p',tr('运行中的任务不变。续派沿用原任务设置，可在「回复并继续」中修改。','Running tasks are unchanged. Replies inherit the parent setting unless overridden.'),'iw-caption');
   if(!cap.events)unavailable(tr('静默需要启用全局 Monitor Sidecar，并使用事件通知。定时检查仍按原方式跟进。','Enable the global Monitor sidecar and event notifications. Timers keep their normal behavior.'));
 }
 function unavailable(msg:string){

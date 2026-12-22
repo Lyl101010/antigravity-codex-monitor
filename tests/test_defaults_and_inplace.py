@@ -160,6 +160,38 @@ class DefaultsAndInPlaceTests(unittest.TestCase):
         routing.choose("manual", "codex", "wait")
         self.assertEqual(self.plan("wait").directory, self.repo)
 
+    def test_transport_upgrades_and_freezes_for_each_launch(self):
+        os.environ.pop(routing.TRANSPORT_ENV, None)
+        def current():
+            return routing.context_state("chat")["global_defaults"]["codex_transport"]
+        self.assertEqual(current(), "app-server")
+        routing.save_global_defaults(default_executor="codex", codex_speed="fast")
+        with routing.connection(True) as db:
+            db.execute("ALTER TABLE global_defaults RENAME TO newer_defaults")
+            db.execute("CREATE TABLE global_defaults(id INTEGER PRIMARY KEY, default_executor TEXT, workspace_mode TEXT)")
+            db.execute("INSERT INTO global_defaults SELECT id,default_executor,workspace_mode FROM newer_defaults")
+            db.execute("DROP TABLE newer_defaults")
+            db.execute("PRAGMA user_version=20")
+        os.environ[routing.TRANSPORT_ENV] = "exec"
+        self.assertEqual(current(), "exec")
+        routing.save_global_defaults(codex_transport="exec")
+        os.environ.pop(routing.TRANSPORT_ENV)
+        routing.save_global_defaults(workspace_mode="in-place")
+        self.assertEqual(current(), "exec")
+        self.assertEqual(routing.context_state("chat")["global_defaults"]["codex"]["speed"], "fast")
+        with self.assertRaises(ValueError):
+            routing.save_global_defaults(codex_transport="invalid", default_executor="dsh")
+        routing.prepare("chat", "one", "first", str(self.repo), "read-only")
+        first = self.spawn.call_args.kwargs["env"]
+        self.assertEqual(first[routing.TRANSPORT_ENV], "exec")
+        routing.save_global_defaults(codex_transport="app-server")
+        os.environ[routing.TRANSPORT_ENV] = "exec"
+        self.assertEqual(current(), "app-server")
+        self.assertEqual(first[routing.TRANSPORT_ENV], "exec")
+        self.finish("one")
+        routing.prepare("chat", "two", "second", str(self.repo), "read-only")
+        self.assertEqual(self.spawn.call_args.kwargs["env"][routing.TRANSPORT_ENV], "app-server")
+
     def test_default_snapshot_is_stable_and_combined_save_is_atomic(self):
         routing.save_global_defaults(default_executor="codex", codex_speed="fast")
         routing.save_global_defaults(conversation="configured", default_executor="dsh",

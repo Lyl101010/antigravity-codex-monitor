@@ -78,8 +78,10 @@ class BrowserAudit(unittest.TestCase):
     writes.push({name,args});
     if(failSave)return post({id:data.id,result:{isError:true,content:[],structuredContent:{error:'Retry workspace'}}});
     if(name==='save_global_defaults'){
-      Object.assign(state.global_defaults,{default_executor:args.default_executor,workspace_mode:args.workspace_mode});
-      state.global_defaults.codex.speed=args.codex_speed;
+      if(args.default_executor)state.global_defaults.default_executor=args.default_executor;
+      if(args.workspace_mode)state.global_defaults.workspace_mode=args.workspace_mode;
+      if(args.codex_speed)state.global_defaults.codex.speed=args.codex_speed;
+      if(args.codex_transport)state.global_defaults.codex_transport=args.codex_transport;
     }else state.workspace_mode=args.workspace_mode;
     return reply(data.id,state);
   }
@@ -482,7 +484,7 @@ async function run(){
     t.workspace_kind=width<=780?'in-place':'worktree';t.cwd='/repo';t.followup_mode='event';
     state.dsh_defaults={group:'original',mode:'normal',target:'',name:'',rounds:10,minutes:0};
     state.dsh_options={...state.dsh_defaults, group:'existing', target:'w'};
-    Object.assign(state,{language,workspace_mode:'worktree',global_defaults:{
+    Object.assign(state,{language,workspace_mode:'worktree',global_defaults:{codex_transport:'app-server',
       default_executor:'ask',workspace_mode:'worktree',
       codex:{policy:'inherit_only',speed:'inherit'},dsh:{policy:'inherit_only',allow_subagents:true}}});
     push();await wait(80);
@@ -499,6 +501,9 @@ async function run(){
     check(q(width<=780?'#task-trigger .ws-tag':'#side-list .ws-tag')?.textContent===label,'history label '+width);
     await open();
     check(!q('#defaults-dialog [data-chat-ws]'),'chat workspace in defaults');
+    check(q('#defaults-transport-label').textContent===(language==='en'?'Codex transport':'Codex 传输模式'),'transport language');
+    check(q('[data-codex-transport=app-server]').getAttribute('aria-pressed')==='true','transport default');
+    await hit('[data-codex-transport=exec]');
     check(q('#defaults-title').textContent===(language==='en'?'New chat defaults':'新对话默认配置'),'title');
     check(q('#defaults-body').scrollWidth<=q('#defaults-body').clientWidth+1,'defaults overflow '+width);
     if(width===320 || width===360 || width===1100){
@@ -539,8 +544,13 @@ async function run(){
     await hit('#defaults-confirm');await until(()=>!q('#defaults-dialog').open,'save');
     const {name,args}=writes.at(-1);
     check(name==='save_global_defaults' && args.default_executor==='dsh' && args.workspace_mode==='auto' &&
-      args.codex_speed==='fast'&&!('chat_workspace_mode' in args)&&args.conversation_id==='chat','defaults only');
+      args.codex_speed==='fast'&&args.codex_transport==='exec'&&!('chat_workspace_mode' in args)&&args.conversation_id==='chat','defaults only');
     check(modelWrites.at(-1).conversation_id==='chat' && !state.default_codex_model,'chat model changed');
+    await open();
+    check(q('[data-codex-transport=exec]').getAttribute('aria-pressed')==='true','transport reopened');
+    await hit('[data-codex-transport=app-server]');await hit('#defaults-confirm');
+    await until(()=>!q('#defaults-dialog').open,'reset transport');
+    check(writes.at(-1).args.codex_transport==='app-server','transport restored');
     check(q('#workspace-current').textContent==='Worktree','defaults changed chat');
     await hit('#workspace-btn');
     check(q('#workspace-title').textContent===(language==='en'?'Workspace for this chat':'当前对话的工作区'),'workspace title');

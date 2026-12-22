@@ -344,7 +344,7 @@ def deliver(owner, artifacts, agentapi, events_dir):
             return
     ok=False
     try:
-        res=subprocess.run([agentapi,'send-message',owner,message],capture_output=True,timeout=15)
+        res=event_followup.send_agentapi(agentapi, owner, message, timeout=15)
         ok=not res.returncode and json.loads(res.stdout)['response']['sendMessage']==dict(recipientId=owner,content=message)
     except (ValueError,KeyError,TypeError,OSError,subprocess.SubprocessError):
         pass

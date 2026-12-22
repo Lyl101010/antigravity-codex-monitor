@@ -411,7 +411,7 @@ def deliver(owner, artifacts, agentapi, events_dir):
     # Never retry an ambiguous send. Reconcile against the official host journal.
     state = 'uncertain'
     try:
-        result = subprocess.run([agentapi,'send-message',owner,message],capture_output=True,timeout=15)
+        result = event_followup.send_agentapi(agentapi, owner, message, timeout=15)
         if not result.returncode and json.loads(result.stdout)['response']['sendMessage']==dict(recipientId=owner,content=message):
             state = 'delivered'
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):

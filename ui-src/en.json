@@ -594,6 +594,8 @@
   "始终原地": "In-place",
   "始终 Worktree": "Worktree",
   "原地编辑会直接改动项目文件。智能模式下，项目空闲时可原地编辑，并发写入时使用 Worktree。": "In-place edits change your project files directly. Auto can edit in place when idle and uses a worktree for concurrent writes.",
+  "Codex 传输模式": "Codex transport",
+  "所有对话的新派单和续派都会使用此模式。默认用 app-server，若服务商仅支持命令行，可选 exec。exec 不支持运行中插话。": "Applies to new tasks and follow-ups in all chats. Use app-server by default, or exec for CLI-only providers. Mid-turn steering is unavailable with exec.",
   "Codex 默认速度": "Default Codex speed",
   "DSH 全局默认回执": "Global DSH receipt default",
   "本单 DSH 回执": "DSH receipt for this task",

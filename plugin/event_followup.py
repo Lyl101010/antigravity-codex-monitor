@@ -37,6 +37,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import socket
@@ -378,6 +379,53 @@ def acknowledge(event_id):
         db.execute("DELETE FROM event_outbox WHERE id=?", (event_id,))
 
 
+def agentapi_command(agentapi=None):
+    """Use the host's native executable without passing UTF-8 paths through cmd.exe."""
+    if isinstance(agentapi, (list, tuple)):
+        return list(agentapi) or None
+    injected = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE")
+    if injected and Path(injected).is_file():
+        return [injected, "agentapi"]
+    found = agentapi or shutil.which("agentapi")
+    if not found:
+        return None
+    path = Path(found)
+    if os.name == "nt" and path.suffix.lower() in (".bat", ".cmd"):
+        # Only unwrap a simple forwarding shim. Preserve custom wrappers with other commands.
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+            match = re.fullmatch(r'\s*(?:@?echo[ \t]+off\s+)?@?"([^"\r\n]+\.exe)"[ \t]+agentapi[ \t]+%\*\s*',
+                                 text, re.IGNORECASE)
+            if match and Path(match[1]).is_absolute() and Path(match[1]).is_file():
+                return [match[1], "agentapi"]
+        except (OSError, UnicodeError):
+            pass
+    return [str(found)]
+
+
+def send_agentapi(agentapi, owner, message, *, timeout):
+    command = agentapi_command(agentapi)
+    if not command:
+        raise FileNotFoundError("agentapi not found")
+    return subprocess.run([*command, "send-message", owner, message], capture_output=True, timeout=timeout)
+
+
+def agentapi_diagnostic(response):
+    raw = response.stderr or b""
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raw = raw.decode("mbcs" if os.name == "nt" else "utf-8", errors="replace")
+    detail = " ".join(raw.split())[:400]
+    if detail:
+        try:
+            detail = dsh_alerts.clean(detail)
+        except ValueError:
+            detail = "[redacted]"
+    return f"agentapi exited {response.returncode}" + (f": {detail}" if detail else "")
+
+
 def deliver_one(owner, agentapi, events_dir):
     with routing.connection() as db:
         row = db.execute("""SELECT o.* FROM event_outbox o JOIN event_watches w USING(dispatch)
@@ -399,10 +447,9 @@ def deliver_one(owner, agentapi, events_dir):
                           (SELECT 1 FROM event_watches WHERE dispatch=event_outbox.dispatch AND owner=?)""",
                           (routing.now_ms(), event_id, owner)).rowcount:
             return
-    response = subprocess.run([agentapi, "send-message", owner, prompt], capture_output=True,
-                              text=True, encoding="utf-8", errors="replace", timeout=60)
+    response = send_agentapi(agentapi, owner, prompt, timeout=60)
     if response.returncode:
-        raise RuntimeError(f"agentapi exited {response.returncode} for event {event_id}")
+        raise RuntimeError(f"{agentapi_diagnostic(response)} (event {event_id})")
     reply = json.loads(response.stdout)
     payload = reply.get("response") if isinstance(reply, dict) else None
     delivered = payload.get("sendMessage") if isinstance(payload, dict) else None
@@ -624,7 +671,7 @@ def _serve_locked(agentapi, events_dir):
 if __name__ == "__main__":
     followup_hook.use_server_home()
     data_dir = Path(os.environ["ANTIGRAVITY_EXECUTABLE_DATA_DIR"])
-    agentapi = shutil.which("agentapi")
+    agentapi = agentapi_command()
     if not data_dir.is_absolute() or not agentapi:
         sys.exit("Monitor event follow-up must run as an Antigravity App sidecar.")
     serve(agentapi, data_dir.parent / "events")

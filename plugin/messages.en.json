@@ -225,6 +225,7 @@
   "当前对话已无这笔待派单，请刷新面板。": "This pending dispatch is no longer in the conversation. Refresh the panel.",
   "请选择 Codex 或 DSH": "Choose Codex or DSH.",
   "请仅为这笔 Codex 派单选择随配置、标准或 Fast": "For this Codex task, choose Use config, Standard or Fast.",
+  "Codex 传输模式须为 app-server 或 exec": "Choose app-server or exec for the Codex transport.",
   "请选择随配置、标准或 Fast": "Choose Use config, Standard or Fast.",
   "找不到该对话的待派任务": "Pending task not found in this conversation.",
   "该任务已经派出": "This task has already been dispatched.",

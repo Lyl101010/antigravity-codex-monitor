@@ -1008,9 +1008,11 @@ ${dshLicense}
       </div>
     </header>
     <dialog id="inspection-dialog" aria-labelledby="inspection-title">
-      <div class="iw-top"><div class="iw-row"><div><h2 id="inspection-title"></h2><small id="iw-owner"></small></div>
+      <div class="iw-top"><div class="iw-row">
+        <svg class="iw-brand" viewBox="0 0 24 24" aria-hidden="true"><use href="#dsh-official"/></svg>
+        <div><h2 id="inspection-title"></h2><small id="iw-owner"></small></div>
         <button type="button" id="iw-close" data-operation="close" autofocus>×</button></div>
-        <nav><button type="button"></button><button type="button"></button><button type="button"></button></nav>
+        <nav><button type="button"></button><button type="button" data-operation="schedules"></button><button type="button"></button></nav>
       </div>
       <div id="iw-content"></div>
       <div id="iw-foot"><div id="iw-status" role="status"></div><div id="iw-actions"></div></div>
@@ -1222,6 +1224,14 @@ ${dshLicense}
             <button type="button" data-default-speed="standard" aria-pressed="false">标准</button>
             <button type="button" data-default-speed="fast" aria-pressed="false">Fast</button>
           </div>
+        </section>
+        <section id="defaults-transport" class="model-section" aria-labelledby="defaults-transport-label" hidden>
+          <div class="model-field-heading"><span id="defaults-transport-label">Codex 传输模式</span></div>
+          <div class="defaults-seg" role="group" aria-labelledby="defaults-transport-label">
+            <button type="button" data-codex-transport="app-server">app-server</button>
+            <button type="button" data-codex-transport="exec">exec</button>
+          </div>
+          <small class="model-note">所有对话的新派单和续派都会使用此模式。默认用 app-server，若服务商仅支持命令行，可选 exec。exec 不支持运行中插话。</small>
         </section>
         <section id="defaults-receipts" class="model-section" aria-labelledby="defaults-receipt-label" hidden>
           <div class="model-field-heading"><span id="defaults-receipt-label">DSH 全局默认回执</span></div>

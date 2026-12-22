@@ -84,6 +84,17 @@ class InstallerRegressions(unittest.TestCase):
             install.install(self.args)
             self.assertEqual(json.loads(config.read_bytes()), saved)
 
+    def test_transport_survives_package_replacement_and_process_restart(self):
+        info = {"python": {"path": sys.executable}, "standalone_skill_conflict": False}
+        def run(code):
+            return subprocess.check_output([sys.executable, "-B", "-c", "import routing; " + code],
+                                           cwd=self.target, env=dict(os.environ, ANTIGRAVITY_MONITOR_CODEX_TRANSPORT="app-server"))
+        with patch.object(install, "doctor", return_value=info):
+            install.install(self.args)
+            run("routing.save_global_defaults(codex_transport='exec')")
+            install.install(self.args)
+            self.assertEqual(run("print(routing.context_state('')['global_defaults']['codex_transport'])").strip(), b"exec")
+
     def test_clean_and_legacy_skill_installs_use_identical_monitor_workflow(self):
         target = self.base / ".gemini/config/plugins" / install.PLUGIN_NAME
         self.args.target_dir = target

@@ -1256,6 +1256,7 @@ def save_new_chat_models(
     description=(
         "Panel-UI-only tool (visibility=['app']). Persist machine-wide defaults for future conversations: "
         "default_executor (ask, codex, dsh), workspace_mode (auto, worktree, in-place), and codex_speed (inherit, standard, fast). "
+        "codex_transport applies to subsequent Codex launches in all chats. "
         "The DSH completion receipt applies to new tasks in every inheriting chat."
     ),
     meta=APP_ONLY_META,
@@ -1280,9 +1281,11 @@ def save_global_defaults(
     cwd: Annotated[str, Field(description="Optional workspace path for model discovery.")] = "",
     dsh_receipt: Annotated[Literal["normal","silent"] | None, Field(description="Default completion receipt for new DSH tasks in inheriting chats.")] = None,
     receipt_revision: Annotated[int | None, Field(description="Global receipt revision displayed when choosing the new default.")] = None,
+    codex_transport: Annotated[Literal["app-server", "exec"] | None, Field(
+        description="Transport for future Codex launches in all chats. Omit to preserve the current setting.")] = None,
 ) -> CallToolResult:
     result = _defaults_result(lambda: routing.save_global_defaults(
-        dsh_receipt=dsh_receipt, receipt_revision=receipt_revision,
+        dsh_receipt=dsh_receipt, receipt_revision=receipt_revision, codex_transport=codex_transport,
         default_executor=default_executor, workspace_mode=workspace_mode, codex_speed=codex_speed,
         conversation=conversation_id, chat_workspace_mode=chat_workspace_mode,
         dsh_defaults=dsh_defaults, chat_dsh=chat_dsh), conversation_id, cwd)

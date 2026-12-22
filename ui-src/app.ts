@@ -13,6 +13,7 @@ import { wireQuota, type CodexQuota } from './quota';
 import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from './highlighting';
 
 type Executor = 'codex' | 'dsh';
+type CodexTransport = 'app-server' | 'exec';
 type CodexSpeed = 'inherit' | 'standard' | 'fast';
 type WorkspaceMode = 'auto' | 'in-place' | 'worktree';
 type Availability = Record<Executor, { available: boolean; label?: string; reason?: string; version?: string }>;
@@ -151,6 +152,7 @@ type DashboardState = {
   dsh_defaults?: DshOptions;
   dsh_options?: DshOptions;
   global_defaults?: {
+    codex_transport?: CodexTransport;
     dsh_receipt?: 'normal' | 'silent';
     receipt_revision?: number;
     default_executor: 'ask' | Executor;
@@ -3207,7 +3209,7 @@ let toolbarModelExecutor: Executor = 'codex';
 let dialogModelExecutor: Executor = 'codex';
 let dialogGlobalDefaults = false;
 let openModelSettingsFn: ((executor: Executor, pending?: string, empty?: boolean, globalDefaults?: boolean) => void) | null = null;
-type DefaultsDraft = { default_executor?: 'ask' | Executor; workspace_mode?: WorkspaceMode; codex_speed?: CodexSpeed;
+type DefaultsDraft = { codex_transport?: CodexTransport; default_executor?: 'ask' | Executor; workspace_mode?: WorkspaceMode; codex_speed?: CodexSpeed;
   dsh_receipt?: 'normal'|'silent'; receipt_revision?: number };
 let defaultsDraft: DefaultsDraft = {};
 
@@ -3730,6 +3732,12 @@ function syncDefaultsDialog(): void {
   const curExec = defaultsDraft.default_executor ?? g?.default_executor ?? state.default_executor ?? 'ask';
   const curWs = defaultsDraft.workspace_mode ?? g?.workspace_mode ?? state.default_workspace_mode ?? 'worktree';
   const curSpeed = defaultsDraft.codex_speed ?? g?.codex?.speed ?? 'inherit';
+  const transport = document.getElementById('defaults-transport');
+  if (transport) transport.hidden = !g?.codex_transport;
+  for (const btn of dialog.querySelectorAll<HTMLButtonElement>('[data-codex-transport]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.codexTransport === (defaultsDraft.codex_transport ?? g?.codex_transport)));
+    btn.disabled = choiceBusy;
+  }
   const section = document.getElementById('defaults-receipts');
   if (section) section.hidden = !g?.dsh_receipt;
   for(const b of dialog.querySelectorAll<HTMLButtonElement>('[data-default-receipt]')){
@@ -3787,6 +3795,12 @@ function wireDefaultsDialog(): void {
   };
   dialog.addEventListener('click', event => {
     const target = event.target as Element;
+    const transportBtn = target.closest<HTMLButtonElement>('[data-codex-transport]');
+    if (transportBtn && !transportBtn.disabled) {
+      defaultsDraft.codex_transport = transportBtn.dataset.codexTransport as CodexTransport;
+      syncDefaultsDialog();
+      return;
+    }
     const receiptBtn = target.closest<HTMLButtonElement>('[data-default-receipt]');
     if(receiptBtn && !receiptBtn.disabled){
       defaultsDraft.dsh_receipt=receiptBtn.dataset.defaultReceipt as 'normal'|'silent';
@@ -3830,6 +3844,8 @@ function wireDefaultsDialog(): void {
       const savedWs = g?.workspace_mode ?? state.default_workspace_mode ?? 'worktree';
       const savedSpeed = g?.codex?.speed ?? 'inherit';
       const globalChanges: Record<string, unknown> = {};
+      // Re-selecting the current environment value explicitly persists it across upgrades.
+      if (defaultsDraft.codex_transport) globalChanges.codex_transport = defaultsDraft.codex_transport;
       if(defaultsDraft.dsh_receipt && defaultsDraft.dsh_receipt!==g?.dsh_receipt){
         globalChanges.dsh_receipt=defaultsDraft.dsh_receipt;
         globalChanges.receipt_revision=defaultsDraft.receipt_revision;
