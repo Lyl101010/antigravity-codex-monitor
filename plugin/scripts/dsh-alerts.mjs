@@ -28,7 +28,8 @@ function validate(data){
   if (!data || typeof data!=='object' || Array.isArray(data)) return ['invalid_object'];
   for (const key of Object.keys(data)) if (!Object.hasOwn(parameters.properties,key)) {
     const field=/^[a-zA-Z_][\w-]{0,31}$/.test(key)&&!sensitive.test(key) ? ' '+key : '';
-    return ['unknown_parameter','Remove unknown field'+field+'. Use only message, optional dedupe_key and delivery ("wake" or "record").'];
+    return ['unknown_parameter','Remove unknown field'+field+'. Use only message, optional dedupe_key and delivery ("wake" or "record").'+
+      (key==='severity'?' Describe urgency in message.':'')];
   }
   if (typeof data.message!=='string') return ['invalid_message'];
   if (sensitive.test(data.message)) return ['sensitive_content'];

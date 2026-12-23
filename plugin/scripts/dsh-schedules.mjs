@@ -23,7 +23,7 @@ function reason(e) {
   if(!raw?.code && typeof e?.content?.[0]?.text==='string'){
     try{const data=JSON.parse(e.content[0].text);if(data?.code)raw=data}catch{}
   }
-  const code=/^[a-z_]{2,40}$/.test(raw?.code) ? raw.code : 'outcome_unknown';
+  const code=/^[a-z_]{2,40}$/.test(raw?.code||'') ? raw.code : 'outcome_unknown';
   const detail=clean(raw?.message || (typeof raw==='string'?raw:'') || e?.content?.[0]?.text);
   return {code,message:detail || 'No verifiable native result.'};
 }

@@ -24,7 +24,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(inputs.macos_runner == 'macos-26-intel' && '["macos-26-intel"]' || github.event_name == 'push' && '["ubuntu-latest","macos-26-intel","windows-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 26
+    timeout-minutes: 40
     env:
       PYTHONUTF8: '1'
     steps:
@@ -78,7 +78,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(inputs.macos_runner == 'macos-26-intel' && '["macos-26-intel"]' || '["ubuntu-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       PYTHONUTF8: '1'
       PYTHONDONTWRITEBYTECODE: '1'

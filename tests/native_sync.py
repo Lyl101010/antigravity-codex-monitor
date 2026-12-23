@@ -1,6 +1,10 @@
 """Real DSH web / resident SDK with a local Messages fixture. No notification tools."""
 import json
+import os
+from pathlib import Path
 import subprocess
+import tempfile
+from urllib.parse import unquote
 import sys
 import threading
 import time
@@ -15,33 +19,54 @@ import event_followup
 
 
 def browser(stack, dashboard, root, labels):
-    if not chromium():
+    executable = chromium()
+    if not executable:
         print("No Chromium, web rendering not verified")
         return None
     seen = {}
+    progress = dict(root=0,polls=0,last_status=None,page='not started')
     class Panel(dashboard.DashboardHandler):
         def log_message(self,*args):
             pass
+        def send_response(self,code,message=None):
+            if self.path.startswith('/api/state'):
+                progress['last_status'] = code
+            return super().send_response(code,message)
         def do_GET(self):
             if self.path.startswith('/api/state'):
+                progress['polls'] += 1
                 try:
                     return super().do_GET()
                 except (ConnectionResetError, BrokenPipeError):
                     # The headless client may disconnect during its final poll.
                     return
+            if self.path.startswith('/probe/'):
+                key,_,value = self.path[7:].partition('/')
+                if key in ('page','error'):
+                    progress[key] = unquote(value)[:240]
             if self.path.startswith('/visible/'):
                 i,response = map(int,self.path.split('/')[-2:])
                 if 0 < i < len(labels):
                     seen.setdefault(i,(response,routing.now_ms()))
             if self.path != '/':
                 return self.update_json({})
+            progress['root'] += 1
             html = (PLUGIN/'ui/app.html').read_bytes()
             script = """
             <script>
+              (()=>{
               const labels=LABELS;
               const seen=new Set();
-              new MutationObserver(()=>{
-                const text=[...document.querySelectorAll('.dsh-external')].map(el=>el.innerText);
+              let previous='';
+              const probe=(key,value)=>fetch('/probe/'+key+'/'+encodeURIComponent(String(value).slice(0,200)));
+              addEventListener('error',e=>probe('error',e.message));
+              addEventListener('unhandledrejection',e=>probe('error',e.reason));
+              function inspect(){
+                const text=[...document.querySelectorAll('.dsh-external')]
+                  .filter(el=>el.getClientRects().length).map(el=>el.textContent);
+                const status=[document.visibilityState,document.readyState,
+                  document.body.innerText.includes(labels[0])?'dispatch':'waiting',text.length].join(' ');
+                if(status!==previous){previous=status;probe('page',status);}
                 labels.forEach((label,i)=>{
                   if (i&&!seen.has(i)&&text.filter(row=>row.includes(label)).length===1){
                     const api=performance.getEntriesByType('resource').filter(r=>r.name.includes('/api/state')).at(-1);
@@ -49,7 +74,12 @@ def browser(stack, dashboard, root, labels):
                     seen.add(i);fetch('/visible/'+i+'/'+response);
                   }
                 });
-              }).observe(document.body,{childList:true,subtree:true});
+              }
+              new MutationObserver(inspect).observe(document.body,{childList:true,subtree:true,characterData:true});
+              addEventListener('load',inspect);
+              addEventListener('visibilitychange',inspect);
+              inspect();
+              })();
             </script>""".replace("LABELS",json.dumps(labels))
             body=html.replace(b'</body>',script.encode()+b'</body>')
             self.send_response(200)
@@ -62,11 +92,39 @@ def browser(stack, dashboard, root, labels):
     service = stack.enter_context(ThreadingHTTPServer(('127.0.0.1',0),Panel))
     threading.Thread(target=service.serve_forever,daemon=True).start()
     stack.callback(service.shutdown)
-    proc=subprocess.Popen([chromium(),'--headless','--disable-gpu','--window-size=1280,900','--no-first-run','--no-sandbox',
-                           '--disable-background-networking','--no-proxy-server','--user-data-dir='+str(root/'browser'),
-                           f'http://127.0.0.1:{service.server_port}/'],
-                          stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    args = [executable,'--headless=new','--disable-gpu','--window-size=1280,900','--no-first-run',
+            '--no-default-browser-check','--disable-background-networking','--no-proxy-server',
+            '--disable-background-timer-throttling','--disable-renderer-backgrounding',
+            '--disable-backgrounding-occluded-windows']
+    profile = root/'browser'
+    env = os.environ.copy()
+    if sys.platform == 'darwin':
+        # A runner's /private/var/folders/... TMPDIR can exceed the macOS
+        # sockaddr_un limit once Chrome adds its socket and profile suffixes.
+        short = stack.enter_context(tempfile.TemporaryDirectory(prefix='ms-',dir='/tmp'))
+        env['TMPDIR'] = short
+        profile = Path(short)/'profile'
+        args += ['--use-mock-keychain','--password-store=basic']
+    elif sys.platform.startswith('linux'):
+        args.append('--no-sandbox')
+    args += ['--user-data-dir='+str(profile),f'http://127.0.0.1:{service.server_port}/']
+    print('Chromium launch',args)
+    log = root/'browser.log'
+    with log.open('wb') as err:
+        proc=subprocess.Popen(args,env=env,stdin=subprocess.DEVNULL,stdout=err,stderr=err)
     stack.callback(stop,proc)
+    def diagnostics():
+        if sys.exc_info()[0]:
+            print('Chromium status',proc.poll(),dict(progress),'visible',dict(seen),
+                  'stderr',log.read_text('utf8',errors='replace')[-1600:])
+    stack.callback(diagnostics)
+    # Distinguish startup/renderer failure from a missed idle poll.
+    deadline = time.monotonic()+10
+    while 'dispatch' not in progress['page']:
+        if proc.poll() is not None or time.monotonic()>=deadline:
+            raise RuntimeError(('Chromium failed to render initial dispatch',dict(progress)))
+        time.sleep(.05)
+    print('Chromium ready',dict(progress))
     return seen
 
 

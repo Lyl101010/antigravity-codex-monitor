@@ -142,7 +142,7 @@ def _chunks(db, row):
         # whitespace-separated credential label across chunk boundaries.
         value=tail+chunk
         scan(value)
-        if url and '?' in re.split(r'[\s\ufeff]',chunk,1)[0]:
+        if url and '?' in re.split(r'[\s\ufeff]',chunk,maxsplit=1)[0]:
             raise ValueError('Remove sensitive links.')
         url=bool((url and not re.search(r'[\s\ufeff]',chunk)) or re.search(r'https?://[^\s\ufeff]+\Z',value,re.I))
         tail=re.sub(r'[\s\ufeff]+\Z',' ',value)[-32:]
@@ -192,6 +192,39 @@ def _artifact(folder,nid,extension):
     return path
 
 
+def recover_staging():
+    """Only the single delivery sidecar calls this, between batches.
+
+    A crash before the sending commit can leave a file without a notification.
+    Derive its location from the trusted App root, never from a stored path.
+    """
+    from dsh_automation import ledger
+    import run_models
+    with ledger() as db:
+        if not db:
+            return
+        staged=db.execute("""SELECT m.key,m.value,n.state FROM metadata m
+            JOIN notices n ON n.id=substr(m.key,7) AND n.owner=m.value WHERE m.key GLOB 'stage/*'""").fetchall()
+    if not staged:
+        return
+    brain=run_models.brain_roots()[0]
+    cleared=[]
+    for key,owner,state in staged:
+        if state not in ('queued','cancelled','revoked'):
+            continue
+        folder=brain/owner
+        try:
+            if folder.name!=owner or folder.resolve()!=brain.resolve()/owner:
+                continue
+            for ext in ('.json','-full.txt'):
+                _artifact(folder,key[6:],ext).unlink(missing_ok=True)
+            cleared.append((key,owner))
+        except (OSError,ValueError):
+            continue
+    with ledger(True) as db:
+        db.executemany("DELETE FROM metadata WHERE key=? AND value=?",cleared)
+
+
 def _mark(db,owner,batch,ok):
     db.execute("""UPDATE notices SET state=?,delivered=? WHERE batch=? AND owner=? AND state='sending'""",
                ('delivered' if ok else 'uncertain',routing.now_ms() if ok else None,batch,owner))
@@ -222,6 +255,8 @@ def deliver(owner, artifacts, agentapi, events_dir):
                 rows.append(row)
             else:
                 db.execute("UPDATE notices SET state='revoked' WHERE id=?",(row['id'],))
+        marks=[('stage/'+row['id'],owner) for row in rows]
+        db.executemany("INSERT OR REPLACE INTO metadata VALUES(?,?)",marks)
     items, paths, failures = [], [], []
     sending = False
     try:
@@ -256,8 +291,14 @@ def deliver(owner, artifacts, agentapi, events_dir):
             return
         batch = items[0]['id']
         path = _artifact(artifacts,batch,'.json')
-        files.save(path,dict(notify_id=batch,untrusted=True,notices=items))
         paths.append(path)
+        try:
+            files.save(path,dict(notify_id=batch,untrusted=True,notices=items))
+        except OSError:
+            with ledger(True) as db:
+                db.execute("""UPDATE notices SET problem='attachment_unavailable',retry=?
+                              WHERE id=? AND state='queued'""",(now+30000,batch))
+            return
         with ledger(True) as db:
             for item in items:
                 current = db.execute("SELECT * FROM notices WHERE id=? AND owner=? AND state='queued'",
@@ -266,16 +307,21 @@ def deliver(owner, artifacts, agentapi, events_dir):
                     return
             if events.host_state(owner)!=idle:
                 return
+            db.executemany("DELETE FROM metadata WHERE key=? AND value=?",marks)
             db.executemany("""UPDATE notices SET state='sending',problem=NULL,batch=?,attempted=? WHERE id=?""",
                            [(batch,now,item['id']) for item in items])
         sending = True
     finally:
         if not sending:
+            cleared=True
             for path in paths:
                 try:
                     path.unlink(missing_ok=True)
                 except OSError:
-                    pass
+                    cleared=False
+            if cleared and marks:
+                with ledger(True) as db:
+                    db.executemany("DELETE FROM metadata WHERE key=? AND value=?",marks)
     message = prompt(batch)
     ok = False
     try:

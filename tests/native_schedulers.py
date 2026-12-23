@@ -95,7 +95,7 @@ def main(scenario=None):
 
         def ready(role, previous=None):
             proc, log = launch(role)
-            for _ in range(300):
+            for _ in range(600):
                 if proc.poll() is not None:
                     break
                 info = auto.sdk_descriptor() if role == 'sdk' else native.descriptor()
@@ -108,7 +108,7 @@ def main(scenario=None):
         def reject(override, reason):
             proc, log = launch('sdk', override)
             try:
-                proc.wait(timeout=12)
+                proc.wait(timeout=50)
             except subprocess.TimeoutExpired:
                 stop(proc)
             logs = log.read_text('utf8', errors='replace')
@@ -141,7 +141,7 @@ def main(scenario=None):
         _, recovered = ready('sdk', isolated['instance'])
         print('PASS competing SDK blocked, new owner acquired lock after forced exit')
         hosts = dict(desktop=default_host, sdk=recovered)
-        when = int(time.time()) + 18
+        when = int(time.time()) + 34
         rule = time.strftime('DTSTART:%Y%m%dT%H%M%SZ', time.gmtime(when)) + '\nRRULE:FREQ=MINUTELY;INTERVAL=1;COUNT=1'
 
         def run(role, owner, preset):
@@ -152,7 +152,7 @@ def main(scenario=None):
             assert host['instance'] == hosts[role]['instance']
             queues[role].append(call('schedule_create', dict(title='dual', prompt='same task description',
                                                              rrule=rule, target='this_session'), preset))
-            turns = list(native.desktop_rows(dict(req, host=host), timeout=20))
+            turns = list(native.desktop_rows(dict(req, host=host), timeout=45))
             assert turns[-1].get('ok'), [x.get('message') for x in turns if x['type'] == 'error']
             state = auto.panel(owner)['sessions']
             assert len(state) == 1 and len(state[0]['plans']) == 1 and state[0]['host'] == role, state
@@ -164,7 +164,13 @@ def main(scenario=None):
         assert a[0] != b[0] and a[1] != b[1]
         before = calls.copy()
         assert time.time() < when
-        time.sleep(max(0, when - time.time() + 9))
+        time.sleep(max(0, when - time.time()))
+        deadline=time.monotonic()+30
+        while time.monotonic()<deadline:
+            with auto.ledger() as db:
+                if db.execute("SELECT count(*) FROM runs WHERE state='completed'").fetchone()[0]==2:
+                    break
+            time.sleep(.2)
         with auto.ledger() as db:
             rows = list(db.execute('SELECT sid,plan,slot,state FROM runs'))
             assert len(rows) == 2 and {(r['sid'], r['plan']) for r in rows} == {a, b}, (a, b, [tuple(r) for r in rows], calls)

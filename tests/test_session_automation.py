@@ -112,6 +112,13 @@ class SessionDelivery(unittest.TestCase):
         subprocess.run([node,str(Path(__file__).with_name('dsh-automation.mjs')),str(self.root)],
                        env={**os.environ,'DSH_HOME':str(self.root)},check=True,timeout=20)
 
+    def test_creation_evidence_recovery_and_replay(self):
+        node=shutil.which('node')
+        if not node or subprocess.run([node,'-e',"require('node:sqlite')"],capture_output=True).returncode:
+            self.skipTest('requires Node with node:sqlite')
+        subprocess.run([node,str(Path(__file__).with_name('dsh-recovery.mjs')),str(self.root)],
+                       env={**os.environ,'DSH_HOME':str(self.root)},check=True,timeout=20)
+
     def test_policy_priority_revision_revoke_and_cross_chat(self):
         self.assertTrue(self.change('global','allow')['allowed'])
         p=self.change('session','allow')

@@ -561,8 +561,22 @@ def tick():
             return
         migrate=db and not db.execute("SELECT 1 FROM metadata WHERE key='notice_version' AND value='2'").fetchone()
     if migrate:
+        # Do not switch v1 tables while an authenticated v1 scheduler can
+        # still write to them. An expired mtime by itself is not a stop.
+        for name in ('bridge.json','sdk-bridge.json'):
+            path=root()/name
+            if not path.exists() or path.is_symlink() or path.resolve()!=path:
+                continue
+            try:
+                prior=json.loads(path.read_bytes())
+                if prior.get('automation')!=2:
+                    dsh_native.connect(prior)[0].close()
+                    return
+            except (ValueError,KeyError,AttributeError,OSError):
+                pass
         with ledger(True):
             pass
+    dsh_notices.recover_staging()
     reconcile_chats()
     with ledger() as db:
         if not db or db.execute("SELECT 1 FROM metadata WHERE key='rollback'").fetchone():

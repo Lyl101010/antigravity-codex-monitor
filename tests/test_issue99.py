@@ -14,6 +14,7 @@ from native_approvals import accept_event, answer_event
 import dsh_approvals as a
 import dsh_receipts
 import event_followup
+import followup_hook
 import report_writer
 import routing
 import run_models
@@ -151,6 +152,53 @@ class Approvals(unittest.TestCase):
         a.revoke_profile()
         self.assertEqual(a.approval_status()['remaining'],0)
         self.assertIsNone(self.ask()['nonce'])
+
+    def goal_progress(self):
+        goal=dict(id='goal-one',phase='active',rounds=2,report_ms=50,changed_count=1,changed_files=['A.txt'])
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET trace=?",(json.dumps(dict(goal=goal)),))
+        folder=self.home/'room'
+        folder.mkdir()
+        return folder,folder/followup_hook.receipt_filename("job")
+
+    def test_event_keeps_unconfirmed_goal_then_delivers_question(self):
+        folder,path=self.goal_progress()
+        with routing.connection(True) as db:
+            event_followup.stage(db,'room',folder)
+            event=db.execute("SELECT * FROM event_outbox").fetchone()
+            self.assertIn("progress",event["prompt"])
+        original=path.read_bytes()
+        self.ask()
+        with routing.connection(True) as db:
+            event_followup.stage(db,'room',folder)
+        self.assertEqual(path.read_bytes(),original)
+        event_followup.acknowledge(event["id"])
+        with routing.connection(True) as db:
+            event_followup.stage(db,'room',folder)
+            self.assertEqual(db.execute("SELECT count(*) FROM event_outbox").fetchone()[0],1)
+        receipt=json.loads(path.read_bytes())
+        self.assertEqual(receipt["interaction_state"],"awaiting_user")
+        self.assertEqual(receipt["pending_questions"][0]["question_id"],self.qid)
+        self.assertEqual(receipt["goal"]["rounds"],2)
+
+    def test_timer_progress_includes_current_approval(self):
+        folder,path=self.goal_progress()
+        with routing.connection(True) as db:
+            db.execute("DELETE FROM event_watches")
+        watches=folder/'.monitor-followup'
+        watches.mkdir()
+        followup_hook.save(watches/(followup_hook.key("job")+".json"),dict(id="job"))
+        self.ask()
+        wake=dict(conversationId="room",artifactDirectoryPath=str(folder),
+                  hookEventName="PreInvocation",lastUserInput="Monitor-Dispatch: job")
+        with patch.object(followup_hook,"use_server_home"):
+            response=followup_hook.deliver(wake)
+            self.assertGreaterEqual(len(response["injectSteps"]),2)
+            self.assertEqual(followup_hook.deliver(wake),{})
+        receipt=json.loads(path.read_bytes())
+        self.assertEqual(receipt["interaction_state"],"awaiting_user")
+        self.assertEqual(receipt["pending_questions"][0]["question_id"],self.qid)
+        self.assertEqual(receipt["goal"]["rounds"],2)
 
     def test_last_quota_race_and_takeover(self):
         self.grant(count=1)

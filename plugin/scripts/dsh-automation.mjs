@@ -270,7 +270,7 @@ export function installAutomation(ctx, role, instance=uid()) {
       if(!exec.callId && ['schedule_create','schedule_edit'].includes(exec.name))return decline('Missing native call ID.');
       return await manager.execute({sid,owner:s.owner,name:exec.name,args:args||{},key:hash([sid,run.msg,exec.callId])},next);
     }catch(e){
-      const why=/^[a-z_]{2,40}$/.test(e?.code)?e.code:'outcome_unknown';
+      const why=/^[a-z_]{2,40}$/.test(e?.code||'')?e.code:'outcome_unknown';
       return decline(why+': Schedule operation not confirmed. Check schedule_list and the original host before retrying.');
     }
   },{prepend:true});
