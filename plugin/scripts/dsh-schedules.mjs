@@ -118,6 +118,9 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
       "host=excluded.host,title=excluded.title,prompt=excluded.prompt,rule=excluded.rule,status=excluded.status,"+
       "due=excluded.due,modified=excluded.modified,last=excluded.last,issue=NULL",
       t.id,sid,role,t.title,t.prompt,t.rrule||'',t.status,t.scheduledAt||'',t.updatedAt,JSON.stringify(t.lastDelivery||null));
+    // Preserve the native destination shape for remote list calls. A
+    // converted new_once is a native session but stays independently owned.
+    write('INSERT OR REPLACE INTO metadata VALUES(?,?)','schedule-target/'+t.id,JSON.stringify(t.target));
     write("INSERT INTO plan_targets VALUES(?,?,?,?,1) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,"+
       "reserved=excluded.reserved,revision=revision+1",t.id,kind,t.target.sessionId||'',role);
     write("UPDATE replicas SET state=CASE WHEN host=? THEN 'removed' ELSE 'retired' END "+
@@ -259,7 +262,7 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
   }
   function observe(sid,t){
     const kind=active(sid,t);
-    if(!kind || !checkKind(sid,t,kind)){
+    if(!kind || !checkKind(sid,t,kind,target(t.id)?.reserved)){
       write("UPDATE plans SET status='unverified',issue='target changed' WHERE id=? AND host=?",t.id,role);
       return;
     }
@@ -269,8 +272,10 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
     const rows=bound?many("SELECT p.*,t.kind AS target,t.reserved FROM plans p LEFT JOIN plan_targets t ON p.id=t.id "+
       "WHERE p.sid=? AND p.status NOT IN ('deleted','unverified') ORDER BY p.status='active' DESC,p.due",sid)
       .map(p=>({id:p.id,title:p.title,kind:'rrule',rrule:p.rule,prompt:p.prompt,status:p.status,updatedAt:p.modified,
-        scheduledAt:p.due,scheduledAtLocal:p.due,target:p.target==='new'?{kind:'new'}:
-          {kind:p.target==='new_once'?'new_once':'session',sessionId:p.reserved||sid}})):
+        scheduledAt:p.due,scheduledAtLocal:p.due,target:JSON.parse(one(
+          'SELECT value FROM metadata WHERE key=?','schedule-target/'+p.id)?.value||'null') ||
+          (p.target==='new'?{kind:'new',create:{}}:p.target==='new_once'?
+           {kind:'new_once',sessionId:p.reserved,create:{}}:{kind:'session',sessionId:sid})})):
       (await schedule.catalog()).filter(t=>t.target?.sessionId===sid && !one('SELECT 1 FROM plans WHERE id=?',t.id)).map(model);
     const matches=rows.filter(t=>args.active===undefined||(t.status==='active')===args.active);
     const offset=args.offset??0,limit=args.limit??10;

@@ -18,6 +18,13 @@ def wait(check, seconds=25):
 def scenario(ready, queues, requests, cwd):
     mode, first, preset = sys.argv[2:5]
     second = 'desktop' if first == 'sdk' else 'sdk'
+    import subprocess
+    if mode=='checkout':
+        from test_dsh_checkout import initialize
+        initialize(cwd)
+        tree=cwd.parent/'worktrees'/uuid.uuid4().hex[:24]
+        tree.parent.mkdir()
+        subprocess.run(['git','-C',str(cwd),'worktree','add','--detach',str(tree),'HEAD'],check=True)
     proc, host = ready(first)
     owner = 'chat-a'
     state = lambda: auto.panel(owner)['sessions'][0]
@@ -48,10 +55,157 @@ def scenario(ready, queues, requests, cwd):
 
     when = int(time.time()) + (16 if mode == 'targets' else 39 if mode == 'transfer' else 180)
     args = schedule('this_session', when)
-    if mode == 'targets':
+    now=time.time()
+    plans=lambda:state()['plans']
+    if mode=='checkout':
+        args=schedule('this_session',int(now)+21)
+        queues[first].append(call('schedule_create',args,preset))
+        run(host)
+        sid=state()['sid']; old=plans()[0]
+        switch=dict(repo=str(cwd),source=str(cwd),target=str(tree),git=(tree/'.git').read_text().strip())
+        run(host,sid,sandbox='workspace-write',worktree=True,cwd=str(tree),origin=str(cwd),attempt=uuid.uuid4().hex,
+            checkoutSwitch=switch,agent='ptc')
+        assert state()['environment'][-2]['preset']=='ptc'
+        queues[first].append(call('write',dict(file_path='native-proof.txt',content='scheduled checkout'),'ptc'))
+        wait(lambda: plans()[0]['execution']=='completed',44)
+        assert (tree/'native-proof.txt').read_text()=='scheduled checkout' and not (cwd/'native-proof.txt').exists()
+        queues[first].append(call('write',dict(file_path='denied.txt',content='denied'),preset))
+        run(host,sid,worktree=True,cwd=str(tree),origin=str(cwd),attempt=uuid.uuid4().hex,agent=preset)
+        assert not (tree/'denied.txt').exists() and not (cwd/'denied.txt').exists()
+        assert plans()[0]['id']==old['id']
+        print('PASS scheduled write only in worktree; deny after downgrade and same original id')
+    elif mode=='conflict':
+        queues[first].extend([call('schedule_create',dict(args,title=title),preset) for title in ('keep','drop','wait')])
+        run(host)
+        sid=state()['sid']; original={p['title']:p for p in plans()}
+        def op(id, action, **kw):
+            p=next(p for p in plans() if p['id']==id)
+            req=dict(host=host,action='automationEdit',owner=owner,sid=sid,task=id,operation=action,modified=p['modified'],**kw)
+            out=list(native.desktop_rows(req,timeout=12))
+            assert out[-1]['ok'],out
+        for target in ('new_once','new','this_session'):
+            op(original['keep']['id'],'update',target=target,prompt='updated by owner',rule=args['rrule'])
+            assert next(p for p in plans() if p['title']=='keep')['kind']==target
+        op(original['drop']['id'],'delete')
+        op(original['wait']['id'],'pause')
+        print('PASS target changes and pause/delete')
+        stop(proc)
+        proc2, dst=ready(second)
+        wait(lambda: state()['host']==second)
+        _,restored=ready(first,host['instance'])
+        time.sleep(5)
+        assert len(plans())==2 and sorted(p['status'] for p in plans())==['active','paused']
+        assert next(p for p in plans() if p['title']=='keep')['prompt']=='updated by owner'
+        print('PASS stale host return, edited paused and deleted state preserved')
+    elif mode=='lease':
+        queues[first].append(call('schedule_create',args,preset))
+        run(host)
+        sid=state()['sid']
+        other,dst=ready(second)
+        time.sleep(13)
+        import ctypes
+        if sys.platform!='win32':
+            raise RuntimeError("The suspended-process test uses the Windows process handle for this fixture.")
+        nt=ctypes.WinDLL("ntdll"); handle=ctypes.c_void_p(int(proc._handle))
+        assert nt.NtSuspendProcess(handle)==0
+        try:
+            time.sleep(27)
+            print('after lease expiry',state()['host'])
+            if first=='desktop':
+                assert state()['host']=='desktop'
+            else:
+                assert state()['host']=='desktop',state()['issue']
+        finally:nt.NtResumeProcess(handle)
+        time.sleep(6)
+        assert len(plans())==1 and state()['host']=='desktop'
+        print('PASS suspended holder with/without active writer and resume')
+    elif mode=='late':
+        at=int(time.time())+12
+        args=schedule('this_session',at)
+        year=time.gmtime().tm_year+1
+        dst_rule=f'DTSTART;TZID=America/New_York:{year}0307T090000\nRRULE:FREQ=DAILY;COUNT=10'
+        queues[first].extend([call('schedule_create',args,preset),call('schedule_create',dict(args,rrule=dst_rule,title='dst'),preset)])
+        results=run(host)
+        assert len(plans())==2,results
+        sid=state()['sid']; old=plans()
+        zone=lambda:next(p for p in plans() if p['title']=='dst')
+        original=zone()
+        stop(proc)
+        time.sleep(max(0,at-time.time()+5))
+        new, dst=ready(second)
+        wait(lambda: state()['host']==second)
+        assert original['id']==zone()['id'] and original['rule']==zone()['rule'] and original['due']==zone()['due']
+        print('PASS DST zone calendar and next UTC time preserved',zone()['due'])
+        wait(lambda:any(p['execution']=='completed' for p in plans()),35)
+        _, restored=ready(first,host['instance'])
+        time.sleep(4)
+        with auto.ledger() as db:
+            rows=[tuple(r) for r in db.execute('select slot,state from runs')]
+        assert rows==[(at*1000,'completed')], rows
+        print('PASS expired one-shot delivered on original UTC slot once after both were offline')
+    elif mode=='missing':
+        at=int(time.time())+12
+        queues[first].append(call('schedule_create',schedule('this_session',at),preset))
+        run(host)
+        sid=state()['sid']
+        before=len(requests[first])
+        folder=auto.root()/'moving'
+        folder.mkdir(exist_ok=True)
+        marker=folder/(sid+'.json')
+        marker.write_text('{}')
+        time.sleep(max(0,at-time.time()+6))
+        assert len(requests[first])==before and not plans()[0]['execution']
+        marker.unlink()
+        print('PASS pending move held the occurrence')
+        wait(lambda: plans()[0]['execution']=='completed',65)
+        assert len(requests[first])==before+1
+        print('PASS settled environment retried exactly once')
+    elif mode=='move':
+        from test_issue86 import NativeTransfer
+        import routing,dsh_project,dsh_groups
+        from unittest.mock import patch
+        owner='room'
+        target=cwd.parent/'destination'
+        target.mkdir()
+        args=schedule('this_session',int(time.time())+25)
+        queues[first].extend([call('schedule_create',dict(args,title=title),preset) for title in ('active','paused')])
+        run(host)
+        sid=state()['sid']
+        keep=next(p for p in plans() if p['title']=='paused')
+        req=dict(host=host,action='automationEdit',owner=owner,sid=sid,task=keep['id'],operation='pause',modified=keep['modified'])
+        assert list(native.desktop_rows(req,timeout=15))[-1]['ok']
+        initial={p['id'] for p in plans()}
+        f=NativeTransfer();f.cwd=cwd;f.home=cwd.parent
+        f.add_history('one',owner,sid,cwd,cwd,'project')
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET trace=json_set(trace,'$.dsh_origin',?)",(str(cwd),))
+        stop(proc)
+        proc,host=ready(first,host['instance'])
+        draft=dict(choice='new',folder=str(target),title='Shared',history='move',manual=True,native=False)
+        preview=f.configure(draft)
+        assert len(preview['items'])==1,preview
+        with patch.object(dsh_project,'_settle',side_effect=ValueError('interrupt after commit')):
+            result=f.configure(draft,preview['token'])
+        marker=auto.root()/'moving'/(sid+'.json')
+        print('interrupted',result['results'])
+        assert marker.exists(),result
+        before=len(requests[first])
+        time.sleep(max(0,int(now)+29-time.time()))
+        assert len(requests[first])==before
+        dsh_project.recover_pending()
+        assert not marker.exists()
+        assert native.query('inspect',session=sid)['cwd']==str(target)
+        wait(lambda:any(p['execution']=='completed' for p in plans()),60)
+        assert initial=={p['id'] for p in plans()} and len(requests[first])==before+1
+        assert next(p for p in plans() if p['id']==keep['id'])['status']=='paused'
+        print('PASS native project move with one active and one paused, interrupted after COMMIT, original slot once')
+    elif mode == 'targets':
         for target in ['new', 'new_once']:
             queues[first].append(call('schedule_create', schedule(target, when, 2), preset))
-        print('creation', run(host))
+        queues[first].append(call('schedule_list',{},preset))
+        results=run(host)
+        assert 'new_once' in results[-1] and 'fixture new' in results[-1], results[-1]
+        print('creation and list', results[-1][:130])
         assert len(state()['plans']) == 2
         path = (auto.root() / 'sdk-schedules' if first == 'sdk' else auto.root().parent / 'storages') / 'schedule.json'
 
@@ -65,8 +219,17 @@ def scenario(ready, queues, requests, cwd):
         h = history()
         print('second occurrence', h)
         assert len(set(h['fixture new'])) == 2 and len(set(h['fixture new_once'])) == 1
-        wait(lambda: len(requests[first]) >= 7)
+        wait(lambda: len(requests[first]) >= 8)
         assert len(auto.panel(owner)['sessions']) == 1 and not auto.panel(owner)['notices']
+        wait(lambda: all(p['status']=='ended' for p in state()['plans']),10)
+        rows={p['kind']:p for p in state()['plans']}
+        assert set(rows)=={'new','new_once'} and rows['new_once']['reserved']==h['fixture new_once'][0], rows
+        queues[first].append(call('schedule_list',{},preset))
+        listing=run(host,state()['sid'])[0]
+        assert all(p['id'] in listing for p in rows.values()),listing
+        print('PASS both independent plans remain visible to the creator with their final states')
+        return
+    if mode not in ('ordinary','transfer','peer'):
         return
     for bad in [dict(rrule='FREQ=DAILY'), dict(extra='no'), dict(rrule='DTSTART:2026-12-23T00:06:58Z\nRRULE:FREQ=DAILY')]:
         queues[first].append(call('schedule_create', dict(args, **bad), preset))
