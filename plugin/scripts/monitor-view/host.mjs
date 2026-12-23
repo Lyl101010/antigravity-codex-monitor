@@ -1,23 +1,34 @@
-import { visibleBadges } from './remote.mjs';
-import { recoverTransfers } from '../dsh-transfer.mjs';
-import { watchSessions } from './sync.mjs';
-import { startBridge } from './bridge.mjs';
-import { installAutomation } from '../dsh-automation.mjs';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { apply as groupSessions } from '../dsh-workspaces.mjs';
 
 export const inject = ['workspaceRegistry', 'sessionController'];
 export async function apply(ctx) {
   if (ctx.on && ctx.get?.('loader')) {
-    // The native scheduler starts driving overdue tasks as soon as it opens
-    // its domain. Install both admission hooks before the first filesystem
-    // await, or a retired desktop replica can run during history recovery.
-    if (ctx.get('schedule') && ctx.get('agents')) installAutomation(ctx,'desktop');
-    else ctx.inject(['schedule','agents'], () => { installAutomation(ctx,'desktop'); });
+    // Native delivery can start while the bridge's dependency graph is still
+    // loading. Register both gates synchronously, even before importing it.
+    const hooks = new Map();
+    const module = import('../dsh-automation.mjs');
+    async function ready() {
+      const { installAutomation } = await module;
+      if (ctx.get('schedule') && ctx.get('agents')) {
+        installAutomation(ctx, 'desktop', undefined, hooks);
+      }
+    }
+    for (const name of ['schedule/resolve-agent', 'agent/pre-step']) {
+      ctx.on(name, async (value, next) => {
+        if (!hooks.has(name)) await ready();
+        const handle = hooks.get(name);
+        return handle ? handle(value, next) : next();
+      }, { prepend: true });
+    }
+    await ready();
+    if (!hooks.size) ctx.inject(['schedule','agents'], ready);
+    const { watchSessions } = await import('./sync.mjs');
     await watchSessions(ctx,'desktop');
   }
+  const { visibleBadges } = await import('./remote.mjs');
+  const { apply: groupSessions } = await import('../dsh-workspaces.mjs');
   const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'antigravity-monitor', 'origins');
   let cache;
   const revision = async () => (await stat(dir, { bigint: true }).catch(() => null))?.mtimeNs || 0n;
@@ -68,7 +79,7 @@ export async function apply(ctx) {
     void ctx
       .get('loader')
       .await()
-      .then(() => recoverTransfers(ctx))
-      .then(() => startBridge(ctx))
+      .then(async () => (await import('../dsh-transfer.mjs')).recoverTransfers(ctx))
+      .then(async () => (await import('./bridge.mjs')).startBridge(ctx))
       .catch((e) => console.warn('Monitor bridge', String(e)));
 }

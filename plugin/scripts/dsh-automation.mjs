@@ -33,8 +33,12 @@ export function attachAutomation(ctx, agent, req, expected, preset) {
   if (!handle && req.automationToken) throw Error('Reload the Monitor bridge before enabling session access.');
   return handle?.attach(agent,req,expected,preset);
 }
-export function installAutomation(ctx, role, instance=uid()) {
+export function installAutomation(ctx, role, instance=uid(), startupHooks) {
   if(services.has(ctx))return services.get(ctx);
+  const admitWith = (name, handler) => {
+    if (startupHooks) startupHooks.set(name, handler);
+    else ctx.on(name, handler, {prepend:true});
+  };
   const file=join(home,'automation.sqlite'), schedule=ctx.get('schedule');
   let db, closed=false, database;
   const attached=new WeakMap(), live=new Map(), mounted=new Map();
@@ -418,7 +422,7 @@ export function installAutomation(ctx, role, instance=uid()) {
       write('UPDATE sessions SET cwd=?,preset=?,ceiling=?,updated=? WHERE sid=?',cwd,preset,actual,Date.now(),s.sid);
     });
   }
-  ctx.on('agent/pre-step',async(step,next)=>{
+  admitWith('agent/pre-step',async(step,next)=>{
     const a=step.agent, sid=a.session.id;
     const s=session(sid);
     if(!s||a.session.header.origin==='subagent'){
@@ -503,9 +507,9 @@ export function installAutomation(ctx, role, instance=uid()) {
       issue(sid,known.includes(e.message)?e.message:'unverified turn');
       return {kind:'reject'};
     }
-  },{prepend:true});
+  });
   if(role==='desktop'){
-    ctx.on('schedule/resolve-agent',async(sid,next)=>{
+    admitWith('schedule/resolve-agent',async(sid,next)=>{
       const s=session(sid);
       if(!s)return next();
       if(!manager.primary(s))throw Error('Inactive desktop target');
@@ -513,7 +517,7 @@ export function installAutomation(ctx, role, instance=uid()) {
       await verifyEnvironment(agent,s);
       if(!manager.primary(s))throw Error('Scheduler changed');
       return agent;
-    },{prepend:true});
+    });
   }
   if(role==='sdk'){
     ctx.on('schedule/resolve-agent',async sid=>{

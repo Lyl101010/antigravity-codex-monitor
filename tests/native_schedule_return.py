@@ -72,6 +72,20 @@ def scenario(ready, queues, requests, cwd):
     def desktop_tasks():
         return json.loads(desktop_file.read_bytes())['tables']['tasks']
 
+    def describe(label):
+        item = desktop_tasks().get(plan, {})
+        record = item.get('record', {})
+        fields = {k: item.get(k) for k in ('status', 'updatedAt', 'revision', 'lastDelivery',
+                                             'pendingDelivery', 'deliveryHistory')}
+        fields.update(due=record.get('scheduledAt'), revisionInRecord=record.get('revision'))
+        with auto.ledger() as db:
+            copies = [tuple(r) for r in db.execute(
+                'SELECT host,state,modified FROM replicas WHERE plan=? ORDER BY rowid', (plan,))]
+            issues = [tuple(r) for r in db.execute(
+                'SELECT s.issue,p.issue,t.revision FROM sessions s JOIN plans p ON s.sid=p.sid '
+                'JOIN plan_targets t ON p.id=t.id WHERE p.id=?', (plan,))]
+        print(label, 'desktop native', json.dumps(fields), 'copies', copies, 'issues/revision', issues, flush=True)
+
     if count == 3:
         wait(lambda: len(runs()) == 1 and runs()[0][1] == 'completed', 42)
     stop(proc)
@@ -98,11 +112,14 @@ def scenario(ready, queues, requests, cwd):
     assert calls == {'desktop': baseline + (1 if count == 3 else 0), 'sdk': min(2, count)}
     print('SDK ended, writer detached, desktop copy active', plan, prior, calls, flush=True)
 
+    describe('before return')
     preload = cwd / 'slow-scan.mjs'
     preload.write_text(SLOW_SCAN, encoding='utf8')
     ready('desktop', desktop['instance'], preload=preload)
     wait(lambda: (home.parent / 'scan-resumed').exists(), 12)
+    describe('bridge ready')
     time.sleep(5)
+    describe('after refresh')
     after = {k: len(v) for k, v in requests.items()}
     projected = turns()
     print('desktop returned', after, 'turns', [(t['seq'], t['source'], t['status']) for t in projected],
@@ -114,7 +131,10 @@ def scenario(ready, queues, requests, cwd):
     assert len(projected) == count + 1
     assert sum(t['source'] == 'schedule' and t['status'] == 'completed' for t in projected) == count
     assert session()['plans'][0]['status'] == 'ended'
-    wait(lambda: plan not in desktop_tasks(), 12)
+    try:
+        wait(lambda: plan not in desktop_tasks(), 12)
+    finally:
+        describe('cleanup')
     print('PASS returning desktop discarded its obsolete copy without replay')
 
 
