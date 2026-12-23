@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import {realpath,mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as wait} from 'node:timers/promises';
 const fixture = process.argv[2] === '--fixture';
-const root = fixture ? process.env.DSH_HOME : await realpath(await mkdtemp(join(tmpdir(),'monitor-sync-')));
+const root = fixture ? process.env.DSH_HOME : await mkdtemp(join(tmpdir(),'monitor-sync-'));
 assert(root && (!fixture || process.env.TEST_DSH_SYNC === root));
 process.env.DSH_HOME = root;
 if (fixture && process.argv[3]) {

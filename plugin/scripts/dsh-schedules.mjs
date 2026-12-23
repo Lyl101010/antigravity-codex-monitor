@@ -470,6 +470,10 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
       return false;
     }
     write('INSERT OR REPLACE INTO scheduler_hosts VALUES(?,?,?,?,?)',role,instance,process.pid,Date.now(),device);
+    const peer=host(role==='desktop'?'sdk':'desktop');
+    if(peer?.pid && !alive(peer.pid))
+      write('UPDATE scheduler_hosts SET pid=NULL,heartbeat=0 WHERE host=? AND instance=? AND pid=?',
+        peer.host,peer.instance,peer.pid);
     // Source returned before commit. Fence an abandoned transfer and quarantine
     // only replicas whose exact pre-copy revision is documented.
     for(const row of many("SELECT * FROM handoffs WHERE source=? AND phase='copying'",role)){
@@ -486,9 +490,51 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
       "AND NOT EXISTS(SELECT 1 FROM handoffs h WHERE h.sid=sessions.sid AND phase='copying')",instance,role,instance);
     return true;
   }
+  // An admission survives a hard exit even when the turn/end listener
+  // could not run. Read the durable occurrence, never enqueue it again.
+  async function reconcileRuns(){
+    const query=ctx.get('sessionQuery');
+    if(!query?.observeSession)return;
+    const pending=many("SELECT r.*,coalesce(i.consumed,r.message) AS input FROM runs r "+
+      "LEFT JOIN run_inputs i ON i.sid=r.sid AND i.message=r.message "+
+      "WHERE r.state='running' AND r.instance<>? AND NOT EXISTS "+
+      "(SELECT 1 FROM scheduler_hosts h WHERE h.instance=r.instance AND h.pid IS NOT NULL)",instance);
+    for(const sid of new Set(pending.map(r=>r.sid))){
+      const s=session(sid);
+      if(!s || changing(sid))continue;
+      let obs;
+      try{
+        obs=await query.observeSession(sid);
+        if(obs.header?.id!==sid || obs.inheritedEventCount || obs.header.origin==='subagent')continue;
+        const cold=obs.source==='prepared';
+        const events=obs.events.slice(0,cold?obs.persistedEventCount:undefined);
+        for(const r of pending.filter(row=>row.sid===sid)){
+          const index=events.findIndex(e=>e.type==='user/message' &&
+            e.data?.source?.kind==='schedule' && e.data.id===r.input && e.surfaceOp?.op!=='replace');
+          let state='uncertain', end;
+          if(index>=0){
+            const boundary=events.slice(index+1).find(e=>e.type==='turn/end'||e.type==='turn/start');
+            if(boundary?.type==='turn/end'){
+              end=boundary.time;
+              const reason=boundary.data?.reason?.kind;
+              state=reason==='completed'?'completed':
+                ['aborted','cancelled','canceled'].includes(reason)?'aborted':reason?'failed':'uncertain';
+            }else if(boundary || (cold && obs.persistedEventCount<obs.events.length)){
+              state='aborted';
+            }
+          }
+          write("UPDATE runs SET state=?,ended=? WHERE plan=? AND slot=? AND instance=? AND state='running' "+
+            "AND NOT EXISTS (SELECT 1 FROM scheduler_hosts WHERE instance=? AND pid IS NOT NULL)",
+            state,end||Date.now(),r.plan,r.slot,r.instance,r.instance);
+        }
+      }catch{issue(sid,'verify interrupted schedule in native history')}
+      finally{obs?.[Symbol.dispose]?.()}
+    }
+  }
   async function sync(){
     if(!open() || !schedule?.catalog || paused())return;
     if(!atomic(register))return;
+    await reconcileRuns();
     const tasks=new Map((await schedule.catalog()).map(t=>[t.id,t]));
     if(host(role)?.instance!==instance)return;
     for(const p of many("SELECT * FROM plans WHERE host=? AND status!='deleted'",role)){

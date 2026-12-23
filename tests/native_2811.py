@@ -25,6 +25,18 @@ def scenario(ready, queues, requests, cwd):
         tree=cwd.parent/'worktrees'/uuid.uuid4().hex[:24]
         tree.parent.mkdir()
         subprocess.run(['git','-C',str(cwd),'worktree','add','--detach',str(tree),'HEAD'],check=True)
+    if mode=='inflight':
+        import native_schedulers as n, threading
+        handle=n.MockDshMessagesHandler.do_POST
+        released=threading.Event()
+        class Slow(n.MockDshMessagesHandler):
+            def do_POST(self):
+                if self.path.endswith('messages') and len(requests[first])==2 and not released.is_set():
+                    released.set()
+                    time.sleep(7)
+                    return
+                return handle(self)
+        n.MockDshMessagesHandler=Slow
     proc, host = ready(first)
     owner = 'chat-a'
     state = lambda: auto.panel(owner)['sessions'][0]
@@ -199,6 +211,25 @@ def scenario(ready, queues, requests, cwd):
         assert initial=={p['id'] for p in plans()} and len(requests[first])==before+1
         assert next(p for p in plans() if p['id']==keep['id'])['status']=='paused'
         print('PASS native project move with one active and one paused, interrupted after COMMIT, original slot once')
+    elif mode=='inflight':
+        args=schedule('this_session',int(time.time())+12)
+        queues[first].append(call('schedule_create',args,preset))
+        run(host)
+        sid=state()['sid']
+        assert released.wait(25)
+        assert plans()[0]['execution']=='running'
+        print('model received schedule, terminating host')
+        stop(proc)
+        _,restored=ready(first,host['instance'])
+        path=auto.root()/'live'/(sid+'.json')
+        wait(lambda: plans()[0]['execution']=='aborted' and path.exists()
+             and json.loads(path.read_bytes())['turns'][-1]['status']=='interrupted')
+        live=json.loads(path.read_bytes())
+        print('recovered',plans()[0]['status'],plans()[0]['execution'],[(t['source'],t['status']) for t in live['turns']],len(requests[first]))
+        assert len(requests[first])==2
+        run(restored,sid)
+        print('PASS interrupted occurrence not replayed; resume accepted; state',plans()[0]['execution'])
+        assert plans()[0]['execution']=='aborted',plans()[0]['execution']
     elif mode == 'targets':
         for target in ['new', 'new_once']:
             queues[first].append(call('schedule_create', schedule(target, when, 2), preset))

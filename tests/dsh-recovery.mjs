@@ -92,5 +92,20 @@ for(const kind of ['none','linked','two','changed','foreign','registered','missi
     if(kind==='foreign')assert.equal(listed.value.total,0);
   }
 }
+// A receipt may be split across deliveries. Only the consumed input can
+// identify the final turn. An absent receipt must never trigger a replay.
+const sid='correctable0';
+write("INSERT INTO scheduler_hosts VALUES('sdk','dead',100000000,0,'')");
+for(const [slot,input,writer] of [[1,'a','dead'],[2,'lost','dead'],[3,'live','new']])
+  write("INSERT INTO runs VALUES(?,?,?,?,'running',0,NULL,?)",sid,slot,sid,input,writer);
+write("INSERT INTO run_inputs VALUES(?,'a','original')",sid);
+native.observeSession=async id=>({header:{id},source:'prepared',persistedEventCount:2,events:[
+  {type:'user/message',data:{id:'original',source:{kind:'schedule'}}},
+  {type:'turn/end',time:123,data:{reason:{kind:'completed'}}}
+]});
+await api.sync();
+assert.deepEqual(many('SELECT state FROM runs ORDER BY slot').map(x=>x.state),
+  ['completed','uncertain','running']);
+assert.equal(one('SELECT ended FROM runs WHERE slot=1').ended,123);
 db.close();
 console.log('PASS native errors, interruption windows, storage replacement, concurrent replay, review and scoping');

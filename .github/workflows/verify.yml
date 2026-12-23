@@ -115,6 +115,7 @@ jobs:
           python -u tests/native_2811.py "$cli" peer sdk standard || fail=1
           for pair in "desktop ptc" "sdk standard"; do
             python -u tests/native_2811.py "$cli" transfer $pair || fail=1
+            python -u tests/native_2811.py "$cli" inflight $pair || fail=1
             python -u tests/native_2811.py "$cli" targets $pair || fail=1
             python -u tests/native_sync.py "$cli" $pair 2 || fail=1
             python -u tests/native_notices.py "$cli" $pair || fail=1

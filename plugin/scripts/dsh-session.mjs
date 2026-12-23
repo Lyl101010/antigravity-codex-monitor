@@ -2,6 +2,7 @@ import { attachAutomation } from './dsh-automation.mjs';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdir, readFile, realpath, stat, writeFile, rename, unlink } from 'node:fs/promises';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, isAbsolute, relative, sep } from 'node:path';
 import { watchSteer } from './dsh-steer.mjs';
@@ -12,7 +13,10 @@ import { driveGoal } from './dsh-goal.mjs';
 import { listenApprovals, approvalPolicy } from './dsh-approval.mjs';
 import { bridgeQuestion } from './dsh-questions.mjs';
 
-export const home = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'antigravity-monitor');
+// Match the Python ledger's resolved profile root (macOS /var and /tmp
+// aliases). Descendants still undergo the strict no-redirection checks.
+const profileRoot = process.env.DSH_HOME || join(homedir(), '.dsh');
+export const home = join(existsSync(profileRoot) ? realpathSync(profileRoot) : profileRoot, 'antigravity-monitor');
 const valid = /^session-[a-zA-Z0-9_-]{1,128}$/;
 const busy = new Set();
 const switching = new AsyncLocalStorage();

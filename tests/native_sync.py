@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from shutil import which
 import tempfile
 from urllib.parse import unquote
 import sys
@@ -19,10 +20,10 @@ import event_followup
 
 
 def browser(stack, dashboard, root, labels):
-    executable = chromium()
+    # Hosted Ubuntu may expose a cold snap wrapper under chromium.
+    executable = (which('google-chrome') if sys.platform.startswith('linux') else None) or chromium()
     if not executable:
-        print("No Chromium, web rendering not verified")
-        return None
+        raise RuntimeError("This test requires Chromium to check the visible reply")
     seen = {}
     progress = dict(root=0,polls=0,last_status=None,page='not started')
     class Panel(dashboard.DashboardHandler):
@@ -119,12 +120,13 @@ def browser(stack, dashboard, root, labels):
                   'stderr',log.read_text('utf8',errors='replace')[-1600:])
     stack.callback(diagnostics)
     # Distinguish startup/renderer failure from a missed idle poll.
-    deadline = time.monotonic()+10
+    started = time.monotonic()
+    deadline = started+32
     while 'dispatch' not in progress['page']:
         if proc.poll() is not None or time.monotonic()>=deadline:
             raise RuntimeError(('Chromium failed to render initial dispatch',dict(progress)))
         time.sleep(.05)
-    print('Chromium ready',dict(progress))
+    print('Chromium ready',dict(progress),'startup seconds',round(time.monotonic()-started,2))
     return seen
 
 
@@ -150,7 +152,9 @@ def check(ready,queues,requests,cwd,stack):
                prompt='local fixture', noSubagents=True)
     info = auto.prepare(dict(conversation=owner, id=uuid.uuid4().hex), req, host if role=='desktop' else None)
     assert info['instance'] == host['instance']
-    when = int(time.time()) + 14
+    # Complete cold browser startup and reach idle polling before the first
+    # occurrence. Rendering is still measured from native turn/end (6 s).
+    when = int(time.time()) + 46
     count = int(sys.argv[4]) if len(sys.argv)>4 else 2
     rule = time.strftime('DTSTART:%Y%m%dT%H%M%SZ', time.gmtime(when)) + '\nRRULE:FREQ=MINUTELY;INTERVAL=1;COUNT=' + str(count)
     labels = [f'{role} marker {i} 🔔 end' for i in range(count+1)]
@@ -196,6 +200,7 @@ def check(ready,queues,requests,cwd,stack):
                 pass
             time.sleep(.05)
         raise RuntimeError((last, len(requests[role])))
+    assert time.time()<when, 'browser startup must precede the first occurrence'
     print('host',role,preset,'protocol',host['sessionSync'],'first due',when)
     current = role
     other = target = None
