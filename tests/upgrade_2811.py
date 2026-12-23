@@ -63,6 +63,17 @@ with sqlite3.connect(routing.database()) as c:
         assert sorted(r[0] for r in c.execute('SELECT state FROM monitor_watch'))==['expired','paused','paused']
     c.close()
     print('PASS existing chat preference preserved')
+    inventory='SELECT id,sid,revision,state,source FROM monitor_conversions ORDER BY id'
+    with sqlite3.connect(db) as c:
+        expected=c.execute(inventory).fetchall()
+        assert sorted(r[3] for r in expected)==['archived','draft','draft']
+    c.close()
+    install(new,candidate,'--force')
+    with sqlite3.connect(db) as c:
+        assert c.execute(inventory).fetchall()==expected
+    c.close()
+    assert not (target/'dsh_watch.py').exists() and not (target/'dsh-watch.yml').exists()
+    print('PASS same-version reinstall preserves legacy reservations and states')
     for action in ['status','pause-and-revoke']:
         print(action,invoke(new,'plugin/dsh_automation.py',action))
     install(old,base,'--force')

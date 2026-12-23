@@ -7,7 +7,8 @@ const fixture = process.argv[2] === '--fixture';
 const root = fixture ? process.env.DSH_HOME : await mkdtemp(join(tmpdir(),'monitor-sync-'));
 assert(root && (!fixture || process.env.TEST_DSH_SYNC === root));
 process.env.DSH_HOME = root;
-if (fixture && process.argv[3]) {
+const mode = process.argv[3];
+if (fixture && ['temp','rename','commit'].includes(mode)) {
   // Inject process exits only in the disposable publisher, never in the plugin.
   const phase = process.argv[3];
   const {default:fs} = await import('node:fs');
@@ -98,6 +99,36 @@ const folder=join(root,'antigravity-monitor');
 const file=join(folder,'live',session.id+'.json');
 await mkdir(join(folder,'origins'),{recursive:true});
 await writeFile(join(folder,'origins',session.id+'.json'),JSON.stringify({conversation:'room'}));
+if (fixture && ['absent','retry','conflict','recover','deleted'].includes(mode)) {
+  // Let the real cold scanner observe one session with no previous v2 cache.
+  const {DatabaseSync} = await import('node:sqlite');
+  let attempted = false;
+  const service = {async observeSession(){
+    if (mode==='conflict') {
+      await writeFile(join(folder,'origins',session.id+'.json'),JSON.stringify({conversation:'other'}));
+    }
+    attempted = true;
+    if (mode!=='recover') throw Object.assign(Error('unavailable'),{
+      code:mode==='retry'?'SESSION_QUERY_CORRUPT_SESSION':'SESSION_QUERY_SESSION_NOT_FOUND'});
+    start();dispatch();answer('original');end();
+    start();wake('once');answer('restored');end();
+    return {source:'prepared',header:session.header,events,persistedEventCount:events.length};
+  }};
+  ctx.get = key=>key==='sessionQuery'?service:undefined;
+  await watchSessions(ctx,'sdk');
+  for(let i=0;i<100 && !attempted && mode!=='deleted';i++) await wait(10);
+  await wait(80);
+  await dispose.at(-1)();
+  assert.equal(attempted, mode!=='deleted');
+  const db = new DatabaseSync(join(folder,'projections.sqlite'),{readOnly:true});
+  const reason = db.prepare('SELECT reason FROM sync_issues WHERE sid=?').get(session.id)?.reason;
+  assert.equal(reason,mode==='absent'?'missing':mode==='retry'?'retry':undefined);
+  if (mode==='conflict' || mode==='deleted') {
+    assert.equal(db.prepare('SELECT 1 FROM heads WHERE sid=?').get(session.id),undefined);
+  }
+  db.close();
+  process.exit(0);
+}
 await watchSessions(ctx,'sdk');
 await watchSessions(ctx,'sdk');
 assert.equal(listeners.size,1);

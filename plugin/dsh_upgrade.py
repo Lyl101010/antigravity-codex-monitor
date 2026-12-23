@@ -356,8 +356,14 @@ def convert(owner,data):
         p=auto.policy(db,owner,sid)
         if ('deny' in p['choices'] or db.execute("SELECT 1 FROM metadata WHERE key IN ('rollback',?)",('retired/'+owner,)).fetchone()):
             raise ValueError('Notifications are disabled in this chat.')
-        db.execute("""INSERT OR IGNORE INTO converted_checks(sid,owner,expires,stamp,rule,folder)
-                     VALUES(?,?,?,?,?,?)""",(sid,owner,source['expires'],p['stamp'],rule,str(cwd)))
+        db.execute("""INSERT INTO converted_checks(sid,owner,expires,stamp,rule,folder)
+                     VALUES(?,?,?,?,?,?)
+                     ON CONFLICT(sid) DO UPDATE SET rule=excluded.rule,stamp=excluded.stamp
+                     WHERE converted_checks.task IS NULL AND converted_checks.owner=excluded.owner
+                     AND converted_checks.expires=excluded.expires AND converted_checks.folder=excluded.folder
+                     AND NOT EXISTS(SELECT 1 FROM creations WHERE sid=excluded.sid AND (task IS NULL OR task<>''))
+                     AND NOT EXISTS(SELECT 1 FROM plans WHERE sid=excluded.sid)""",
+                   (sid,owner,source['expires'],p['stamp'],rule,str(cwd)))
     host=auto.resident()
     token=uuid.uuid4().hex+uuid.uuid4().hex
     with auto.ledger(True) as db:

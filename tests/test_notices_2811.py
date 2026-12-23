@@ -181,12 +181,15 @@ class Notices(unittest.TestCase):
         self.assertEqual(len(self.journal_entries()),1)
         self.assertCountEqual([r['state'] for r in auto.panel(self.owner)['notices']],['delivered','uncertain'])
 
-    def probe(self,mode):
+    def probe(self,mode,script='dsh-notice-turns.mjs'):
         node=shutil.which('node')
         if not node or subprocess.run([node,'-e',"require('node:sqlite')"],capture_output=True).returncode:
             self.skipTest('requires Node with node:sqlite')
-        subprocess.run([node,str(Path(__file__).with_name('dsh-notice-turns.mjs')),str(self.root),mode],
+        subprocess.run([node,str(Path(__file__).with_name(script)),str(self.root),mode],
                        env={**os.environ,'DSH_HOME':str(self.root)},check=True,timeout=20)
+
+    def test_only_verified_empty_conversions_reopen(self):
+        self.probe('retry','dsh-conversion.mjs')
 
     def test_mixed_occurrence_and_one_turn_silent_dispatch(self):
         with routing.connection(True) as db:

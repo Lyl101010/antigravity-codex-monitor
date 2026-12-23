@@ -436,20 +436,31 @@ def deliver_one(owner, agentapi, events_dir):
     if row is None:
         return
     event_id, prompt, attempted = row["id"], row["prompt"], row["attempted_ms"]
-    if attempted:
-        if accepted(events_dir, owner, prompt):
-            acknowledge(event_id)
-            return
-        # An orphaned agentapi process may still finish after its parent exits.
-        if routing.now_ms() - attempted < 90000:
-            return
+    delegated = prompt.startswith("Monitor delegation ")
+    if attempted and accepted(events_dir, owner, prompt):
+        acknowledge(event_id)
+        return
+    # A previously attempted send can still finish. Never repeat a live offer
+    # inside the reconciliation window, but let stale offers return to the panel.
+    waiting = attempted and routing.now_ms() - attempted < 90000
+    if waiting and not delegated:
+        return
     if host_state(owner)[0] != "CASCADE_RUN_STATUS_IDLE":
         return
     with routing.connection(True) as db:
-        if not db.execute("""UPDATE event_outbox SET attempted_ms=? WHERE id=? AND EXISTS
-                          (SELECT 1 FROM event_watches WHERE dispatch=event_outbox.dispatch AND owner=?)""",
-                          (routing.now_ms(), event_id, owner)).rowcount:
+        if not db.execute("""SELECT 1 FROM event_outbox o JOIN event_watches w USING(dispatch)
+                          WHERE w.owner=? AND o.id=? AND o.prompt=? AND o.attempted_ms=?""",
+                          (owner, event_id, prompt, attempted)).fetchone():
             return
+        if delegated:
+            import dsh_approvals
+            if not dsh_approvals.delivery_current(db, owner, row):
+                db.execute("DELETE FROM event_outbox WHERE id=?", (event_id,))
+                db.execute("UPDATE event_watches SET dirty=1, delivered='' WHERE dispatch=?", (row["dispatch"],))
+                return
+            if waiting:
+                return
+        db.execute("UPDATE event_outbox SET attempted_ms=? WHERE id=?", (routing.now_ms(), event_id))
     response = send_agentapi(agentapi, owner, prompt, timeout=60)
     if response.returncode:
         raise RuntimeError(f"{agentapi_diagnostic(response)} (event {event_id})")

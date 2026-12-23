@@ -377,6 +377,25 @@ def authorized(db,row,reserved=False):
     return bool(g and row["grant_id"]==g["id"] and row["grant_revision"]==g["revision"] and active(db,row))
 
 
+def delivery_current(db, owner, event):
+    """Revalidate the original offer under the outbox writer lock, including retries."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dsh_decisions'").fetchone():
+        return False
+    row = db.execute("""SELECT d.* FROM dsh_decisions d JOIN questions q
+                        ON q.dispatch_id=d.dispatch AND q.question_id=d.qid AND q.attempt_id=d.attempt
+                        JOIN jobs j ON j.id=d.dispatch AND j.attempt_id=d.attempt
+                        WHERE d.owner=? AND q.conversation_id=d.owner AND j.conversation=d.owner
+                        AND d.dispatch=? AND d.event_id=? AND d.prompt=? AND d.nonce IS NOT NULL
+                        AND d.choice IS NULL AND q.state='open' AND q.revision=1""",
+                     (owner,event['dispatch'],event['id'],event['prompt'])).fetchone()
+    if not row:
+        return False
+    if row["deadline"]<=routing.now_ms() or not authorized(db,row):
+        fallback(db,row,"expired or changed before delivery")
+        return False
+    return True
+
+
 def consider(qid):
     with routing.connection() as db:
         row = db.execute("SELECT * FROM dsh_decisions WHERE qid=? AND nonce IS NOT NULL AND choice IS NULL",(qid,)).fetchone()

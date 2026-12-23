@@ -196,9 +196,26 @@ function openIndex() {
     'CREATE TABLE IF NOT EXISTS removed(sid TEXT PRIMARY KEY)');
   return db;
 }
-function syncIssue(db,sid,reason) {
-  if (!reason) db.prepare('DELETE FROM sync_issues WHERE sid=?').run(sid);
-  else db.prepare('INSERT OR REPLACE INTO sync_issues SELECT ?,? WHERE EXISTS (SELECT 1 FROM heads WHERE sid=?)').run(sid,reason,sid);
+function syncIssue(db,sid,reason,{owner,expected}) {
+  if (!owner) return;
+  db.exec('BEGIN IMMEDIATE');
+  let committed = false;
+  try {
+    const previous = current(db,sid);
+    if (previous?.rev !== expected || db.prepare('SELECT 1 FROM removed WHERE sid=?').get(sid) ||
+        automation(ledger => ownerOf(sid,ledger)) !== owner) return;
+    if (previous) {
+      if (JSON.parse(previous.snapshot).conversation !== owner) return;
+    } else {
+      // Bind a first-read diagnostic to its verified owner. No native turn,
+      // synchronization time or JSON preview exists until a read succeeds.
+      const empty = {conversation:owner, pending_history:true, turns:[]};
+      db.prepare('INSERT INTO heads VALUES(?,?,?,NULL)').run(sid,digest(empty),JSON.stringify(empty));
+    }
+    db.prepare('INSERT OR REPLACE INTO sync_issues VALUES(?,?)').run(sid,reason);
+    db.exec('COMMIT');
+    committed = true;
+  } finally { if (!committed) db.exec('ROLLBACK'); }
 }
 function alive(pid) {
   if (!pid) return false;
@@ -244,7 +261,7 @@ function write(db, path, cut) {
       history:digest(turns), turns:recent(turns), total:turns.length};
     const rev = digest(content);
     const data = {...content, revision:rev, updated:prev?.revision === rev ? prev.updated : Date.now()};
-    syncIssue(db,sid,null);
+    db.prepare('DELETE FROM sync_issues WHERE sid=?').run(sid);
     if (prev?.revision === rev) {
       if (existsSync(path) && readFileSync(safe(path),'utf8') === last.snapshot) {
         db.exec('COMMIT');
@@ -288,13 +305,14 @@ export async function watchSessions(ctx, role='desktop') {
     } finally { db.exec('COMMIT'); }
   });
   installed.set(ctx,ready);
-  const update = async (sid, session) => {
+  const update = async (sid, session, claim) => {
     await ready;
     if (db.prepare('SELECT 1 FROM removed WHERE sid=?').get(sid)) return;
     const owner = automation(ledger => ownerOf(sid,ledger));
     if (!owner) return;
     const path = join(folder,sid+'.json');
     const expected = current(db,sid)?.rev;
+    Object.assign(claim,{owner,expected});
     if (session) {
       if (!root(session.header)) return;
       const events = session.snapshotEvents(0);
@@ -331,9 +349,10 @@ export async function watchSessions(ctx, role='desktop') {
     } finally { obs[Symbol.dispose]?.(); }
   };
   function queue(sid, session) {
+    const claim = {};
     const task = (writing.get(sid) || Promise.resolve()).then(async () => {
       for (let attempt=0; ; attempt++) {
-        try { return await update(sid,session); }
+        try { return await update(sid,session,claim); }
         catch (e) {
           // File viewers can briefly deny rename on Windows. Never wait under a write transaction.
           if (attempt >= 4 || !['EPERM','EBUSY','EACCES'].includes(e.code)) throw e;
@@ -344,7 +363,7 @@ export async function watchSessions(ctx, role='desktop') {
       .catch(e => {
         stamps.delete(sid);
         const missing = ['ENOENT','SESSION_QUERY_SESSION_NOT_FOUND'].includes(e.code);
-        try { syncIssue(db,sid,missing ? 'missing' : 'retry'); } catch {}
+        try { syncIssue(db,sid,missing ? 'missing' : 'retry',claim); } catch {}
         if (!missing) console.warn('Monitor session sync',e.code || e.name);
       })
       .finally(() => { if (writing.get(sid) === task) writing.delete(sid); });

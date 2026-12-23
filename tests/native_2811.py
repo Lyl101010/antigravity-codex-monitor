@@ -69,7 +69,58 @@ def scenario(ready, queues, requests, cwd):
     args = schedule('this_session', when)
     now=time.time()
     plans=lambda:state()['plans']
-    if mode=='checkout':
+    if mode=='noplan':
+        run(host)
+        sid=state()['sid']
+        stop(proc)
+        _,other=ready(second)
+        run(other,sid)
+        assert state()['sid']==sid and state()['host']==second
+        assert not plans() and all(len(r)==1 for r in requests.values())
+        assert len(requests[second][0]['messages'])>len(requests[first][0]['messages'])
+        print('PASS',first,'to',second,'one job each, no plan, same session with context')
+    elif mode=='scope':
+        kinds=['this_session','new_once','new']
+        for k in kinds:
+            queues[first].append(call('schedule_create',dict(schedule(k,when),title='scope-'+k),preset))
+        run(host)
+        sid=state()['sid']
+        items={p['kind']:p for p in plans()}
+        assert set(items)==set(kinds)
+        for k,p in items.items():
+            queues[first].append(call('schedule_view',{'id':p['id']},preset))
+        visible=run(host,sid)
+        assert len(visible)==3 and all(p['title'] in r for r,p in zip(visible,items.values())),visible
+        # Neither a different chat nor a sibling session in the original
+        # chat may use an ID to enumerate or edit the creator's plans.
+        for who in ['chat-b','chat-a']:
+            owner=who
+            queues[first].append(call('schedule_list',{},preset))
+            for p in items.values():
+                queues[first].append(call('schedule_view',{'id':p['id']},preset))
+                for operation in (dict(action='update',active=False),dict(action='update',title='wrong'),dict(action='delete')):
+                    queues[first].append(call('schedule_edit',dict(id=p['id'],expectedUpdatedAt=p['modified'],**operation),preset))
+            replies=run(host)
+            print(who,'new session',len(replies),'results',replies[0][:85],replies[1][:100])
+            assert len(replies)==13
+            assert not any(p['title'] in str(replies) or p['id'] in str(replies[0]) for p in items.values())
+            assert all('not found' in x.lower() for x in replies[1:]),replies
+            origin=next(s for s in auto.panel('chat-a')['sessions'] if s['sid']==sid)
+            assert {p['kind']:p['modified'] for p in origin['plans']}=={k:p['modified'] for k,p in items.items()}
+        for p in items.values():
+            def edit(operation,**kw):
+                origin=next(s for s in auto.panel('chat-a')['sessions'] if s['sid']==sid)
+                t=next(x for x in origin['plans'] if x['id']==p['id'])
+                req=dict(host=host,action='automationEdit',owner=owner,sid=sid,task=p['id'],operation=operation,modified=t['modified'],**kw)
+                end=list(native.desktop_rows(req,timeout=15))[-1]
+                assert end['ok'],end
+            edit('pause')
+            edit('resume')
+            edit('update',prompt='owner')
+            edit('delete')
+        assert all(not s['plans'] for s in auto.panel('chat-a')['sessions'])
+        print('PASS',first,preset,'three targets visible to creator only; 24 denied requests; pause,resume,update,delete by owner')
+    elif mode=='checkout':
         args=schedule('this_session',int(now)+21)
         queues[first].append(call('schedule_create',args,preset))
         run(host)

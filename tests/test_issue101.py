@@ -85,6 +85,47 @@ class Projection(unittest.TestCase):
         subprocess.run([NODE, str(ROOT/'tests/dsh-sync.mjs')],check=True,timeout=15)
 
     @unittest.skipUnless(NODE,'requires Node')
+    def test_first_read_failure_keeps_only_bound_history_until_recovery(self):
+        import dsh_context
+        version = subprocess.check_output([NODE,'--version'],text=True)
+        if int(version.split('.')[0][1:]) < 22:
+            self.skipTest('requires Node SQLite')
+        def run(mode):
+            subprocess.run([NODE,str(ROOT/'tests/dsh-sync.mjs'),'--fixture',mode],check=True,timeout=10)
+        def live(owner='room'):
+            return dsh_context.live(owner,'session-sync')
+        path = self.home/'antigravity-monitor/live/session-sync.json'
+        run('conflict')
+        self.assertFalse(live())
+        self.assertFalse(live('other'))
+        before = self.server.get_codex_state(conversation_id='room').structuredContent
+        run('absent')
+        missing = self.server.get_codex_state(conversation_id='room',last_fingerprint=before['fingerprint']).structuredContent
+        self.assertTrue(missing['changed'])
+        turn = missing['sessions'][0]['turns'][0]
+        self.assertEqual(turn['dsh_sync_issue'],'missing')
+        self.assertFalse(turn.get('dsh_synced_ms'))
+        self.assertNotIn('dsh_external',turn)
+        self.assertFalse(path.exists())
+        self.assertFalse(live('other'))
+        old = dict(time=45,seq=9,request='',reply='prior reply')
+        path.write_text(json.dumps(dict(conversation='other',turns=[old])))
+        self.assertFalse(live('other'))
+        self.assertEqual(live()['turns'],[])
+        path.write_text(json.dumps(dict(conversation='room',turns=[old])))
+        run('retry')
+        self.assertEqual(live()['sync_issue'],'retry')
+        self.assertEqual(live()['turns'],[old])
+        run('recover')
+        self.assertNotIn('sync_issue',live())
+        self.assertEqual([t['reply'] for t in live()['turns']],['original','restored'])
+        self.assertFalse(live('other'))
+        dsh_context.forget_owner('room')
+        run('deleted')
+        self.assertFalse(live())
+        self.assertFalse(path.exists())
+
+    @unittest.skipUnless(NODE,'requires Node')
     def test_split_batch_counts_original_and_reissued_delivery(self):
         import dsh_context
         import dsh_automation

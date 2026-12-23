@@ -92,6 +92,39 @@ for(const kind of ['none','linked','two','changed','foreign','registered','missi
     if(kind==='foreign')assert.equal(listed.value.total,0);
   }
 }
+// An unavailable native catalog is different from a verified empty one.
+{
+  const req=start('offline');
+  const t=task(req.sid,'orphan');
+  write("INSERT INTO creations VALUES(?,?,'desktop','[]',NULL,?,?)",req.key,req.sid,Date.now(),fingerprint);
+  tasks.set(t.id,t);
+  const list=()=>api.execute({...req,name:'schedule_list',args:{}});
+  const catalog=native.catalog;
+  native.catalog=async()=>{throw Error('storage offline')};
+  assert.equal((await list()).value.total,0);
+  assert.equal(created(req.key),null);
+  native.catalog=catalog;
+  assert.equal((await list()).value.total,1);
+  assert.equal(created(req.key),t.id);
+  assert.equal((await list()).value.total,1);
+}
+// Hold a native write open. A distinct request for the same session must
+// stop; an unrelated session may proceed without waiting for its result.
+{
+  const a=start('slow-a'),b=start('fast-b');
+  let release,entered;
+  const blocked=new Promise(r=>{release=r});
+  const writing=new Promise(r=>{entered=r});
+  const add=req=>{const t=task(req.sid); tasks.set(t.id,t);return {value:t}};
+  const slow=api.execute(a,async()=>{entered();await blocked;return add(a)});
+  await writing;
+  assert.ok((await api.execute({...a,key:'second-a'},()=>assert.fail('second write'))).error);
+  assert.equal((await api.execute(b,async()=>add(b))).value.id,b.sid);
+  release();
+  assert.equal((await slow).value.id,a.sid);
+  assert.equal(created('second-a'),undefined);
+  console.log('PASS offline catalog recovery and concurrent independent session creation');
+}
 // A receipt may be split across deliveries. Only the consumed input can
 // identify the final turn. An absent receipt must never trigger a replay.
 const sid='correctable0';

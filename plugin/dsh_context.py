@@ -72,6 +72,14 @@ def _snapshot(sid):
             row = db.execute("SELECT rev FROM heads WHERE sid=?", (sid,)).fetchone()
             if row:
                 data = _committed(folder, sid, row[0])
+                if data.get("pending_history"):
+                    # A failed first cold read must not hide a verified older preview.
+                    try:
+                        old = _legacy(folder / "live" / (sid + ".json"))
+                        if isinstance(old,dict) and old.get("conversation") == data["conversation"]:
+                            data = old
+                    except (OSError, ValueError):
+                        pass
                 issue = _issues(db).get(sid)
                 return dict(data,sync_issue=issue) if issue else data
     return _legacy(folder / "live" / (sid + ".json"))

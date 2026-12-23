@@ -5,6 +5,8 @@ import threading
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import time
 import unittest
 import uuid
 from unittest.mock import patch
@@ -103,6 +105,86 @@ class Approvals(unittest.TestCase):
         self.grant(action='block')
         self.assertIsNone(self.ask(text='yes')['nonce'])
         self.assertFalse(a.control('other',dict(action='inspect'))['audit'])
+
+    def queued_delegation(self,attempted=False):
+        self.grant()
+        self.ask()
+        folder=self.home/'room'
+        folder.mkdir()
+        with routing.connection(True) as db:
+            event_followup.stage(db,'room',folder)
+            if attempted:
+                db.execute("UPDATE event_outbox SET attempted_ms=1")
+        row=self.row()
+        self.assertIn(row['nonce'],row['prompt'])
+        return folder,row
+
+    def deliver_idle(self,folder,accepted=False):
+        sent=[]
+        def send(api,owner,prompt,**options):
+            # The external call must be made outside any Monitor writer lock.
+            with routing.connection(True,timeout=.2):
+                pass
+            sent.append(prompt)
+            delivery=dict(recipientId=owner,content=prompt)
+            return subprocess.CompletedProcess([],0,stdout=json.dumps(dict(response=dict(sendMessage=delivery))))
+        with patch.object(event_followup,'host_state',return_value=('CASCADE_RUN_STATUS_IDLE',folder)), \
+                patch.object(event_followup,'accepted',return_value=accepted), \
+                patch.object(event_followup,'send_agentapi',side_effect=send):
+            event_followup.process_owner('room',{'room':time.monotonic()-2},'test',folder)
+        return sent
+
+    def test_revoked_delegation_before_first_send_becomes_manual(self):
+        folder,row=self.queued_delegation()
+        grant=a.control('room',dict(action='inspect'))['grants'][0]
+        a.control('room',dict(action='revoke',id=grant['id'],revision=grant['revision']))
+        self.assertEqual(self.deliver_idle(folder),[])
+        self.assertIsNone(self.row()['nonce'])
+        reminder,=self.deliver_idle(folder)
+        self.assertNotIn(row['nonce'],reminder)
+        self.assertIn("awaiting_user",reminder)
+        self.assertEqual(self.deliver_idle(folder),[])
+
+    def test_expired_delegation_after_uncertain_delivery_is_not_resent(self):
+        folder,row=self.queued_delegation(attempted=True)
+        with routing.connection(True) as db:
+            db.execute("UPDATE dsh_decisions SET deadline=0")
+        self.assertEqual(self.deliver_idle(folder),[])
+        self.assertIsNone(self.row()['nonce'])
+        reminder,=self.deliver_idle(folder)
+        self.assertNotIn(row['nonce'],reminder)
+        self.assertIn("awaiting_user",reminder)
+        self.assertEqual(self.deliver_idle(folder),[])
+
+    def test_answered_delegation_is_never_retried(self):
+        folder,row=self.queued_delegation(attempted=True)
+        self.human('deny')
+        self.assertEqual(self.deliver_idle(folder),[])
+        self.assertEqual(self.deliver_idle(folder),[])
+        with routing.connection() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM event_outbox").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM event_confirmations WHERE id=?",(row['event_id'],)).fetchone())
+
+    def test_prior_acceptance_reconciles_before_fallback(self):
+        folder,row=self.queued_delegation(attempted=True)
+        a.control('room',dict(action="take",qid=self.qid,attempt='try'))
+        self.assertEqual(self.deliver_idle(folder,accepted=True),[])
+        with routing.connection() as db:
+            self.assertTrue(db.execute("SELECT 1 FROM event_confirmations WHERE id=?",(row['event_id'],)).fetchone())
+        reminder,=self.deliver_idle(folder)
+        self.assertNotIn(row['nonce'],reminder)
+        self.assertIn("awaiting_user",reminder)
+
+    def test_current_offer_still_observes_in_flight_window(self):
+        folder,row=self.queued_delegation()
+        with routing.connection(True) as db:
+            db.execute("UPDATE event_outbox SET attempted_ms=?",(routing.now_ms(),))
+        self.assertEqual(self.deliver_idle(folder),[])
+        with routing.connection(True) as db:
+            self.assertTrue(db.execute("SELECT 1 FROM event_outbox WHERE id=?",(row['event_id'],)).fetchone())
+            db.execute("UPDATE event_outbox SET attempted_ms=1")
+        self.assertEqual(self.deliver_idle(folder),[row['prompt']])
+        self.assertEqual(self.deliver_idle(folder),[])
 
     def test_only_original_system_message_and_proposal(self):
         self.grant()
