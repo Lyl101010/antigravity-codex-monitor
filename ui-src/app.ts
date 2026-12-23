@@ -1,3 +1,4 @@
+import {bindApprovals,openApprovals} from './approvals';
 import {
   App,
   applyDocumentTheme,
@@ -35,8 +36,12 @@ type QuestionReceipt = QuestionAddress & {reply_id: string; delivery_state: stri
   child_dispatch_id?: string; error_message?: string; updated_ms?: number};
 type QuestionItem = {id?: string; header?: string; title?: string; question?: string; approval_label_lines?: number[]; multi_select?: boolean;
   multiSelect?: boolean; options?: {label: string; description?: string}[]};
-type PendingQuestion = {detail_revision?: string; question_id: string; attempt_id: string; revision: number; kind: string; source: string;
+type PendingQuestion = {native?:{policy:string; sandbox:string; expires:number; delegated_until?:number}; detail_revision?: string; question_id: string; attempt_id: string; revision: number; kind: string; source: string;
   reply_route: string; notification_state: string; questions: QuestionItem[]; latest_reply?: QuestionReceipt};
+type DshEntry = {seq:number; prompt?:string; reply?:string; status:string; source?:string; time?:number;
+  host?:string; scheduled?:boolean; plan_count?:number; truncated?:boolean; has_earlier?:boolean};
+type NativePage = {entry:DshEntry; text:string; start:number; length:number; next:number|null;
+  previous_seq:number|null; next_seq:number|null};
 type Turn = {
   pending_questions?: PendingQuestion[];
   question_replies?: QuestionReceipt[];
@@ -89,11 +94,15 @@ type Turn = {
   compact_action?: {state: 'idle' | 'queued' | 'running' | 'completed' | 'failed'; turn_id: string; error?: string};
   dsh_context?: {used?:number; window?:number; updated_ms?:number; compactions?:number; compacting?:boolean; estimated?:boolean};
   omitted_dsh_external?:number;
-  dsh_external?: Array<{seq:number;prompt:string;reply:string;status:string}>;
+  dsh_external?: DshEntry[];
+  dsh_history?:string;
+  dsh_earlier?:boolean;
+  dsh_scheduled?:boolean;
   dsh_permission?:string;
+  dsh_approval_policy?:string;
   dsh_agent?:string;
   dsh_delivery?:string;
-  dsh_observed?:{status:string;reply:string};
+  dsh_observed?:DshEntry;
   transport_kind?:string;
   codex_context?: {used?: number; window?: number; updated_ms?: number; compacting?: boolean; compactions?: number};
 };
@@ -177,7 +186,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 const isWebMode = window.parent === window;
 let demoMode = false;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.10' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.11' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -437,6 +446,9 @@ function filePathLabel(file: FileSummary, cwd: string): string {
 
 function latestTaskActivity(s: Session): {text: string; waiting?: boolean} {
   const t = s.turns.at(-1);
+  const latest = t?.dsh_external?.at(-1);
+  if (latest) return {text:[nativeTitle(latest), cleanActivityLine(latest.reply)].filter(Boolean).join(' · '),
+    waiting:latest.status==='running'};
   const events = t?.events || [];
   const commands = t?.cmd_count ?? events.filter(e => e.kind === 'command').length;
   if (s.status === 'aborted') return {text: tr("任务已中止") + (commands ? tr(" · 共执行 {0} 条命令", commands) : '')};
@@ -1385,10 +1397,17 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   }
   const owner = state.conversation_id;
   const inspectOwner = app && !demoMode && bound && !allHistory && owner && (!hostConversation || hostConversation === owner) ? owner : '';
+  bindApprovals(inspectOwner,language==='en',async (data)=>{
+    if (!app || !owner || state.conversation_id!==owner || allHistory || (hostConversation && hostConversation!==owner)) throw Error();
+    const result=await app.callServerTool({name:'control_dsh_approvals',arguments:{conversation_id:owner,data}},{timeout:380000});
+    if(result.isError)throw Error(String(result.structuredContent?.error||''));
+    if(data.action!=='inspect'){lastFingerprint='';void pollNow()}
+    return result.structuredContent;
+  });
   renderInspection(inspectOwner, inspectOwner ? state.dsh_inspection : undefined, language === 'en', async (action,id,revision,data) => {
     if (!app || !owner || state.conversation_id !== owner || allHistory || (hostConversation && hostConversation!==owner)) throw Error();
     const result = await app.callServerTool({name:'control_dsh_watch', arguments:{
-      conversation_id:owner, watch_id:id, watch_revision:revision, action,data,
+      conversation_id:owner, revision, action,data,
     }}, {timeout:260000});
     if(action!=='inspect'){lastFingerprint='';void pollNow()}
     const reply=result.structuredContent as any;
@@ -1780,8 +1799,11 @@ function questionCards(turn: Turn, owned: boolean): string {
         <div class="question-options">${options}</div>
         <textarea rows="2" data-editor="${esc(key)}:${i}" aria-label="${tr("{0} · 自由输入", esc(title))}" placeholder="${q?.kind === 'approval' ? tr("可输入上方审批选项…") : tr("自由输入…")}"></textarea></fieldset>`;
     }).join('');
-    cards.push(`<form class="reply-compose question-card" tabindex="-1" data-question="${esc(key)}"
-      data-open="${!!open && owned}">${questions}
+    const native=q?.kind==='approval'&&q.source==='dsh_question'?q.native:null;
+    const by=native?.delegated_until&&native.delegated_until>Date.now()?'Antigravity':language==='en'?'You':'本人';
+    cards.push(`<form class="reply-compose question-card" ${native?'data-native-approval':''} tabindex="-1" data-question="${esc(key)}"
+      data-open="${!!open && owned}">
+      ${native?`<small data-countdown="${Number(native.expires)}">${by} · ${esc(native.sandbox)} · ${esc(native.policy)} · <span></span></small>`:''}${questions}
       ${open && q?.reply_route === 'continue_session' ? `<small class="question-route">${tr("本轮已结束，回复将在原会话继续。")}</small>` : ''}
       <div class="reply-actions"><small class="notification">${open ? (q?.notification_state === 'notified' ? tr("已提醒原对话") : tr("面板已提醒，等待原对话同步")) : ''}</small>
         <button type="submit">${tr("回复本次提问")}</button></div>
@@ -1790,6 +1812,15 @@ function questionCards(turn: Turn, owned: boolean): string {
   const omitted = turn.omitted_question_replies || 0;
   return (omitted ? `<p class="question-reply-note">${tr("另有 {0} 条较早的回复", esc(omitted))}</p>` : '') + cards.join('');
 }
+
+function refreshApprovalClocks(){
+  for(const node of document.querySelectorAll<HTMLElement>('[data-countdown]')){
+    const seconds=Math.max(0,Math.ceil((Number(node.dataset.countdown)-Date.now())/1000));
+    node.querySelector('span')!.textContent=language==='en'?seconds+' s left':'剩余 '+seconds+' 秒';
+    if(!seconds)node.closest('form')?.querySelectorAll<HTMLButtonElement>('button').forEach(b=>b.disabled=true);
+  }
+}
+window.setInterval(refreshApprovalClocks,1000);
 
 function syncQuestion(form: HTMLFormElement): void {
   const draft = questionDrafts.get(form.dataset.question!)!;
@@ -2133,7 +2164,10 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     return;
   }
   const sameTask = !!sess && rowKey(sess) === previousSid;
-  if (!sameTask) expandedTurnTexts.clear();
+  if (!sameTask) { expandedTurnTexts.clear(); nativeHistory.clear(); }
+  if (sess) for (const rev of nativeHistory.keys()) {
+    if (!sess.turns.some(t => t.dsh_history === rev)) nativeHistory.delete(rev);
+  }
   if (!sameTask && previousSid) {
     if (scroller) taskScrollPositions.set(previousSid, prevScrollTop);
     const open = [...feedEl.querySelectorAll<HTMLElement>('details[open][data-key]')].map(el => el.dataset.key!);
@@ -2471,8 +2505,10 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           <div class="msg-col ${executorOnRight ? 'exec-right-col' : 'codex-col'}">
             ${execSpeaker}
             ${received.dsh_delivery==='unknown'?`<div class="dsh-native">${tr('尚未确认送达，请先核对 DSH 记录，再决定是否继续。')}</div>`:''}
-            ${received.dsh_observed?`<div class="dsh-external"><small>${tr('原生会话')} · ${esc(received.dsh_observed.status)}</small><p>${esc(received.dsh_observed.reply)}</p></div>`:''}
-            ${received.dsh_agent ? `<div class="dsh-native">${esc([received.transport_kind==='dsh_desktop'?tr('DSH 桌面端'):'SDK-Preset',received.dsh_agent,received.dsh_permission].filter(Boolean).join(' · '))}</div>` : ''}
+            ${received.dsh_scheduled ? '<div class="dsh-native">'+tr('含定时唤醒')+'</div>' : ''}
+            ${received.dsh_observed && received.dsh_observed.reply !== received.final_message ?
+              nativeEntry(received, received.dsh_observed, true) : ''}
+            ${received.dsh_agent || received.dsh_approval_policy ? `<div class="dsh-native">${esc([received.transport_kind==='dsh_desktop'?tr('DSH 桌面端'):received.transport_kind==='dsh_headless_bridge'?'Headless':'SDK-Preset',received.dsh_agent,received.dsh_permission,received.dsh_approval_policy && (language==='en'?'Approval ':'审批 ')+received.dsh_approval_policy].filter(Boolean).join(' · '))}</div>` : ''}
             ${parent && owned && app && received.goal ? goalTools(received, esc) : ''}
 
             <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
@@ -2511,7 +2547,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               }
             </div>
           </div>
-        </div>${received.omitted_dsh_external?`<div class="dsh-external"><small>${tr('DSH 桌面端')} · ${received.omitted_dsh_external} ${tr('条消息请在原生会话中查看')}</small></div>`:''}${(received.dsh_external||[]).map(entry=>`<div class="dsh-external"><small>${tr('DSH 桌面端')} · ${entry.status==='running'?tr('执行中'):esc(entry.status)}</small><p>${esc(entry.prompt)}</p><p>${esc(entry.reply)}</p></div>`).join('')}`;
+        </div>${nativeEntries(received)}`;
 
       const composing = parent && owned && !received.pending_questions?.length && (canContinue(received) ||
         (received === latest && (received.worker_running || received.status === 'running')) || replyDrafts.has(parent));
@@ -2807,6 +2843,83 @@ async function loadEarlier(button: HTMLButtonElement): Promise<void> {
 
 function questionTextKey(turn: Turn, question: PendingQuestion) {
   return JSON.stringify([turn.conversation_id, turn.dispatch_id, question.attempt_id, question.question_id, question.detail_revision]);
+}
+
+const nativeHistory = new Map<string,NativePage>();
+function nativeTitle(entry:DshEntry, observed=false) {
+  const origin = observed ? tr('原生回合') : entry.source==='schedule' ? tr('定时唤醒') :
+    entry.source==='user' ? tr('桌面输入') : tr('原生回合');
+  const host = entry.host==='desktop' ? tr('DSH 桌面端') : entry.host==='sdk' ? tr('常驻 SDK') : '';
+  const status = entry.status==='running' ? tr('执行中') : entry.status==='completed' ? tr('已完成') :
+    entry.status==='cancelled' ? tr('已取消') : entry.status==='interrupted' ? tr('已中断') : tr('执行失败');
+  const date = entry.time ? new Date(entry.time).toLocaleString(language, {month:'2-digit',day:'2-digit',
+    hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}) : '';
+  return [origin,entry.scheduled && !observed ? tr('含定时唤醒') : '',
+    (entry.plan_count||0)>1 ? tr('{0} 个计划',entry.plan_count) : '', date,status,host].filter(Boolean).join(' · ');
+}
+function nativeButton(turn:Turn,label:string,seq:number|string,start=0) {
+  return `<button type="button" class="older-events" data-native-seq="${esc(String(seq))}"
+    data-turn="${esc(turn.turn_id)}" data-start="${start}">${esc(label)}</button>`;
+}
+function nativeEntry(turn:Turn,entry:DshEntry,observed=false) {
+  const full = (entry.truncated || entry.has_earlier) && turn.dsh_history;
+  const message = entry.reply || (entry.status==='running'||entry.truncated ? '' : tr('本轮无文字回复'));
+  return `<div class="dsh-external"><small>${esc(nativeTitle(entry,observed))}</small>
+    ${entry.prompt && !observed ? '<p class="dsh-prompt">'+esc(entry.prompt)+'</p>' : ''}
+    <p>${esc(message)}${entry.truncated ? '…' : ''}</p>
+    ${full ? nativeButton(turn,tr('查看完整回合'),entry.seq) : ''}</div>`;
+}
+function nativeEntries(turn:Turn) {
+  const page = turn.dsh_history && nativeHistory.get(turn.dsh_history);
+  if (!page) {
+    const previous = turn.dsh_history && (turn.dsh_earlier || turn.omitted_dsh_external)
+      ? nativeButton(turn,tr('浏览原生历史'),'latest') : '';
+    return previous+(turn.dsh_external||[]).map(entry=>nativeEntry(turn,entry)).join('');
+  }
+  const {entry,length,start,next,previous_seq,next_seq} = page;
+  const controls = [
+    previous_seq===null?'':nativeButton(turn,tr('上一回合'),previous_seq),
+    start ? nativeButton(turn,tr('上一页'),entry.seq,Math.max(0,start-4000)) : '',
+    next===null?'':nativeButton(turn,tr('下一页'),entry.seq,next),
+    next_seq===null?'':nativeButton(turn,tr('下一回合'),next_seq),
+    nativeButton(turn,tr('收起'),'close')
+  ].join('');
+  return `<div class="dsh-external dsh-reader" tabindex="-1"><small>${esc(nativeTitle(entry))}</small>
+    <div class="dsh-pages">${controls}</div><p>${esc(page.text||tr('本轮无文字回复'))}</p>
+    <small>${length ? start+1 : 0}–${next ?? length} / ${length}</small></div>`;
+}
+async function readNativePage(button:HTMLButtonElement) {
+  const session = state.sessions?.find(s => rowKey(s) === selectedKey);
+  const turn = session?.turns.find(t => t.turn_id === button.dataset.turn);
+  const revision = turn?.dsh_history, seq=button.dataset.nativeSeq;
+  if (!session || !turn || !revision || !seq) return;
+  if (seq==='close') { nativeHistory.delete(revision); render(); return; }
+  const epoch = stateEpoch;
+  const args={session_id:session.session_id,turn_id:turn.turn_id,dispatch_id:turn.dispatch_id||'',
+    field:'dsh:'+seq, revision};
+  const start=Number(button.dataset.start||0);
+  button.disabled=true;
+  try {
+    let result: NativePage|undefined;
+    if (isWebMode) {
+      const response=await fetch('/api/text?'+new URLSearchParams({...args,start:String(start)}));
+      if (response.ok) result=await response.json();
+    } else if (app) {
+      const response=await app.callServerTool({name:'get_monitor_text',arguments:{...args,start,
+        conversation_id:panelConversation()||state.conversation_id||'',all_history:allHistory}});
+      if (!response.isError) result=response.structuredContent as NativePage|undefined;
+    }
+    if (stateEpoch!==epoch || selectedKey!==rowKey(session) ||
+        !state.sessions?.some(s=>rowKey(s)===selectedKey && s.turns.some(t=>t.dsh_history===revision))) return;
+    if (!result?.entry || typeof result.text!=='string' || result.start!==start) throw Error();
+    nativeHistory.clear();
+    nativeHistory.set(revision,result);
+    render();
+    const reader=document.querySelector<HTMLElement>('.dsh-reader');
+    reader?.focus({preventScroll:true});
+    reader?.scrollIntoView({block:'start',behavior:'instant'});
+  } catch { button.textContent=tr('加载失败，点击重试'); }
+  finally { button.disabled=false; }
 }
 
 async function loadTurnText(button: HTMLButtonElement): Promise<void> {
@@ -3171,6 +3284,7 @@ function wireOverflowMenu(): void {
     close(true);
     // A check can disable its own button before this click bubbles up.
     if (button.disabled) return;
+    if (button.id === 'approval-entry') { openApprovals(); return; }
     if (button.id === 'inspection-entry') { openInspection(); return; }
     if (button.id === 'menu-detect') {
       refreshExecutors = true; lastFingerprint = ''; void pollNow();
@@ -4067,7 +4181,7 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
       if(policy){
         const {conversation_id,origin,...fields}=args;
         const grant=await app.callServerTool({name:'control_dsh_watch',arguments:{
-          conversation_id,watch_id:'',watch_revision:0,action:'override',data:{...fields,receipt_policy:policy}
+          conversation_id,revision:0,action:'override',data:{...fields,receipt_policy:policy}
         }},{timeout:260000});
         if(grant.isError || !(grant.structuredContent as any)?.confirmed || conversation_id!==state.conversation_id) {
           throw Error(language==='en'?'Receipt confirmation cancelled.':'本次回执设置未确认。');
@@ -4137,7 +4251,7 @@ function wireFollowupHint() {
   button.addEventListener('blur', e => {if(e.relatedTarget!==shortcut)show(false)});
   shortcut.addEventListener('pointerdown',e=>e.preventDefault());
   shortcut.addEventListener('blur',()=>show(false));
-  shortcut.onclick=()=>{show(false);openInspection(state.dsh_inspection?.watch?1:0,'',button)};
+  shortcut.onclick=()=>{show(false);openInspection(0,'',button)};
   button.addEventListener('click', () => { pinned = !pinned; show(pinned); });
   bar.addEventListener('pointerleave', () => {
     if (!pinned && !button.matches(':focus-visible')) show(false);
@@ -4347,6 +4461,8 @@ function wireControls(): void {
       });
       return;
     }
+    const native = (event.target as Element).closest<HTMLButtonElement>('button[data-native-seq]');
+    if (native) { void readNativePage(native); return; }
     const text = (event.target as Element).closest<HTMLButtonElement>('button[data-text-field]');
     if (text) { void loadTurnText(text); return; }
     const older = (event.target as Element).closest<HTMLButtonElement>('.older-events[data-before]');

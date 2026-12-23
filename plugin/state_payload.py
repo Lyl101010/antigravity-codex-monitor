@@ -142,7 +142,8 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
             observed = turn.get("dsh_observed")
             if observed:
                 reply = observed.get("reply", "")
-                turn["dsh_observed"] = dict(status=observed.get("status"), reply=reply[:4000] + ("…" if len(reply) > 4000 else ""))
+                turn["dsh_observed"] = dict(observed, prompt="", reply=reply[:4000],
+                                             truncated=bool(observed.get("truncated") or len(reply) > 4000))
             for field, marker in (("events", "omitted_events"), ("files", "omitted_files"),
                                   ("dsh_external", "omitted_dsh_external")):
                 records = turn.get(field)
@@ -211,6 +212,17 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
                 start = end
                 while start:
                     cost = _payload_size(records[start - 1]) + 2
+                    if cost > room and tail_only and field == "dsh_external" and turn.get("dsh_history"):
+                        # Keep a readable prefix and a cursor at small panel budgets.
+                        tail = dict(records[start - 1], prompt="", truncated=True)
+                        tail.pop("request",None)
+                        tail.pop("anchor",None)
+                        for cap in (512,128,32,0):
+                            tail["reply"] = tail.get("reply","")[:cap]
+                            cost = _payload_size(tail) + 2
+                            if cost <= room:
+                                records = [*records[:-1],tail]
+                                break
                     if cost > room:
                         break
                     room -= cost
@@ -264,13 +276,16 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
 
 
 def turn_text_page(snapshot, session_id, turn_id, dispatch_id, field, revision, start, max_bytes):
-    if field not in ("prompt", "final_message") and not (isinstance(field, str) and field.startswith("question:") and dispatch_id):
+    if field not in ("prompt", "final_message") and not (isinstance(field, str) and field.startswith(("question:", "dsh:")) and dispatch_id):
         raise ValueError(localize("无效的任务文本类型"))
     turn = next((t for s in snapshot["sessions"] if s["session_id"] == session_id
                  for t in s["turns"] if t["turn_id"] == turn_id and
                  (not dispatch_id or t.get("dispatch_id") == dispatch_id)), None)
     if turn is None:
         raise ValueError(localize("找不到当前范围内的这轮任务"))
+    if field.startswith("dsh:"):
+        import dsh_context
+        return dsh_context.history_page(turn, field, revision, start, max_bytes)
     if field.startswith("question:"):
         qid = field.partition(":")[2]
         item = next((q for q in turn.get("pending_questions", []) if q["question_id"] == qid), None)

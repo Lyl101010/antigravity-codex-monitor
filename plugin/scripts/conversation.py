@@ -54,6 +54,21 @@ def bind(event, server_name='antigravity-codex-monitor_monitor'):
         return result
     call = event.get("toolCall") or {}
     args = call.get("args") or {}
+    wrapped = call.get("name")=="call_mcp_tool"
+    operation = str(args.get("ToolName","")).strip('"') if wrapped else str(call.get("name",""))
+    if not wrapped or args.get("ServerName") in (server_name,json.dumps(server_name)):
+        if any(operation==name or operation.endswith("_"+name)
+               for name in ("control_dsh_approvals","approve_dsh_action")):
+            return {"decision":"deny","reason":"Use the Monitor panel for personal approvals."}
+        if operation=="respond_to_dsh_delegation" or operation.endswith("_respond_to_dsh_delegation"):
+            try:
+                sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+                import dsh_approvals
+                if dsh_approvals.attest(event):
+                    return result
+            except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):
+                pass
+            return {"decision":"deny","reason":"The original delegation is unavailable. Leave the decision to the user."}
     if call.get("name") == "call_mcp_tool":
         # The desktop wrapper may serialize its argument object as JSON text.
         server = args.get("ServerName")
@@ -85,7 +100,7 @@ def bind(event, server_name='antigravity-codex-monitor_monitor'):
         if changes:
             result["overwrite"] = changes
     if isinstance(locals().get('scoped'), dict) and any(scoped.get(k) is not None for k in (
-            'receipt_policy','notify_mode','watch_request','watch_revision')):
+            'receipt_policy','notify_mode')):
         root = Path(__file__).resolve().parents[1]
         sys.path.insert(0, str(root))
         import dsh_alerts

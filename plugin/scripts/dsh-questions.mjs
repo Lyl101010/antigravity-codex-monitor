@@ -1,9 +1,10 @@
+import { listenApprovals } from './dsh-approval.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-async function publish(file, value) {
+export async function publish(file, value) {
   const temp = file + '.' + randomUUID() + '.tmp';
   await writeFile(temp, JSON.stringify(value), { mode: 0o600, flag: 'wx' });
   await rename(temp, file);
@@ -16,8 +17,16 @@ export function apply(ctx) {
   // Keep the private channel out of the environment inherited by subsequently spawned tools.
   delete process.env.AGCM_DSH_QDIR;
   let session = process.env.AGCM_DSH_SESSION;
+  const normal = process.env.AGCM_DSH_NORMAL === '1';
+  const readonly = process.env.AGCM_DSH_READONLY === '1';
+  delete process.env.AGCM_DSH_NORMAL;
+  delete process.env.AGCM_DSH_READONLY;
   ctx.on('agent/created', ({ agent }) => {
     if (!session && agent.session.header.origin !== 'subagent') session = agent.id;
+    if (normal && session === agent.id && agent.session.header.origin !== 'subagent') {
+      listenApprovals(ctx, agent, {dir,attempt,readonly,cwd:process.cwd(),
+        current: () => ctx.get('agents')?.get(agent.id) === agent});
+    }
   });
   ctx.on(
     'user-questions/request',
@@ -37,12 +46,11 @@ export function apply(ctx) {
   );
 }
 
-export async function bridgeQuestion(dir, attempt, { agent, questions, signal }, approval = false) {
+export async function bridgeQuestion(dir, attempt, { agent, questions, signal }, approval = false, id = randomUUID()) {
   signal?.throwIfAborted();
-  const id = randomUUID();
   const key = { attempt_id: attempt, question_id: id, session_id: agent.id };
   const req = join(dir, 'req-' + id + '.json');
-  await publish(req, { ...key, questions, ...(approval ? { approval: true } : {}) });
+  await publish(req, { ...key, questions, ...(approval ? { approval: true, native: approval } : {}) });
   try {
     for (;;) {
       signal?.throwIfAborted();

@@ -848,6 +848,7 @@ ${fs.readFileSync(path.join(here, 'sidebar.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'conversation-menu.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'quota.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'inspection.css'), 'utf8')}
+${fs.readFileSync(path.join(here, 'approvals.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'trail.css'), 'utf8')}
 </style>
 </head>
@@ -994,6 +995,7 @@ ${dshLicense}
         </button>
           <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
             <span id="more-menu" role="menu" aria-label="更多操作" hidden>
+              <button role="menuitem" type="button" id="approval-entry" hidden aria-haspopup="dialog" aria-controls="approval-dialog">${toolbarIcon('M10 2 17 5v5c0 4-3 6-7 8-4-2-7-4-7-8V5Zm-3 8 2 2 4-5')}<span></span></button>
               <button role="menuitem" type="button" id="inspection-entry" hidden aria-haspopup="dialog" aria-controls="inspection-dialog">${toolbarIcon('M4.5 8a5.5 5.5 0 0 1 11 0c0 3.5.8 4.6 1.8 5.9H2.7C3.7 12.6 4.5 11.5 4.5 8ZM8 16a2.2 2.2 0 0 0 4 0')}<span></span><small></small></button>
               <button role="menuitem" id="menu-check-update" title="检查插件更新" hidden>${toolbarIcon('M10 2.5v10m-4-4 4 4 4-4M3 13v3.5h14V13')}检查更新</button>
               <button role="menuitem" type="button" id="menu-export-all" data-export-all aria-haspopup="dialog" hidden>${toolbarIcon('M10 2.5v10m-4-4 4 4 4-4M3 13v3.5h14V13')}导出整个 Antigravity 对话</button>
@@ -1007,6 +1009,7 @@ ${dshLicense}
           </span>
       </div>
     </header>
+    <dialog id="approval-dialog" aria-labelledby="approval-title"></dialog>
     <dialog id="inspection-dialog" aria-labelledby="inspection-title">
       <div class="iw-top"><div class="iw-row">
         <svg class="iw-brand" viewBox="0 0 24 24" aria-hidden="true"><use href="#dsh-official"/></svg>

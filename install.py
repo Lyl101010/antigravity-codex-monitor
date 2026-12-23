@@ -303,10 +303,13 @@ def install(args):
             config = read_install_config(target)
             active, protected = configured_homes(target, config)
             previous = updates.version_number(updates.installed_version(target))
+            incoming = updates.installed_version(ROOT/"plugin")
+            if previous and previous <= updates.version_number(incoming):
+                from plugin import dsh_upgrade
+                if previous < updates.version_number(incoming):
+                    backup_ledger(active,incoming)
+                dsh_upgrade.prepare(active)
             with updates.idle_dispatches(active):
-                incoming = updates.installed_version(ROOT/"plugin")
-                if previous and previous < updates.version_number(incoming):
-                    backup_ledger(active, incoming)
                 result = install_locked(args, target, config, protected=protected)
             if previous and previous < (2, 5, 0):
                 wait_for_upgraded_sidecar(target, active)

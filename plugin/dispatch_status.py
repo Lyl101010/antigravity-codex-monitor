@@ -25,6 +25,8 @@ def _job(conversation, dispatch_id, db=None, *, page=None):
                 {attempt} AS attempt_id, json_extract(trace,'$.handoff_from') AS handoff_from,
                 json_extract(trace,'$.workdir') AS workdir, json_extract(trace,'$.model') AS trace_model,
                 json_extract(trace,'$.goal') AS goal,
+                json_extract(trace,'$.transport_kind') AS dsh_transport,
+                json_extract(trace,'$.dsh_approval_policy') AS dsh_approval_policy,
                 json_extract(trace,'$.dsh_request') AS dsh_request,
                 coalesce({registered}json_extract(trace,'$.session_id'),'') AS session_id,
                 {interaction} AS interaction_revision,
@@ -152,10 +154,15 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
                 result["dsh_latest_turn"] = dict(seq=latest["seq"], time=latest["time"],
                     status=latest.get("status"), prompt=latest.get("prompt", "")[:2000],
                     reply=latest.get("reply", "")[:4000],
-                    truncated=len(latest.get("prompt", "")) > 2000 or len(latest.get("reply", "")) > 4000)
+                    source=latest.get("source", "user"), host=latest.get("host"),
+                    updated_ms=latest.get("updated",latest["time"]), scheduled=bool(latest.get("scheduled")),
+                    plan_count=latest.get("plan_count"),
+                    truncated=bool(latest.get("truncated") or latest.get("has_earlier") or
+                                   len(latest.get("prompt", "")) > 2000 or len(latest.get("reply", "")) > 4000))
                 if latest.get("status") == "running":
                     result.update(can_resume=False, resume_unavailable_reason="DSH session busy")
     if job["executor"] == "dsh":
+        result.update(dsh_transport=job["dsh_transport"],dsh_approval_policy=job["dsh_approval_policy"] or "unknown")
         with (nullcontext(db) if db is not None else routing.connection()) as policy_db:
             result.update(routing.dsh_alerts.public(policy_db, dispatch_id))
     if job["goal"]:

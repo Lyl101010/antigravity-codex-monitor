@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md) · [🎮 在线交互试玩（免安装）](https://lyl101010.github.io/antigravity-codex-monitor/)
 
-[![Version](https://img.shields.io/badge/version-2.8.10-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.11-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#快速安装新用户)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#快速安装新用户)
 [![Windows、macOS 和 Linux 验证](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -322,9 +322,11 @@ python install.py uninstall
 
 可以直接说「每五分钟检查这个项目的训练日志，连续两次失败才提醒我，训练结束就停止」。普通 DSH 会话用原生 `schedule_create` 创建指向 `this_session` 的计划。使用 `schedule_list`、`schedule_view` 和 `schedule_edit` 查询或修改本会话的计划。编辑需要最新版本。要求 DSH 读回任务编号和下次触发时间。只让它访问已批准的目录，不要在提示词中放凭据。
 
-`notify_mode="session"` 请求在本机确认跨回合提醒，含定时回合。省略则继承已有权限。`turn` 只允许一轮，`off` 只关闭本轮。默认只核查，允许处理也受用户已有权限限制。描述通知条件时，可要求调用 `notify_commander`。默认 `info` 只记录，`warning` 和 `error` 请求唤醒。`delivery="wake"` 或 `"record"` 可以单独指定。事件服务只向原聊天发固定提示，正文保存在受限附件里。请将内容作为待核查的外部信息。
+`notify_mode="session"` 打开本机授权窗口，可选仅本次、此会话、此聊天或全部已绑定聊天。省略时继承，`off` 只关闭本轮。旧的 `turn` 请改选「仅本次」。通知工具只收 `message` 和可选的 `delivery`、`dedupe_key`。例如 `{"message":"训练已完成","delivery":"wake"}`。默认唤醒原聊天，`record` 只留档。超过 4,000 字的正文可分页查看，投递时另附全文。移除旧分级与处置模式后，反重力按用户已有指示判断，提醒内容不能授予权限。
 
-桌面端和常驻 SDK 的计划分库存储。原宿主离线时请恢复该宿主，避免重复建计划。SDK 使用原有 DSH 凭据配置，需支持原生 Schedule 和 Node SQLite。常驻调度与通知使用本机 DSH 目录下的 `antigravity-monitor`。已有只读巡检可暂停、恢复、修改和停止，不能延长原到期时间。迁移时先暂停并确认停投，在普通会话核对权限、创建并读回新计划，再停止旧巡检。若创建时连接中断，请在「通知与定时」展开对应会话，选择「核对创建结果」。核对原生编号后再关联，避免重复创建。
+定时任务用自然语言说明时区、时间和停止条件。明确参数错误可按返回原因修正。结果不明时先查原生计划，在「会话与计划」核对未确认记录。桌面端和常驻 SDK 使用各自的原生库，原宿主退出后由可用端接续 `this_session`。独立目标 `new_once` 复用一个新会话，`new` 每次另建会话，两者均留在创建宿主。静默唤醒的回答也显示在原派单中。升级后重载 Monitor、事件服务和 DSH 桌面桥接。核实旧巡检已经停止，再在面板确认转换。SDK 需要 DSH 登录、原生 Schedule 和 Node SQLite。
+
+普通和 Goal 写派单默认由用户审批。只读任务需要获得授权，再用 `mode="write"` 续派。用户可在「DSH 审批」选择会话、聊天或全局，指定本机目录、有效期、次数和大小。委托仅适用于 `create_text_report` 在该目录新建一个 UTF-8 文本报告（.txt 或 .md，最多 64 KiB），不允许覆盖、删除、联网、执行命令或授予完全访问。原聊天需在 60 秒内决定，超时转人工。面板可接管、暂停、撤销并查阅审计。
 
 降级前，在插件包目录使用相同的 DSH_HOME 和 CODEX_HOME 执行 `python plugin/dsh_automation.py status`。核对清单、先暂停旧巡检。确认希望暂停全部受管计划并撤销通知后执行 `python plugin/dsh_automation.py pause-and-revoke`。失败时先恢复原宿主并核对未确认项。重新升级后用 `enable-host` 解除停用，计划和授权须分别手动恢复。
 

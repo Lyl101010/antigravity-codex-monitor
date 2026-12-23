@@ -67,7 +67,7 @@ async function run(){
     await until(()=>pref.next_policy==='silent'&&q('#route-receipt').dataset.silent==='true','next saved');
     await hit(op('chat-receipt'));await hit(radio('normal'));await hit(op('settings'));
     await until(()=>pref.choice==='normal'&&q(op('settings'))?.disabled,'chat saved');
-    check(writes.at(-1).conversation_id==='chat'&&writes.at(-1).watch_revision===1,'chat revision');
+    check(writes.at(-1).conversation_id==='chat'&&writes.at(-1).revision===1,'chat revision');
     await hit('#iw-close');
     if(width<=780){await hit('#more-btn');await hit('[data-target=defaults-btn]')}
     else await hit('#defaults-btn');

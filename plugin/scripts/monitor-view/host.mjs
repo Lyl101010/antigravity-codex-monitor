@@ -1,5 +1,6 @@
 import { visibleBadges } from './remote.mjs';
 import { recoverTransfers } from '../dsh-transfer.mjs';
+import { watchSessions } from './sync.mjs';
 import { startBridge } from './bridge.mjs';
 import { installAutomation } from '../dsh-automation.mjs';
 import { readFile, readdir, stat } from 'node:fs/promises';
@@ -9,6 +10,7 @@ import { apply as groupSessions } from '../dsh-workspaces.mjs';
 
 export const inject = ['workspaceRegistry', 'sessionController'];
 export async function apply(ctx) {
+  if (ctx.on && ctx.get?.('loader')) await watchSessions(ctx,'desktop');
   const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'antigravity-monitor', 'origins');
   let cache;
   const revision = async () => (await stat(dir, { bigint: true }).catch(() => null))?.mtimeNs || 0n;

@@ -32,24 +32,11 @@
 #iw-content{min-height:0;flex:1;overflow:auto;overscroll-behavior:contain;padding:20px}
 #inspection-dialog section+section{border-top:1px solid var(--border);margin-top:16px;padding-top:15px}
 #inspection-dialog input:is([type=checkbox],[type=radio]){width:16px;height:16px;margin:2px 0;flex:none;cursor:pointer}
-#inspection-dialog .iw-pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 #inspection-dialog :is(.iw-pair input,.iw-pair select){width:100%;display:block;margin-top:5px}
 #inspection-dialog input[type=search]{width:100%;cursor:text;margin:8px 0}
-#inspection-dialog .iw-list{background:var(--surface);box-shadow:var(--shadow-sm);max-height:184px;overflow:auto;border:1px solid var(--border);border-radius:9px}
-#inspection-dialog .iw-list label{cursor:pointer;display:flex;align-items:center;gap:8px;padding:8px 10px}
-#inspection-dialog .iw-list label+label{border-top:1px solid var(--border-soft)}
-#inspection-dialog .iw-list label:has(:checked){background:var(--surface-subtle)}
-#inspection-dialog .iw-list span{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-#inspection-dialog .iw-list small{display:block;text-overflow:ellipsis;overflow:hidden}
-#inspection-dialog .iw-list em{font:inherit;font-size:11px;color:var(--ink-2);max-width:30%}
 #inspection-dialog .iw-hint{padding:10px 12px;background:var(--surface-subtle);border-radius:10px;margin-top:12px}
-#inspection-dialog .iw-tags button{padding:2px 6px;min-height:25px;font-size:11px;margin:4px 4px 0 0;max-width:100%;overflow-wrap:anywhere}
 #inspection-dialog details{padding:10px 0;border-bottom:1px solid var(--border)}
 #inspection-dialog summary{cursor:pointer}
-#inspection-dialog .iw-options label{display:block;margin:10px 0}
-#inspection-dialog .iw-options .iw-row{display:flex;align-items:flex-start}
-#inspection-dialog .iw-options textarea{display:block;box-sizing:border-box;width:100%;min-width:0;max-width:100%;min-height:54px;resize:vertical;padding:7px;margin-top:5px;border:1px solid var(--border);border-radius:8px;background:var(--surface,#fff);color:inherit;font:inherit}
-#inspection-dialog .iw-options small{display:block;overflow-wrap:anywhere}
 #iw-foot{padding:12px 20px;border-top:1px solid var(--border);background:var(--surface,#fff);max-height:40%;overflow:auto;flex:none}
 #iw-foot:has(#iw-status:empty):has(#iw-actions:empty){display:none}
 #iw-status:not(:empty){font-size:12px;max-height:68px;overflow:auto;margin-bottom:6px;color:var(--ink-2)}
@@ -161,3 +148,7 @@
 @media(max-width:480px){#inspection-dialog{width:100vw;border:none}#inspection-dialog .iw-top{padding:14px 16px 0}#iw-content{padding:16px}#iw-foot{padding:10px 16px}}
 @media(max-width:330px){#inspection-dialog .iw-pair{grid-template-columns:1fr}#inspection-dialog .iw-scope button{padding-inline:6px}#inspection-dialog .iw-brand{width:32px;height:32px}}
 @media(max-height:460px){#inspection-dialog .iw-top{padding-top:4px}#inspection-dialog nav{margin-top:0}#iw-foot{padding-block:6px}}
+
+#inspection-dialog .iw-pages{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:8px 0}
+#inspection-dialog .iw-pages small{flex-basis:100%}
+#inspection-dialog .iw-pages+p{overflow-wrap:anywhere;white-space:pre-wrap;max-height:42dvh;overflow:auto}

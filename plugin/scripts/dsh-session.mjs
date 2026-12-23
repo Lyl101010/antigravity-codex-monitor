@@ -1,4 +1,3 @@
-import { foreignTurnInput, enableTurn, watchNative, orphanWatch } from './dsh-alerts.mjs';
 import { attachAutomation } from './dsh-automation.mjs';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -10,6 +9,7 @@ import { watchChanges } from './dsh-file-changes.mjs';
 import { resolveModelTarget } from './dsh-effort.mjs';
 import { scopeCompaction, withdrawRejected } from './dsh-compaction.mjs';
 import { driveGoal } from './dsh-goal.mjs';
+import { listenApprovals, approvalPolicy } from './dsh-approval.mjs';
 import { bridgeQuestion } from './dsh-questions.mjs';
 
 export const home = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'antigravity-monitor');
@@ -52,7 +52,7 @@ const ranks = new Map([['read-only', 0], ['workspace-write', 1], ['danger-full-a
 
 // Desktop can expose the native read-only sandbox without a preset of that name.
 // Use the same durable, session-scoped events as DSH's two policy setters.
-function applyAccess(ctx, session, r) {
+export function applyAccess(ctx, session, r) {
   const presets = ctx.get('permissionPresets');
   const sandbox = ctx.get('sandboxPolicy');
   const effective = () => sandbox.overrideOf(session) ?? sandbox.defaultMode;
@@ -74,7 +74,11 @@ function applyAccess(ctx, session, r) {
     if (approval.overrideOf(session) !== 'never') session.append('approval/policy', { policy: 'never' });
   } else if (desired) {
     if (!(ranks.get(presets.resolve(desired).sandbox) <= limit)) throw Error('DSH sandbox mismatch');
+    const preserveNever = r.session && effective() !== 'read-only' &&
+      ctx.get('approval')?.overrideOf(session) === 'never';
     presets.set(session, desired);
+    if (preserveNever && ctx.get('approval').overrideOf(session) !== 'never')
+      session.append('approval/policy', {policy:'never'});
   }
   const check = () => {
     const actual = ranks.get(effective());
@@ -309,7 +313,6 @@ async function assertSettled(id) {
 
 export function installGuard(ctx) {
   ctx.on('agent/pre-step', async ({ agent, step }, next) => {
-    if (orphanWatch(agent)) return {kind:'reject'};
     const decision = await next();
     if (step !== 1 || decision.kind === 'reject' || !decision.messages?.length) return decision;
     await assertSettled(agent.id);
@@ -364,7 +367,7 @@ export async function activate(ctx, r) {
   const desktop = ctx.get('sessionController');
   const origin = r.session ? undefined : await realpath(r.origin || r.cwd);
   if (r.session && !valid.test(r.session)) throw Error('Invalid native session');
-  if (desktop) {
+  if (desktop && !desktop.monitorSdk) {
     if (r.session) {
       const found = await desktop.agents.resolveAgent(r.session);
       if (found.error) throw found.error;
@@ -396,7 +399,7 @@ export async function activate(ctx, r) {
   }
   const agentPreset = (await presets.resolve(r.agent || undefined)).id;
   const handle = await agents.create({
-    sessionId: 'session-' + randomUUID(),
+    sessionId: r.reserved || 'session-' + randomUUID(),
     meta: { cwd: origin, agentPreset },
     agentOptions,
     setup: async (scope) => {
@@ -528,10 +531,7 @@ export async function runNative(ctx, r, send, signal) {
     await ctx.get('sessions').flush(session);
     const permission = checkAccess();
     if (changeCheckout && permission === 'read-only') throw Error('Read-only DSH cannot switch checkout');
-    if (r.action === 'monitor_watch') {
-      if (current !== expected.dir || r.session || r.goal) throw Error('Invalid dedicated watch');
-      return await watchNative(ctx,agent,r,send,signal,checkAccess);
-    }
+    if (r.action && r.action !== 'run') throw Error('Invalid DSH action');
     await prepareDirectory();
     stops.push(watchChanges(ctx, agent, send));
     if (r.private && r.attempt) stops.push(watchSteer(ctx, r.private, r.attempt, agent, r.request));
@@ -543,32 +543,10 @@ export async function runNative(ctx, r, send, signal) {
       ]);
       return bridgeQuestion(r.private, r.attempt, { agent, questions, signal: stop }, approval);
     };
-    stops.push(
-      ctx.on(
-        'approval/request',
-        async (req, next) => {
-          if (req.agent !== agent || !own || ended) return next();
-          if (!r.attempt || permission === 'read-only') return 'rejected';
-          const label = '允许本次操作';
-          const answer = await ask(
-            req,
-            [
-              {
-                id: 'decision',
-                header: 'DSH 原生审批',
-                question: [req.toolName, req.reason, req.callId, expected.dir].filter(Boolean).join('\n'),
-                options: [label, '拒绝本次操作', '取消本次操作'].map((label) => ({ label })),
-                multiSelect: false,
-              },
-            ],
-            true,
-          ).catch(() => null);
-          const choice = answer?.answers?.[0]?.selected?.[0];
-          return choice === label ? 'allowed-once' : choice?.startsWith('拒绝') ? 'rejected' : 'cancelled';
-        },
-        { prepend: true },
-      ),
-    );
+    if (r.private && r.attempt) stops.push(listenApprovals(ctx, agent, {
+      dir:r.private, attempt:r.attempt, signal, cwd:expected.dir, readonly:permission === 'read-only',
+      current:() => own && !ended,
+    }));
     stops.push(
       ctx.on(
         'user-questions/request',
@@ -589,6 +567,7 @@ export async function runNative(ctx, r, send, signal) {
       cwd: expected.dir,
       agent: agentName,
       permission,
+      approvalPolicy: approvalPolicy(ctx,agent),
       origin: header,
       request: r.request,
       seq: session.seq,
@@ -643,6 +622,8 @@ export async function runNative(ctx, r, send, signal) {
             } catch {
               input = {};
             }
+          if (data.name==='notify_commander'||(data.name==='run_code' && /notify_commander/.test(input?.code||'')))
+            input = {redacted:true};
           send({ type: 'tool_call', callId: data.callId, tool: data.name, input });
         }
         if (type === 'tool/result')
@@ -660,19 +641,11 @@ export async function runNative(ctx, r, send, signal) {
         if (['request/context', 'assistant/message', 'turn/end'].includes(type)) usage(ctx, session, send);
       }),
     );
-    const releaseAutomation=attachAutomation(ctx,agent,r,expected,agentName);
+    const releaseAutomation=await attachAutomation(ctx,agent,r,expected,agentName);
     if(releaseAutomation)stops.push(releaseAutomation);
-    if (r.notifyTurn) {
-      let mixed = false;
-      stops.push(ctx.on('session/event', (s,event) => {
-        if (s === session && event.type === 'user/message' &&
-            foreignTurnInput(event.data.source, r.request)) mixed = true;
-      }));
-      stops.push(enableTurn(agent, send, () => own && accepted && !ended && !mixed && !signal.aborted));
-    }
     const content = [{ type: 'text', text: r.prompt }];
     own = true;
-    const controller = ctx.get('sessionController');
+    const controller = ctx.get('sessionController')?.monitorSdk ? null : ctx.get('sessionController');
     if (controller)
       await controller.prompt({ sessionId: id, requestId: r.request, content, mode: 'queue' }, signal);
     else
@@ -708,7 +681,7 @@ export async function runNative(ctx, r, send, signal) {
     throw error;
   } finally {
     signal.removeEventListener('abort', cancel);
-    for (const stop of stops) stop();
+    for (const stop of stops) await stop();
     busy.delete(id);
   }
 }

@@ -31,7 +31,7 @@ def call(name, args, preset):
     return dict(tool_use=dict(id=uuid.uuid4().hex, name=name, input=args))
 
 
-def main():
+def main(scenario=None):
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         cwd = root / 'space'
@@ -43,7 +43,7 @@ def main():
             pass
         with auto.ledger(True) as db:
             for owner in ['chat-a', 'chat-b']:
-                auto.change(db, owner, '', 'chat', 'allow', 'diagnose', '0.0.0')
+                auto.change(db, owner, '', 'chat', 'allow', '0.0.0')
         config = PLUGIN / 'dsh-resident.yml'
         desktop = root / 'default.yml'
         desktop.write_text("""
@@ -54,13 +54,17 @@ def main():
 """, encoding='utf8')
         bad = root / 'shared.yml'
         bad.write_text('- id: storage-domain\n  config:\n    backend: json\n    routes:\n      schedule: json\n')
+        requests = {"desktop": [], "sdk": []}
         queues = {'sdk': [], 'desktop': []}
         calls = dict.fromkeys(queues, 0)
+
+        logs = {}
 
         def launch(role, override=None):
             def respond(server, request):
                 if not request.get('tools'):
                     return 'ok'
+                requests[role].append(request)
                 calls[role] += 1
                 return queues[role].pop(0) if queues[role] else 'OK'
 
@@ -83,6 +87,7 @@ def main():
             if override:
                 args.extend(['--patch', str(override)])
             log = root / (uuid.uuid4().hex + '.log')
+            logs[role] = log
             with log.open('wb') as output:
                 proc = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
             stack.callback(stop, proc)
@@ -113,6 +118,17 @@ def main():
                 assert proc.returncode == 1 and not list((root / 'data').rglob('schedule.json')), logs[-1800:]
             else:
                 assert reason in logs, logs[-1800:]
+
+        if scenario:
+            try:
+                return scenario(ready, queues, requests, cwd)
+            except Exception:
+                for name, log in logs.items():
+                    print(name, log.read_text("utf8", errors="replace")[-1400:])
+                with auto.ledger() as db:
+                    for table in ['sessions', 'plans', 'creations', 'runs', 'scheduler_hosts', 'handoffs']:
+                        print(table, [tuple(x) for x in db.execute('SELECT * FROM ' + table)])
+                raise
 
         reject(bad, 'Refusing to start a shared DSH schedule domain')
         assert not auto.sdk_descriptor()

@@ -1,5 +1,6 @@
 /** Use the native /goal domain and round driver with the same CLI profile and
  * question, steer, permission and file-change bridges as ordinary dispatches. */
+import { listenApprovals, approvalPolicy } from './dsh-approval.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFile, realpath, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -53,12 +54,22 @@ async function run(ctx) {
   if (session.id !== sessionId || (await realpath(session.header.cwd)) !== cwd)
     throw Error('Wrong DSH session');
   await agent.whenIdle();
+  const readonly = startup.permissionMode === 'read-only';
+  const prior = ctx.get('sandboxPolicy');
+  const keep = startup.sessionId && (prior.overrideOf(session) ?? prior.defaultMode) !== 'read-only' &&
+    ctx.get('approval').overrideOf(session) === 'never';
   ctx.get('permissionPresets').set(session, startup.permissionMode);
-  if (startup.approvalPolicy !== 'never') throw Error('Invalid approval policy');
-  if (ctx.get('approval').overrideOf(session) !== 'never')
-    session.append('approval/policy', { policy: 'never' });
-  emit('session', { sessionId, cwd });
-  return driveGoal(ctx, agent, cfg, objective, emit);
+  if (readonly || keep || startup.approvalPolicy === 'never') {
+    if (approvalPolicy(ctx,agent) !== 'never') session.append('approval/policy', { policy: 'never' });
+  }
+  emit('session', { sessionId, cwd, permission:startup.permissionMode, approvalPolicy:approvalPolicy(ctx,agent) });
+  const stop = listenApprovals(ctx, agent, {dir:cfg.dir, attempt:cfg.attempt, cwd, readonly,
+    current:() => ctx.agents.get(sessionId) === agent});
+  try {
+    return await driveGoal(ctx, agent, cfg, objective, emit);
+  } finally {
+    await stop();
+  }
 }
 
 export async function driveGoal(ctx, agent, cfg, objective, emit) {

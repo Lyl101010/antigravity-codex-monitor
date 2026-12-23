@@ -110,8 +110,8 @@ def _panel_context(conversation, cwd=""):
             context["configured_fast"] = model_catalog.configured_fast(
                 conversation, pending["cwd"] if pending else cwd, pending, cli=cli)
     if context and conversation:
-        import dsh_watch
-        context.update(dsh_watch.panel(conversation))
+        import dsh_receipts
+        context.update(dsh_receipts.panel(conversation))
     return context
 
 
@@ -119,12 +119,7 @@ def _fingerprint(limit, session_id, dispatch_id, context=None, conversation=""):
     args = (session_id, dispatch_id) if session_id or dispatch_id else ()
     files = (dashboard_server_loader.conversation_fingerprint(conversation, *args) if conversation
              else dashboard_server_loader.compute_fingerprint(*args))
-    import dsh_groups
-    try:
-        live_stamp = (dsh_groups.home()/"antigravity-monitor/live").stat().st_mtime_ns
-    except OSError:
-        live_stamp = None
-    return hashlib.sha256(json.dumps([limit, session_id, dispatch_id, files, context,live_stamp]).encode("ascii")).hexdigest()
+    return hashlib.sha256(json.dumps([limit, session_id, dispatch_id, files, context]).encode("ascii")).hexdigest()
 
 
 def _state_limit(limit, conversation):
@@ -234,9 +229,7 @@ def open_codex_monitor(
     dsh_mode: Annotated[Literal["normal", "goal"] | None, Field(description="DSH only. Use goal for an explicitly requested /goal objective, normal for one turn, null for chat settings.")] = None,
     goal_rounds: Annotated[int | None, Field(description="Maximum automatic DSH goal rounds (1-1000).")] = None,
     receipt_policy: Annotated[Literal["normal","silent"] | None, Field(description="DSH only. Silent suppresses ordinary success only and needs the App event sidecar. Omit to inherit.")] = None,
-    notify_mode: Annotated[Literal["off","turn","session","watch"] | None, Field(description="Off for this turn, turn only, confirmed session notifications (including scheduled turns), or manage an existing watch. For scheduling, ask ordinary DSH to use schedule_create with this_session.")] = None,
-    watch_request: Annotated[dict | None, Field(description="Existing watch action update/pause/resume/stop, dispatches in this chat, interval_minutes, duration_minutes and optional stale_minutes. With explicit consent: include_progress (bounded excerpts), review (rule up to 400 chars), logs (up to 3 absolute local text log paths), response (diagnose or supervise within existing permissions), extended (12 tasks, 7 days).")] = None,
-    watch_revision: Annotated[int | None, Field(description="Current watch revision for edits.")] = None,
+    notify_mode: Annotated[Literal["off","session"] | None, Field(description="For normal DSH, omit to inherit, off to disable this turn, or session to request local consent including a This turn choice. Use native schedules for recurring tasks.")] = None,
     report_minutes: Annotated[int | None, Field(description="DSH goal progress interval in minutes, 0 disables progress events.")] = None,
 ) -> CallToolResult:
     if followup_mode not in ("", "auto", "timer", "event"):
@@ -317,9 +310,7 @@ def continue_monitor_dispatch(
         bool | None, Field(description="DSH subagent permission for this dispatch. Null uses the saved setting.")
     ] = None,
     receipt_policy: Annotated[Literal["normal","silent"] | None, Field(description="DSH only. Silent suppresses ordinary success only and needs the App event sidecar. Omit to inherit.")] = None,
-    notify_mode: Annotated[Literal["off","turn","session","watch"] | None, Field(description="Off this turn, turn only, confirmed session notifications, or manage an existing watch. Omit to inherit session access.")] = None,
-    watch_request: Annotated[dict | None, Field(description="Existing watch action update/pause/resume/stop, dispatches in this chat, interval_minutes, duration_minutes and optional stale_minutes. With explicit consent: include_progress (bounded excerpts), review (rule up to 400 chars), logs (up to 3 absolute local text log paths), response (diagnose or supervise within existing permissions), extended (12 tasks, 7 days).")] = None,
-    watch_revision: Annotated[int | None, Field(description="Current watch revision for edits.")] = None,
+    notify_mode: Annotated[Literal["off","session"] | None, Field(description="For normal DSH, omit to inherit, off to disable this turn, or session to request local consent including a This turn choice. Use native schedules for recurring tasks.")] = None,
     mode: Annotated[Literal["read-only", "write"] | None, Field(description="Only for an explicitly authorized DSH access change. Omit to inherit.")] = None,
     dsh_permission: Annotated[str | None, Field(description="Explicit DSH permission preset within mode limits.")] = None,
 ) -> CallToolResult:
@@ -425,27 +416,24 @@ def reply_to_monitor_question(
 
 
 @mcp.tool(
-    name="control_dsh_watch", title="管理只读巡检 / Manage read-only watch",
-    description="Panel only. Requires local confirmation and the current watch revision.",
+    name="control_dsh_watch", title="DSH 回执与定时 / DSH receipts and schedules",
+    description="Panel only. Receipt preferences, session notifications and schedules.",
     meta=APP_ONLY_META,
     annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
 )
 def control_dsh_watch(
     conversation_id: Annotated[str, Field(description="Original Antigravity conversation ID.")],
-    watch_id: Annotated[str, Field(description="ID of the displayed DSH watch.")],
-    watch_revision: Annotated[int, Field(description="Exact revision shown by the panel.")],
-    action: Annotated[Literal["inspect","settings","create","update","pause","resume","stop","override","automation"], Field(description="Panel settings, schedule or watch operation.")],
+    revision: Annotated[int, Field(description="Exact revision shown by the panel.")],
+    action: Annotated[Literal["inspect","settings","override","automation"], Field(description="Manage DSH receipt or session settings.")],
     data: Annotated[dict | None, Field(description="Bound panel request. Changes require confirmation.")] = None,
 ) -> CallToolResult:
-    import dsh_watch
+    import dsh_receipts
     try:
-        if action=='create':
-            raise ValueError("New watches use ordinary DSH sessions. Describe the schedule in your task.")
         if action=='automation':
             import dsh_automation
             result = dsh_automation.control(conversation_id,data or {})
         else:
-            result = dsh_watch.panel_action(conversation_id, watch_id, watch_revision, action, data or {})
+            result = dsh_receipts.panel_action(conversation_id, revision, action, data or {})
             if action=='inspect':
                 import dsh_automation
                 result['automation']=dsh_automation.panel(conversation_id)
@@ -453,6 +441,40 @@ def control_dsh_watch(
         return CallToolResult(content=[TextContent(type="text",text=str(exc))],
                               structuredContent={"error":str(exc)},isError=True)
     return CallToolResult(content=[], structuredContent=result)
+
+
+@mcp.tool(
+    name="control_dsh_approvals", title="DSH 审批 / DSH approvals",
+    description="Panel only. Inspect, delegate or revoke one limited DSH report permission with local confirmation.",
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+)
+def control_dsh_approvals(
+    conversation_id: Annotated[str, Field(description="Current original Antigravity chat ID.")],
+    data: Annotated[dict, Field(description="Selected scope, action, limits and displayed revision.")],
+) -> CallToolResult:
+    import dsh_approvals
+    try:
+        return CallToolResult(content=[],structuredContent=dsh_approvals.control(conversation_id,data))
+    except (ValueError, OSError, TypeError, sqlite3.Error, RuntimeError) as exc:
+        return CallToolResult(content=[TextContent(type="text",text=str(exc))],
+                              structuredContent={"error":str(exc)},isError=True)
+
+
+@mcp.tool(
+    meta={"ui":{"visibility":["model","app"]}},
+    name="respond_to_dsh_delegation", title="提交委托意见 / Propose a delegated DSH decision",
+    description="Only for a current Monitor delegation event in this chat. Propose one decision on the exact new text report under the user's existing grant. The dispatch worker checks the original host event and model tool call independently. This call does not confirm approval or execution.",
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+)
+def respond_to_dsh_delegation(
+    nonce: Annotated[str, Field(description="One-time token from this chat's Monitor delegation message.")],
+    decision: Annotated[Literal["allow","deny","hand_back"], Field(description="Allow this report, decline it or return to the user.")],
+    reason: Annotated[str, Field(description="Brief justification using only this user's existing instructions.")],
+) -> CallToolResult:
+    # The model-visible call never authorizes a write. The worker consumes only
+    # the corresponding structured tool event in the ORIGINAL host transcript.
+    return CallToolResult(content=[TextContent(type="text",text="Pending independent host verification. Do not retry.")])
 
 
 @mcp.tool(
@@ -1004,7 +1026,7 @@ def get_monitor_events(
 def get_monitor_text(
     session_id: Annotated[str, Field(description="Native executor session ID to focus or read.")],
     turn_id: Annotated[str, Field(description="Native turn ID within the selected executor session.")],
-    field: Annotated[str, Field(description="Turn text field to read: prompt or final_message.")],
+    field: Annotated[str, Field(description="Turn text field to read: prompt, final_message, question:<id>, or dsh:<seq|latest>.")],
     revision: Annotated[str, Field(description="Revision token from the turn whose text is being paged.")],
     start: Annotated[int, Field(description="Zero-based character offset into the selected turn text.")],
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",

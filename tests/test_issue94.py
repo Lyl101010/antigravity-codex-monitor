@@ -20,7 +20,7 @@ class Receipts(unittest.TestCase):
         self.addCleanup(stack.close)
         self.confirm = stack.enter_context(patch.object(watch, 'confirm'))
         self.available = stack.enter_context(patch.object(events, 'available', return_value=True))
-        followup_hook.save(routing.database().parent / '.monitor-listener.json', dict(dsh_alerts=1))
+        followup_hook.save(routing.database().parent / '.monitor-listener.json', dict(dsh_alerts=2))
 
     def prefs(self, owner=None):
         with routing.connection() as db:
@@ -50,7 +50,7 @@ class Receipts(unittest.TestCase):
         self.assertEqual(self.prefs()['policy'], 'normal')
         with self.assertRaisesRegex(ValueError, 'Refresh'):
             routing.save_global_defaults(dsh_receipt='normal', receipt_revision=0)
-        self.assertTrue(self.select(policy='inherit')['desktop'])
+        self.assertNotIn('desktop',self.select(policy='inherit'))
         self.assertEqual(self.start(), 'silent')
         self.assertEqual(self.select(policy='normal')['policy'], 'normal')
         with self.assertRaisesRegex(ValueError, 'Refresh'):
@@ -71,14 +71,14 @@ class Receipts(unittest.TestCase):
     def test_turn_only_inherits_and_explicit_wins(self):
         self.select(policy='silent')
         with patch('dsh_native.descriptor', return_value=None), patch('dsh_native.available', return_value=True):
-            self.assertEqual(self.start(spec=alerts.options(notify_mode='turn')), 'silent')
+            self.assertEqual(self.start(spec=dict(alerts.options(notify_mode='session'),_grant=('turn','0.0.0'))), 'silent')
         self.add_job('second')
         self.select(next_policy='silent')
         self.assertEqual(self.start('second', alerts.options('normal')), 'normal')
         self.assertIsNone(self.prefs()['next_policy'])
         with routing.connection() as db:
             alerts.replay(db, 'second', alerts.options('normal'))
-            self.assertEqual(alerts.policy(db, 'first')['notify'], 'turn')
+            self.assertEqual(alerts.policy(db, 'first')['notify'], 'session')
 
     def test_retry_parent_and_codex_leave_next_intact(self):
         self.assertEqual(self.start(), 'normal')

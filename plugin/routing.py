@@ -1132,7 +1132,12 @@ def interaction_snapshot(db, dispatch_id, attempt_id, version):
         for row in rows:
             q = _public_question(row)
             fields = ("question_id", "attempt_id", "kind", "source", "questions", "reply_route", "revision", "notification_state")
-            pending.append({**{k: q[k] for k in fields}, "latest_reply": replies.get(q["question_id"])})
+            item = {**{k: q[k] for k in fields}, "latest_reply": replies.get(q["question_id"])}
+            if q["source"]=="dsh_question" and q["kind"]=="approval":
+                payload = json.loads(row["payload_json"])
+                if isinstance(payload,dict) and payload.get("native"):
+                    item["native"] = payload["native"]
+            pending.append(item)
     return {"pending_questions": pending, "awaiting_user": bool(pending),
             "latest_question_reply": next(iter(replies.values()), None), "question_replies": list(reversed(replies.values()))}
 
@@ -1214,6 +1219,8 @@ def submit_question_reply(conversation, dispatch_id, question_id, reply_id, answ
                 if native_approval:
                     if len(values)!=1 or values.get("decision") not in (["允许本次操作"],["拒绝本次操作"],["取消本次操作"]):
                         raise ValueError(localize("请选择一项原生审批决定"))
+                    import dsh_approvals
+                    dsh_approvals.human(db,question,values["decision"][0])
                 else:
                     approval_decision(values)
             elif question["source"] == "dsh_question":
@@ -1710,8 +1717,6 @@ def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resum
         effective = effective_executor(route, available, conversation_default_executor(db, conversation))
         # In Ask mode the panel is the only way to choose the first executor.
         # Keep the policy on the pending job. check_start revalidates DSH and Sidecar.
-        if alerts and not effective and alerts.get("notify") == "watch":
-            raise ValueError("Choose DSH on a regular dispatch before starting a watch.")
         if effective and effective == route:
             start_job(db, job_id, route)
         elif effective:
@@ -1796,7 +1801,7 @@ def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_
     if conversation_speed is not None and (not job_id or conversation_speed not in CODEX_SPEEDS):
         raise ValueError(localize("请选择随配置、标准或 Fast"))
     if panel_receipt is not None:
-        import dsh_watch
+        import dsh_receipts
         if executor != 'dsh' or not job_id or panel_receipt not in ('normal','silent'):
             raise ValueError('Invalid pending DSH receipt.')
         with connection() as db:
@@ -1805,7 +1810,7 @@ def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_
         if not pending:
             raise ValueError('DSH dispatch unavailable.')
         if pending['status']=='pending':
-            dsh_watch.confirm(f"本单 DSH 回执 / This dispatch only\n{conversation}\n{job_id}\n{panel_receipt}")
+            dsh_receipts.confirm(f"本单 DSH 回执 / This dispatch only\n{conversation}\n{job_id}\n{panel_receipt}")
     available = executable(executor)
     reap_interrupted()
     with launch_transaction(job_id) as db:
@@ -1911,17 +1916,17 @@ def save_global_defaults(*, default_executor=None, workspace_mode=None, codex_sp
     if codex_transport is not None and codex_transport not in CODEX_TRANSPORTS:
         raise ValueError(localize("Codex 传输模式须为 app-server 或 exec"))
     if dsh_receipt is not None:
-        import dsh_watch
+        import dsh_receipts
         if dsh_receipt not in ('normal','silent') or type(receipt_revision) is not int:
             raise ValueError('Invalid global DSH receipt.')
         with connection() as db:
-            if dsh_watch.preferences(db,'')['global_revision'] != receipt_revision:
+            if dsh_receipts.preferences(db,'')['global_revision'] != receipt_revision:
                 raise ValueError('Refresh receipt settings.')
-        dsh_watch.confirm(f"全局 DSH 默认回执 / Global DSH receipts\n{dsh_receipt}\n"
+        dsh_receipts.confirm(f"全局 DSH 默认回执 / Global DSH receipts\n{dsh_receipt}\n"
                           "所有继承全局设置的对话，限新派单 / New dispatches in all inheriting chats.")
     with connection(True) as db:
         if dsh_receipt is not None:
-            dsh_watch.set_global_receipt(db, dsh_receipt, receipt_revision)
+            dsh_receipts.set_global_receipt(db, dsh_receipt, receipt_revision)
         # Capture the bound chat's old defaults before updating the machine-wide
         # values. Both parts of one Save click commit or roll back together.
         if chat_workspace_mode is not None or chat_dsh is not None:
@@ -2010,8 +2015,8 @@ def context_with_cli(conversation):
         identity(conversation)
     route = pending = None
     with connection() as db:
-        import dsh_watch
-        receipt_defaults = dsh_watch.preferences(db, '')
+        import dsh_receipts
+        receipt_defaults = dsh_receipts.preferences(db, '')
         opts = dsh_options.preferences(db, conversation)
         defaults = dsh_options.preferences(db, "")
         route = saved_executor(db, conversation) if conversation else None
@@ -2279,6 +2284,8 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
             return
         ids = {did for s in sessions for did in s.get("dispatch_ids", [])}
         lookup = ids | {value for value in requested if value}
+        # A silent scheduled wake can make a long-finished dispatch recent again.
+        lookup.update(dsh_context.recent_sessions(conversation, limit))
         # Withdrawn pending jobs retain their idempotency receipt but never had a run.
         where = "status!='pending' AND started IS NOT NULL" + (" AND conversation=?" if conversation else "")
         params = (conversation,) if conversation else ()
@@ -2452,8 +2459,10 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
         status = "running" if any(turn["status"] == "running" or turn.get("dsh_external_running")
                                   for _, _, turn in group) else last_turn["status"]
         max_updated = max(row["updated"] for _, row, _ in group)
-        if last_turn.get("dsh_external"):
-            max_updated = max(max_updated, last_turn["dsh_external"][-1]["time"])
+        for _, _, native_turn in group:
+            if native_turn.get("dsh_external"):
+                latest = native_turn["dsh_external"][-1]
+                max_updated = max(max_updated,latest.get("updated",latest["time"]))
         updated_ms = last_row["started"] if last_row["status"] == "running" else max_updated
         cwd = last_turn["cwd"]
         project_key, project_root, project, _ = repo_identity(cwd)

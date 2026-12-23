@@ -1605,7 +1605,8 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
                 for t in owned:
                     if (t.get("tokens") or {}).get("scope") == "session":
                         t["tokens"] = None
-            session.update(turns=owned, conversation_id=last["conversation_id"], status=last["status"],
+            session.update(turns=owned, conversation_id=last["conversation_id"],
+                           status="running" if any(t.get("dsh_external_running") for t in owned) else last["status"],
                            dispatch_ids=[t["dispatch_id"] for t in owned if t.get("dispatch_id")])
         session["direction"] = session["turns"][-1]["direction"]
         session["model"] = next((t.get("model", "") for t in reversed(session["turns"]) if t.get("model")), "")
@@ -1745,14 +1746,17 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
         *(native_paths[row[0]] for row in ordered),
         *(pathlib.Path(th["rollout_path"]) for th in threads if th["rollout_path"]),
     ])
+    import dsh_context
     return (int(time.time() // 60), [tuple(row) for row in rows], launches,
+            dsh_context.fingerprint({r[8] for r in rows if r[1] == "dsh"}),
             [(str(path), run_models.signature(path)) for path in sorted(paths)],
             latest_codex_quota(islice(quota_paths, _QUOTA_HOT_PATH_LIMIT)))
 
 
 def compute_fingerprint(include_session_id="", include_dispatch_id=""):
     # Quiet native sessions can cross the inactivity threshold without another file write.
-    parts = [str(routing.fingerprint()), str(int(time.time() // 60))]
+    import dsh_context
+    parts = [str(routing.fingerprint()), str(int(time.time() // 60)), str(dsh_context.fingerprint())]
     quota_paths = {}
     recover_launchers()
     with routing.connection() as db:

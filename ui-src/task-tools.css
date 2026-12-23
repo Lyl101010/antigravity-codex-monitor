@@ -547,4 +547,8 @@
 .dsh-native,.dsh-external small { color:var(--muted); font:500 11px/1.5 var(--sans);overflow-wrap:anywhere }
 .dsh-external { padding-block:12px; border-top:1px solid var(--border); overflow-wrap:anywhere; }
 .dsh-external p { margin:6px 0; white-space:pre-wrap }
-.dsh-external p:first-of-type { font-weight:600 }
+.dsh-external p.dsh-prompt { font-weight:600 }
+.dsh-external .older-events { max-width:100%; white-space:normal; overflow-wrap:anywhere; }
+.dsh-reader { scroll-margin-top:10px; }
+.dsh-pages { display:flex; flex-wrap:wrap; gap:6px; margin-block:6px; }
+.dsh-pages .older-events { margin:0; width:auto; }

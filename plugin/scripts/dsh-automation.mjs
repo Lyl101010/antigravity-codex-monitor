@@ -5,7 +5,8 @@ import {join, resolve} from 'node:path';
 import {createHash, randomBytes} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {notifier} from './dsh-alerts.mjs';
-import {home, validate, activate, releaseIdleSdk} from './dsh-session.mjs';
+import {schedules} from './dsh-schedules.mjs';
+import {home, validate, activate, releaseIdleSdk, binding, identity} from './dsh-session.mjs';
 
 const services = new WeakMap();
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -20,7 +21,7 @@ function access(db, s) {
   const rows=scopes.map(k=>db.prepare('SELECT * FROM settings WHERE scope=?').get(k));
   const chosen=rows.find(r=>r?.choice==='deny') || [...rows].reverse().find(r=>r?.choice==='allow');
   return {allowed:chosen?.choice==='allow',denied:chosen?.choice==='deny',
-    response:chosen?.response||'diagnose',stamp:rows.map(r=>r?.rev||0).join('.')};
+    stamp:rows.map(r=>r?.rev||0).join('.')};
 }
 function transaction(db, fn) {
   db.exec('BEGIN IMMEDIATE');
@@ -37,7 +38,7 @@ export function installAutomation(ctx, role, instance=uid()) {
   const file=join(home,'automation.sqlite'), schedule=ctx.get('schedule');
   let db, closed=false, database;
   const attached=new WeakMap(), live=new Map(), mounted=new Map();
-  const idleSince=new WeakMap();
+  const idleSince=new WeakMap(), independentAgents=new Set();
   const one=(sql,...values)=>db.prepare(sql).get(...values);
   const many=(sql,...values)=>db.prepare(sql).all(...values);
   const write=(sql,...values)=>db.prepare(sql).run(...values);
@@ -52,6 +53,7 @@ export function installAutomation(ctx, role, instance=uid()) {
     try {
       const meta=Object.fromEntries(candidate.prepare('SELECT key,value FROM metadata').all().map(r=>[r.key,r.value]));
       if(!meta.instance || realpathSync(meta.home)!==realpathSync(resolve(home,'..'))) throw Error('DSH profile changed');
+      if(!candidate.prepare("SELECT 1 FROM sqlite_master WHERE name='scheduler_hosts'").get())return false;
       database=meta.instance;
       db=candidate;
     } finally { if(!db)candidate.close(); }
@@ -63,40 +65,82 @@ export function installAutomation(ctx, role, instance=uid()) {
   const retired=s=>!!one('SELECT 1 FROM metadata WHERE key=?','retired/'+s.owner);
   const owned=(sid,id)=>one("SELECT * FROM plans WHERE id=? AND host=? AND sid=? AND status!='deleted'",id,role,sid);
   const sandbox=a=>ctx.get('sandboxPolicy').overrideOf(a.session)??ctx.get('sandboxPolicy').defaultMode;
-  const fresh=s=>s.host===role && s.generation===instance && !paused();
+  const manager=schedules({ctx,role,instance,one,many,write,session,issue,paused,open,owned,answer,decline,
+    atomic:fn=>transaction(db,fn)});
+  const {sync,review,edit,listed,peer}=manager;
+  function environment(sid,operation,cwd,preset,ceiling){
+    const prior=one('SELECT * FROM environments WHERE sid=? ORDER BY revision DESC LIMIT 1',sid);
+    if(prior?.cwd===cwd && prior.preset===preset && prior.ceiling===ceiling)return;
+    write('INSERT INTO environments VALUES(?,?,?,?,?,?,?)',sid,(prior?.revision||0)+1,operation,cwd,preset,ceiling,Date.now());
+  }
+  function diagnostic(s,run,code){
+    if(!s||!run||retired(s)||run.owner!==s.owner)return;
+    write(`INSERT INTO notice_failures(sid,owner,turn,code,updated) VALUES(?,?,?,?,?)
+      ON CONFLICT(sid,turn,code) DO UPDATE SET count=count+1,updated=excluded.updated,recovered=NULL`,
+      s.sid,s.owner,hash(run.msg),code,Date.now());
+    write(`DELETE FROM notice_failures WHERE rowid IN (SELECT rowid FROM notice_failures
+      WHERE sid=? ORDER BY updated DESC LIMIT -1 OFFSET 80)`,s.sid);
+  }
+  // DeepSeek's Standard adapter rejects non-object JSON before tool dispatch.
+  // Give the next native retry a fixed, non-executable correction. Never replay
+  // the original arguments, which the provider may include in its error text.
+  ctx.on('agent/request-error',({agent,failure},next)=>{
+    const run=live.get(agent.session);
+    if(run?.valid && mounted.has(agent) && failure?.code==='INVALID_TOOL_ARGUMENTS' &&
+        /^Tool call "notify_commander":/.test(failure.message)){
+      try{
+        diagnostic(session(agent.session.id),run,'invalid_object');
+        if(!run.corrected){
+          agent.session.append('user/message',{id:uid(),role:'user',source:{kind:'monitor-tool-error'},
+            content:[{type:'text',text:'notify_commander rejected [invalid_object]. Pass a single JSON object with a message string. Nothing was queued.'}]},
+            {surfaceOp:'append'});
+          run.corrected=true;
+        }
+      }catch{}
+    }
+    return next();
+  },{prepend:true});
   function mount(agent){
     const sid=agent.session.id;
     const s=session(sid), current=attached.get(agent);
-    const should=s && s.host===role && !paused() && !retired(s) && agent.session.header.origin!=='subagent' &&
-      !['off','turn'].includes(current?.mode) && (access(db,s).allowed || current?.mode==='once');
+    const h=agent.session.header;
+    const check=live.get(agent.session)?.converted;
+    const should=s && !paused() && !retired(s) && !h.isSeeded && !h.parentSession &&
+      !['subagent','side','rewind'].includes(h.origin) && !(h.delegationDepth>0) &&
+      current?.mode!=='off' && (access(db,s).allowed || current?.mode==='once' || check);
     if(mounted.has(agent)&&!should){mounted.get(agent)();mounted.delete(agent)}
     if(should&&!mounted.has(agent)) {
-      const remove=notifier(agent,(data,call)=>{
-        const run=live.get(agent.session);
-        if(!run || run.disabled)return false;
-        return enqueue(agent,run,data,call);
-      },undefined,()=>live.get(agent.session));
+      const remove=notifier(agent,{
+        current:()=>live.get(agent.session),
+        authorize:run=>blocked(agent,run),
+        enqueue:(run,data,call)=>enqueue(agent,run,data,call),
+        diagnose:(run,code)=>diagnostic(s,run,code),
+      });
       mounted.set(agent,remove);
     }
   }
   ctx.on('agent/created',({agent})=>{mount(agent)});
   ctx.on('agent/disposed',({agent})=>{
+    independentAgents.delete(agent);
     mounted.get(agent)?.();
     mounted.delete(agent);
   });
-  function bind(agent,req,expected,preset) {
+  async function bind(agent,req,expected,preset) {
     const sid=agent.session.id;
     if(!req.automationToken) {
       if(session(sid) && !req.goal) throw Error('Missing Monitor session binding. Reconnect to the original host.');
       return;
     }
     if(!open() || paused())throw Error('DSH automation disabled');
+    const original=session(sid);
+    if(!manager.register())throw Error('Another scheduler owns this domain.');
+    if(original && original.host!==role)await manager.takeover(original,agent);
     const grant=transaction(db,()=>{
       const t=one('SELECT * FROM tickets WHERE token=?',req.automationToken);
       const prev=session(sid);
       if(!t||t.request!==req.request||t.expires<Date.now()||t.resume!==(req.session||'')||t.host!==role||
           t.instance!==instance||t.profile!==database|| (t.resume && t.resume!==sid)||
-          (prev && (prev.owner!==t.owner||prev.host!==role)))
+          (prev && prev.owner!==t.owner))
         throw Error('DSH session ownership changed');
       const bound={sid,owner:t.owner};
       if(retired(bound))throw Error('Original Monitor conversation removed.');
@@ -105,123 +149,64 @@ export function installAutomation(ctx, role, instance=uid()) {
         throw Error('Refresh DSH notification authorization.');
       const ceiling=sandbox(agent);
       if(!ranks.includes(ceiling))throw Error('Unverified DSH access');
-      if(prev && one("SELECT 1 FROM plans WHERE sid=? AND status NOT IN ('ended','deleted')",sid) &&
-          (ranks.indexOf(ceiling)>ranks.indexOf(prev.ceiling)||prev.cwd!==JSON.stringify(expected)||prev.preset!==preset))
-        throw Error('Existing schedules require the original workspace, preset and permission ceiling.');
+      if(!write("INSERT OR IGNORE INTO dispatch_requests VALUES(?,?,?,'ready',?)",req.request,sid,instance,Date.now()).changes)
+        throw Error('Dispatch already registered. Check native history.');
+      environment(sid,req.request,JSON.stringify(expected),preset,ceiling);
       write(`INSERT INTO sessions(sid,owner,host,preset,cwd,ceiling,generation,updated,profile)
         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(sid) DO UPDATE SET preset=excluded.preset,cwd=excluded.cwd,
-        ceiling=excluded.ceiling,generation=excluded.generation,updated=excluded.updated,issue=NULL`,
+        ceiling=excluded.ceiling,generation=CASE WHEN sessions.host=excluded.host THEN excluded.generation ELSE sessions.generation END,updated=excluded.updated,issue=NULL`,
         sid,t.owner,role,preset,JSON.stringify(expected),ceiling,instance,Date.now(),database);
       if(t.mode==='session' && ['session','chat','global'].includes(t.grant_scope)){
         const key={session:keyOf(bound),chat:'chat/'+t.owner,global:'global'}[t.grant_scope];
-        write(`INSERT INTO settings VALUES(?,'allow','diagnose',1) ON CONFLICT(scope) DO UPDATE SET
-               choice='allow',response='diagnose',rev=rev+1`,key);
+        write(`INSERT INTO settings VALUES(?,'allow',1) ON CONFLICT(scope) DO UPDATE SET
+               choice='allow',rev=rev+1`,key);
       }
       write('DELETE FROM tickets WHERE token=?',req.automationToken);
       return t;
     });
-    const current={mode:grant.grant_scope==='turn'?'once':grant.mode,request:req.request};
+    const current={mode:grant.grant_scope==='turn'?'once':grant.mode,request:req.request,
+      permit:hash([req.automationToken,req.attempt,req.request,sid]),stamp:grant.version};
     attached.set(agent,current);
     mount(agent);
     return ()=>{attached.delete(agent);mount(agent)};
   }
+  function blocked(a,run){
+    if(live.get(a.session)!==run||!run.valid)return 'turn_ended';
+    if(run.disabled)return run.disabled;
+    const s=session(a.session.id);
+    if(!s||s.owner!==run.owner)return 'unverified_source';
+    const p=access(db,s);
+    if(run.converted && run.converted.expires<=Date.now())return 'permission_revoked';
+    if(paused()||retired(s)||run.stamp!==p.stamp||p.denied||(!p.allowed&&!run.once))return 'permission_revoked';
+  }
   function enqueue(a,run,data,call){
-    if(live.get(a.session)!==run||!run.valid)return false;
     return transaction(db,()=>{
-      const s=session(a.session.id), p=access(db,s);
-      if(!fresh(s)||retired(s)||run.stamp!==p.stamp||p.denied||(!p.allowed&&!run.once))return false;
-      const source=hash([s.sid,run.msg,call]), severity=data.severity??'warning';
-      const wake=data.delivery==='wake'||(data.delivery!=='record'&&severity!=='info');
-      const fault=hash([data.dedupe_key||data.message.trim(),severity]);
-      if(one('SELECT 1 FROM notices WHERE source=?',source))return 'merged';
-      const previous=one(`SELECT id FROM notices WHERE sid=? AND stamp=? AND fault=? AND created>?
-          AND state IN ('queued','delivered','sending') AND resolved=0 ORDER BY created DESC LIMIT 1`,
-          s.sid,p.stamp,fault,Date.now()-(data.dedupe_key?1800000:60000));
-      const state=!wake?'recorded':previous?'merged':'queued';
-      write(`INSERT INTO notices(id,sid,owner,stamp,source,severity,body,fault,state,created,response)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?)`,uid(),s.sid,s.owner,p.stamp,source,severity,data.message.trim(),fault,
-             state,Date.now(),run.once?'once':p.response);
-      if(state==='merged')write('UPDATE notices SET repeats=repeats+1 WHERE id=?',previous.id);
-      if(!wake && data.dedupe_key && severity==='info'){
-        for(const level of ['warning','error'])
-          write('UPDATE notices SET resolved=1 WHERE sid=? AND fault=?',s.sid,hash([data.dedupe_key,level]));
-      }
+      const reject=blocked(a,run);
+      if(reject)return reject;
+      const sid=a.session.id, source=hash([sid,run.owner,run.msg,call]);
+      const old=one('SELECT outcome FROM notices WHERE source=?',source);
+      if(old)return old.outcome;
+      const delivery=data.delivery??'wake', permit=run.once||'';
+      const fault=hash([data.dedupe_key?'key':'text',data.dedupe_key||data.message]);
+      const previous=one(`SELECT id FROM notices WHERE sid=? AND owner=? AND stamp=? AND permit=?
+          AND fault=? AND delivery=? AND created>? AND state IN ('queued','delivered','sending','recorded')
+          AND resolved=0 ORDER BY created DESC LIMIT 1`,sid,run.owner,run.stamp,permit,fault,delivery,
+          Date.now()-(data.dedupe_key?1800000:60000));
+      const state=previous?'merged':delivery==='record'?'recorded':'queued', id=uid();
+      const chunks=data.message.match(/[\s\S]{1,4000}/gu);
+      const length=4000*(chunks.length-1)+Array.from(chunks.at(-1)).length;
+      write(`INSERT INTO notices(id,sid,owner,stamp,source,delivery,body,fault,state,created,permit,length,outcome,digest)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,id,sid,run.owner,run.stamp,source,delivery,chunks[0],fault,
+             state,Date.now(),permit,length,state,hash(data.message));
+      if(chunks.length>1)chunks.forEach((chunk,index)=>write('INSERT INTO notice_payloads VALUES(?,?,?)',id,index,chunk));
+      if(previous)write('UPDATE notices SET repeats=repeats+1 WHERE id=?',previous.id);
+      write('UPDATE notice_failures SET recovered=? WHERE sid=? AND turn=? AND recovered IS NULL',
+        Date.now(),sid,hash(run.msg));
       return state;
     });
   }
-  function save(sid,t) {
-    if(t?.target?.kind!=='session'||t.target.sessionId!==sid||!t.updatedAt)throw Error('DSH target changed');
-    write(`INSERT INTO plans VALUES(?,?,?,?,?,?,?,?,?,?,NULL)
-      ON CONFLICT(id) DO UPDATE SET title=excluded.title,prompt=excluded.prompt,rule=excluded.rule,status=excluded.status,
-      due=excluded.due,modified=excluded.modified,last=excluded.last,issue=NULL WHERE sid=excluded.sid AND host=excluded.host`,
-      t.id,sid,role,t.title,t.prompt,t.rrule||'',t.status,t.scheduledAt||'',t.updatedAt,
-      JSON.stringify(t.lastDelivery||null));
-    if(!owned(sid,t.id))throw Error('Schedule belongs to another session');
-  }
-  async function sync() {
-    if(!open()||!schedule?.catalog)return;
-    const tasks=new Map((await schedule.catalog()).map(t=>[t.id,t]));
-    for(const p of many("SELECT * FROM plans WHERE host=? AND status!='deleted'",role)){
-      const t=tasks.get(p.id);
-      if(!t)write("UPDATE plans SET status='deleted' WHERE id=?",p.id);
-      else if(t.target?.sessionId!==p.sid)write("UPDATE plans SET status='unverified',issue='target changed' WHERE id=?",p.id);
-      else if(t.updatedAt!==p.modified||t.status!==p.status)save(p.sid,t);
-    }
-  }
-  const edit=async req=>{
-    const s=session(req.sid);
-    if(!s||s.host!==role||!owned(s.sid,req.task)||paused())throw Error('Unknown schedule');
-    const task=await schedule.view({id:req.task});
-    if(task.target?.sessionId!==s.sid||task.updatedAt!==req.modified)throw Error('Refresh schedule');
-    const change={id:req.task,expectedUpdatedAt:req.modified,action:req.operation==='delete'?'delete':'update'};
-    if(change.action!=='delete'){
-      if(req.operation==='update')change.patch={...(req.prompt?{prompt:req.prompt}:{}),
-        ...(req.rule?{timing:{kind:'rrule',rrule:req.rule}}:{})};
-      else if(['pause','resume'].includes(req.operation))change.patch={active:req.operation==='resume'};
-      else throw Error('Invalid edit');
-    }
-    await schedule.edit(change,s.sid);
-    await sync();
-  };
-  const creating=new Set();
-  // An interrupted create may have committed in DSH without returning
-  // its result. Never reissue it. A local user can inspect and explicitly
-  // confirm the exact native ID and revision, or close an empty attempt.
-  const review=async req=>{
-    const s=session(req.sid);
-    if(!s||s.host!==role||s.owner!==req.owner||paused()||creating.has(s.sid))
-      throw Error('Schedule review unavailable');
-    const row=one('SELECT * FROM creations WHERE key=? AND sid=? AND host=? AND task IS NULL',req.key,s.sid,role);
-    if(!row)throw Error('Refresh schedule review');
-    const before=new Set(JSON.parse(row.before_ids));
-    const rows=(await schedule.catalog()).filter(t=>t.target?.sessionId===s.sid && !before.has(t.id) &&
-      !one('SELECT 1 FROM plans WHERE id=?',t.id));
-    if(rows.length>1 || rows.some(t=>hash([t.title,t.prompt,t.rrule])!==row.fingerprint))
-      throw Error('Ambiguous schedule creation');
-    const t=rows[0];
-    const result={task:t?.id||'',modified:t?.updatedAt||'',status:t?.status||'',title:t?.title||''};
-    if(req.confirm){
-      if(req.task!==result.task || req.modified!==result.modified || paused() || creating.has(s.sid))
-        throw Error('Schedule changed during review');
-      transaction(db,()=>{
-        if(!write("UPDATE creations SET task=? WHERE key=? AND task IS NULL",result.task,req.key).changes)
-          throw Error('Already reviewed');
-        if(t)save(s.sid,t);
-        issue(s.sid,null);
-      });
-    }
-    return result;
-  };
-  const api={attach:bind,edit,sync,review,instance};
+  const api={attach:bind,edit,sync,review,instance,peer,execute:manager.execute};
   services.set(ctx,api);
-  const listed=async(sid,args,bound)=>{
-    const rows=(await schedule.catalog()).filter(t=>t.target?.sessionId===sid && (!bound || owned(sid,t.id))
-      && (args.active===undefined || (t.status==='active')===args.active));
-    const offset=Math.max(0,Number(args.offset)||0),limit=Math.max(1,Math.min(100,Number(args.limit)||10));
-    const items=rows.slice(offset,offset+limit).map(({id,title,kind,rrule,prompt,scheduledAt,target,status,updatedAt})=>
-      ({id,title,kind,rrule,prompt,scheduledAt,target,status,updatedAt,scheduledAtLocal:scheduledAt}));
-    return answer({items,total:rows.length,shown:items.length,offset,limit});
-  };
   ctx.on('tools/execute',async(exec,next)=>{
     if(!exec.name?.startsWith('schedule_'))return next();
     const a=exec.agent,sid=a?.session?.id;
@@ -251,42 +236,14 @@ export function installAutomation(ctx, role, instance=uid()) {
       return next();
     }
     const run=live.get(a.session),args=exec.arguments;
-    if(!fresh(s)||!run?.valid||!names.includes(exec.name))return decline('This session cannot use this scheduler.');
+    if(paused()||!run?.valid||!names.includes(exec.name))return decline('This session cannot use this scheduler.');
     try{
-      if(exec.name==='schedule_list')return await listed(sid,args,true);
-      if(exec.name==='schedule_create'){
-        if(args.target!=='this_session'||!exec.callId)return decline('Specify target this_session.');
-        const key=hash([sid,run.msg,exec.callId]), fingerprint=hash([args.title,args.prompt,args.rrule]);
-        const prior=one('SELECT * FROM creations WHERE key=? OR (sid=? AND task IS NULL AND fingerprint=?)',key,sid,fingerprint);
-        if(prior)return decline(prior.task?'Already created. Read '+prior.task:'Unconfirmed creation. Check existing schedules before retrying.');
-        if(creating.has(sid) || one('SELECT 1 FROM creations WHERE sid=? AND task IS NULL',sid))
-          return decline('Review the pending schedule before creating another.');
-        creating.add(sid);
-        try{
-          const before=(await schedule.catalog()).filter(t=>t.target?.sessionId===sid).map(t=>t.id);
-          write('INSERT INTO creations VALUES(?,?,?,?,NULL,?,?)',key,sid,role,JSON.stringify(before),Date.now(),fingerprint);
-          const result=await next();
-          if(result?.isError){
-            const extra=(await schedule.catalog()).some(t=>t.target?.sessionId===sid && !before.includes(t.id));
-            if(!extra)write('DELETE FROM creations WHERE key=?',key);
-            return result;
-          }
-          const id=result?.value?.id;
-          if(!id||before.includes(id))throw Error('Unconfirmed schedule creation');
-          const created=await schedule.view({id});
-          transaction(db,()=>{save(sid,created);write('UPDATE creations SET task=? WHERE key=?',id,key)});
-          return result;
-        }finally{creating.delete(sid)}
-      }
-      if(!args.id || !owned(sid,args.id))return decline('Schedule not found in this session');
-      const task=await schedule.view({id:args.id});
-      if(task.target?.sessionId!==sid|| (exec.name==='schedule_edit' &&
-          (args.expectedUpdatedAt!==task.updatedAt||args.target!==undefined)))
-        return decline('Schedule changed. Refresh the current session.');
-      const result=await next();
-      if(exec.name==='schedule_edit')await sync();
-      return result;
-    } catch(e){issue(sid,'schedule operation needs review');return decline('Schedule operation not confirmed. Review before retrying.')}
+      if(!exec.callId && ['schedule_create','schedule_edit'].includes(exec.name))return decline('Missing native call ID.');
+      return await manager.execute({sid,owner:s.owner,name:exec.name,args:args||{},key:hash([sid,run.msg,exec.callId])},next);
+    }catch(e){
+      const why=/^[a-z_]{2,40}$/.test(e?.code)?e.code:'outcome_unknown';
+      return decline(why+': Schedule operation not confirmed. Check schedule_list and the original host before retrying.');
+    }
   },{prepend:true});
   // Native 0.3 envelopes only constrain the expected set. Never authorize
   // from content. Each admitted member must have a durable native receipt.
@@ -359,7 +316,7 @@ export function installAutomation(ctx, role, instance=uid()) {
         run.ignore=new Set(stale);
         run.msg=split?original:complete.join(',');
         return transaction(db,()=>{
-          if(paused())throw Error('scheduled access changed');
+          if(!manager.primary(s))throw Error('scheduled access changed');
           if(found.some(([id,slot])=>one('SELECT 1 FROM runs WHERE plan=? AND slot=?',id,slot)))
             throw Error('duplicate or uncertain occurrence');
           for(const args of found)write("INSERT INTO runs VALUES(?,?,?,?,'running',?,NULL,?)",...args,Date.now(),instance);
@@ -380,13 +337,41 @@ export function installAutomation(ctx, role, instance=uid()) {
         reason,Date.now(),id,slot,instance);
   };
   ctx.on('session/event',(s,e)=>{
+    if(e.type==='user/message' && e.data.source?.rpcId && open())
+      write("UPDATE dispatch_requests SET state='accepted',updated=? WHERE sid=? AND request=?",Date.now(),s.id,e.data.source.rpcId);
     if(e.type==='turn/end')finish(s,e.data.reason?.kind==='completed'?'completed':'failed');
   });
+  async function independent(sid){
+    if(!open()||paused()||!schedule.getDomain)return false;
+    const tasks=(await schedule.getDomain()).table('tasks');
+    for(const p of many("SELECT t.* FROM plan_targets t JOIN plans p ON p.id=t.id WHERE p.host=? AND t.kind<>'this_session' AND p.status!='deleted'",role)){
+      const t=tasks.get(p.id);
+      if(t && (t.target?.sessionId===sid || t.pendingDelivery?.targetSessionId===sid ||
+          t.lastDelivery?.targetSessionId===sid))return t;
+    }
+    return false;
+  }
+  async function verifyEnvironment(a,s){
+    if(existsSync(join(home,'moving',s.sid+'.json')))throw Error('scheduled access changed');
+    const dir=ctx.get('workingDirectory').get(a.session),saved=await binding(s.sid);
+    const prior=JSON.parse(s.cwd);
+    await validate(saved||prior,dir);
+    const actual=sandbox(a);
+    const preset=ctx.get('agentPresets').presetForSession(a.session);
+    if(!ranks.includes(actual) || !preset ||
+       (!saved && (ranks.indexOf(actual)>ranks.indexOf(s.ceiling)||preset!==s.preset)))
+      throw Error('scheduled access changed');
+    const cwd=JSON.stringify(await identity(dir));
+    if(cwd!==s.cwd || actual!==s.ceiling || preset!==s.preset)transaction(db,()=>{
+      environment(s.sid,'native/'+a.session.seq,cwd,preset,actual);
+      write('UPDATE sessions SET cwd=?,preset=?,ceiling=?,updated=? WHERE sid=?',cwd,preset,actual,Date.now(),s.sid);
+    });
+  }
   ctx.on('agent/pre-step',async(step,next)=>{
     const a=step.agent, sid=a.session.id;
     const s=session(sid);
     if(!s||a.session.header.origin==='subagent'){
-      if(role==='sdk' && step.messages?.some(m=>m.source?.kind==='schedule'))return {kind:'reject'};
+      if(role==='sdk' && step.messages?.some(m=>m.source?.kind==='schedule') && !await independent(sid))return {kind:'reject'};
       return next();
     }
     const incoming=step.messages||[];
@@ -398,20 +383,25 @@ export function installAutomation(ctx, role, instance=uid()) {
     const current=attached.get(a);
     if(!ids.length && live.has(a.session) && step.step!==1)return next();
     if(!ids.length && !incoming.length)return next();
-    if(s.host!==role||paused()){
+    if(paused()){
       if(ids.length){issue(sid,'different host or paused');return {kind:'reject'}}
       return next();
     }
     const user=incoming.filter(m=>m.source?.kind==='user');
     const own=current && user.some(m=>m.source.rpcId===current.request);
-    const run={slots:[],valid:true,msg:ids.join(',')||user[0]?.id||uid(),once:own&&current.mode==='once'};
+    const run={slots:[],valid:true,msg:ids.join(',')||user[0]?.id||uid(),owner:s.owner,once:''};
     try{
       if(ids.length){
-        await validate(JSON.parse(s.cwd),ctx.get('workingDirectory').get(a.session));
-        const actual=ranks.indexOf(sandbox(a));
-        if(actual<0||actual>ranks.indexOf(s.ceiling)||ctx.get('agentPresets').presetForSession(a.session)!==s.preset)
-          throw Error('scheduled access changed');
-        run.slots=await admit(s,reminders,run,a);
+        await verifyEnvironment(a,s);
+        try{
+          if(!manager.primary(s))throw Error('different host or paused');
+          run.slots=await admit(s,reminders,run,a);
+        }catch(e){
+          if(!user.length || (current&&!own))throw e;
+          run.ignore=new Set(ids);
+          run.msg=user[0].id;
+          issue(sid,'unmatched schedule delivery');
+        }
       }
       const p=access(db,s);
       run.stamp=p.stamp;
@@ -421,9 +411,23 @@ export function installAutomation(ctx, role, instance=uid()) {
       const form=visible?(tools.get('run_code',a)?'program':'native'):'unavailable';
       if(live.has(a.session))finish(a.session,'uncertain');
       live.set(a.session,run);
-      run.disabled=(current && (!own || ['turn','off'].includes(current.mode))) || (ids.length&&user.length);
-      write('UPDATE sessions SET generation=?,tools=?,issue=?,updated=? WHERE sid=?',
-        instance,form,visible?null:'schedule tools unavailable',Date.now(),sid);
+      run.disabled=own && current.mode==='off' ? 'turn_disabled' :
+        (current && user.length && !own) || (!user.length&&!run.slots.length) ? 'unverified_source' : '';
+      if(own && current.mode==='once' && current.permit && current.stamp===p.stamp){
+        run.once=current.permit;
+        current.permit='';
+      }
+      if(!run.once && !run.disabled && run.slots.length===1 && !user.length && !p.denied){
+        const check=one('SELECT * FROM converted_checks WHERE sid=? AND owner=? AND task=? AND stamp=? AND expires>?',
+          sid,s.owner,run.slots[0][0],p.stamp,Date.now());
+        if(check && sandbox(a)==='read-only'){
+          run.once='converted/'+check.task;
+          run.converted=check;
+        }
+      }
+      mount(a);
+      write('UPDATE sessions SET tools=?,issue=?,updated=? WHERE sid=?',
+        form,visible?null:'schedule tools unavailable',Date.now(),sid);
       const result=await next();
       if(result.kind==='reject')finish(a.session,'rejected');
       else if(run.coalesced){
@@ -449,12 +453,24 @@ export function installAutomation(ctx, role, instance=uid()) {
   if(role==='sdk'){
     ctx.on('schedule/resolve-agent',async sid=>{
       const s=session(sid);
-      if(!s||s.host!==role||paused())throw Error('Unbound SDK target');
+      if(!s){
+        const task=await independent(sid);
+        if(!task)throw Error('Unbound SDK target');
+        if(!ctx.get('agents').get(sid) && !(await ctx.get('sessionPersistence').stat(sid))){
+          if(!['new_once','new'].includes(task.target.kind))throw Error('Missing independent target');
+          await ctx.get('sessionController').create({sessionId:sid,...task.target.create});
+        }
+        const agent=await activate(ctx,{session:sid});
+        independentAgents.add(agent);
+        return agent;
+      }
+      if(!manager.primary(s))throw Error('Inactive SDK target');
       // Retry only before native enqueue. Never use schedule.run (it leaves the
       // pending occurrence intact), take a foreign lease or replay a model call.
       for(let attempt=0;!closed;attempt++){
         try{
           const agent=await activate(ctx,{session:sid});
+          await verifyEnvironment(agent,s);
           idleSince.delete(agent);
           return agent;
         }
@@ -484,7 +500,12 @@ export function installAutomation(ctx, role, instance=uid()) {
           else for(const p of due)issue(p.sid,'verify overdue task and restart original SDK');
         }
       }
-      if(db)for(const s of many('SELECT sid FROM sessions WHERE host=?',role)){
+      for(const a of independentAgents){
+        if(a.status!=='idle'){idleSince.delete(a);continue}
+        if(!idleSince.has(a))idleSince.set(a,Date.now());
+        if(Date.now()-idleSince.get(a)>6000)await releaseIdleSdk(a);
+      }
+      if(db)for(const s of many('SELECT sid FROM sessions')){
         const a=ctx.get('agents').get(s.sid);
         if(!a)continue;
         mount(a);
@@ -512,6 +533,7 @@ export function installAutomation(ctx, role, instance=uid()) {
     clearInterval(timer);
     for(const s of live.keys())finish(s,'uncertain');
     for(const release of mounted.values())release();
+    manager.dispose();
     closed=true;
     services.delete(ctx);
     db?.close();

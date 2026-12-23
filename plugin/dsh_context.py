@@ -1,6 +1,9 @@
-"""Monitor-owned DSH desktop projections and native compaction reservations."""
+"""Monitor-owned DSH visible history and native compaction reservations."""
 
+import hashlib
 import json
+import sqlite3
+from contextlib import closing
 import re
 import subprocess
 import tempfile
@@ -14,50 +17,194 @@ import routing
 from monitor_language import localize
 
 
-@lru_cache(maxsize=32)
-def _load(path, stamp):
+
+def _root():
+    return dsh_groups.home().resolve() / "antigravity-monitor"
+
+
+def _index(write=False):
+    path = _root() / "projections.sqlite"
+    if path.is_symlink() or path.resolve() != path:
+        raise ValueError("Invalid DSH history path")
+    return closing(sqlite3.connect(path.as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True, timeout=0.4))
+
+
+def _id(sid):
+    return isinstance(sid, str) and re.fullmatch(r"session-[\w-]{1,128}", sid, re.ASCII)
+
+
+def _legacy(path):
+    if path.is_symlink() or path.resolve() != path:
+        return {}
+    # Atomic replacement can retain both timestamp and size on Windows.
     return json.loads(path.read_bytes())
 
 
-def live(owner, sid, *, requests=None):
-    if not re.fullmatch(r"session-[\w-]{1,128}", sid or ""):
-        return {}
-    p = dsh_groups.home() / "antigravity-monitor/live" / (sid + ".json")
+@lru_cache(maxsize=48)
+def _committed(path, sid, rev):
+    with _index() as db:
+        row = db.execute("SELECT snapshot FROM heads WHERE sid=? AND rev=?", (sid,rev)).fetchone()
+        return json.loads(row[0]) if row else {}
+
+
+def _snapshot(sid):
+    folder = _root()
+    if (folder / "projections.sqlite").exists():
+        with _index() as db:
+            if db.execute("SELECT 1 FROM removed WHERE sid=?", (sid,)).fetchone():
+                return {}
+            row = db.execute("SELECT rev FROM heads WHERE sid=?", (sid,)).fetchone()
+            if row:
+                return _committed(folder, sid, row[0])
+    return _legacy(folder / "live" / (sid + ".json"))
+
+
+def fingerprint(ids=None):
+    """Include every committed revision even when the original dispatch is long finished."""
+    folder = _root()
+    snapshot = {}
     try:
-        data = _load(p, p.stat().st_mtime_ns)
+        if (folder / "projections.sqlite").exists():
+            with _index() as db:
+                snapshot = dict(db.execute("SELECT sid,rev FROM heads"))
+        if ids is None:
+            ids = snapshot.keys() | {p.stem for p in (folder / "live").glob("session-*.json")}
+        result = []
+        for sid in sorted({s for s in ids if _id(s)}):
+            rev = snapshot.get(sid)
+            if not rev:
+                try:
+                    body = _legacy(folder / "live" / (sid + ".json"))
+                    rev = hashlib.blake2s(json.dumps(body).encode(), digest_size=12).hexdigest()
+                except (OSError, ValueError):
+                    continue
+            result.append((sid,rev))
+        return result
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+
+
+def recent_sessions(owner, limit):
+    if not (_root() / "projections.sqlite").is_file():
+        return set()
+    try:
+        with _index() as db:
+            rows = db.execute("""SELECT sid FROM heads
+                WHERE (?='' OR json_extract(snapshot,'$.conversation')=?)
+                ORDER BY json_extract(snapshot,'$.turns[#-1].updated') DESC LIMIT ?""", (owner,owner,limit))
+            return {sid for (sid,) in rows if _id(sid)}
+    except (OSError, ValueError, sqlite3.Error):
+        return set()
+
+
+def _erase(db, sid):
+    db.execute("INSERT OR IGNORE INTO removed VALUES(?)", (sid,))
+    db.execute("DELETE FROM heads WHERE sid=?", (sid,))
+    db.execute("DELETE FROM turns WHERE sid=?", (sid,))
+    path = _root() / "live" / (sid + ".json")
+    if path.resolve() == path:
+        path.unlink(missing_ok=True)
+
+
+def forget_session(sid):
+    if _id(sid) and (_root() / "projections.sqlite").exists():
+        with _index(True) as db, db:
+            _erase(db, sid)
+        _committed.cache_clear()
+
+
+def forget_owner(owner):
+    if not (_root() / "projections.sqlite").exists():
+        return
+    with _index(True) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        for sid, in db.execute("SELECT sid FROM heads WHERE json_extract(snapshot,'$.conversation')=?",
+                               (owner,)).fetchall():
+            if _id(sid):
+                _erase(db, sid)
+    _committed.cache_clear()
+
+
+def live(owner, sid, *, requests=None):
+    if not _id(sid):
+        return {}
+    try:
+        data = _snapshot(sid)
         if not isinstance(data, dict) or data.get("conversation") != owner:
             return {}
         events = data.get("turns", [])
-        if not isinstance(events, list) or not all(
-            isinstance(e, dict)
-            and type(e.get("time")) is int
-            and type(e.get("seq")) is int
-            and isinstance(e.get("request", ""), str)
-            and all(isinstance(e.get(k, ""), str) for k in ("prompt", "reply", "status"))
-            for e in events
-        ):
+        if not isinstance(events, list) or not isinstance(data.get("pressure"), (dict, type(None))) or type(data.get("updated",0)) is not int:
             return {}
-        if (
-            not isinstance(data.get("pressure"), (dict, type(None)))
-            or type(data.get("updated", 0)) is not int
-        ):
-            return {}
-        if requests is not None:
-            # Native snapshots can span several chats. An external message
-            # following another chat's request belongs to that segment too.
-            visible = []
-            own = True
-            for entry in events:
-                rid = entry.get("request")
-                if rid and (rid.startswith("monitor-") or rid in requests):
+        visible = []
+        own = True
+        for entry in events:
+            if not isinstance(entry,dict) or any(not isinstance(entry.get(k,""),str) for k in ("request","anchor")):
+                own = False
+                continue
+            rid = entry.get("request","")
+            if requests is not None:
+                # The anchor was resolved before the bounded preview window.
+                if "anchor" in entry:
+                    own = entry["anchor"] in requests if entry["anchor"] else not any(requests)
+                if rid.startswith("monitor-") or rid in requests:
                     own = rid in requests
-                if own:
-                    visible.append(entry)
-            return dict(data, turns=visible)
-        return data
-    except (OSError, ValueError):
-        pass
-    return {}
+            if (own and type(entry.get("time")) is int and type(entry.get("seq")) is int
+                    and type(entry.get("updated",0)) is int
+                    and all(isinstance(entry.get(k,""),str) for k in ("prompt","reply","status"))):
+                visible.append(dict(entry))
+        return dict(data,turns=visible)
+    except (OSError, ValueError, sqlite3.Error):
+        return {}
+
+
+def _token(owner, sid, dispatch, anchor, revision):
+    return hashlib.sha256(json.dumps([owner,sid,dispatch,anchor,revision]).encode()).hexdigest()
+
+
+def history_page(turn, field, revision, start, max_bytes):
+    """Return one page of filtered text, rechecking the dispatch segment and version."""
+    import state_payload
+    invalid = localize("任务文本已更新，请刷新后重试")
+    match = re.fullmatch(r"dsh:(latest|[0-9]{1,16})", field)
+    if not match or not revision or turn.get("dsh_history") != revision or type(start) is not int or start < 0:
+        raise ValueError(invalid)
+    owner, sid, did = turn["conversation_id"], turn["native_session_id"], turn["dispatch_id"]
+    with routing.connection() as jobs:
+        row = jobs and jobs.execute("""SELECT json_extract(trace,'$.dsh_request') FROM jobs
+            WHERE executor='dsh' AND id=? AND conversation=? AND native_session_id=?""",(did,owner,sid)).fetchone()
+        if not row or not row[0]:
+            raise ValueError(invalid)
+        anchor = row[0]
+    with _index() as db:
+        db.execute("BEGIN")
+        head = db.execute("SELECT rev FROM heads WHERE sid=? AND json_extract(snapshot,'$.conversation')=?",
+                          (sid,owner)).fetchone()
+        if not head or _token(owner,sid,did,anchor,head[0]) != revision:
+            raise ValueError(invalid)
+        key = (sid,anchor)
+        choose = match[1]
+        sql = "SELECT body FROM turns WHERE sid=? AND anchor=?"
+        if choose == "latest":
+            row = db.execute(sql+" ORDER BY seq DESC LIMIT 1",key).fetchone()
+        else:
+            row = db.execute(sql+" AND seq=?", (*key,int(choose))).fetchone()
+        if not row:
+            raise ValueError(invalid)
+        entry = json.loads(row[0])
+        seq = entry["seq"]
+        nav = db.execute("""SELECT max(CASE WHEN seq<? THEN seq END),min(CASE WHEN seq>? THEN seq END)
+                           FROM turns WHERE sid=? AND anchor=?""",(seq,seq,*key)).fetchone()
+        info = {k: entry[k] for k in ("seq","source","scheduled","host","time","status","plan_count") if k in entry}
+        # Do not replace the original job reply or deliver a second receipt.
+        text = "\n\n".join(entry[k] for k in ("prompt","earlier","reply") if entry.get(k))
+        result = dict(entry=info,previous_seq=nav[0],next_seq=nav[1],length=len(text),start=start,
+                      text="",next=len(text))
+        count = min(4000,(max_bytes-state_payload._payload_size(result)-16)//6)
+        if start > len(text) or count < 1:
+            raise ValueError(invalid)
+        end = min(start+count,len(text))
+        result.update(text=text[start:end],next=end if end<len(text) else None)
+        return result
 
 
 def external_boundary(snapshot, row, request_id):
@@ -88,8 +235,17 @@ def merge(group, sid, traces):
             previous = json.loads(row["context_action"] or "{}")
             if previous.get("afterSeq") != boundary and action["state"] in ("completed", "failed", "idle"):
                 action.update(state="idle", error="")
+    anchored = {traces[key].get("dsh_request"): (key, job, item) for key,job,item in group
+                if traces[key].get("dsh_request")}
+    if snapshot.get("revision"):
+        for rid,(key,job,item) in anchored.items():
+            item["dsh_history"] = _token(row["conversation"], sid, key, rid, snapshot["revision"])
+        if snapshot.get("total",0) > len(events):
+            turn["dsh_earlier"] = True
     for entry in events:
         if entry.get("request") and entry["request"] in seen:
+            if entry.get("scheduled"):
+                anchored[entry["request"]][2]["dsh_scheduled"] = True
             if (
                 entry["request"] == last.get("dsh_request")
                 and last.get("dsh_delivery") not in (None, "finished")
@@ -100,9 +256,10 @@ def merge(group, sid, traces):
             continue
         # Legacy headless has no rpcId. Only display subsequent native entries.
         parents = [item for item in group if (item[1]["started"] or 0) <= entry["time"]]
-        if not parents:
+        segment = anchored.get(entry.get("anchor"))
+        if not parents and not segment:
             continue
-        did, parent, target = parents[-1]
+        did, parent, target = segment or parents[-1]
         if (
             not entry.get("request")
             and entry["time"] <= parent["updated"]
@@ -110,7 +267,7 @@ def merge(group, sid, traces):
         ):
             continue
         target.setdefault("dsh_external", []).append(entry)
-    if events and events[-1].get("status") == "running" and turn.get("dsh_external"):
+    if events and events[-1].get("status") == "running" and turn.get("status") != "running":
         turn["can_continue"] = False
         turn.pop("compact_action", None)
         turn["dsh_external_running"] = True
@@ -131,7 +288,7 @@ def merge(group, sid, traces):
 
 
 def fields(target, row, trace):
-    for key in ("dsh_agent", "dsh_permission", "dsh_delivery", "dsh_context", "transport_kind"):
+    for key in ("dsh_agent", "dsh_permission", "dsh_approval_policy", "dsh_delivery", "dsh_context", "transport_kind"):
         if trace.get(key):
             target[key] = trace[key]
     if trace.get("dsh_delivery") == "rejected" or not trace.get("dsh_request") or not trace.get("session_id"):
@@ -173,6 +330,8 @@ def request(owner, did, sid, tid, action):
         if not row or not head or head["id"] != did or expected != tid:
             raise ValueError(localize("会话已更新，请在最新任务中压缩"))
         previous = json.loads(row["context_action"] or "{}")
+        if action == "start" and snapshot.get("turns") and snapshot["turns"][-1].get("status") == "running":
+            raise ValueError(localize("当前任务暂时无法压缩，请稍后重试"))
         if action == "cancel":
             if previous.get("state") != "queued":
                 raise ValueError(localize("没有可取消的压缩请求"))

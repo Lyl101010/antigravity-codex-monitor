@@ -41,10 +41,10 @@ async function run(){
     const n=writes.length;await hit(op(s));await until(()=>writes.length>n,what);
     await wait(50);check(writes.at(-1).operation===what,'expected '+what);
   };
-  for(const language of ['zh-CN','en'])for(const width of [320,360,480,481,780,781,1080]){
+  for(const language of ['zh-CN','en'])for(const width of [320,330,331,360,480,481,780,781,1080]){
     frame.style.width=width+'px';frame.style.height='540px';
-    policy={choices:['inherit','inherit','inherit'],source:'',response:'diagnose',allowed:false,stamp:'0.0.0'};
-    plan={id:'schedule-1',title:'<img src=invalid>'+'a'.repeat(150),prompt:'test',rule:'RRULE:COUNT=5',status:'active',modified:'version1'};
+    policy={choices:['inherit','inherit','inherit'],source:'',allowed:false,stamp:'0.0.0'};
+    plan={kind:'new_once',host:'sdk',history:[{host:'sdk',native:'schedule-1',state:'current',modified:'2026-12-23T01:00:00Z'}],id:'schedule-1',title:'<img src=invalid>'+'a'.repeat(150),prompt:'test',rule:'RRULE:COUNT=5',status:'active',modified:'version1'};
     automation={policy,sessions:[{sid:'session-a',host:'sdk',preset:'ptc',tools:'program',online:true,policy,plans:[plan],pending:['attempt']}],
       notices:[{id:'n',state:'queued',body:'<img src=invalid>',created:Date.now(),repeats:0,sid:'session-a'}]};
     state.language=language;push();await wait(80);
@@ -57,15 +57,19 @@ async function run(){
     await write('review-creation','review');
     check(writes.at(-1).key==='attempt'&&writes.at(-1).sid==='session-a','review ownership');
     for(const value of ['allow','deny','inherit']){
-      const picker=q('select[data-scope=session]');picker.value=value;picker.onchange();
+      const picker=q('select[data-scope=session]');picker.value=value;picker.dispatchEvent(new Event('change'));
       await write('policy-session','policy');
       check(writes.at(-1).choice===value&&writes.at(-1).sid==='session-a','session');
     }
     check(!q('#iw-content img'),'unsafe title');
+    await hit('details[data-key=schedule-1-hosts] summary');
     await hit('details[data-key=schedule-1] summary');
+    const picker=q('details[data-key=schedule-1] select');
+    check(picker.value==='new_once'&&picker.options.length===3,'target');
+    picker.value='new';
     q('details[data-key=schedule-1] textarea').value='new instructions';
     await write('schedule-update','update');
-    check(writes.at(-1).prompt==='new instructions'&&writes.at(-1).modified==='version1','version');
+    check(writes.at(-1).target==='new'&&writes.at(-1).prompt==='new instructions'&&writes.at(-1).modified==='version1','version');
     await write('schedule-pause','pause');await write('schedule-resume','resume');
     await write('schedule-delete','delete');
     await hit('#inspection-dialog nav button:nth-child(3)');await hit('details[data-key=n] summary');

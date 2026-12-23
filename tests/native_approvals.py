@@ -1,0 +1,173 @@
+"""Real DSH transports and private files. Local provider and Antigravity event fixture only."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from contextlib import ExitStack
+from datetime import datetime, timezone
+from http.server import ThreadingHTTPServer
+from unittest.mock import patch
+
+from test_issue42_dsh_controls import MockDshMessagesHandler, PLUGIN, routing
+import dispatch_worker
+import dsh_bridge
+import dsh_approvals as approvals
+import dsh_groups
+import dsh_native
+import dsh_receipts
+import event_followup
+import run_models
+
+
+def accept_event(owner):
+    """A fixture, not an actual agent response. Match the App's structured log."""
+    folder = run_models.brain_roots()[0] / owner
+    logs = folder / '.system_generated/logs'
+    logs.mkdir(parents=True,exist_ok=True)
+    with routing.connection(True) as db:
+        event_followup.stage(db,owner,folder)
+        row = db.execute("SELECT * FROM dsh_decisions WHERE nonce IS NOT NULL AND choice IS NULL").fetchone()
+        assert row and row['event_id'], "expected a delegation event"
+    event_followup.acknowledge(row['event_id'])
+    return row
+
+
+def answer_event(row, decision, owner='room'):
+    logs = run_models.brain_roots()[0] / owner / '.system_generated/logs'
+    logs.mkdir(parents=True,exist_ok=True)
+    msg = dict(type='SYSTEM_MESSAGE',status='DONE',source='SYSTEM',step_index=4,
+           content='<SYSTEM_MESSAGE>\n[Message] timestamp=now sender=system priority=MESSAGE_PRIORITY_HIGH content='+
+                   row['prompt']+'\n</SYSTEM_MESSAGE>')
+    call = dict(type='PLANNER_RESPONSE',source='MODEL',status='DONE',step_index=5,model='fixture',
+                created_at=datetime.now(timezone.utc).isoformat(),tool_calls=[
+                dict(name='call_mcp_tool',args=dict(ToolName=approvals.TOOL,ServerName='antigravity-codex-monitor_monitor',
+                Arguments=json.dumps(dict(nonce=row['nonce'],decision=decision,reason='Fixture request'))))])
+    event = dict(conversationId=owner,artifactDirectoryPath=str(logs.parents[1]),toolCall=call['tool_calls'][0])
+    with patch.object(event_followup,'host_state',return_value=('active',logs.parents[1])):
+        assert approvals.attest(event) == (owner==row['owner'])
+    (logs/'transcript_full.jsonl').write_text(json.dumps(msg)+'\n'+json.dumps(call)+'\n',encoding='utf8')
+
+
+def run(host,goal,delegated):
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))).resolve()
+        cwd = root/'workspace'
+        cwd.mkdir()
+        reports = root/'reports'
+        reports.mkdir()
+        cli=shutil.which('dsh')
+        if not cli:
+            raise RuntimeError("Set PATH to the DSH installation first.")
+        stack.enter_context(patch.dict(os.environ,ANTIGRAVITY_MONITOR_DSH_PATH=str(Path(cli).absolute()),DSH_HOME=str(root/'dsh'),HOME=str(root),USERPROFILE=str(root),
+             CODEX_HOME=str(root/'codex'),ANTIGRAVITY_MONITOR_DSH_STORED_AUTH='0',
+             ANTIGRAVITY_MONITOR_WRITE_SANDBOX='workspace-write',DSH_TELEMETRY='0', DO_NOT_TRACK='1'))
+        peer = stack.enter_context(ThreadingHTTPServer(('127.0.0.1',0),MockDshMessagesHandler))
+        peer.requests=[]
+        server_thread=threading.Thread(target=peer.serve_forever,daemon=True)
+        server_thread.start()
+        stack.callback(peer.shutdown)
+        os.environ.update(DEEPSEEK_BASE_URL=f'http://127.0.0.1:{peer.server_port}',DEEPSEEK_API_KEY=uuid.uuid4().hex,
+              NO_PROXY='127.0.0.1,localhost',HTTPS_PROXY='http://127.0.0.1:1',HTTP_PROXY='http://127.0.0.1:1')
+        if host=='desktop':
+            profile = dsh_groups.home()/'profiles/desktop'
+            profile.mkdir(parents=True)
+            dsh_groups.configure_desktop(PLUGIN)
+            env = routing.codex_environment()
+            args = dispatch_worker.dsh_command(cwd,env)+['web','--patch',str(profile/'cordis.patch.yml'),
+                                                        '--no-open','--port','0']
+            log = stack.enter_context((root/'desktop.log').open('w+b'))
+            proc=subprocess.Popen(args,env=env,cwd=cwd,stdout=log,stderr=log)
+            stack.callback(lambda: (proc.kill(),proc.wait(timeout=10)))
+            for _ in range(150):
+                if dsh_native.descriptor() or proc.poll() is not None:
+                    break
+                time.sleep(.1)
+            assert dsh_native.descriptor(),(root/'desktop.log').read_text()[-2000:]
+        job = dict(id='approvaltest',attempt_id='attempt',conversation='room',cwd=str(cwd),mode='write',
+                   effort='medium',resume='',status='running',executor='dsh',started=routing.now_ms(),
+                   prompt='Test reports',dsh_options=dict(mode='goal' if goal else 'normal',rounds=1,
+                            agent='standard' if host!='headless' else '',permission='workspace-write'))
+        trace = dict(events=[],workdir=str(cwd))
+        with routing.connection(True) as db:
+            db.execute("""INSERT INTO jobs(id,attempt_id,conversation,cwd,mode,effort,resume,status,executor,created,
+                      started,updated,prompt) VALUES(:id,:attempt_id,:conversation,:cwd,:mode,:effort,:resume,
+                      :status,:executor,:started,:started,:started,:prompt)""",job)
+            if delegated:
+                event_followup.install_schema(db)
+                db.execute("INSERT INTO event_watches(dispatch,owner) VALUES('approvaltest','room')")
+        if delegated:
+            with patch.object(approvals,"select_directory",return_value=str(reports)),patch.object(dsh_receipts,'confirm'):
+                approvals.control('room',dict(action='grant',scope='chat',max_bytes=2048,count=2,minutes=3,
+                                              operation='create_text_report'))
+        calls=['first','second']
+        choices=['allow','deny']
+        def respond(_,r):
+            if not r.get('tools') or not calls:
+                return 'ok'
+            name=calls.pop(0)
+            report=dict(directory=str(reports),filename=name+'.txt',text='approval '+name)
+            tool='create_text_report'
+            if not delegated:
+                report=dict(file_path=str(reports/(name+'.txt')),content='approval '+name,
+                            sandbox_permissions='danger-full-access',justification='Test one human-approved file.')
+                tool='write'
+            if not any(t['name']==tool for t in r['tools']) and any(t['name']=='run_code' for t in r['tools']):
+                report=dict(code='inspect(await tools.'+tool+'('+json.dumps(report)+'))',description='test')
+                tool='run_code'
+            return dict(tool_use=dict(id=name,name=tool,input=report))
+        peer.on_stream=respond
+        original=dsh_bridge.QuestionBridge.poll
+        seen=set()
+        def poll(bridge,session,**kwargs):
+            original(bridge,session,**kwargs)
+            for qid in bridge.forms:
+                if qid in seen:
+                    continue
+                seen.add(qid)
+                choice=choices.pop(0)
+                if delegated:
+                    row=accept_event("room")
+                    answer_event(row,choice)
+                else:
+                    routing.submit_question_reply("room",job['id'],qid,uuid.uuid4().hex,
+                         dict(decision=[approvals.LABELS[choice]]),attempt_id='attempt',
+                         expected_question_revision=1,dsh_approval=True)
+        stack.enter_context(patch.object(dsh_bridge.QuestionBridge,'poll',poll))
+        stack.enter_context(patch.object(routing,'reap_interrupted'))
+        if host=='headless':
+            stack.enter_context(patch.object(dsh_native,'prepare',return_value=None))
+        elif host=='sdk' and not goal:
+            # One-shot sdk-preset, no resident scheduler needed in this test.
+            import dsh_automation
+            stack.enter_context(patch.object(dsh_automation,'prepare',return_value=None))
+        diag=stack.enter_context(tempfile.TemporaryFile())
+        state=dispatch_worker.run_dsh(job,trace,diag)
+        with routing.connection(True) as db:
+            approvals.schema(db)
+            records=[tuple(r) for r in db.execute("SELECT actor,choice,native,result FROM dsh_decisions ORDER BY asked")]
+        if len(records)!=2 or not (reports/'first.txt').is_file():
+            diag.seek(0)
+            print('diagnostic',state,records,trace,diag.read()[-2000:])
+            if peer.requests:
+                print('tools',[t['name'] for t in peer.requests[0].get('tools',[])])
+                print('last message',str(peer.requests[-1]['messages'])[-1200:])
+        assert len(records)==2 and len(seen)==2
+        assert [r[2] for r in records]==['allowed-once','rejected'],records
+        assert [r[0] for r in records]==['agent' if delegated else 'user']*2,records
+        assert (reports/'first.txt').read_text()=='approval first'
+        assert not (reports/'second.txt').exists()
+        assert trace['transport_kind']==dict(desktop='dsh_desktop',sdk='dsh_sdk_preset',headless='dsh_headless_bridge')[host]
+        print("PASS",host,"goal" if goal else "normal","delegated" if delegated else "human",records,flush=True)
+
+
+if __name__=='__main__':
+    for host in (sys.argv[1:] or ['sdk','headless','desktop']):
+        for mode in [True,False]:
+            for delegated in [False,True]:
+                run(host,mode,delegated)

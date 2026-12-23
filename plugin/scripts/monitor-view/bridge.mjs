@@ -1,3 +1,4 @@
+import { convertSchedule } from '../dsh-upgrade.mjs';
 import { scheduleCapable } from '../dsh-alerts.mjs';
 import { installAutomation } from '../dsh-automation.mjs';
 import { control } from '../dsh-management.mjs';
@@ -13,7 +14,7 @@ import { home, capabilities, installGuard, publish, runNative } from '../dsh-ses
 export async function startBridge(ctx, role='desktop') {
   if (!ctx.on || !ctx.get?.('agents') || !ctx.get('agentPresets') || !ctx.get('workingDirectory')) return;
   installGuard(ctx);
-  if(role==='desktop')await watchSessions(ctx);
+  await watchSessions(ctx,role);
   await mkdir(home, { recursive: true, mode: 0o700 });
   const automation=installAutomation(ctx,role);
   const instance=automation.instance;
@@ -67,6 +68,8 @@ export async function startBridge(ctx, role='desktop') {
       }
       socket.setTimeout(0);
       const action =
+        req.action === 'convertSchedule' ? convertSchedule(ctx,role,automation,req).then(data=>send({type:'result',data})) :
+        req.action === 'schedulePeer' ? automation.peer(req).then(data=>send({type:'result',data})) :
         req.action === 'automationReview' ? automation.review(req).then(data=>send({type:'result',data})) :
         req.action === 'automationEdit' ? automation.edit(req) : req.action === 'models'
           ? catalog({
@@ -94,7 +97,7 @@ export async function startBridge(ctx, role='desktop') {
   const nativeMove = typeof provider?.locate === 'function' &&
     typeof provider?.acquireWriteLease === 'function' &&
     typeof ctx.get('workspaceRegistry')?.indexHeader === 'function';
-  const info = { ...caps, role, instance, automation:1, monitorAlerts:1, monitorSchedule:scheduleCapable(ctx)?1:0, nativeMove, port: server.address().port, key: key.toString('hex') };
+  const info = { ...caps, sessionSync:2, role, instance, automation:2, monitorAlerts:2, monitorSchedule:scheduleCapable(ctx)?1:0, nativeMove, port: server.address().port, key: key.toString('hex') };
   // Report the generation that actually started, even if a later installer
   // has already replaced the files on disk.
   const revision = basename(dirname(dirname(fileURLToPath(import.meta.url))));

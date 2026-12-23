@@ -1,0 +1,26 @@
+#more-menu #approval-entry:not([hidden]) { display:flex; align-items:center; gap:7px }
+#more-wrap:has(#approval-entry:not([hidden])) { display:block }
+#approval-dialog { box-sizing:border-box; width:min(454px,100vw); height:100dvh; max-width:100%; max-height:100%; inset:0 0 0 auto; margin:0; padding:0; background:var(--canvas); color:var(--ink); border:0; border-left:1px solid var(--border); font:13px/1.5 var(--sans); overflow-wrap:anywhere }
+#approval-dialog[open] { display:flex; flex-direction:column }
+#approval-dialog::backdrop { background:#08172e50 }
+#approval-dialog * { box-sizing:border-box; min-width:0 }
+#approval-dialog header,#approval-dialog main,#approval-msg:not(:empty) { padding:12px 16px }
+#approval-dialog main { flex:1; overflow-y:auto; min-height:0 }
+#approval-dialog header { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border) }
+#approval-dialog section,#approval-dialog form,#approval-dialog details { padding:11px 0; border-top:1px solid var(--border) }
+#approval-dialog :is(select,input:not([type=checkbox]),button) { background:var(--surface); color:var(--ink); border:1px solid var(--border); border-radius:8px; padding:6px 9px; font:inherit; min-height:34px }
+#approval-dialog :is(select,input:not([type=checkbox])) { width:100%; display:block; margin-top:4px }
+#approval-dialog :is(summary,button,select) { cursor:pointer }
+#approval-dialog :is(input,select,button,summary):focus-visible { outline:2px solid var(--clay); outline-offset:1px }
+#approval-dialog button:disabled { opacity:.5;cursor:default }
+#approval-dialog label { display:block; margin-bottom:10px }
+#approval-dialog p { color:var(--ink-2); white-space:pre-line; margin:6px 0 10px }
+#approval-dialog .approval-row { display:flex; flex-wrap:wrap; gap:7px; margin:5px 0 }
+#approval-dialog .approval-limits { display:grid; grid-template-columns:1.4fr 1fr 1fr; gap:6px }
+#approval-dialog [data-approval=grant] { color:var(--clay); border-color:var(--clay) }
+#approval-dialog [hidden] {display:none!important}
+.question-card[data-native-approval] .question-options { display:flex; flex-wrap:wrap }
+.question-card[data-native-approval] .question-option { flex:1 1 126px; height:auto; white-space:normal }
+.question-card[data-native-approval] textarea { display:none }
+.question-card[data-native-approval] legend { white-space:pre-wrap; overflow-wrap:anywhere }
+.question-card small[data-countdown] { color:var(--ink-2); display:block; margin:0 0 6px }
