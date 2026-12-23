@@ -1,12 +1,33 @@
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
+import {realpath,mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as wait} from 'node:timers/promises';
 const fixture = process.argv[2] === '--fixture';
-const root = fixture ? process.env.DSH_HOME : await mkdtemp(join(tmpdir(),'monitor-sync-'));
+const root = fixture ? process.env.DSH_HOME : await realpath(await mkdtemp(join(tmpdir(),'monitor-sync-')));
 assert(root && (!fixture || process.env.TEST_DSH_SYNC === root));
 process.env.DSH_HOME = root;
+if (fixture && process.argv[3]) {
+  // Inject process exits only in the disposable publisher, never in the plugin.
+  const phase = process.argv[3];
+  const {default:fs} = await import('node:fs');
+  const {syncBuiltinESMExports} = await import('node:module');
+  const {DatabaseSync} = await import('node:sqlite');
+  const rename = fs.renameSync, exec = DatabaseSync.prototype.exec;
+  let renamed = false;
+  fs.renameSync = (...args) => {
+    if (phase==='temp') process.exit(97);
+    rename(...args);
+    renamed = true;
+    if (phase==='rename') process.exit(97);
+  };
+  DatabaseSync.prototype.exec = function(sql) {
+    const result = exec.call(this,sql);
+    if (renamed && phase==='commit' && sql==='COMMIT') process.exit(97);
+    return result;
+  };
+  syncBuiltinESMExports();
+}
 const {assemble,project,watchSessions} = await import('../plugin/scripts/monitor-view/sync.mjs');
 const events = [];
 const append = (type,data={},extra={}) => {
@@ -70,7 +91,7 @@ if (!fixture) {
 const listeners = new Map();
 const dispose = [];
 const ctx = {
-  on(name,fn){assert(!listeners.has(name));listeners.set(name,fn);},
+  on(name,fn){assert(!listeners.has(name));listeners.set(name,fn);return ()=>listeners.delete(name);},
   get(){},effect(f){dispose.push(f());},
 };
 const folder=join(root,'antigravity-monitor');
@@ -110,6 +131,7 @@ if (!fixture) {
   await check(s=>s.turns.at(-1).reply==='normal');
 }
 for(const close of dispose)await close();
+assert.equal(listeners.size,0);
 if (!fixture) {
   // Exercise the immutable cold cut with no schedule catalog or attached agent.
   await writeFile(file,'broken');
@@ -123,6 +145,18 @@ if (!fixture) {
   const after=await check(s=>s.seq===events.length);
   assert.equal(after.turns.at(-1).host,'sdk');
   assert(released);
+  await dispose.at(-1)();
+  const rolled = events.slice(0,8);
+  const replay = {
+    stat:async()=>({revision:'rolled'}),
+    observeSession:async()=>({source:'prepared',header:session.header,revision:'rolled',
+      events:rolled,persistedEventCount:rolled.length}),
+  };
+  const rollback={...cold,get(){return replay;}};
+  await watchSessions(rollback);
+  const clean = await check(s=>s.seq===rolled.length);
+  assert.notEqual(clean.generation,after.generation);
+  assert.equal(clean.turns.at(-1).reply,'very first wake');
   await dispose.at(-1)();
   await rm(root,{recursive:true,force:true});
   console.log('PASS publisher, monotone progress, disposal and read-only cold recovery');

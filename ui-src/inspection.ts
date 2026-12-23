@@ -6,7 +6,7 @@ type Automation = {policy:Policy;sessions:{sid:string;host:string;online:boolean
   handoff?:{source:string;destination:string;phase:string;started:number;finished:number};
   environment?:{revision:number;directory:string;ceiling:string;preset:string;changed:number}[];
   issue?:string;pending?:string[];plans:Plan[];policy:Policy}[];failures?:{sid:string;code:string;count:number;updated:number;recovered?:number}[];
-  migrations?:{id:string;state:string;host:string;minutes:number;expires:number;targets:string[];logs:string[];revision:number;issue?:string}[];
+  migrations?:{id:string;state:string;host:string;minutes:number;expires:number;review?:string;targets:string[];logs:string[];revision:number;issue?:string}[];
   notices:{id:string;length?:number;problem?:string;sid:string;state:string;body:string;created:number;repeats:number}[]};
 type Caps = Pref & {events:boolean;automation?:Automation};
 export type Inspection = {preferences?:Pref};
@@ -213,7 +213,7 @@ function automation(data:Automation){
       stamp:p.stamp}),'','policy-'+scope);
   }
   heading(c,tr('主动通知','Notifications'),'refresh-plans');
-  node(c,'p',tr('允许 DSH 在续派和定时任务中提醒原对话。','Let DSH notify this chat about follow-ups and scheduled tasks.'));
+  node(c,'p',tr('仅本次需在派单授权弹窗中选择，不会延续到下一轮。','Choose This turn in the dispatch permission dialog for one-time access.'));
   const settings=disclosure(node(c,'div','','iw-group'),'defaults','settings',
     tr('对话与全局设置','Chat & global'),'',mode(data.policy));
   settings.dataset.allowed=String(data.policy.allowed);
@@ -225,9 +225,28 @@ function automation(data:Automation){
     const migrations=node(c,'div','','iw-group');
     for(const item of data.migrations){
       const entry=disclosure(migrations,item.id,'clock',label(item.state),item.host+' · '+stamp(item.expires));
+      entry.classList.add('iw-session');
       node(entry,'small',item.id);
       node(entry,'p',tr('间隔（分钟）','Interval (minutes) ')+item.minutes);
-      for(const text of [...item.targets,...item.logs])node(entry,'p',text);
+      const targets=[...item.targets,...item.logs];
+      if(item.state==='draft'){
+        const keep=targets.map(text=>{
+          const label=node(entry,'label');
+          const input=node(label,'input');input.type='checkbox';input.checked=true;
+          label.append(text);
+          return input;
+        });
+        const interval=node(node(entry,'label',tr('新间隔（分钟）','New interval (minutes)')),'input');
+        interval.type='number';interval.min=String(item.minutes);interval.max='1440';interval.value=String(item.minutes);
+        const review=node(node(entry,'label',tr('检查条件','Review criteria')),'textarea');
+        review.maxLength=400;review.value=item.review||'';
+        button(entry,tr('保存暂停草稿','Save paused draft'),()=>automate({operation:'edit_draft',id:item.id,
+          revision:item.revision,minutes:interval.valueAsNumber,review:review.value,
+          keep:keep.flatMap((input,i)=>input.checked?[i]:[])}),'','edit-draft');
+      }else{
+        for(const text of targets)node(entry,'p',text);
+        if(item.review)node(entry,'p',item.review);
+      }
       if(item.issue)node(entry,'p',item.issue);
       if(item.state==='draft'||item.state==='registered')
         button(entry,tr('核对并转换','Review and convert'),()=>automate({operation:'convert',id:item.id,

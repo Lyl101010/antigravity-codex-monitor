@@ -1,8 +1,8 @@
-import {bindApprovals,openApprovals} from './approvals';
 import {
   App,
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
+import { bindApprovals, openApprovals } from './approvals';
 import { openInspection, renderInspection, type Inspection } from './inspection';
 import { bindPicker, positionPicker, togglePicker } from './picker';
 import { wireDeckSize } from './deck-size';
@@ -97,6 +97,8 @@ type Turn = {
   dsh_external?: DshEntry[];
   dsh_history?:string;
   dsh_earlier?:boolean;
+  dsh_sync_issue?:string;
+  dsh_synced_ms?:number;
   dsh_scheduled?:boolean;
   dsh_permission?:string;
   dsh_approval_policy?:string;
@@ -1820,7 +1822,6 @@ function refreshApprovalClocks(){
     if(!seconds)node.closest('form')?.querySelectorAll<HTMLButtonElement>('button').forEach(b=>b.disabled=true);
   }
 }
-window.setInterval(refreshApprovalClocks,1000);
 
 function syncQuestion(form: HTMLFormElement): void {
   const draft = questionDrafts.get(form.dataset.question!)!;
@@ -2505,6 +2506,10 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           <div class="msg-col ${executorOnRight ? 'exec-right-col' : 'codex-col'}">
             ${execSpeaker}
             ${received.dsh_delivery==='unknown'?`<div class="dsh-native">${tr('尚未确认送达，请先核对 DSH 记录，再决定是否继续。')}</div>`:''}
+            ${received.dsh_sync_issue ? '<div class="dsh-native">'+esc([
+              received.dsh_sync_issue==='missing' ? tr('原生历史暂不可用') : tr('正在补同步'),
+              received.dsh_synced_ms ? tr('上次同步 {0}',new Date(received.dsh_synced_ms).toLocaleString(language)):''
+            ].filter(Boolean).join(' · '))+'</div>' : ''}
             ${received.dsh_scheduled ? '<div class="dsh-native">'+tr('含定时唤醒')+'</div>' : ''}
             ${received.dsh_observed && received.dsh_observed.reply !== received.final_message ?
               nativeEntry(received, received.dsh_observed, true) : ''}
@@ -2587,6 +2592,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   lastRoundMarkup = blocks;
   feedEl.querySelectorAll<HTMLFormElement>('form[data-parent]').forEach(form => syncReply(form));
   feedEl.querySelectorAll<HTMLFormElement>('form[data-question]').forEach(syncQuestion);
+  refreshApprovalClocks();
   lastRenderedSid = rowKey(sess);
   if (typeof syncRailVisibility === 'function') syncRailVisibility();
   paintRunningMeters();
@@ -3048,10 +3054,12 @@ function scheduleClock() {
   window.clearTimeout(clockTimer);
   const live = !clockFrozen && turnMeters.size > 0;
   const quotaOpen = document.getElementById('codex-quota-card')?.matches?.(':popover-open');
-  if (!live && !quotaOpen) return;
+  const approvalOpen = document.querySelectorAll('[data-countdown]').length > 0;
+  if (!live && !quotaOpen && !approvalOpen) return;
   clockTimer = window.setTimeout(() => {
     if (live) { updateQuietTimes(); paintRunningMeters(); updateLiveTimers(); }
     if (quotaOpen) updateQuota();
+    if (approvalOpen) refreshApprovalClocks();
     scheduleClock();
   }, 1000);
 }

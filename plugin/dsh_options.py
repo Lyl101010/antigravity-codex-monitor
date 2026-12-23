@@ -269,7 +269,7 @@ def freeze(db, job, executor, retry):
         return opts
     opts = {**defaults, **request}
     if job["parent_dispatch_id"] or job["resume"]:
-        opts.update(agent="", permission=_resume_permission(db, job, request, defaults["permission"]))
+        opts.update(agent=request.get("agent") or "", permission=_resume_permission(db, job, request, defaults["permission"]))
         if not opts.get("imported") and job["resume"]:
             first = db.execute("""SELECT coalesce(json_extract(t.request,'$.imported'),
                 json_extract(t.config,'$.imported'),0) FROM jobs j LEFT JOIN dsh_tasks t ON t.id=j.id

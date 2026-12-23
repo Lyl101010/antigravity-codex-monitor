@@ -20,7 +20,7 @@ class Projection(unittest.TestCase):
 
     def setUp(self):
         helpers.PanelRegressions.setUp(self)
-        self.home = self.host.path / 'dsh'
+        self.home = (self.host.path / 'dsh').resolve()
         scope = patch.dict(os.environ, DSH_HOME=str(self.home), TEST_DSH_SYNC=str(self.home))
         scope.start()
         self.addCleanup(scope.stop)
@@ -69,12 +69,59 @@ class Projection(unittest.TestCase):
         self.assertEqual(follow['dsh_external'][-1]['reply'],'done')
         self.assertEqual(dsh_context.live('other','session-sync'),{})
 
+    def test_uncommitted_preview_is_not_a_legacy_history(self):
+        import dsh_context
+        p = self.home / 'antigravity-monitor/live/session-sync.json'
+        p.parent.mkdir(parents=True)
+        stale = dict(request='',seq=10,time=42,anchor='monitor-1',reply='stale')
+        p.write_text(json.dumps(dict(conversation='room',version=2,turns=[stale])))
+        self.assertEqual(dsh_context.live('room','session-sync'),{})
+
     @unittest.skipUnless(NODE,'requires Node')
     def test_projector(self):
         version = subprocess.check_output([NODE,'--version'],text=True)
         if int(version.split('.')[0][1:]) < 22:
             self.skipTest('requires Node SQLite')
         subprocess.run([NODE, str(ROOT/'tests/dsh-sync.mjs')],check=True,timeout=15)
+
+    @unittest.skipUnless(NODE,'requires Node')
+    def test_split_batch_counts_original_and_reissued_delivery(self):
+        import dsh_context
+        import dsh_automation
+        version = subprocess.check_output([NODE,'--version'],text=True)
+        if int(version.split('.')[0][1:]) < 22:
+            self.skipTest('requires Node SQLite')
+        with dsh_automation.ledger(True) as db:
+            for plan,message in [('first','long'),('second','reissued')]:
+                db.execute("INSERT INTO runs VALUES(?,1,'session-sync',?,'completed',1,2,'host')",(plan,message))
+            db.execute("INSERT INTO run_inputs VALUES('session-sync','reissued','long')")
+        subprocess.run([NODE,str(ROOT/'tests/dsh-sync.mjs'),'--fixture'],check=True,timeout=10)
+        turn = dsh_context.live('room','session-sync')['turns'][-1]
+        self.assertEqual(turn['plan_count'],2)
+
+    @unittest.skipUnless(NODE,'requires Node')
+    def test_publisher_process_exits(self):
+        import dsh_context
+        version = subprocess.check_output([NODE,'--version'],text=True)
+        if int(version.split('.')[0][1:]) < 22:
+            self.skipTest('requires Node SQLite')
+        cmd = [NODE, str(ROOT/'tests/dsh-sync.mjs'),'--fixture']
+        path = self.home/'antigravity-monitor/live/session-sync.json'
+        for phase in ('temp','rename','commit'):
+            subprocess.run(cmd,check=True,timeout=10)
+            self.assertFalse(list(path.parent.glob('session-sync.json.*')))
+            prior = json.loads(path.read_bytes())['revision']
+            killed = subprocess.run([*cmd,phase],timeout=10)
+            self.assertEqual(killed.returncode,97)
+            preview = json.loads(path.read_bytes())['revision']
+            self.assertEqual(preview==prior,phase=='temp')
+            # Opening the index writable after a forced process exit lets SQLite
+            # recover its hot journal exactly as the next host does at startup.
+            with dsh_context._index(True) as db:
+                db.execute('SELECT count(*) FROM heads').fetchone()
+            result = dsh_context.live('room','session-sync')
+            self.assertEqual(result['revision'],preview if phase=='commit' else prior)
+            self.assertEqual(len(result['turns']),100)
 
     @unittest.skipUnless(NODE,'requires Node')
     def test_native_pages_and_both_state_transports(self):
@@ -92,6 +139,17 @@ class Projection(unittest.TestCase):
             turn = state['sessions'][0]['turns'][0]
             self.assertEqual(turn['dsh_history'],web['sessions'][0]['turns'][0]['dsh_history'])
             self.assertTrue(turn['dsh_earlier'])
+            before = dsh_context.fingerprint()
+            with dsh_context._index(True) as db, db:
+                db.execute("INSERT INTO sync_issues VALUES('session-sync','missing')")
+            self.assertNotEqual(before,dsh_context.fingerprint())
+            trouble = self.server.get_codex_state(conversation_id='room').structuredContent
+            affected = trouble['sessions'][0]['turns'][0]
+            self.assertEqual(affected['dsh_sync_issue'],'missing')
+            self.assertEqual(affected['dsh_external'],turn['dsh_external'])
+            with dsh_context._index(True) as db, db:
+                db.execute("DELETE FROM sync_issues")
+            self.assertEqual(before,dsh_context.fingerprint())
             latest = turn['dsh_external'][-1]
             self.assertTrue(latest['truncated'])
             self.assertEqual(len(latest['reply']),4000)
@@ -165,8 +223,12 @@ async function run(){
     await hit('[data-native-seq="close"]');
     await until(()=>!q('.dsh-reader'),'close');
   }
+  frame.contentWindow.dispatchEvent(new Event('pagehide'));
   t.dsh_external=[{...entry,seq:43,status:'cancelled',reply:'',truncated:false}];t.dsh_history='v2';
+  t.dsh_sync_issue='missing';t.dsh_synced_ms=Date.now();
+  frame.contentWindow.dispatchEvent(new Event('pageshow'));
   await until(()=>q('.dsh-external')?.textContent.includes('No text in this turn'),'poll');
+  check(doc().body.innerText.includes('Native history unavailable'),'missing history');
 }
 run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
 </script>"""

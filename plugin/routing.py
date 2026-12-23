@@ -2284,8 +2284,6 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
             return
         ids = {did for s in sessions for did in s.get("dispatch_ids", [])}
         lookup = ids | {value for value in requested if value}
-        # A silent scheduled wake can make a long-finished dispatch recent again.
-        lookup.update(dsh_context.recent_sessions(conversation, limit))
         # Withdrawn pending jobs retain their idempotency receipt but never had a run.
         where = "status!='pending' AND started IS NOT NULL" + (" AND conversation=?" if conversation else "")
         params = (conversation,) if conversation else ()
@@ -2317,6 +2315,10 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                 ORDER BY (status='running') DESC, CASE WHEN status='running' THEN started ELSE updated END DESC, rowid DESC LIMIT ?""", (*params, limit))}
         dsh_match = "(native_session_id=? OR resume=? OR json_extract(trace,'$.session_id')=?)" if version >= 9 else "(resume=? OR json_extract(trace,'$.session_id')=?)"
         dsh_match_arg_count = 3 if version >= 9 else 2
+        # Silent wakes can move a long-finished dispatch above the query limit.
+        if version >= 9 and limit and len(rows) >= limit:
+            present = {r["native_session_id"] for r in rows.values() if r["executor"] == "dsh"}
+            lookup.update(dsh_context.recent_sessions(conversation,limit) - present)
         for did in lookup - rows.keys():
             matches = db.execute(
                 f"SELECT {columns} FROM jobs WHERE {where} AND (id=? OR (executor='dsh' AND {dsh_match}))",

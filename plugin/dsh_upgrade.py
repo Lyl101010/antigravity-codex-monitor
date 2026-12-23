@@ -4,6 +4,7 @@ The installer requests a stop through the *old* revision protocol. Never run a
 second scheduler to perform the conversion. Unacknowledged stops block cutover.
 """
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -93,6 +94,45 @@ def prepare(home, timeout=24):
             time.sleep(.15)
 
 
+# SHA-256 of v2.8.10's four fixed alert prompts with the batch ID replaced
+# by "#id#". Verify the original host journal without retaining legacy instructions.
+_PROMPTS = {
+    'c4c123da831ed32f7691f72da4cc2e162232aec2cd3b9e0e3c2c45a0e0524505',
+    '2c317ae4c72ec267bc40f152cb58c690a8756262ad6573a65de9dd4afc861737',
+    '87eaa0978ec13f3c473ace5ccf910154f22605e4b5dc3cf75ddd09e4ab35bb49',
+    '8a55a669748c160ba323889f1cc23a6ebf89806c9219b21eae323db9ae239671',
+}
+
+
+def confirmations(owner,events_dir):
+    import dsh_automation as auto
+    import routing
+    with auto.ledger() as db:
+        rows=db.execute("""SELECT id,coalesce(batch,id) FROM notices WHERE owner=?
+                         AND state='uncertain' AND problem='legacy_confirmation'""",(owner,)).fetchall()
+    if not rows:
+        return
+    accepted=set()
+    for path in events_dir.glob('*.json'):
+        try:
+            entry=json.loads(path.read_bytes())
+            msg=entry['payload']['sendMessage']
+            if entry.get('error') or msg['recipientId']!=owner:
+                continue
+            text=msg['content']
+            match=re.match(r'Monitor DSH (?:session notice|alert) ([a-f0-9]{32})\.',text)
+            if match and hashlib.sha256(text.replace(match[1],'#id#').encode()).hexdigest() in _PROMPTS:
+                accepted.add(match[1])
+        except (ValueError,TypeError,OSError,KeyError):
+            continue
+    with auto.ledger(True) as db:
+        for nid,batch in rows:
+            db.execute("""UPDATE notices SET state=?,delivered=?,problem=NULL
+                       WHERE id=? AND owner=? AND state='uncertain' AND problem='legacy_confirmation'""",
+                       ('delivered' if batch in accepted else 'uncertain',
+                        routing.now_ms() if batch in accepted else None,nid,owner))
+
+
 def _transfer():
     import dsh_automation as auto
     import routing
@@ -111,6 +151,9 @@ def _transfer():
                         ON CONFLICT(source) DO NOTHING""",
                        (row['id'],row['session'],owner,stamp,source,row['body'],row['fault'],row['state'],
                         row['created'],row['repeats'],row['attempted'],row['delivered'],'legacy/'+source,len(row['body'])))
+            if row['state']=='uncertain':
+                db.execute("""UPDATE notices SET problem='legacy_confirmation' WHERE source=?
+                              AND state='uncertain' AND problem IS NULL""",(source,))
             saved=db.execute("SELECT id,owner FROM notices WHERE source=?",(source,)).fetchone()
             if not saved or tuple(saved)!=(row['id'],owner):
                 raise ValueError('Conflicting alert source.')
@@ -129,6 +172,7 @@ def panel(owner):
             state=row['state'] if src['expires']>routing.now_ms() else 'archived'
             result.append(dict(id=row['id'],revision=row['revision'],state=state,host=src['host'],
                 minutes=src['minutes'],expires=src['expires'],targets=json.loads(src['targets']),
+                review=json.loads(src.get('scope') or '{}').get('review',''),
                 logs=[entry['path'] for entry in json.loads(src.get('scope') or '{}').get('logs',[])],
                 issue=row['issue'],sid=row['sid'],task=row['task']))
     return result
@@ -176,24 +220,97 @@ def _export(row, first=False):
     return directory
 
 
+def _recover(row):
+    """Link a committed creation after a lost RPC result. Never mint a new task."""
+    import dsh_automation as auto
+    import routing
+    sid=row['sid']
+    key=hashlib.sha256(('converted/'+sid).encode()).hexdigest()
+    with auto.ledger(True) as db:
+        result=db.execute("""SELECT c.task FROM creations c JOIN sessions s ON c.sid=s.sid
+            JOIN plans p ON p.id=c.task AND p.sid=s.sid JOIN converted_checks x ON x.sid=s.sid
+            WHERE c.key=? AND s.sid=? AND s.owner=? AND s.owner=x.owner AND s.ceiling='read-only'
+            AND (x.task IS NULL OR x.task=p.id)""",(key,sid,row['owner'])).fetchone()
+        if not result:
+            return
+        db.execute("UPDATE converted_checks SET task=? WHERE sid=? AND task IS NULL",(result[0],sid))
+    with routing.connection(True) as db:
+        db.execute("""UPDATE monitor_conversions SET task=?,state='linked',revision=revision+1
+                     WHERE id=? AND sid=? AND state='registered'""",(result[0],row['id'],sid))
+
+
 def tick():
     """Export live task status for the converted *ordinary* read-only sessions."""
+    import dsh_automation as auto
     import routing
+    with auto.ledger() as db:
+        if db and db.execute("SELECT 1 FROM metadata WHERE key='rollback'").fetchone():
+            return
     _transfer()
     with routing.connection() as db:
         if not db or 'monitor_conversions' not in _tables(db):
             return
-        rows=db.execute("SELECT * FROM monitor_conversions WHERE state='linked'").fetchall()
+        rows=db.execute("SELECT * FROM monitor_conversions WHERE state IN ('registered','linked')").fetchall()
     for row in rows:
-        if json.loads(row['source'])['expires']<=routing.now_ms():
+        if row['state']=='registered':
+            _recover(row)
+            continue
+        with auto.ledger() as db:
+            retired = not db or db.execute("SELECT 1 FROM metadata WHERE key=?",('retired/'+row['owner'],)).fetchone()
+            plan = db and db.execute('SELECT status FROM plans WHERE id=? AND sid=?',(row['task'],row['sid'])).fetchone()
+        if retired or not plan or plan[0] in ('ended','deleted') or json.loads(row['source'])['expires']<=routing.now_ms():
             (_folder(row['sid'])/'status.json').unlink(missing_ok=True)
             with routing.connection(True) as db:
                 db.execute("UPDATE monitor_conversions SET state='archived' WHERE id=?",(row['id'],))
             continue
         try:
+            if plan[0]!='active':
+                (_folder(row['sid'])/'status.json').unlink(missing_ok=True)
+                continue
             _export(row)
         except (OSError,ValueError):
             (_folder(row['sid'])/'status.json').unlink(missing_ok=True)
+
+
+def edit_draft(owner,data):
+    """Only reduce the original scope. Preserve the original source for review."""
+    import dsh_alerts
+    import dsh_receipts
+    import routing
+    with routing.connection() as db:
+        row=db and 'monitor_conversions' in _tables(db) and db.execute("""SELECT * FROM monitor_conversions
+               WHERE owner=? AND id=? AND revision=? AND state='draft'""",
+               (owner,data.get('id'),data.get('revision'))).fetchone()
+    if not row:
+        raise ValueError('Refresh legacy schedules.')
+    src=json.loads(row['source'])
+    scope=json.loads(src.get('scope') or '{}')
+    minutes=data.get('minutes')
+    review=data.get('review','')
+    if (type(minutes) is not int or not max(5,src['minutes'])<=minutes<=1440
+            or src['expires']<=routing.now_ms() or not isinstance(review,str) or len(review)>400):
+        raise ValueError('Keep the original interval or make it longer. Limit the review to 400 characters.')
+    review=dsh_alerts.clean(review) if review.strip() else ''
+    targets=json.loads(src['targets'])
+    logs=scope.get('logs',[])
+    keep=data.get('keep')
+    if (not isinstance(keep,list) or not keep or
+            any(type(x) is not int or not 0<=x<len(targets)+len(logs) for x in keep)):
+        raise ValueError('Select at least one original target.')
+    selected=[t for idx,t in enumerate(targets) if idx in keep]
+    scope['logs']=[t for idx,t in enumerate(logs,len(targets)) if idx in keep]
+    scope['review']=review
+    src.update(minutes=minutes,targets=json.dumps(selected),scope=json.dumps(scope))
+    dsh_receipts.confirm(f"保存暂停的草稿 / Save paused draft\n{owner}\n{minutes} min\n{review}\n"
+                         f"{selected}\n{[x['path'] for x in scope['logs']]}")
+    with routing.connection(True) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS monitor_conversion_edits(
+            id TEXT,revision INTEGER,source TEXT,PRIMARY KEY(id,revision))""")
+        if not db.execute("""UPDATE monitor_conversions SET source=?,revision=revision+1
+                   WHERE id=? AND revision=? AND owner=? AND state='draft'""",
+                   (json.dumps(src),row['id'],row['revision'],owner)).rowcount:
+            raise ValueError('Refresh legacy schedules.')
+        db.execute('INSERT INTO monitor_conversion_edits VALUES(?,?,?)',(row['id'],row['revision'],row['source']))
 
 
 def convert(owner,data):

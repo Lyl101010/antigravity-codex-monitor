@@ -11,6 +11,10 @@ const reportName = 'create_text_report';
 const hint = 'Read-only dispatch. After user authorization, re-dispatch with mode="write" to promote.';
 const enabled = new WeakMap();
 
+export function withdrawApprovals(agent) {
+  enabled.get(agent)?.abort();
+}
+
 export function approvalPolicy(ctx, agent) {
   const service = ctx.get('approval');
   return service?.overrideOf?.(agent.session) ?? service?.config?.policy ?? 'unknown';
@@ -21,14 +25,16 @@ export function listenApprovals(ctx, agent, options) {
   const { dir, attempt, signal, current } = options;
   const session = agent.session;
   const controller = new AbortController();
+  const withdrawal = new AbortController();
   const stops = [];
   const live = () => !!dir && !!attempt && !signal?.aborted && !controller.signal.aborted && current();
   const sandbox = () => ctx.get('sandboxPolicy')?.overrideOf(session) ?? ctx.get('sandboxPolicy')?.defaultMode;
   const readonly = () => options.readonly || sandbox() === 'read-only';
   const abortSignal = (other) => AbortSignal.any(
-    [controller.signal, signal, other, AbortSignal.timeout(300000)].filter(Boolean));
+    [controller.signal, withdrawal.signal, signal, other, AbortSignal.timeout(300000)].filter(Boolean));
   const reports = new WeakMap();
   const ids = new Map();
+  const targets = new Map();
   const pending = new Set();
   const rejected = new Set();
   const decisions = new Map();
@@ -44,10 +50,18 @@ export function listenApprovals(ctx, agent, options) {
     for (const stop of stops) stop?.();
     return Promise.allSettled([...pending]);
   };
-  enabled.set(agent, cleanup);
+  enabled.set(agent, withdrawal);
   try {
     stops.push(ctx.on('session/event', (owner, { type, data }) => {
       if (owner !== session || !live()) return;
+      if (type === 'tool/call' && ['write','edit'].includes(data.name)) {
+        try {
+          const args = JSON.parse(data.arguments);
+          if (typeof args.file_path === 'string')
+            targets.set(data.callId, '目标 / Target\n' + JSON.stringify(args.file_path) +
+              (args.sandbox_permissions ? '\n请求权限 / Requested permission\n' + JSON.stringify(args.sandbox_permissions) : ''));
+        } catch { /* Some tools do not expose structured arguments. */ }
+      } else if (type === 'tool/result') targets.delete(data.callId);
       if (type === 'approval/asked') ids.set(data.callId, data.id);
       if (type === 'approval/decided') {
         const info = decisions.get(data.id);
@@ -59,6 +73,7 @@ export function listenApprovals(ctx, agent, options) {
     }));
     stops.push(ctx.on('approval/request', async (req, next) => {
       if (req.agent !== agent) return next();
+      if (withdrawal.signal.aborted) return 'cancelled';
       if (!live() || readonly() || session.header.origin === 'subagent') return 'rejected';
       const report = reports.get(req);
       const question = randomUUID();
@@ -72,13 +87,13 @@ export function listenApprovals(ctx, agent, options) {
         ...(report ? { report } : {}) };
       try {
         const label = '允许本次操作';
-        const prompt = [req.toolName, report ? [report.directory, report.filename, report.bytes + ' B', report.digest].join('\n')
+        const prompt = [req.toolName, !report && targets.get(req.callId), report ? [report.directory, report.filename, report.bytes + ' B', report.digest].join('\n')
           : req.reason && '外部说明 / Untrusted reason\n' + req.reason, req.callId, options.cwd].filter(Boolean);
         const result = await bridgeQuestion(dir, attempt, {
           agent, signal: stop, questions: [{ id: 'decision', header: 'DSH 原生审批', question: prompt.join('\n'),
             options: [label, '拒绝本次操作', '取消本次操作'].map(label => ({ label })), multiSelect: false }],
         }, metadata, question);
-        if (!live() || readonly() || approvalPolicy(ctx, agent) === 'never') return 'cancelled';
+        if (stop.aborted || !live() || readonly() || approvalPolicy(ctx, agent) === 'never') return 'cancelled';
         const choice = result.answers[0].selected[0];
         return choice === label ? 'allowed-once' : choice === '拒绝本次操作' ? 'rejected' : 'cancelled';
       } catch {
@@ -126,7 +141,8 @@ export function listenApprovals(ctx, agent, options) {
         if (!live() || !report.question || stop.aborted || sandbox() !== 'workspace-write' ||
             approvalPolicy(ctx, agent) !== 'ask') return 'Approval no longer valid.';
         const qid = report.question;
-        await write('execute-' + qid, {question_id:qid, native_id:report.id, call_id:exec.callId, digest:report.digest});
+        await write('execute-' + qid, {question_id:qid, native_id:report.id, call_id:exec.callId,
+          directory:report.directory, filename:report.filename, bytes:report.bytes, digest:report.digest});
         const response = join(dir, 'report-' + qid + '.json');
         try {
           for (let i = 0; live() && i < 150; i++) {

@@ -1946,7 +1946,8 @@ const { transformSync } = require('esbuild');
 const source = fs.readFileSync('app.ts', 'utf8');
 const start = source.indexOf('function esc(');
 const end = source.indexOf('function applyIncoming(');
-const { code } = transformSync(source.slice(start, end), { loader: 'ts' });
+const historyView = source.slice(source.indexOf('const nativeHistory ='),source.indexOf('async function readNativePage('));
+const { code } = transformSync(source.slice(start, end)+historyView, { loader: 'ts' });
 const languageModule = require('esbuild').buildSync({entryPoints:['language.ts'], bundle:true,
   format:'iife', globalName:'languageModule', write:false}).outputFiles[0].text;
 const syntax = require('esbuild').buildSync({entryPoints:['highlighting.ts'], bundle:true,

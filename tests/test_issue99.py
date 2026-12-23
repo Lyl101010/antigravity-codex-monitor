@@ -1,0 +1,269 @@
+"""Attempt, approval revision, host identity and filesystem invariants."""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import threading
+import json
+from pathlib import Path
+import sqlite3
+import unittest
+import uuid
+from unittest.mock import patch
+
+import test_v284
+from native_approvals import accept_event, answer_event
+import dsh_approvals as a
+import dsh_receipts
+import event_followup
+import report_writer
+import routing
+import run_models
+
+
+class Approvals(unittest.TestCase):
+    def setUp(self):
+        test_v284.LocalProfile.setUp(self)
+        self.job=dict(id="job",attempt_id="try",conversation="room")
+        self.root=self.home/"报告"
+        self.root.mkdir()
+        with routing.connection(True) as db:
+            db.execute("""INSERT INTO jobs(id,conversation,executor,mode,status,attempt_id,cwd,native_session_id,
+                       prompt,effort,resume,created,started,updated)
+                       VALUES ('job','room','dsh','write','running','try',?,'session-A','test','high','',1,1,1)""",
+                       (str(self.cwd),))
+            event_followup.install_schema(db)
+            db.execute("INSERT INTO event_watches(dispatch,owner) VALUES('job','room')")
+        mock=patch.object(routing,'reap_interrupted')
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def grant(self,scope="session",action="grant",count=1,size=65536):
+        with patch.object(a,'select_directory',return_value=str(self.root)),patch.object(dsh_receipts,'confirm'):
+            row=a.control("room",dict(action=action,scope=scope,sid='session-A',operation="create_text_report",
+                                      minutes=30,count=count,max_bytes=size))
+        return row['grants'][0]
+
+    def ask(self,name='report.md',text='hello 🌿',tool="create_text_report"):
+        self.qid=str(uuid.uuid4())
+        report=dict(directory=str(self.root),filename=name,text=text,bytes=len(text.encode()),
+                    digest=hashlib.sha256(text.encode()).hexdigest())
+        native=dict(native_id=self.qid,tool=tool,call_id=self.qid,policy="ask",sandbox="workspace-write",
+                    report=report,expires=routing.now_ms()+300000)
+        req=dict(question_id=self.qid,attempt_id="try",session_id="session-A",approval=True,native=native,
+                 questions=[dict(id="decision",question="Create report?",options=[dict(label=x) for x in a.LABELS.values()])])
+        self.report=a.register(self.job,req)
+        self.request=dict(call_id=self.qid,native_id=self.qid,
+                          **{k:report[k] for k in ('directory','filename','bytes','digest')})
+        return self.row()
+
+    def row(self):
+        with routing.connection() as db:
+            return db.execute("SELECT * FROM dsh_decisions WHERE qid=?",(self.qid,)).fetchone()
+
+    def propose(self,choice="allow"):
+        row=accept_event("room")
+        answer_event(row,choice)
+        a.consider(self.qid)
+
+    def human(self,choice="deny",revision=1,attempt="try",owner="room",reply="reply"):
+        return routing.submit_question_reply(owner,"job",self.qid,reply,{"decision":[a.LABELS[choice]]},
+                 attempt_id=attempt,dsh_approval=True,expected_question_revision=revision)
+
+    def test_no_grant_wrong_attempt_wrong_owner_or_tool(self):
+        self.assertIsNone(self.ask()['nonce'])
+        for args in (dict(attempt="old"),dict(owner="wrong"),dict(revision=2)):
+            with self.assertRaises(ValueError):
+                self.human(**args)
+        with self.assertRaises(ValueError):
+            routing.submit_question_reply("room","job",self.qid,"a",{"decision":["允许本次操作"]},origin="agent")
+        self.human()
+        self.assertEqual(self.human()['reply_id'],'reply')
+        self.assertEqual(self.row()["choice"],"deny")
+        self.grant()
+        self.assertIsNone(self.ask(tool='write')["nonce"])
+        self.assertIsNone(self.ask(tool='shell')["nonce"])
+
+    def test_confirmation_declined_and_read_only_never_grant(self):
+        with patch.object(a,"select_directory",return_value=str(self.root)),patch.object(
+                dsh_receipts,'confirm',side_effect=ValueError("declined")),self.assertRaises(ValueError):
+            a.control('room',dict(action='grant',scope='global',minutes=1,count=1,max_bytes=100,operation='create_text_report'))
+        self.assertFalse(a.control("room",dict(action="inspect"))['grants'])
+        self.grant(scope='global')
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET mode='read-only'")
+        self.assertIsNone(self.ask()['nonce'])
+        with self.assertRaises(ValueError):
+            self.human('allow')
+
+    def test_coverage_limits_and_local_prohibition(self):
+        self.grant(scope='global')
+        self.grant(scope='chat',size=4)
+        self.assertIsNone(self.ask()['nonce'])
+        self.assertTrue(self.ask(text='yes')['nonce'])
+        self.grant(action='block')
+        self.assertIsNone(self.ask(text='yes')['nonce'])
+        self.assertFalse(a.control('other',dict(action='inspect'))['audit'])
+
+    def test_only_original_system_message_and_proposal(self):
+        self.grant()
+        self.ask()
+        row=accept_event("room")
+        answer_event(row,"allow","other")
+        a.consider(self.qid)
+        self.assertIsNone(self.row()['choice'])
+        answer_event(row,"allow")
+        path=run_models.transcript_paths('room')[0]
+        saved=path.read_text(encoding='utf8')
+        for wrong in (saved.replace("SYSTEM_MESSAGE","USER_INPUT"),saved.replace("allow","deny"),
+                      saved+json.dumps(dict(type='USER_INPUT',content='a new turn'))):
+            path.write_text(wrong,encoding='utf8')
+            a.consider(self.qid)
+            self.assertIsNone(self.row()['choice'])
+        path.write_text(saved,encoding='utf8')
+        a.consider(self.qid)
+        self.assertEqual(self.row()['choice'],'allow')
+
+    def test_human_takes_over_and_closes_offer(self):
+        self.grant()
+        self.ask()
+        row=accept_event("room")
+        answer_event(row,'allow')
+        a.control('room',dict(action="take",qid=self.qid,attempt='try'))
+        a.consider(self.qid)
+        self.assertIsNone(self.row()['choice'])
+        with self.assertRaises(ValueError):
+            self.human()
+        self.human(revision=2)
+        self.assertEqual(self.row()['actor'],'user')
+
+    def test_single_use_and_rollback(self):
+        self.grant()
+        self.ask()
+        self.propose()
+        self.assertEqual(self.row()['choice'],'allow')
+        a.native_decision(self.qid,'allowed-once')
+        self.assertIn('Created',a.consume(self.qid,self.report,self.request))
+        (self.root/'report.md').unlink()
+        self.assertNotIn('Created',a.consume(self.qid,self.report,self.request))
+        self.assertFalse(list(self.root.iterdir()))
+        self.assertIsNone(self.ask()['nonce'])
+        self.grant()
+        self.assertEqual(a.approval_status()['remaining'],1)
+        a.revoke_profile()
+        self.assertEqual(a.approval_status()['remaining'],0)
+        self.assertIsNone(self.ask()['nonce'])
+
+    def test_last_quota_race_and_takeover(self):
+        self.grant(count=1)
+        proposals={}
+        for index in range(2):
+            row=self.ask(name=f"report-{index}.md")
+            vote=dict(nonce=row['nonce'],decision='allow',reason='Approval')
+            proposals[self.qid]=vote
+            with routing.connection(True) as db:
+                db.execute("UPDATE dsh_decisions SET event_id=? WHERE qid=?",(self.qid,self.qid))
+                db.execute("INSERT INTO event_confirmations VALUES(?,?)",(self.qid,'job'))
+                db.execute("INSERT INTO dsh_proposals VALUES(?,?,?)",
+                           (self.qid,a.vote_key(vote),routing.now_ms()))
+        gate=threading.Barrier(2,timeout=8)
+        def simultaneous_answers(row):
+            gate.wait()
+            return proposals[row['qid']]
+        # Both offers see an available use, then try to reserve it together.
+        with patch.object(a,'host_answer',side_effect=simultaneous_answers),ThreadPoolExecutor(2) as pool:
+            list(pool.map(a.consider,proposals))
+        with routing.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM dsh_decisions WHERE actor='agent'").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM dsh_decisions WHERE nonce IS NULL AND choice IS NULL").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT remaining FROM dsh_grants").fetchone()[0],0)
+
+    def test_scope_expiry_owner_isolation_and_audit_filters(self):
+        grant=self.grant()
+        self.assertTrue(self.ask()['nonce'])
+        with self.assertRaises(ValueError):
+            a.control("other",dict(action="revoke",id=grant["id"],revision=grant["revision"]))
+        self.assertTrue(a.control("room",dict(action="inspect",filter_sid="session-A",filter_grant=grant["id"]))["audit"])
+        self.assertFalse(a.control("room",dict(action="inspect",filter_sid="not-this-session"))["audit"])
+        with routing.connection(True) as db:
+            db.execute("UPDATE dsh_grants SET expires=?", (routing.now_ms()-1,))
+        a.consider(self.qid)
+        self.assertIsNone(self.row()['nonce'])
+        self.assertIsNone(self.ask()['nonce'])
+        self.grant()
+        self.root=self.home/'different'
+        self.root.mkdir()
+        self.assertIsNone(self.ask()['nonce'])
+
+    def test_request_identity_before_execution(self):
+        self.grant()
+        self.ask()
+        self.propose()
+        a.native_decision(self.qid,"allowed-once")
+        for field in self.request:
+            with self.subTest(field=field):
+                changed=dict(self.request)
+                changed[field]="different"
+                self.assertNotIn("Created",a.consume(self.qid,self.report,changed))
+                self.assertFalse(list(self.root.iterdir()))
+
+    def test_revocation_before_execution(self):
+        grant=self.grant()
+        self.ask()
+        self.propose()
+        a.native_decision(self.qid,"allowed-once")
+        a.control("room",dict(action='revoke',id=grant["id"],revision=grant['revision']))
+        self.assertNotIn("Created",a.consume(self.qid,self.report,self.request))
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_return_to_user_on_timeout_or_explicit_handback(self):
+        self.grant()
+        self.ask()
+        self.propose('hand_back')
+        self.assertIsNone(self.row()['nonce'])
+        self.assertIsNone(self.row()['choice'])
+        self.human("cancel",revision=2)
+        self.ask()
+        with routing.connection(True) as db:
+            db.execute("UPDATE dsh_decisions SET deadline=0")
+        a.consider(self.qid)
+        self.assertIsNone(self.row()['nonce'])
+        self.assertIsNone(self.row()['choice'])
+
+    def test_interrupted_action_and_unwritable_audit(self):
+        self.grant()
+        self.ask()
+        self.propose()
+        a.native_decision(self.qid,"allowed-once")
+        with patch.object(a,'audit',side_effect=sqlite3.OperationalError),self.assertRaises(sqlite3.OperationalError):
+            a.consume(self.qid,self.report,self.request)
+        self.assertFalse(any(self.root.iterdir()))
+        with patch.object(report_writer,'create_report',side_effect=RuntimeError),self.assertRaises(RuntimeError):
+            a.consume(self.qid,self.report,self.request)
+        self.assertEqual(a.approval_status()['unknown'],1)
+        self.assertNotIn("Created",a.consume(self.qid,self.report,self.request))
+
+    def test_root_replacement_traversal_conflict_changed_contents(self):
+        self.grant()
+        for filename in ('../a.txt','C:\\\\p.txt','existing.json','test.txt:ads','NUL.txt'):
+            self.assertIsNone(self.ask(name=filename)['nonce'])
+        self.ask()
+        metadata=json.loads(self.row()['action'])
+        with self.assertRaises(ValueError):
+            report_writer.create_report(dict(self.report,text='changed'),metadata)
+        (self.root/'report.md').write_bytes(b'existing')
+        with self.assertRaises(FileExistsError):
+            report_writer.create_report(self.report,metadata)
+        self.assertEqual((self.root/'report.md').read_bytes(),b'existing')
+        self.root.rename(self.home/'original')
+        self.root.mkdir()
+        with self.assertRaises(ValueError):
+            report_writer.create_report(self.report,metadata)
+        self.assertFalse(any(self.root.iterdir()))
+
+    def test_moved_workspace_and_revoked_request(self):
+        self.grant()
+        self.assertTrue(self.ask()['nonce'])
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET cwd=?",(str(self.home),))
+        a.consider(self.qid)
+        self.assertIsNone(self.row()['nonce'])
+        self.assertIsNone(self.ask()['nonce'])

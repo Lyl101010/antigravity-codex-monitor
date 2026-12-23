@@ -1,0 +1,252 @@
+"""Isolated inbox tests, including the previous schemas and failure boundaries."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import unittest
+from unittest.mock import patch
+
+import test_session_automation as base
+import dsh_alerts as alerts
+import dsh_automation as auto
+import dsh_upgrade as upgrade
+import dsh_notices as notices
+import event_followup as events
+import followup_hook
+import routing
+
+
+class Notices(unittest.TestCase):
+    setUp=base.SessionDelivery.setUp
+    add_job=base.SessionDelivery.add_job
+    set_host=base.SessionDelivery.set_host
+    journal_entries=base.SessionDelivery.journal_entries
+    notice=base.SessionDelivery.notice
+    send=base.SessionDelivery.send
+    change=base.SessionDelivery.change
+
+    def payload(self,i,size):
+        body=('🌧中\n'*(size//3+1))[:size-1]+'尾'
+        self.notice(i,body=body[:4000],length=len(body))
+        if size>4000:
+            with auto.ledger(True) as db:
+                db.executemany("INSERT INTO notice_payloads VALUES(?,?,?)",
+                    [(f'{i:032x}',k//4000,body[k:k+4000]) for k in range(0,size,4000)])
+        return body
+
+    def test_unicode_roundtrip_and_owner(self):
+        self.change('chat','allow')
+        for i,size in enumerate([999,1000,1001,3999,4000,4001,16000,16001],1):
+            body=self.payload(i,size)
+            page=dict(operation='notice_page',id=f'{i:032x}',page=0)
+            with self.assertRaises(ValueError):
+                auto.dsh_notices.page('other-chat',page['id'],0)
+            text=''.join(auto.control(self.owner,dict(page,page=p))['message'] for p in range((size+3999)//4000))
+            self.assertEqual(body,text)
+        self.send()
+        items=json.loads((self.brain/self.owner/f'monitor-alert-{1:032x}.json').read_bytes())['notices']
+        self.assertEqual(len(items),8)
+        for row in items:
+            self.assertEqual(row['truncated'], row['length']>4000)
+            self.assertEqual(len(row['message']),min(4000,row['length']))
+            if row['truncated']:
+                body=(self.brain/self.owner/row['message_file']).read_bytes().decode()
+                self.assertEqual(len(body),row['length'])
+                self.assertTrue(body.endswith('尾'))
+
+    def test_payload_error_isolated_and_cancelled(self):
+        self.change('chat','allow')
+        self.payload(1,4600)
+        self.payload(2,4700)
+        initial=followup_hook.save_text
+        def fail(path,text):
+            if path.name==f'monitor-alert-{1:032x}-full.txt':
+                raise OSError('full')
+            return initial(path,text)
+        with patch.object(followup_hook,'save_text',side_effect=fail):
+            self.send()
+        rows=sorted(auto.panel(self.owner)['notices'],key=lambda x:x['id'])
+        self.assertEqual([(r['state'],r['problem']) for r in rows],[('queued','attachment_unavailable'),('delivered',None)])
+        auto.control(self.owner,dict(operation='cancel',id=rows[0]['id']))
+        with auto.ledger() as db:
+            self.assertFalse(db.execute('SELECT 1 FROM notice_payloads WHERE id=?',(rows[0]['id'],)).fetchone())
+            self.assertEqual(db.execute("SELECT body FROM notices WHERE state='cancelled'").fetchone()[0],'')
+
+    def test_no_partial_staging_after_revocation_or_busy(self):
+        self.change('chat','allow')
+        self.payload(1,8001)
+        original=followup_hook.save
+        def stage(path,data):
+            original(path,data)
+            self.set_host('CASCADE_RUN_STATUS_RUNNING')
+        with patch.object(followup_hook,'save',side_effect=stage):
+            self.send()
+        self.assertFalse(list((self.brain/self.owner).glob('monitor-alert-*')))
+        self.set_host('CASCADE_RUN_STATUS_IDLE')
+        def revoke(path,data):
+            original(path,data)
+            self.change('chat','deny')
+        with patch.object(followup_hook,'save',side_effect=revoke):
+            self.send()
+        self.assertFalse(list((self.brain/self.owner).glob('monitor-alert-*')))
+        self.assertFalse(self.journal_entries())
+        with auto.ledger() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM notice_payloads').fetchone()[0],0)
+
+    def test_bytes_and_unknown_send(self):
+        self.change('chat','allow')
+        for i in range(31):
+            self.notice(i,body='🌧'*4000)
+        self.send()
+        path=next((self.brain/self.owner).glob('monitor-alert-*.json'))
+        self.assertLessEqual(path.stat().st_size,256*1024)
+        self.assertLess(len(json.loads(path.read_bytes())['notices']),30)
+        with patch.object(events,'send_agentapi',side_effect=OSError()) as send:
+            self.send()
+            self.send()
+            self.assertEqual(send.call_count,1)
+        self.assertTrue(any(r['state']=='uncertain' for r in auto.panel(self.owner)['notices']))
+
+    def test_sensitive_suffix_and_normalization(self):
+        self.assertEqual(alerts.clean('中 \r\n 🌧  '),'中 \n 🌧')
+        for bad in ['\0','\u202e','sk-abcd1234','password=bad','Bearer token','https://test/?k=23','\ud800']:
+            with self.assertRaises(ValueError):
+                alerts.clean('🌧'*3996+bad)
+
+    def test_upgrade_old_notices_and_grants_idempotent(self):
+        with auto.ledger(True) as db:
+            db.execute("DELETE FROM metadata WHERE key='notice_version'")
+            db.executescript("""DROP TABLE notices; DROP TABLE settings;
+              CREATE TABLE settings(scope TEXT PRIMARY KEY,choice TEXT,response TEXT,rev INTEGER);
+              CREATE TABLE notices(id TEXT PRIMARY KEY,sid TEXT,owner TEXT,stamp TEXT,source TEXT UNIQUE,
+                severity TEXT,body TEXT,fault TEXT,state TEXT,created INTEGER,repeats INTEGER DEFAULT 0,
+                attempted INTEGER,delivered INTEGER,batch TEXT,response TEXT,resolved INTEGER DEFAULT 0);
+              INSERT INTO settings VALUES('global','inherit','supervise',4);""")
+            for i,state in enumerate(['sending','queued','delivered','merged','recorded','expired','limited']):
+                db.execute("""INSERT INTO notices(id,sid,owner,stamp,source,severity,body,state,created,response)
+                            VALUES(?,?,?,'4.0.0',?,'warning','historical',?,1,'once')""",
+                           (f'{i:032x}',self.sid,self.owner,str(i),state))
+        for _ in range(2):
+            with auto.ledger(True) as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM notices').fetchone()[0],7)
+                self.assertEqual(db.execute("SELECT state FROM notices WHERE source='0'").fetchone()[0],'uncertain')
+                self.assertFalse(auto.policy(db,self.owner,self.sid)['allowed'])
+                self.assertNotIn('severity',[r[1] for r in db.execute('PRAGMA table_info(notices)')])
+                self.assertNotIn('response',[r[1] for r in db.execute('PRAGMA table_info(settings)')])
+        self.send()
+        self.send()
+        self.assertEqual(len(self.journal_entries()),1)
+
+    def test_prepare_waits_for_stop_and_migrates_valid_one_shots_once(self):
+        wid='a'*32
+        with routing.connection(True) as db:
+            db.executescript("""CREATE TABLE monitor_watch(id TEXT PRIMARY KEY,owner TEXT,revision INTEGER,
+                state TEXT,host TEXT,targets TEXT,minutes INTEGER,expires INTEGER,session TEXT,task TEXT,
+                started INTEGER,applied INTEGER,command TEXT,next INTEGER);
+                CREATE TABLE monitor_alert(id TEXT PRIMARY KEY,dispatch TEXT,source TEXT,attempt TEXT,
+                session TEXT,watch TEXT,generation INTEGER,state TEXT,created INTEGER,repeats INTEGER,
+                attempted INTEGER,delivered INTEGER,body TEXT,fault TEXT);
+                UPDATE jobs SET native_session_id='session-native' WHERE id='first';""")
+            db.execute("""INSERT INTO monitor_watch VALUES(?,?,1,'active','sdk','["first"]',5,?,?,
+                'schedule-old',1,1,'create',NULL)""",(wid,self.owner,routing.now_ms()+3600000,self.sid))
+            for i,state in enumerate(('queued','sending','delivered','expired','limited')):
+                db.execute("""INSERT INTO monitor_alert VALUES(?,'first',?,'try',?,NULL,NULL,?,1,0,NULL,NULL,'hello','fault')""",
+                           (f'{i:032x}',str(i),self.sid,state))
+        with self.assertRaisesRegex(ValueError,'acknowledge'):
+            upgrade.prepare(self.root,timeout=0)
+        with routing.connection(True) as db:
+            self.assertEqual(db.execute('SELECT command FROM monitor_watch').fetchone()[0],'stop')
+            db.execute("UPDATE monitor_watch SET applied=revision,state='stopped'")
+        for _ in range(2):
+            upgrade.prepare(self.root)
+            upgrade.tick()
+        self.assertEqual(len(upgrade.panel(self.owner)),1)
+        self.assertEqual(upgrade.panel(self.owner)[0]['state'],'draft')
+        self.assertFalse(upgrade.panel('other'))
+        with patch.object(events,'available',return_value=True),patch('dsh_receipts.confirm',side_effect=ValueError('declined')):
+            with self.assertRaisesRegex(ValueError,'declined'):
+                upgrade.convert(self.owner,dict(id=wid,revision=1))
+        self.assertEqual(upgrade.panel(self.owner)[0]['state'],'draft')
+        with patch('dsh_receipts.confirm'):
+            fields=dict(operation='edit_draft',id=wid,revision=1,minutes=10,keep=[0],review='Check missing data')
+            with self.assertRaises(ValueError):
+                auto.control(self.owner,dict(fields,keep=[1]))
+            with self.assertRaises(ValueError):
+                auto.control(self.owner,dict(fields,minutes=1))
+            item=auto.control(self.owner,fields)['migrations'][0]
+            self.assertEqual((item['state'],item['revision'],item['minutes']),('draft',2,10))
+        self.send()
+        self.send()
+        self.assertEqual(len(self.journal_entries()),1)
+        self.assertCountEqual([r['state'] for r in auto.panel(self.owner)['notices']],['delivered','uncertain'])
+
+    def probe(self,mode):
+        node=shutil.which('node')
+        if not node or subprocess.run([node,'-e',"require('node:sqlite')"],capture_output=True).returncode:
+            self.skipTest('requires Node with node:sqlite')
+        subprocess.run([node,str(Path(__file__).with_name('dsh-notice-turns.mjs')),str(self.root),mode],
+                       env={**os.environ,'DSH_HOME':str(self.root)},check=True,timeout=20)
+
+    def test_mixed_occurrence_and_one_turn_silent_dispatch(self):
+        with routing.connection(True) as db:
+            with patch.object(events,'register_in_transaction',return_value=True):
+                alerts.bind(db,self.owner,'first',dict(receipt='silent',notify='session',_grant=('turn','0.0.0')))
+            self.assertTrue(alerts.suppress(db,dict(executor='dsh',dispatch_id='first',status='completed',
+                interaction_state='completed',final_message='ready'),'ok'))
+        host=dict(automation=2,instance='fixture')
+        body=dict(session=self.sid,request='dispatch',attempt='try')
+        job=dict(id='first',conversation=self.owner,attempt_id='try')
+        with patch('dsh_native.connect'):
+            auto.prepare(job,body,host)
+        self.probe('mixed')
+        self.set_host('CASCADE_RUN_STATUS_RUNNING')
+        self.send()
+        self.assertFalse(self.journal_entries())
+        self.set_host('CASCADE_RUN_STATUS_IDLE')
+        self.send()
+        self.send()
+        self.assertEqual(len(self.journal_entries()),1)
+        retry=dict(session=self.sid,request='replacement',attempt='new')
+        with patch('dsh_native.connect'):
+            auto.prepare(dict(job,attempt_id='new'),retry,host)
+        with auto.ledger() as db:
+            t=db.execute("SELECT * FROM tickets WHERE request='replacement'").fetchone()
+            self.assertEqual(t['mode'],'off')
+            self.assertFalse(auto.policy(db,self.owner,self.sid)['allowed'])
+
+    def test_direct_cross_host_permissions_and_content_dedupe(self):
+        self.probe('direct')
+        self.send()
+        self.assertEqual(len(self.journal_entries()),1)
+        with auto.ledger() as db:
+            counts=dict(db.execute('SELECT state,count(*) FROM notices GROUP BY state'))
+            self.assertEqual(counts,dict(recorded=1,delivered=1,revoked=6))
+            self.assertFalse(db.execute('SELECT 1 FROM notice_payloads').fetchone())
+
+    def test_rollback_reupgrade_preserves_text_and_receipts_without_grants(self):
+        self.change('chat','allow')
+        self.payload(1,16001)
+        with self.assertRaisesRegex(ValueError,'Deliver or cancel'):
+            with auto.ledger(True) as db:
+                notices.prepare_rollback(db)
+        self.send()
+        for n in range(2):
+            with auto.ledger(True) as db:
+                db.execute("INSERT INTO metadata VALUES('rollback','1')")
+                notices.prepare_rollback(db)
+            self.assertFalse(auto.owners())
+            with auto.ledger(True) as db:
+                row=db.execute('SELECT * FROM settings').fetchone()
+                self.assertEqual((row['choice'],row['response']),('deny','diagnose'))
+                self.assertEqual(db.execute("SELECT state FROM notices WHERE source='call1'").fetchone()[0],'delivered')
+                db.execute("""INSERT INTO notices(id,sid,owner,source,severity,body,state,created,response)
+                          VALUES(?,?,?,?, 'info','downgrade','recorded',1,'diagnose')""",
+                          (f'{n+2:032x}',self.sid,self.owner,'in-between'+str(n)))
+                db.execute("DELETE FROM metadata WHERE key='rollback'")
+                notices.install(db)
+                self.assertFalse(auto.policy(db,self.owner,self.sid)['allowed'])
+                self.assertEqual(db.execute("SELECT count(*) FROM notices").fetchone()[0],2+n)
+            self.assertEqual(notices.page(self.owner,f'{1:032x}',4)['message'],'尾')
+            self.send()
+            self.assertEqual(len(self.journal_entries()),1)

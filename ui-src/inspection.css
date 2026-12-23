@@ -139,7 +139,9 @@
 #inspection-dialog .iw-session details{margin-top:7px;border:none;padding-bottom:0}
 #inspection-dialog .iw-session summary{font-weight:550;color:var(--iw-accent)}
 #inspection-dialog .iw-session label{display:block;margin-top:10px}
-#inspection-dialog .iw-session textarea{display:block;width:100%;margin-block:5px;min-height:72px;resize:vertical;background:var(--canvas);font:inherit;color:inherit;border:1px solid var(--border);border-radius:8px;padding:8px}
+#inspection-dialog .iw-session input[type=number]{display:block;box-sizing:border-box;max-width:100%;margin:5px 0;padding:6px;background:var(--canvas);color:inherit;border:1px solid var(--border);border-radius:8px}
+#inspection-dialog .iw-session input[type=checkbox]{margin-right:7px;vertical-align:middle}
+#inspection-dialog .iw-session textarea{box-sizing:border-box;display:block;width:100%;margin-block:5px;min-height:72px;resize:vertical;background:var(--canvas);font:inherit;color:inherit;border:1px solid var(--border);border-radius:8px;padding:8px}
 #inspection-dialog :is([data-operation=schedule-delete],[data-operation=cancel-notice]){color:var(--crimson)}
 @media(prefers-reduced-motion:no-preference){
   #inspection-dialog :is(.iw-disclosure,.iw-help)>summary::after{transition:transform .16s}

@@ -46,10 +46,19 @@ async function run(){
     policy={choices:['inherit','inherit','inherit'],source:'',allowed:false,stamp:'0.0.0'};
     plan={kind:'new_once',host:'sdk',history:[{host:'sdk',native:'schedule-1',state:'current',modified:'2026-12-23T01:00:00Z'}],id:'schedule-1',title:'<img src=invalid>'+'a'.repeat(150),prompt:'test',rule:'RRULE:COUNT=5',status:'active',modified:'version1'};
     automation={policy,sessions:[{sid:'session-a',host:'sdk',preset:'ptc',tools:'program',online:true,policy,plans:[plan],pending:['attempt']}],
+      migrations:[{id:'legacy',state:'draft',host:'sdk',revision:1,minutes:5,expires:Date.now()+360000,
+        targets:['owned'],logs:['very-long-log-path'.repeat(15)],review:'<img src=invalid>'}],
       notices:[{id:'n',state:'queued',body:'<img src=invalid>',created:Date.now(),repeats:0,sid:'session-a'}]};
     state.language=language;push();await wait(80);
     await until(()=>doc().documentElement.lang===language,'language');
     await hit('#more-btn');await hit('#inspection-entry');await hit(op('schedules'));
+    await hit('details[data-key=legacy] summary');
+    q('details[data-key=legacy] input[type=number]').value='10';
+    await hit('details[data-key=legacy] input[type=checkbox]');
+    await write('edit-draft','edit_draft');
+    check(writes.at(-1).minutes===10&&writes.at(-1).keep.join(',')==='1','preserve scope');
+    await write('convert','convert');
+    check(writes.at(-1).id==='legacy'&&writes.at(-1).revision===1,'conversion revision');
     await hit('details[data-key=defaults] summary');
     await write('policy-chat','policy');check(writes.at(-1).scope==='chat','chat');
     await write('policy-global','policy');check(writes.at(-1).scope==='global','global');

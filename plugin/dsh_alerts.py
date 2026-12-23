@@ -238,14 +238,18 @@ def suppress(db, receipt, token):
     return True
 
 
+def scan(value):
+    if re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]|'
+                 r'bearer[\s\ufeff]|sk-[a-z0-9_-]{8}|AIza[a-z0-9_-]{10}|-----BEGIN |'
+                 r'(?:token|secret|password|api[_-]?key|密码|密钥)[\s\ufeff]*[:=：]|https?://[^\s\ufeff]+\?',value,re.I):
+        raise ValueError('Remove credentials and sensitive data from the notification.')
+
+
 def clean(value):
     if not isinstance(value,str):
         raise ValueError('Invalid DSH notification.')
     value=value.replace('\r\n','\n').replace('\r','\n')
-    if re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]|'
-                 r'bearer\s|sk-[a-z0-9_-]{8}|AIza[a-z0-9_-]{10}|-----BEGIN |'
-                 r'(?:token|secret|password|api[_-]?key|密码|密钥)\s*[:=：]|https?://\S+\?',value,re.I):
-        raise ValueError('Remove credentials and sensitive data from the notification.')
+    scan(value)
     value=value.strip(' \t\n\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff')
     if not value:
         raise ValueError('Empty DSH notification.')

@@ -7,6 +7,53 @@ from test_audit_panel import PAGE, chromium, exercise_panel
 
 @unittest.skipUnless(chromium(),"requires Chromium")
 class ApprovalUi(unittest.TestCase):
+    def test_human_approval_card_with_countdown(self):
+        prefix = PAGE.split("async function run(){",1)[0].replace('  const name=data.params?.name;',r"""
+  const name=data.params?.name;
+  if(name==='approve_dsh_action'){
+    const a=data.params.arguments;
+    writes.push(a);
+    t.pending_questions=[];
+    return reply(data.id,{reply_receipt:{...a,delivery_state:'accepted'}});
+  }
+""")
+        page=prefix+r"""
+const writes=[];
+async function run(){
+  first.executor=t.executor=state.route_executor='dsh';
+  frame.src='panel.html';
+  await until(()=>q('#chat-feed .round-pair'),'initial panel');
+  const choices=['允许本次操作','拒绝本次操作','取消本次操作'];
+  for(let index=0;index<3;index++){
+    const id='q'+index;
+    state.language=index===1?'en':'zh-CN';
+    frame.style.width=(index===1?1080:320)+'px';
+    t.pending_questions=[{question_id:id,kind:'approval',source:'dsh_question',
+      reply_route:'dsh_bridge',attempt_id:'try',revision:index+1,native:{
+      policy:'ask',sandbox:'workspace-write',expires:Date.now()+300000},
+      questions:[{id:'decision',header:'DSH 原生审批',question:'write <b>request</b>',
+        options:choices.map(label=>({label}))}]}];
+    push();
+    const selector='form[data-native-approval][data-open="true"]';
+    await until(()=>q(selector+' [data-countdown] span')?.textContent,'time left '+id);
+    const form=q(selector),submit=form.querySelector('button[type=submit]');
+    check(!form.querySelector('legend b')&&submit.disabled,'no automatic approval');
+    const button=form.querySelector('[data-choice="'+index+'"]');
+    button.scrollIntoView({block:'center',behavior:'instant'});
+    const r=button.getBoundingClientRect();
+    check(r.width>0&&r.left>=0&&r.right<=frame.clientWidth+.5,'choice visible');
+    button.click();submit.click();submit.click();
+    await until(()=>writes.length===index+1,'single submission '+id);
+    const args=writes[index];
+    check(args.attempt_id==='try'&&args.question_id===id&&args.expected_question_revision===index+1&&
+      args.answers.decision.answers[0]===choices[index],'current attempt and decision');
+    push();await wait(100);
+  }
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>"""
+        self.assertEqual(exercise_panel(Path(__file__).resolve().parents[1]/'plugin/ui/app.html',page), "passed")
+
     def test_delegate_take_over_revoke(self):
         self.maxDiff=None
         prefix = PAGE.split("async function run(){",1)[0].replace('  const name=data.params?.name;',r"""

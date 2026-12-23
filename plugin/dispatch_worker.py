@@ -187,6 +187,8 @@ def project_event(trace, record, stamp, *, detect_final=True):
             marker = re.search(r"(?:^|\n)\[exit code: (-?\d+)\]\s*$", output)
             code = int(marker[1]) if marker else None
         failed = record.get("status") == "error"
+        if trace.get("dsh_permission")=="read-only" and 'Read-only dispatch. After user authorization, re-dispatch with mode="write"' in output:
+            trace["dsh_read_only_hint"] = 'Read-only dispatch. After user authorization, re-dispatch with mode="write".'
         event.update(output=output or str((record.get("error") or {}).get("code", "")), exit_code=code,
                      phase="error" if failed else "returned", duration_s=round((stamp-event["started_ms"])/1000, 1))
         pending = trace.get("pending_files", {}).pop(event["call_id"], None)
@@ -195,6 +197,8 @@ def project_event(trace, record, stamp, *, detect_final=True):
             if changes:
                 trace["events"].append({"kind": "file_change", "ts": "", "changes": changes})
                 trace.setdefault("files", []).extend({"path": row["path"], "kind": row["kind"]} for row in changes)
+    elif kind == "monitor_policy" and record.get("sessionId") == trace.get("session_id"):
+        trace.update(dsh_approval_policy=record.get("approvalPolicy","unknown"),dsh_permission=record.get("permission"))
     elif kind == "monitor_goal" and record.get("sessionId") == trace.get("session_id"):
         goal = trace.setdefault("goal", {})
         goal.update({k: record.get(k) for k in ("id","phase","rounds","limit","reason")})
@@ -370,6 +374,8 @@ def run_dsh(job, trace, diagnostics, control=None):
                         trace.update(dsh_agent=record.get("agent"), dsh_permission=record.get("permission"),
                                      dsh_origin=record.get("origin"), dsh_delivery="opened")
                     trace["dsh_approval_policy"] = record.get("approvalPolicy", "unknown")
+                    if record.get("permission"):
+                        trace["dsh_permission"] = record["permission"]
                     publish_session(job, trace, session)
                     if job.get("conversation"):
                         try:

@@ -1143,7 +1143,11 @@ class DispatchTests(unittest.TestCase):
                             args = self.spawn.call_args.args[0]
                             self.assertEqual(args[args.index("--permission-mode") + 1],
                                              "danger-full-access" if expected == "full-access" else expected)
-                            self.assertEqual(args[args.index("--approval-policy") + 1], "never")
+                            if mode=="read-only":
+                                self.assertEqual(args[args.index("--approval-policy") + 1], "never")
+                            else:
+                                # The native preset supplies ask/never, including a user's existing override.
+                                self.assertNotIn("--approval-policy", args)
 
     def test_dsh_stored_auth_only_applies_when_enabled_for_monitor(self):
         job = dict(id="job", prompt="task", cwd=self.cwd, mode="read-only", resume="", effort="medium")

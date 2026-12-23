@@ -47,20 +47,22 @@ def answer_event(row, decision, owner='room'):
     call = dict(type='PLANNER_RESPONSE',source='MODEL',status='DONE',step_index=5,model='fixture',
                 created_at=datetime.now(timezone.utc).isoformat(),tool_calls=[
                 dict(name='call_mcp_tool',args=dict(ToolName=approvals.TOOL,ServerName='antigravity-codex-monitor_monitor',
-                Arguments=json.dumps(dict(nonce=row['nonce'],decision=decision,reason='Fixture request'))))])
+                Arguments=dict(nonce=row['nonce'],decision=decision,reason='Fixture request')))])
     event = dict(conversationId=owner,artifactDirectoryPath=str(logs.parents[1]),toolCall=call['tool_calls'][0])
     with patch.object(event_followup,'host_state',return_value=('active',logs.parents[1])):
         assert approvals.attest(event) == (owner==row['owner'])
     (logs/'transcript_full.jsonl').write_text(json.dumps(msg)+'\n'+json.dumps(call)+'\n',encoding='utf8')
 
 
-def run(host,goal,delegated):
+def run(host,goal,delegated,readonly=False,control=''):
     with ExitStack() as stack:
+        # Keep the DSH session tree short enough for ordinary Windows path limits.
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))).resolve()
         cwd = root/'workspace'
         cwd.mkdir()
-        reports = root/'reports'
-        reports.mkdir()
+        # A DSH writable temp root would not exercise a real outside-workspace target.
+        reports = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            dir=Path(__file__).resolve().parents[2],prefix=".approval-reports-"))).resolve()
         cli=shutil.which('dsh')
         if not cli:
             raise RuntimeError("Set PATH to the DSH installation first.")
@@ -79,7 +81,13 @@ def run(host,goal,delegated):
             profile.mkdir(parents=True)
             dsh_groups.configure_desktop(PLUGIN)
             env = routing.codex_environment()
-            args = dispatch_worker.dsh_command(cwd,env)+['web','--patch',str(profile/'cordis.patch.yml'),
+            executable = dispatch_worker.dsh_command(cwd,env)
+            # Kill the actual web host, including on Windows where npm provides a .cmd wrapper.
+            if os.name=='nt' and cli.lower().endswith('.cmd'):
+                npm = Path(cli).parent.parent/'@deepseek-ai/dsh/lib/bin.js'
+                if npm.is_file():
+                    executable = ['node',str(npm)]
+            args = executable+['web','--patch',str(profile/'cordis.patch.yml'),
                                                         '--no-open','--port','0']
             log = stack.enter_context((root/'desktop.log').open('w+b'))
             proc=subprocess.Popen(args,env=env,cwd=cwd,stdout=log,stderr=log)
@@ -88,16 +96,21 @@ def run(host,goal,delegated):
                 if dsh_native.descriptor() or proc.poll() is not None:
                     break
                 time.sleep(.1)
-            assert dsh_native.descriptor(),(root/'desktop.log').read_text()[-2000:]
+            assert dsh_native.descriptor(),"Desktop bridge did not activate."
         job = dict(id='approvaltest',attempt_id='attempt',conversation='room',cwd=str(cwd),mode='write',
                    effort='medium',resume='',status='running',executor='dsh',started=routing.now_ms(),
                    prompt='Test reports',dsh_options=dict(mode='goal' if goal else 'normal',rounds=1,
                             agent='standard' if host!='headless' else '',permission='workspace-write'))
+        if readonly:
+            job["mode"]='read-only'
+            job["dsh_options"]["permission"]='read-only'
         trace = dict(events=[],workdir=str(cwd))
         with routing.connection(True) as db:
             db.execute("""INSERT INTO jobs(id,attempt_id,conversation,cwd,mode,effort,resume,status,executor,created,
                       started,updated,prompt) VALUES(:id,:attempt_id,:conversation,:cwd,:mode,:effort,:resume,
                       :status,:executor,:started,:started,:started,:prompt)""",job)
+            if control:
+                db.execute("INSERT INTO dsh_tasks(id,request) VALUES('approvaltest','{}')")
             if delegated:
                 event_followup.install_schema(db)
                 db.execute("INSERT INTO event_watches(dispatch,owner) VALUES('approvaltest','room')")
@@ -105,7 +118,7 @@ def run(host,goal,delegated):
             with patch.object(approvals,"select_directory",return_value=str(reports)),patch.object(dsh_receipts,'confirm'):
                 approvals.control('room',dict(action='grant',scope='chat',max_bytes=2048,count=2,minutes=3,
                                               operation='create_text_report'))
-        calls=['first','second']
+        calls=['first'] if control else ['first','second']
         choices=['allow','deny']
         def respond(_,r):
             if not r.get('tools') or not calls:
@@ -131,6 +144,14 @@ def run(host,goal,delegated):
                     continue
                 seen.add(qid)
                 choice=choices.pop(0)
+                if control in ('pause','clear'):
+                    import dsh_options
+                    dsh_options.command('room',job['id'],'attempt',trace['goal']['id'],control)
+                    continue
+                if control=='timeout':
+                    continue
+                if control=='cancel':
+                    choice='cancel'
                 if delegated:
                     row=accept_event("room")
                     answer_event(row,choice)
@@ -151,6 +172,22 @@ def run(host,goal,delegated):
         with routing.connection(True) as db:
             approvals.schema(db)
             records=[tuple(r) for r in db.execute("SELECT actor,choice,native,result FROM dsh_decisions ORDER BY asked")]
+        if control:
+            assert not list(reports.iterdir()) and len(records)==1,records
+            assert records[0][2]=='cancelled',records
+            if control in ('pause','clear'):
+                assert trace['goal']['phase']=={'pause':'paused','clear':'cleared'}[control],trace
+            if control=='timeout':
+                assert routing.now_ms()-job['started']>=300000
+                with routing.connection() as db:
+                    assert db.execute("SELECT 1 FROM dsh_audit WHERE detail='timeout'").fetchone()
+            print('PASS',host,control,records,flush=True)
+            return
+        if readonly:
+            assert not records and not list(reports.iterdir()),"Read-only escalation unexpectedly succeeded."
+            assert 're-dispatch with mode=' in str(peer.requests),str(trace)[-1200:]
+            print('PASS',host,'read-only',flush=True)
+            return
         if len(records)!=2 or not (reports/'first.txt').is_file():
             diag.seek(0)
             print('diagnostic',state,records,trace,diag.read()[-2000:])
@@ -168,6 +205,10 @@ def run(host,goal,delegated):
 
 if __name__=='__main__':
     for host in (sys.argv[1:] or ['sdk','headless','desktop']):
+        if host=='sdk':
+            for control in ['pause','clear','cancel']:
+                run(host,True,False,control=control)
+        run(host,True,False,readonly=True)
         for mode in [True,False]:
             for delegated in [False,True]:
                 run(host,mode,delegated)

@@ -67,6 +67,10 @@ export function applyAccess(ctx, session, r) {
   }
   if (!desired && !(ranks.get(effective()) <= limit)) desired = ceiling;
   const fallback = desired === 'read-only' && !presets.names.includes('read-only');
+  // DSH derives 'custom' for workspace-write + never. Keep that explicit
+  // policy on resume. Promotion from a read-only dispatch uses the new preset.
+  const preserveNever = !!(r.session && effective() !== 'read-only' &&
+    ctx.get('approval')?.overrideOf(session) === 'never');
   if (fallback) {
     if (!supportsReadOnly(ctx)) throw Error('DSH cannot verify read-only access');
     if (sandbox.overrideOf(session) !== 'read-only') session.append('sandbox/mode', { mode: 'read-only' });
@@ -74,8 +78,6 @@ export function applyAccess(ctx, session, r) {
     if (approval.overrideOf(session) !== 'never') session.append('approval/policy', { policy: 'never' });
   } else if (desired) {
     if (!(ranks.get(presets.resolve(desired).sandbox) <= limit)) throw Error('DSH sandbox mismatch');
-    const preserveNever = r.session && effective() !== 'read-only' &&
-      ctx.get('approval')?.overrideOf(session) === 'never';
     presets.set(session, desired);
     if (preserveNever && ctx.get('approval').overrideOf(session) !== 'never')
       session.append('approval/policy', {policy:'never'});
@@ -85,7 +87,11 @@ export function applyAccess(ctx, session, r) {
     if (!(actual <= limit)) throw Error('DSH sandbox mismatch');
     if (fallback && (sandbox.overrideOf(session) !== 'read-only' ||
         ctx.get('approval').overrideOf(session) !== 'never')) throw Error('DSH read-only policy mismatch');
-    if (desired && !fallback && presets.current(session) !== desired) throw Error('Permission preset mismatch');
+    if (preserveNever && ctx.get('approval')?.overrideOf(session) !== 'never')
+      throw Error('DSH approval policy changed');
+    if (desired && !fallback && presets.current(session) !== desired &&
+        !(preserveNever && effective() === presets.resolve(desired).sandbox))
+      throw Error('Permission preset mismatch');
     return actual === 0 ? 'read-only' : presets.current(session);
   };
   check();
@@ -462,8 +468,12 @@ export async function runNative(ctx, r, send, signal) {
       await reconcileBinding(agent, wd, r);
     };
     const presets = ctx.get('agentPresets');
-    const agentName = presets.presetForSession(session) ?? presets.defaultId;
-    if (r.agent && r.agent !== agentName) throw Error('DSH preset mismatch');
+    const previousPreset = presets.presetForSession(session) ?? presets.defaultId;
+    const agentName = r.agent || previousPreset;
+    if (agentName !== previousPreset && !(r.monitorResume && r.automationToken && r.action === 'run'
+        && ['standard','ptc'].includes(agentName) && ['standard','ptc'].includes(previousPreset)
+        && agent.status === 'idle' && !agent.inbox?.nextTurn?.length && presets.recompose))
+      throw Error('DSH preset mismatch');
     if (
       r.action !== 'compact' &&
       session.snapshotEvents(0).some((e) => e.type === 'user/message' && e.data.source?.rpcId === r.request)
@@ -641,6 +651,20 @@ export async function runNative(ctx, r, send, signal) {
         if (['request/context', 'assistant/message', 'turn/end'].includes(type)) usage(ctx, session, send);
       }),
     );
+    // The native picker locks after turn one. Use DSH's agent composition
+    // service and durable selection event, restricted to an explicit change
+    // between the two built-in compositions on this idle, bound writer.
+    if (agentName !== previousPreset) {
+      const compose = async name => {
+        const mounted = await presets.recompose(agent.ctx, name);
+        if (mounted.id !== name) throw Error('DSH preset mismatch');
+        session.append('agent-preset/selected', {agentPreset:name});
+        await ctx.get('sessions').flush(session);
+      };
+      stops.push(async () => { if (!own) await compose(previousPreset); });
+      await compose(agentName);
+      checkAccess();
+    }
     const releaseAutomation=await attachAutomation(ctx,agent,r,expected,agentName);
     if(releaseAutomation)stops.push(releaseAutomation);
     const content = [{ type: 'text', text: r.prompt }];

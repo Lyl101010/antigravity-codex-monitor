@@ -27,6 +27,7 @@ def _job(conversation, dispatch_id, db=None, *, page=None):
                 json_extract(trace,'$.goal') AS goal,
                 json_extract(trace,'$.transport_kind') AS dsh_transport,
                 json_extract(trace,'$.dsh_approval_policy') AS dsh_approval_policy,
+                json_extract(trace,'$.dsh_read_only_hint') AS dsh_read_only_hint,
                 json_extract(trace,'$.dsh_request') AS dsh_request,
                 coalesce({registered}json_extract(trace,'$.session_id'),'') AS session_id,
                 {interaction} AS interaction_revision,
@@ -162,6 +163,8 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
                 if latest.get("status") == "running":
                     result.update(can_resume=False, resume_unavailable_reason="DSH session busy")
     if job["executor"] == "dsh":
+        if job["dsh_read_only_hint"]:
+            result["dsh_read_only_hint"]=job["dsh_read_only_hint"]
         result.update(dsh_transport=job["dsh_transport"],dsh_approval_policy=job["dsh_approval_policy"] or "unknown")
         with (nullcontext(db) if db is not None else routing.connection()) as policy_db:
             result.update(routing.dsh_alerts.public(policy_db, dispatch_id))

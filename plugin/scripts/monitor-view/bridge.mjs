@@ -69,6 +69,8 @@ export async function startBridge(ctx, role='desktop') {
       socket.setTimeout(0);
       const action =
         req.action === 'convertSchedule' ? convertSchedule(ctx,role,automation,req).then(data=>send({type:'result',data})) :
+        req.action === 'sessionWriter' ? Promise.resolve().then(()=>send({type:'result',data:{
+          attached:!!ctx.get('agents').get(req.sid),instance}})) :
         req.action === 'schedulePeer' ? automation.peer(req).then(data=>send({type:'result',data})) :
         req.action === 'automationReview' ? automation.review(req).then(data=>send({type:'result',data})) :
         req.action === 'automationEdit' ? automation.edit(req) : req.action === 'models'

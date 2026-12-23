@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS runs(plan TEXT, slot INTEGER, sid TEXT, message TEXT,
   started INTEGER, ended INTEGER, instance TEXT, PRIMARY KEY(plan,slot));
 CREATE INDEX IF NOT EXISTS plan_session ON plans(sid,host);
 CREATE INDEX IF NOT EXISTS runs_message ON runs(sid,message);
+CREATE TABLE IF NOT EXISTS run_inputs(sid TEXT, message TEXT, consumed TEXT, PRIMARY KEY(sid,message));
 CREATE TABLE IF NOT EXISTS deliveries(plan TEXT,slot INTEGER,sid TEXT,message TEXT,created INTEGER,
   PRIMARY KEY(plan,message));
 CREATE TABLE IF NOT EXISTS scheduler_hosts(host TEXT PRIMARY KEY, instance TEXT, pid INTEGER, heartbeat INTEGER, storage TEXT);
@@ -273,6 +274,16 @@ def prepare(job, body, desktop):
             except (OSError,ValueError):
                 if prior['host']=='desktop':
                     role='sdk'
+        if desktop and role=='sdk':
+            # A desktop that opened an SDK session can retain its native writer
+            # after the visible turn ends. Route input there, keeping the plan owner.
+            try:
+                attached=next((r.get('data') for r in dsh_native.desktop_rows(
+                    dict(host=desktop,action='sessionWriter',sid=sid),timeout=5) if r.get('type')=='result'),None)
+                if attached and attached.get('instance')==desktop['instance'] and attached.get('attached'):
+                    role='desktop'
+            except (OSError,ValueError,RuntimeError):
+                pass
     if not (prior or active or explicit or (desktop and desktop.get('automation')==2) or event_followup.host_state(owner)[0]):
         return desktop
     if not prior and sid and not body.get('monitorResume'):
@@ -290,18 +301,27 @@ def prepare(job, body, desktop):
         if evidence and evidence[0]:
             db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", ('observed/'+owner,evidence[1]))
         db.execute('DELETE FROM tickets WHERE expires<?',(routing.now_ms(),))
+        scope = approved['scope'] if approved else 'inherit'
+        if scope=='turn':
+            attempt = job.get('attempt_id')
+            if (not attempt or attempt!=body.get('attempt') or not db.execute(
+                    'INSERT OR IGNORE INTO notice_turns VALUES(?,?,?,?,?,NULL)',
+                    (owner,job['id'],attempt,body['request'],token)).rowcount):
+                # A retry or replacement attempt cannot inherit a one-turn grant.
+                mode,scope='off','inherit'
         db.execute('INSERT INTO tickets VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                    (token,body['request'],sid,owner,role,routing.now_ms()+120000,mode or 'inherit',
-                    approved['scope'] if approved else 'inherit',approved['stamp'] if approved else '',
-                    profile(),host['instance']))
+                    scope,approved['stamp'] if approved else '',profile(),host['instance']))
     body['automationToken']=token
     return host
 
 
 def owners():
     with ledger() as db:
-        return [] if db is None else [r[0] for r in db.execute("""SELECT DISTINCT owner FROM notices
-            WHERE state='sending' OR (state='queued' AND retry<=?)""",(routing.now_ms(),))]
+        if db is None or not db.execute("SELECT 1 FROM metadata WHERE key='notice_version' AND value='2'").fetchone():
+            return []
+        return [r[0] for r in db.execute("""SELECT DISTINCT owner FROM notices
+            WHERE state='sending' OR (state='queued' AND retry<=?) OR problem='legacy_confirmation'""",(routing.now_ms(),))]
 
 
 def panel(owner):
@@ -354,9 +374,12 @@ def control(owner,data):
     if action=='inspect':
         return panel(owner)
     sid=data.get('sid','')
-    if action=='convert':
+    if action in ('convert','edit_draft'):
         import dsh_upgrade
-        dsh_upgrade.convert(owner,data)
+        if action=='edit_draft':
+            dsh_upgrade.edit_draft(owner,data)
+        else:
+            dsh_upgrade.convert(owner,data)
         return panel(owner)
     if action=='notice_page':
         return dsh_notices.page(owner,data.get('id'),data.get('page'))
@@ -534,6 +557,8 @@ def tick():
     if not (root()/'automation.sqlite').is_file():
         return
     with ledger() as db:
+        if db and db.execute("SELECT 1 FROM metadata WHERE key='rollback'").fetchone():
+            return
         migrate=db and not db.execute("SELECT 1 FROM metadata WHERE key='notice_version' AND value='2'").fetchone()
     if migrate:
         with ledger(True):
@@ -563,7 +588,18 @@ def rollback_status():
     with ledger() as db:
         if db is None:
             return dict(plans=[],pending=0,unconfirmed=0,paused=False,approvals=approvals)
-        return dict(approvals=approvals,plans=[dict(r) for r in db.execute("""SELECT id,sid,host,status,modified,due FROM plans
+        inventory = {}
+        existing={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for name,table,fields,where in (
+            ('handoffs','handoffs','sid,source,destination,phase,started',"phase='copying'"),
+            ('replicas','replicas','plan,host,native,modified',"state='retired'"),
+            ('independent','plan_targets','id,kind,original',"kind!='this_session' AND id IN (SELECT id FROM plans WHERE status NOT IN ('deleted','ended'))"),
+            ('occurrences','runs','plan,slot,state',"state IN ('uncertain','running')"),
+            ('conversions','converted_checks','sid,expires,task','1'),
+            ('attachments','notice_payloads','DISTINCT id',"id IN (SELECT id FROM notices WHERE state IN ('queued','sending','uncertain'))"),
+        ):
+            inventory[name]=[dict(r) for r in db.execute(f"SELECT {fields} FROM {table} WHERE {where}")] if table in existing else []
+        return dict(**inventory,approvals=approvals,plans=[dict(r) for r in db.execute("""SELECT id,sid,host,status,modified,due FROM plans
             WHERE status NOT IN ('deleted','ended')""")],
             pending=db.execute("SELECT count(*) FROM notices WHERE state IN ('queued','sending')").fetchone()[0],
             unconfirmed=db.execute("SELECT count(*) FROM creations WHERE task IS NULL").fetchone()[0],
@@ -577,7 +613,10 @@ def prepare_rollback():
         raise ValueError('Wait for dispatches and pause existing watches first.')
     import dsh_approvals
     dsh_approvals.revoke_profile()
-    for task in rollback_status()['plans']:
+    before=rollback_status()
+    if before.get('handoffs') or before.get('replicas') or before.get('occurrences') or before['pending'] or before['unconfirmed']:
+        raise ValueError('Resolve pending transfers, executions and deliveries before rollback.')
+    for task in before['plans']:
         if task['status']=='paused':
             continue
         host=dsh_native.descriptor() if task['host']=='desktop' else resident()
@@ -591,12 +630,13 @@ def prepare_rollback():
         if (db.execute("SELECT 1 FROM plans WHERE status NOT IN ('deleted','ended','paused')").fetchone()
                 or db.execute("SELECT 1 FROM creations WHERE task IS NULL").fetchone()
                 or db.execute("SELECT 1 FROM runs WHERE state IN ('running','uncertain')").fetchone()
-                or db.execute("SELECT 1 FROM notices WHERE state='sending'").fetchone()):
+                or db.execute("SELECT 1 FROM handoffs WHERE phase='copying'").fetchone()
+                or db.execute("SELECT 1 FROM replicas WHERE state='retired'").fetchone()
+                or db.execute("SELECT 1 FROM notices WHERE state IN ('queued','sending')").fetchone()):
             raise ValueError('Resolve pending execution or delivery before rollback.')
         db.execute("INSERT OR REPLACE INTO metadata VALUES('rollback','1')")
         db.execute("DELETE FROM tickets")
-        db.execute("UPDATE settings SET choice='deny',rev=rev+1 WHERE choice='allow'")
-        db.execute("UPDATE notices SET state='revoked' WHERE state='queued'")
+        dsh_notices.prepare_rollback(db)
     for _ in range(45):
         if not sdk_descriptor():
             return rollback_status()
@@ -612,4 +652,5 @@ if __name__=='__main__':
     if action=='enable-host':
         with ledger(True) as db:
             db.execute("DELETE FROM metadata WHERE key='rollback'")
+            dsh_notices.install(db)
     print(json.dumps(prepare_rollback() if action=='pause-and-revoke' else rollback_status(),indent=2))

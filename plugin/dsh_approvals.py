@@ -183,6 +183,16 @@ def match(db, row, *, reserved=False):
     if not grants or any(g['status']!='active' for g in grants):
         return None
     g = grants[0]
+    # New worktrees do not inherit even a chat/global grant for an existing
+    # session. Check the latest binding at authorization and each subsequent one.
+    prior = db.execute("""SELECT trace,cwd FROM jobs WHERE executor='dsh' AND native_session_id=?
+                       AND conversation=? AND created<=? ORDER BY created DESC,rowid DESC LIMIT 1""",
+                       (row['sid'],row['owner'],g['created'])).fetchone()
+    if prior and workspace(prior)!=row['cwd']:
+        return None
+    if db.execute("""SELECT 1 FROM dsh_decisions WHERE sid=? AND grant_id=? AND cwd<>? LIMIT 1""",
+                   (row['sid'],g['id'],row['cwd'])).fetchone():
+        return None
     if (g["expires"]<=routing.now_ms() or g["remaining"]<int(not reserved)
             or g["cwd"] and row["cwd"]!=g["cwd"] or action["directory"]!=g["directory"]
             or action["root_id"]!=g["root_id"] or action["bytes"]>g["max_bytes"]):
@@ -413,7 +423,8 @@ def consider(qid):
 
 
 def human(db,q,selected):
-    if not json.loads(q['payload_json']).get('native'):
+    payload = json.loads(q['payload_json'])
+    if not isinstance(payload,dict) or not payload.get('native'):
         return
     row = db.execute("SELECT * FROM dsh_decisions WHERE qid=?",(q["question_id"],)).fetchone()
     if not row or row['choice'] or not active(db,row):
@@ -438,7 +449,8 @@ def consume(qid,report,request):
         row = db.execute("SELECT * FROM dsh_decisions WHERE qid=?",(qid,)).fetchone()
         if (not row or row["choice"]!='allow' or row["consumed"] or row["native"]!='allowed-once'
                 or request.get('call_id')!=row['call_id'] or request.get('native_id')!=row['native_id']
-                or request.get('digest')!=report['digest'] or not active(db,row)
+                or any(request.get(k)!=report[k] for k in ('directory','filename','bytes','digest'))
+                or not active(db,row)
                 or (row["actor"]=='agent' and not authorized(db,row,True))):
             if row and not row['consumed']:
                 audit(db,row,"write blocked","Approval was revoked or changed.")

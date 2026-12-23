@@ -17,40 +17,92 @@ TABLES = (
     "CREATE INDEX IF NOT EXISTS notice_dedupe ON notices(sid,owner,fault,created)",
     """CREATE TABLE IF NOT EXISTS notice_payloads(
        id TEXT,seq INTEGER,chunk TEXT NOT NULL,PRIMARY KEY(id,seq))""",
+    """CREATE TABLE IF NOT EXISTS notice_turns(
+       owner TEXT,dispatch TEXT,attempt TEXT,request TEXT,token TEXT UNIQUE,consumed INTEGER,
+       PRIMARY KEY(owner,dispatch))""",
+    """CREATE TABLE IF NOT EXISTS notice_merges(
+       child TEXT PRIMARY KEY,parent TEXT)""",
+    "CREATE INDEX IF NOT EXISTS notice_parent ON notice_merges(parent)",
     """CREATE TABLE IF NOT EXISTS notice_failures(
        sid TEXT,owner TEXT,turn TEXT,code TEXT,updated INTEGER,count INTEGER DEFAULT 1,recovered INTEGER,
        PRIMARY KEY(sid,turn,code))""",
     """CREATE TRIGGER IF NOT EXISTS purge_notice AFTER UPDATE OF state ON notices
        WHEN NEW.state IN ('cancelled','revoked') OR (NEW.state='uncertain' AND NEW.body='')
-       BEGIN DELETE FROM notice_payloads WHERE id=NEW.id;
+       BEGIN UPDATE notices SET state=NEW.state,body='',length=0,digest=NULL,permit=''
+       WHERE id IN (SELECT child FROM notice_merges WHERE parent=NEW.id) AND state='merged';
+       DELETE FROM notice_payloads WHERE id IN (SELECT child FROM notice_merges WHERE parent=NEW.id);
+       DELETE FROM notice_payloads WHERE id=NEW.id;
        UPDATE notices SET body='',length=0,digest=NULL,permit='' WHERE id=NEW.id; END""",
 )
 
 
+def prepare_rollback(db):
+    """Export compatible read-only history. Keep chunks and authorization history in place."""
+    if db.execute("SELECT 1 FROM metadata WHERE key='notice_rollback'").fetchone():
+        return
+    if db.execute("SELECT 1 FROM notices WHERE state IN ('queued','sending')").fetchone():
+        raise ValueError('Deliver or cancel queued notices and reconcile pending sends before rollback.')
+    db.execute('ALTER TABLE settings RENAME TO settings_2811')
+    db.execute('ALTER TABLE notices RENAME TO notices_2811')
+    db.execute('DROP INDEX IF EXISTS notices_ready')
+    db.execute('CREATE TABLE settings(scope TEXT PRIMARY KEY,choice TEXT,response TEXT,rev INTEGER)')
+    db.execute("""INSERT INTO settings SELECT scope,CASE choice WHEN 'allow' THEN 'deny' ELSE choice END,
+                   'diagnose',rev+1 FROM settings_2811""")
+    db.execute("""CREATE TABLE notices(id TEXT PRIMARY KEY,sid TEXT,owner TEXT,stamp TEXT,source TEXT UNIQUE,
+                  severity TEXT,body TEXT,fault TEXT,state TEXT,created INTEGER,repeats INTEGER DEFAULT 0,
+                  attempted INTEGER,delivered INTEGER,batch TEXT,response TEXT,resolved INTEGER DEFAULT 0)""")
+    db.execute("""INSERT INTO notices SELECT id,sid,owner,stamp,source,'info',
+                  CASE WHEN length>4000 THEN '[Full text archived in Monitor 2.8.11]' ELSE body END,
+                  fault,state,created,repeats,attempted,delivered,batch,'diagnose',resolved FROM notices_2811""")
+    db.execute("UPDATE notice_turns SET consumed=? WHERE consumed IS NULL",(routing.now_ms(),))
+    db.execute("DELETE FROM metadata WHERE key='notice_version'")
+    db.execute("INSERT INTO metadata VALUES('notice_rollback','1')")
+
+
 def install(db):
+    # This function runs inside the ledger writer transaction. A downgrade
+    # keeps the v2 tables under other names until the explicit re-enable.
     if db.execute("SELECT 1 FROM metadata WHERE key='notice_version' AND value='2'").fetchone():
         return
-    # Run inside the ledger writer transaction. Keep the original data as a rollback archive.
+    restore = db.execute("SELECT 1 FROM metadata WHERE key='notice_rollback'").fetchone()
+    if restore and db.execute("SELECT 1 FROM metadata WHERE key='rollback'").fetchone():
+        return
     old = 'response' in {r[1] for r in db.execute('PRAGMA table_info(settings)')}
+    if restore and not old:
+        raise ValueError('Cannot verify the previous Monitor notification store.')
     if old:
-        db.execute('ALTER TABLE settings RENAME TO settings_2810')
-        db.execute('ALTER TABLE notices RENAME TO notices_2810')
         db.execute('DROP INDEX IF EXISTS notices_ready')
+        # A prior upgrade archive stays untouched across repeated downgrades.
+        for name in ('settings','notices'):
+            db.execute(f'ALTER TABLE {name} RENAME TO {name}_incoming')
+            if restore:
+                db.execute(f'ALTER TABLE {name}_2811 RENAME TO {name}')
+        if restore:
+            db.execute("UPDATE settings SET choice='deny',rev=rev+1 WHERE choice='allow'")
     for sql in TABLES:
         db.execute(sql)
     if old:
-        db.execute('INSERT INTO settings SELECT scope,choice,rev FROM settings_2810')
+        db.execute("""INSERT INTO settings SELECT scope,choice,rev FROM settings_incoming WHERE 1
+                      ON CONFLICT(scope) DO UPDATE SET choice=excluded.choice,rev=excluded.rev
+                      WHERE excluded.rev>=settings.rev""")
         db.execute("""INSERT INTO notices(id,sid,owner,stamp,source,delivery,body,fault,state,created,
-                    repeats,attempted,delivered,batch,permit,resolved,length,outcome)
+                    repeats,attempted,delivered,batch,permit,resolved,length,outcome,problem)
                     SELECT id,sid,owner,stamp,source,CASE state WHEN 'recorded' THEN 'record' ELSE 'wake' END,
                     body,fault,CASE state WHEN 'sending' THEN 'uncertain' ELSE state END,created,repeats,
                     attempted,delivered,batch,CASE response WHEN 'once' THEN 'once/'||source ELSE '' END,
-                    resolved,length(body),CASE WHEN state IN ('recorded','merged') THEN state ELSE 'queued' END
-                    FROM notices_2810""")
+                    resolved,length(body),CASE WHEN state IN ('recorded','merged') THEN state ELSE 'queued' END,
+                    CASE WHEN state='sending' THEN 'legacy_confirmation' END
+                    FROM notices_incoming WHERE 1 ON CONFLICT(source) DO NOTHING""")
+        if db.execute("""SELECT 1 FROM notices_incoming i LEFT JOIN notices n ON i.id=n.id AND i.source=n.source
+                         AND i.owner=n.owner WHERE n.id IS NULL""").fetchone():
+            raise ValueError('Conflicting DSH notification history.')
         for table in ('settings','notices'):
-            if not db.execute(f'SELECT (SELECT count(*) FROM {table})=(SELECT count(*) FROM {table}_2810)').fetchone()[0]:
-                raise ValueError('Incomplete DSH notice upgrade')
+            if restore:
+                db.execute(f'DROP TABLE {table}_incoming')
+            else:
+                db.execute(f'ALTER TABLE {table}_incoming RENAME TO {table}_2810')
         db.execute('DELETE FROM tickets')
+    db.execute("DELETE FROM metadata WHERE key='notice_rollback'")
     db.execute("INSERT OR REPLACE INTO metadata VALUES('notice_version','2')")
 
 
@@ -75,22 +127,43 @@ def prompt(nid):
             "permissions. Do not repeat an action for the same notice ID.")
 
 
-def _payload(db, row):
+def _chunks(db, row):
+    """Validate while streaming into a private temp file, before the atomic replace."""
+    from dsh_alerts import scan
+    url=False
+    tail=''
+    size=0
+    digest=hashlib.sha256(b'"')
+    for seq,chunk in db.execute("SELECT seq,chunk FROM notice_payloads WHERE id=? ORDER BY seq",(row['id'],)):
+        if (seq*4000!=size or not isinstance(chunk,str) or not 0<len(chunk)<=4000 or
+                seq==0 and chunk!=row['body'] or '\r' in chunk):
+            raise ValueError('Incomplete alert attachment.')
+        # Preserve the bounded longest token and any unfinished URL or
+        # whitespace-separated credential label across chunk boundaries.
+        value=tail+chunk
+        scan(value)
+        if url and '?' in re.split(r'[\s\ufeff]',chunk,1)[0]:
+            raise ValueError('Remove sensitive links.')
+        url=bool((url and not re.search(r'[\s\ufeff]',chunk)) or re.search(r'https?://[^\s\ufeff]+\Z',value,re.I))
+        tail=re.sub(r'[\s\ufeff]+\Z',' ',value)[-32:]
+        digest.update(json.dumps(chunk,ensure_ascii=False)[1:-1].encode())
+        size+=len(chunk)
+        yield chunk
+    digest.update(b'"')
+    if size!=row['length'] or row['digest'] and digest.hexdigest()!=row['digest']:
+        raise ValueError('Invalid alert attachment.')
+
+
+def _preview(row):
     from dsh_alerts import clean
-    text = row['body']
     if (row['length'] or 0)>4000:
-        chunks = db.execute("SELECT seq,chunk FROM notice_payloads WHERE id=? ORDER BY seq",(row['id'],))
-        parts = []
-        for seq,chunk in chunks:
-            if seq!=len(parts) or not 0<len(chunk)<=4000:
-                raise ValueError('Incomplete alert attachment.')
-            parts.append(chunk)
-        text = ''.join(parts)
-    if text[:4000]!=row['body'] or row['length'] is not None and len(text)!=row['length']:
+        return row['body'],row['length']
+    text=clean(row['body'])
+    if row['length'] is not None and len(text)!=row['length'] or len(text)>4000:
         raise ValueError('Incomplete alert attachment.')
     if row['digest'] and hashlib.sha256(json.dumps(text,ensure_ascii=False).encode()).hexdigest()!=row['digest']:
         raise ValueError('Invalid alert attachment.')
-    return clean(text)
+    return text,len(text)
 
 
 def page(owner, nid, index):
@@ -128,6 +201,11 @@ def deliver(owner, artifacts, agentapi, events_dir):
     import event_followup as events
     import followup_hook as files
     from dsh_automation import ledger
+    import dsh_upgrade
+    with ledger() as db:
+        if not db or not db.execute("SELECT 1 FROM metadata WHERE key='notice_version' AND value='2'").fetchone():
+            return
+    dsh_upgrade.confirmations(owner,events_dir)
     now = routing.now_ms()
     idle = ('CASCADE_RUN_STATUS_IDLE',artifacts)
     if events.host_state(owner)!=idle:
@@ -153,9 +231,8 @@ def deliver(owner, artifacts, agentapi, events_dir):
             try:
                 nid = row['id']
                 _artifact(artifacts,nid,'.json')
-                with ledger() as db:
-                    text = _payload(db,row)
-                item = dict(id=nid,session=row['sid'],message=text[:4000],length=len(text),truncated=len(text)>4000,
+                text,length = _preview(row)
+                item = dict(id=nid,session=row['sid'],message=text,length=length,truncated=length>4000,
                             observed_ms=row['created'],repeats=row['repeats'],stale=now-row['created']>1800000)
                 if item['truncated']:
                     path = _artifact(artifacts,nid,'-full.txt')
@@ -164,8 +241,9 @@ def deliver(owner, artifacts, agentapi, events_dir):
                 if len(json.dumps(candidate,ensure_ascii=False).encode())>256*1024:
                     break
                 if item['truncated']:
-                    if not files.save_text(path,text):
-                        raise OSError('Attachment write failed')
+                    with ledger() as db:
+                        if not files.save_text(path,_chunks(db,row)):
+                            raise OSError('Attachment write failed')
                     paths.append(path)
                 items.append(item)
             except (OSError,ValueError):

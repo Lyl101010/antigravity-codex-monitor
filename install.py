@@ -304,10 +304,16 @@ def install(args):
             active, protected = configured_homes(target, config)
             previous = updates.version_number(updates.installed_version(target))
             incoming = updates.installed_version(ROOT/"plugin")
+            expected = getattr(args,'update_from',None)
+            if expected and (updates.installed_version(target)!=expected or not previous
+                             or updates.version_number(incoming)<=previous):
+                raise ValueError(localize("本机版本已变化，请重新检查更新"))
             if previous and previous <= updates.version_number(incoming):
                 from plugin import dsh_upgrade
-                if previous < updates.version_number(incoming):
-                    backup_ledger(active,incoming)
+                with updates.idle_dispatches(active,include_legacy=False):
+                    if previous < updates.version_number(incoming):
+                        backup_ledger(active,incoming)
+                # Old sidecars must be able to commit the stop acknowledgment.
                 dsh_upgrade.prepare(active)
             with updates.idle_dispatches(active):
                 result = install_locked(args, target, config, protected=protected)

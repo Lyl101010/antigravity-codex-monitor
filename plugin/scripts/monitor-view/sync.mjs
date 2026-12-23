@@ -14,7 +14,8 @@ const installed = new WeakMap();
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const visible = m => (Array.isArray(m?.content) ? m.content : [])
   .filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n');
-const root = h => h && !['subagent', 'side'].includes(h.origin) && !h.parentSessionId;
+const root = h => h && !['subagent','side','rewind'].includes(h.origin) && !h.parentSession &&
+  !h.isSeeded && !(h.delegationDepth > 0);
 const source = e => e.data?.source?.kind;
 const schedule = e => source(e) === 'schedule' && !/^\[SCHEDULE CHANGE\](?:\s|$)/.test(visible(e.data));
 
@@ -57,7 +58,11 @@ export function assemble(events, receipts = new Map()) {
       updated:e?.time || parts.at(-1)?.time || first.time,
     };
     if (reminder.length && user.length) turn.scheduled = true;
-    if (plans.size && reminder.every(m => receipts.has(m.data.id))) turn.plan_count = plans.size;
+    if (plans.size && reminder.every(m => receipts.has(m.data.id))) {
+      turn.plan_count = plans.size;
+      const roles = new Set(reminder.map(m => receipts.get(m.data.id).host));
+      if (roles.size === 1 && ['desktop','sdk'].includes([...roles][0])) turn.host = [...roles][0];
+    }
     if (e && reason) turn.end = e.seq;
     if (parts.length > 1) turn.earlier = parts.slice(0,-1).map(p => p.text).join('\n\n');
     turns.push(turn);
@@ -151,9 +156,20 @@ function ownerOf(sid, ledger) {
 function evidence(sid, ledger) {
   const receipts = new Map();
   if (ledger) {
-    for (const row of ledger.prepare('SELECT plan,message FROM runs WHERE sid=?').all(sid)) {
-      if (!receipts.has(row.message)) receipts.set(row.message, []);
-      receipts.get(row.message).push(row.plan);
+    const map = ledger.prepare("SELECT 1 FROM sqlite_master WHERE name='replicas'").get();
+    const sql = map ? 'SELECT r.plan,r.message,p.host FROM runs r LEFT JOIN replicas p ON p.plan=r.plan '+
+      'AND p.generation=r.instance WHERE r.sid=?' : 'SELECT plan,message FROM runs WHERE sid=?';
+    const consumed = new Map();
+    if (ledger.prepare("SELECT 1 FROM sqlite_master WHERE name='run_inputs'").get()) {
+      for (const row of ledger.prepare('SELECT message,consumed FROM run_inputs WHERE sid=?').all(sid))
+        consumed.set(row.message,row.consumed);
+    }
+    for (const row of ledger.prepare(sql).all(sid)) {
+      const message = consumed.get(row.message) || row.message;
+      if (!receipts.has(message)) receipts.set(message,Object.assign([],{host:row.host}));
+      const plans = receipts.get(message);
+      if (plans.host !== row.host) plans.host = undefined;
+      plans.push(row.plan);
     }
   }
   return receipts;
@@ -176,8 +192,13 @@ function openIndex() {
   db.exec('CREATE TABLE IF NOT EXISTS heads(sid TEXT PRIMARY KEY, rev TEXT, snapshot TEXT, writer INTEGER);'+
     'CREATE TABLE IF NOT EXISTS turns(sid TEXT, seq INTEGER, anchor TEXT, body TEXT, PRIMARY KEY(sid,seq));'+
     'CREATE INDEX IF NOT EXISTS by_request ON turns(sid,anchor,seq);'+
+    'CREATE TABLE IF NOT EXISTS sync_issues(sid TEXT PRIMARY KEY, reason TEXT);'+
     'CREATE TABLE IF NOT EXISTS removed(sid TEXT PRIMARY KEY)');
   return db;
+}
+function syncIssue(db,sid,reason) {
+  if (!reason) db.prepare('DELETE FROM sync_issues WHERE sid=?').run(sid);
+  else db.prepare('INSERT OR REPLACE INTO sync_issues SELECT ?,? WHERE EXISTS (SELECT 1 FROM heads WHERE sid=?)').run(sid,reason,sid);
 }
 function alive(pid) {
   if (!pid) return false;
@@ -187,7 +208,7 @@ function current(db, sid) {
   return db.prepare('SELECT * FROM heads WHERE sid=?').get(sid);
 }
 function write(db, path, cut) {
-  const {sid,owner,events,seq,pressure,host,starts,expected,interrupted,rollback} = cut;
+  const {sid,owner,events,seq,pressure,host,starts,expected,interrupted,rollback,writer} = cut;
   db.exec('BEGIN IMMEDIATE');
   let committed = false;
   try {
@@ -195,11 +216,17 @@ function write(db, path, cut) {
     if (last?.rev !== expected || db.prepare('SELECT 1 FROM removed WHERE sid=?').get(sid)) return;
     const prev = last && JSON.parse(last.snapshot);
     if (prev?.seq > seq && !rollback) return;
+    if (writer && writer.base !== undefined && writer.base !== (prev?.generation || '')) return;
+    if (host && prev && typeof prev.startTime === 'number' && prev.startTime !== events[0]?.time) return;
     if (!host && last?.writer && alive(last.writer) && (interrupted || rollback)) return;
     const turns = automation(ledger => ownerOf(sid,ledger) === owner ?
       assemble(events,evidence(sid,ledger)) : undefined);
     if (!turns) return;
     const old = new Map((prev?.turns || []).map(t => [t.seq,t]));
+    if (prev && turns.length > old.size) {
+      for (const prior of db.prepare("SELECT seq,json_extract(body,'$.time') AS time,json_extract(body,'$.host') AS host FROM turns WHERE sid=?").iterate(sid))
+        if (prior.host) old.set(prior.seq,prior);
+    }
     for (const turn of turns) {
       const prior = old.get(turn.seq);
       if (host && starts.has(turn.start)) turn.host = host;
@@ -208,24 +235,34 @@ function write(db, path, cut) {
     const tail = turns.at(-1);
     if (interrupted && tail?.status === 'running') tail.status = 'interrupted';
     if (!rollback && seq === prev?.seq && tail?.status === 'running' &&
-        prev.turns.at(-1)?.status !== 'running' && !host) return;
-    const content = {version:2, conversation:owner, seq, pressure:pressure ?? (!rollback ? prev?.pressure : undefined),
+        prev.turns.at(-1)?.status !== 'running') return;
+    // A new writer may advance an existing sequence only after receiving a
+    // native turn/start. A retired Session object cannot overwrite a newer generation.
+    const generation = rollback ? randomUUID() : (writer?.token ?? prev?.generation ?? '');
+    const content = {version:2, conversation:owner, seq, generation, startTime:events[0]?.time,
+      pressure:(!host && !rollback && prev?.seq === seq ? prev.pressure : pressure) ?? (!rollback ? prev?.pressure : undefined),
       history:digest(turns), turns:recent(turns), total:turns.length};
     const rev = digest(content);
     const data = {...content, revision:rev, updated:prev?.revision === rev ? prev.updated : Date.now()};
+    syncIssue(db,sid,null);
     if (prev?.revision === rev) {
-      if (existsSync(path) && readFileSync(safe(path),'utf8') === last.snapshot) return;
+      if (existsSync(path) && readFileSync(safe(path),'utf8') === last.snapshot) {
+        db.exec('COMMIT');
+        committed = true;
+        return;
+      }
     } else {
       // This table contains only visible text, never a raw session log.
       const put = db.prepare('INSERT INTO turns(sid,seq,anchor,body) VALUES(?,?,?,?)');
       db.prepare('DELETE FROM turns WHERE sid=?').run(sid);
       for (const t of turns) put.run(sid,t.seq,t.anchor,JSON.stringify(t));
       db.prepare('INSERT OR REPLACE INTO heads VALUES(?,?,?,?)').run(sid,rev,JSON.stringify(data),
-        host && tail?.status === 'running' ? process.pid : null);
+        tail?.status === 'running' ? (host ? process.pid : last?.writer ?? null) : null);
     }
     preview(path,data);
     db.exec('COMMIT');
     committed = true;
+    if (writer) writer.base = generation;
   } finally { if (!committed) db.exec('ROLLBACK'); }
 }
 
@@ -234,10 +271,26 @@ export async function watchSessions(ctx, role='desktop') {
   const folder = join(home,'live');
   const pending = new Map(), writing = new Map(), stamps = new Map(), active = new WeakMap();
   let stopped = false, scanning = false, timer, db;
-  const ready = mkdir(folder,{recursive:true,mode:0o700}).then(() => { safe(folder); db = openIndex(); });
+  const ready = mkdir(folder,{recursive:true,mode:0o700}).then(async () => {
+    safe(folder);
+    db = openIndex();
+    // Only our private, UUID-named drafts can be left by a terminated writer.
+    // Take the same publication lock before removing them.
+    const drafts = (await readdir(folder)).filter(name =>
+      /^session-[\w-]{1,128}\.json\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(name));
+    if (!drafts.length) return;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const name of drafts) {
+        try { unlinkSync(safe(join(folder,name))); }
+        catch (e) { if (e.code !== 'ENOENT') console.warn('Monitor draft cleanup',e.code || e.name); }
+      }
+    } finally { db.exec('COMMIT'); }
+  });
   installed.set(ctx,ready);
   const update = async (sid, session) => {
     await ready;
+    if (db.prepare('SELECT 1 FROM removed WHERE sid=?').get(sid)) return;
     const owner = automation(ledger => ownerOf(sid,ledger));
     if (!owner) return;
     const path = join(folder,sid+'.json');
@@ -246,7 +299,8 @@ export async function watchSessions(ctx, role='desktop') {
       if (!root(session.header)) return;
       const events = session.snapshotEvents(0);
       const pressure = ctx.get('sessionProjections')?.getProjections(session,['contextPressure'])?.values?.contextPressure;
-      write(db,path,{sid,owner,expected,events,seq:session.seq,pressure,host:role,starts:active.get(session)});
+      const writer = active.get(session);
+      write(db,path,{sid,owner,expected,events,seq:session.seq,pressure,host:role,writer,starts:writer.starts});
       return;
     }
     const query = ctx.get('sessionQuery'), persistence = ctx.get('sessionPersistence');
@@ -254,7 +308,7 @@ export async function watchSessions(ctx, role='desktop') {
     const state = await persistence?.stat?.(sid);
     const stat = existsSync(path) && lstatSync(path,{bigint:true});
     const stamp = state && stat && [state.revision,owner,expected,stat.ino,stat.mtimeNs,stat.size].join('/');
-    if (stamp && stamps.get(sid) === stamp) return;
+    if (stamp && stamps.get(sid) === stamp && !db.prepare('SELECT 1 FROM sync_issues WHERE sid=?').get(sid)) return;
     const obs = await query.observeSession(sid);
     try {
       if (stopped || !root(obs.header) || obs.header.id !== sid || obs.inheritedEventCount) return;
@@ -287,18 +341,28 @@ export async function watchSessions(ctx, role='desktop') {
         }
       }
     })
-      .catch(e => { if (!['ENOENT','SESSION_QUERY_SESSION_NOT_FOUND'].includes(e.code))
-        console.warn('Monitor session sync',e.code || e.name); })
+      .catch(e => {
+        stamps.delete(sid);
+        const missing = ['ENOENT','SESSION_QUERY_SESSION_NOT_FOUND'].includes(e.code);
+        try { syncIssue(db,sid,missing ? 'missing' : 'retry'); } catch {}
+        if (!missing) console.warn('Monitor session sync',e.code || e.name);
+      })
       .finally(() => { if (writing.get(sid) === task) writing.delete(sid); });
     writing.set(sid,task);
     return task;
   }
-  ctx.on('session/event',(session,{type,seq}) => {
+  const off = ctx.on('session/event',(session,{type,seq}) => {
     const sid = session.id;
     if (stopped || !valid.test(sid) || !root(session.header) ||
         !['turn/start','user/message','assistant/message','turn/end','compaction/summary'].includes(type)) return;
-    if (!active.has(session)) active.set(session,new Set());
-    if (type === 'turn/start') active.get(session).add(seq);
+    if (!active.has(session)) {
+      let base;
+      try {
+        if (db) base = JSON.parse(current(db,sid)?.snapshot || '{}').generation || '';
+      } catch {} // Retried by the read-only scan if the index is busy.
+      active.set(session,{token:randomUUID(),base,starts:new Set()});
+    }
+    if (type === 'turn/start') active.get(session).starts.add(seq);
     if (pending.has(sid)) {
       if (type !== 'turn/end') return;
       clearTimeout(pending.get(sid).timer);
@@ -330,6 +394,7 @@ export async function watchSessions(ctx, role='desktop') {
   }
   ctx.effect(() => async () => {
     stopped = true;
+    if (typeof off === 'function') off();
     clearInterval(timer);
     for (const [sid,item] of pending) {
       clearTimeout(item.timer);

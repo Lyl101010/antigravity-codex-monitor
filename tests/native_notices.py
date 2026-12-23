@@ -1,4 +1,4 @@
-"""Offline integration with two DSH schedulers in the same disposable profile."""
+"""Exercise scoped alerts and a converted schedule in a disposable DSH profile."""
 import json
 import os
 import subprocess
@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import uuid
+import zipfile
 from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -29,6 +30,69 @@ def call(name, args, preset):
         args = dict(code='inspect(await tools.' + name + '(' + json.dumps(args) + '))', description='local test')
         name = 'run_code'
     return dict(tool_use=dict(id=uuid.uuid4().hex, name=name, input=args))
+
+
+def legacy_watch(stack,root,cwd,wid,owner):
+    """Run the shipped 2.8.10 SDK and its original sidecar heartbeat to a real stop."""
+    import dsh_upgrade
+    path=root/'legacy.zip'
+    subprocess.run(['git','archive','--format=zip','-o',str(path),
+                    '482e8501170dad8d6c92dc09f216daa776d4e8fe','plugin'],cwd=PLUGIN.parent,check=True)
+    with zipfile.ZipFile(path) as z:
+        z.extractall(root/'legacy')
+    env={**os.environ,'DEEPSEEK_BASE_URL':'http://127.0.0.1:1','DEEPSEEK_API_KEY':uuid.uuid4().hex,
+         'PYTHONPATH':'','HTTP_PROXY':'http://127.0.0.1:1','HTTPS_PROXY':'http://127.0.0.1:1'}
+    program="""
+import sys,time
+import dsh_watch,dispatch_worker,dsh_alerts,routing
+entry,wid,owner,cwd=sys.argv[1:]
+dispatch_worker.dsh_command=lambda *args:['node',entry]
+with routing.connection(True) as db:
+    db.execute('''INSERT INTO jobs(id,conversation,parent_dispatch_id,prompt,cwd,mode,effort,executor,resume,
+        attempt_id,status,created,updated) VALUES ('legacy',?,'','test',?,'read-only','low','dsh','','try','completed',1,1)''',
+        (owner,cwd))
+    db.execute('CREATE TABLE IF NOT EXISTS dsh_launch_settings(id TEXT,model TEXT,effort TEXT)')
+    dsh_alerts.install(db)
+    dsh_watch.install(db)
+    db.execute('''INSERT INTO monitor_watch(id,owner,root,revision,state,host,targets,minutes,expires,command,current_job,touched)
+        VALUES(?,?,'legacy',1,'pending','sdk','["target"]',5,?,'create','legacy',?)''',
+        (wid,owner,routing.now_ms()+360000,routing.now_ms()))
+for n in range(260):
+    dsh_watch.tick()
+    with routing.connection() as db:
+        row=db.execute('SELECT state,failure FROM monitor_watch WHERE id=?',(wid,)).fetchone()
+    if row[0]=='stopped' and not (dsh_watch.location(wid)/'lease.json').exists():
+        sys.exit(0)
+    if row[0]=='failed':
+        raise AssertionError(row[1])
+    time.sleep(.25)
+raise TimeoutError('No native stop')
+"""
+    old=subprocess.Popen([sys.executable,'-c',program,str(Path(sys.argv[1]).resolve()),wid,owner,str(cwd)],
+                         cwd=root/'legacy/plugin',env=env)
+    stack.callback(stop,old)
+    for _ in range(200):
+        if old.poll() is not None:
+            raise RuntimeError('Legacy DSH could not start')
+        with routing.connection() as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='monitor_watch'").fetchone():
+                row=db.execute("SELECT * FROM monitor_watch WHERE id=?",(wid,)).fetchone()
+                if row and row['state']=='active':
+                    break
+        time.sleep(.2)
+    else:
+        raise TimeoutError('Legacy schedule not active')
+    assert row['session'] and row['task'] and row['next']
+    for _ in range(2):
+        dsh_upgrade.prepare(routing.database().parent)
+    assert old.wait(timeout=10)==0
+    with routing.connection() as db:
+        current=db.execute("SELECT * FROM monitor_conversions").fetchall()
+        assert len(current)==1 and current[0]['state']=='draft'
+        source=json.loads(current[0]['source'])
+        assert source['next']==row['next'] and source['expires']==row['expires']
+        print('PASS legacy DSH stop and idempotent draft, original deadline and next occurrence')
+        return current[0]['sid'],source['next']
 
 
 def main():
@@ -56,12 +120,14 @@ def main():
         calls = dict.fromkeys(queues, 0)
 
         results=[]
+        toolsets=[]
         def launch(role, override=None):
             def respond(server, request):
                 if not request.get('tools'):
                     return 'ok'
+                toolsets.append([t.get('name') for t in request['tools']])
                 if calls[role]:
-                    results.append(str(request['messages'][-1])[:400])
+                    results.append(str(request['messages'][-2:])[-800:])
                 calls[role] += 1
                 return queues[role].pop(0) if queues[role] else 'OK'
 
@@ -147,14 +213,18 @@ def main():
             stamp=routing.now_ms()
             sid='session-'+str(uuid.uuid4())
             wid=uuid.uuid4().hex
-            source=dict(targets=json.dumps(['target']),minutes=5,host='desktop',next=stamp+24000,expires=stamp+360000)
+            source=dict(targets=json.dumps(['target']),minutes=5,host='desktop',next=stamp+16000,expires=stamp+360000)
             with routing.connection(True) as db:
                 db.execute("""INSERT INTO jobs(id,conversation,parent_dispatch_id,prompt,cwd,mode,effort,executor,resume,
                     attempt_id,status,created,updated) VALUES ('target',?,'','test',?,'read-only','low','dsh','','try','failed',1,1)""",
                     (owner,str(cwd)))
-                db.execute("""CREATE TABLE monitor_conversions(id TEXT PRIMARY KEY,owner TEXT,revision INTEGER,state TEXT,
+            if '--legacy' in sys.argv:
+                sid,source['next']=legacy_watch(stack,root,cwd,wid,owner)
+            else:
+                with routing.connection(True) as db:
+                    db.execute("""CREATE TABLE monitor_conversions(id TEXT PRIMARY KEY,owner TEXT,revision INTEGER,state TEXT,
                     source TEXT,sid TEXT UNIQUE,task TEXT,issue TEXT)""")
-                db.execute("INSERT INTO monitor_conversions VALUES(?,?,1,'draft',?,?,NULL,NULL)",(wid,owner,json.dumps(source),sid))
+                    db.execute("INSERT INTO monitor_conversions VALUES(?,?,1,'draft',?,?,NULL,NULL)",(wid,owner,json.dumps(source),sid))
             with auto.ledger(True) as db:
                 auto.change(db,owner,'','chat','inherit','0.1.0')
             with patch.object(receipts,'confirm'),patch.object(event_followup,'available',return_value=True):
@@ -163,13 +233,22 @@ def main():
             assert converted['state']=='linked' and converted['task']
             file=upgrade._folder(sid)/'status.json'
             assert json.loads(file.read_bytes())['targets'][0]['status']=='failed'
-            queues[role]+=[call('notify_commander',dict(message='converted schedule'),preset),'OK']
-            deadline=time.monotonic()+45
+            queues[role]+=[call('read',dict(file_path='status.json'),preset),
+                           call('notify_commander',dict(message='converted schedule'),preset),'OK']
+            deadline=time.monotonic()+max(33,(source['next']-routing.now_ms())/1000+20)
+            print('Waiting for native due time',source['next'],flush=True)
             while time.monotonic()<deadline:
                 if any(n['sid']==sid and n['state']=='queued' for n in auto.panel(owner)['notices']):
                     break
                 time.sleep(.2)
             else:
-                raise AssertionError(auto.panel(owner))
+                with auto.ledger() as db:
+                    print([dict(x) for x in db.execute("SELECT task,stamp,expires FROM converted_checks")])
+                raise AssertionError((toolsets[-1],results[-2:],auto.panel(owner)['failures']))
+            assert any('failed' in m and 'target' in m for m in results[-3:]),results[-3:]
             print('PASS converted schedule running and authorized only for the converted session')
+            with patch.object(event_followup,'send_agentapi',side_effect=send) as out:
+                auto.deliver(owner,root,None,root)
+                auto.deliver(owner,root,None,root)
+                assert out.call_count==1
 if __name__=='__main__':main()

@@ -29,6 +29,13 @@ def scenario(ready, queues, requests, cwd):
         req.update(extra)
         chosen = auto.prepare(dict(conversation=owner, id=uuid.uuid4().hex), req,
                               descriptor if descriptor['role'] == 'desktop' else None)
+        if mode=='peer' and sid and descriptor['role']=='desktop' and chosen['role']=='sdk' and len(state()['plans'])==1:
+            # Direct desktop input exercises this same attached tool context.
+            # Keep the native scheduler on SDK, including during this worker.
+            with auto.ledger(True) as db:
+                db.execute("UPDATE tickets SET host='desktop',instance=? WHERE token=?",
+                    (descriptor['instance'],req['automationToken']))
+            chosen=descriptor
         assert chosen['instance'] == descriptor['instance']
         turns = list(native.desktop_rows(dict(req, host=chosen), timeout=30))
         assert turns[-1].get('ok'), turns[-4:]
@@ -39,7 +46,7 @@ def scenario(ready, queues, requests, cwd):
         return dict(title='fixture '+target, prompt='scheduled '+target,
                     rrule=rule+f'\nRRULE:FREQ=MINUTELY;COUNT={count}', target=target)
 
-    when = int(time.time()) + (12 if mode == 'targets' else 28)
+    when = int(time.time()) + (16 if mode == 'targets' else 39 if mode == 'transfer' else 180)
     args = schedule('this_session', when)
     if mode == 'targets':
         for target in ['new', 'new_once']:
@@ -72,7 +79,34 @@ def scenario(ready, queues, requests, cwd):
         assert term in str(requests[first][i+1]['messages'][-1])
     print('PASS corrected without leaving a lock')
     sid, plan = state()['sid'], state()['plans'][0]
-    if mode == 'transfer':
+    if mode == 'peer':
+        _, dst = ready(second)
+        time.sleep(9)
+        queues[second].extend([call('schedule_list', {}, preset),
+            call('schedule_create', schedule('this_session',when+600), preset),
+            call('schedule_edit', dict(id=plan['id'],action='update',active=False,expectedUpdatedAt=plan['modified']),preset),
+            call('schedule_edit', dict(id=plan['id'],action='update',active=True,expectedUpdatedAt=plan['modified']),preset)])
+        reply=run(dst,sid)
+        print('cross-host replies', [r[:240] for r in reply])
+        assert len(reply)==4 and plan['id'] in reply[0] and 'scheduledAt' in reply[1]
+        assert 'schedule_conflict' in reply[3]
+        assert state()['host']=='sdk' and len(state()['plans'])==2
+        assert any(p['id']==plan['id'] and p['status']=='paused' for p in state()['plans'])
+        queues[second].append(call('schedule_list', {},preset))
+        listing=run(dst,sid)[0]
+        assert all(p['id'] in listing for p in state()['plans'])
+        print('PASS peer routing and stale edit refused')
+        at=int(time.time())+22
+        soon=next(p for p in state()['plans'] if p['status']=='active')
+        req=dict(host=host,action='automationEdit',owner=owner,sid=sid,task=soon['id'],operation='update',
+                 rule=schedule('this_session',at)['rrule'],modified=soon['modified'])
+        assert list(native.desktop_rows(req,timeout=12))[-1]['ok']
+        wait(lambda: state()['host']=='desktop',20)
+        wait(lambda: any(p['execution']=='completed' for p in state()['plans']),25)
+        with auto.ledger() as db:
+            assert [tuple(x) for x in db.execute('SELECT plan,slot FROM runs')]==[(soon['id'],at*1000)]
+        print('PASS attached native writer received one due occurrence')
+    elif mode == 'transfer':
         other, dst = ready(second)
         stop(proc)
         wait(lambda: state()['host'] == second)
@@ -93,6 +127,14 @@ def scenario(ready, queues, requests, cwd):
         assert state()['host'] == second
         print('PASS original host restart, one native execution', rows)
     else:
+        other_preset = 'standard' if preset == 'ptc' else 'ptc'
+        run(host, sid, sandbox='workspace-write', agent=other_preset)
+        assert state()['plans'][0]['id'] == plan['id']
+        run(host, sid, sandbox='read-only', agent=preset)
+        with auto.ledger() as db:
+            steps=[tuple(r) for r in db.execute('SELECT preset,ceiling FROM environments WHERE sid=? ORDER BY revision', (sid,))]
+        assert steps == [(preset,'read-only'),(other_preset,'workspace-write'),(preset,'read-only')], steps
+        print('PASS environment transitions', steps)
         for op in ['pause', 'resume', 'delete']:
             req = dict(host=host,action='automationEdit',owner=owner,sid=sid,task=plan['id'],
                        operation=op,modified=state()['plans'][0]['modified'])

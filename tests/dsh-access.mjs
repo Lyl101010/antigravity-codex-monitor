@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 const root = await realpath(await mkdtemp(join(process.env.DSH_HOME || tmpdir(), 'monitor-access-')));
 process.env.DSH_HOME = root;
-const { capabilities, home, identity, runNative } = await import('../plugin/scripts/dsh-session.mjs');
+const { capabilities, home, identity, runNative, applyAccess } = await import('../plugin/scripts/dsh-session.mjs');
 const source = join(root, 'repo');
 const target = join(root, 'worktrees', 'a'.repeat(24));
 const git = 'gitdir: ' + join(source, '.git', 'worktrees', 'fixture');
@@ -81,6 +81,21 @@ moves = [];
 await assert.rejects(submit({ ...request, permission: 'read-only' }), /sandbox mismatch|policy mismatch/);
 assert.deepEqual(moves, []);
 assert.equal(sent.some(r => r.type === 'session'), false);
+// A resumed writable session with an explicit never override resolves to
+// custom in native DSH. A read-only promotion instead uses the write preset.
+fault = '';
+services.permissionPresets.current = () => mode==='workspace-write'&&policy==='ask' ? mode : 'custom';
+policy = 'never';
+mode = 'workspace-write';
+const unchanged = applyAccess(ctx,session,request);
+assert.equal(unchanged(),'custom');
+assert.equal(policy,'never');
+policy = 'ask';
+assert.throws(unchanged,/approval policy changed/);
+mode = 'read-only';
+policy = 'never';
+assert.equal(applyAccess(ctx,session,request)(),'workspace-write');
+assert.equal(policy,'ask');
 delete services.approval;
 assert.deepEqual((await capabilities(ctx)).permissions, ['workspace-write']);
 await assert.rejects(submit({ ...request, permission: 'read-only' }), /cannot verify read-only/);

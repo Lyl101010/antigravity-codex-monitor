@@ -5,11 +5,13 @@ import sys
 import threading
 import time
 import uuid
+from unittest.mock import patch
 from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 
 from native_schedulers import auto, call, main, native, routing, stop, PLUGIN
 from test_multitask_ui import chromium
+import event_followup
 
 
 def browser(stack, dashboard, root, labels):
@@ -22,11 +24,15 @@ def browser(stack, dashboard, root, labels):
             pass
         def do_GET(self):
             if self.path.startswith('/api/state'):
-                return super().do_GET()
+                try:
+                    return super().do_GET()
+                except (ConnectionResetError, BrokenPipeError):
+                    # The headless client may disconnect during its final poll.
+                    return
             if self.path.startswith('/visible/'):
-                i = int(self.path.split('/')[-1])
+                i,response = map(int,self.path.split('/')[-2:])
                 if 0 < i < len(labels):
-                    seen.setdefault(i,routing.now_ms())
+                    seen.setdefault(i,(response,routing.now_ms()))
             if self.path != '/':
                 return self.update_json({})
             html = (PLUGIN/'ui/app.html').read_bytes()
@@ -38,7 +44,9 @@ def browser(stack, dashboard, root, labels):
                 const text=[...document.querySelectorAll('.dsh-external')].map(el=>el.innerText);
                 labels.forEach((label,i)=>{
                   if (i&&!seen.has(i)&&text.filter(row=>row.includes(label)).length===1){
-                    seen.add(i);fetch('/visible/'+i);
+                    const api=performance.getEntriesByType('resource').filter(r=>r.name.includes('/api/state')).at(-1);
+                    const response=api ? Math.round(performance.timeOrigin+api.responseEnd) : 0;
+                    seen.add(i);fetch('/visible/'+i+'/'+response);
                   }
                 });
               }).observe(document.body,{childList:true,subtree:true});
@@ -71,7 +79,13 @@ def check(ready,queues,requests,cwd,stack):
     role,preset=sys.argv[2:4]
     proc, host = ready(role)
     assert host['sessionSync'] == 2
+    transfer = 'transfer' in sys.argv[5:]
     owner = 'local-chat'
+    mode = next((x for x in sys.argv[5:] if x in ('record','wake','granted')),None)
+    notify = mode in ('record','wake')
+    if mode:
+        with auto.ledger(True) as db:
+            auto.change(db,owner,'','chat','allow','0.0.0')
     rid = 'monitor-' + uuid.uuid4().hex
     req = dict(action='run', request=rid, session='', monitorResume=False, agent=preset,
                effort='low', cwd=str(cwd), sandbox='read-only', permission='read-only',
@@ -83,7 +97,11 @@ def check(ready,queues,requests,cwd,stack):
     rule = time.strftime('DTSTART:%Y%m%dT%H%M%SZ', time.gmtime(when)) + '\nRRULE:FREQ=MINUTELY;INTERVAL=1;COUNT=' + str(count)
     labels = [f'{role} marker {i} 🔔 end' for i in range(count+1)]
     queues[role] += [call('schedule_create', dict(title='silent', prompt='secret scheduler envelope',
-                                                rrule=rule, target='this_session'),preset),*labels]
+                                                rrule=rule, target='this_session'),preset),labels[0]]
+    for label in labels[1:]:
+        if notify:
+            queues[role].append(call('notify_commander',dict(message='notice '+label,delivery=mode),preset))
+        queues[role].append(label)
     turns = list(native.desktop_rows(dict(req, host=info),timeout=30))
     assert turns[-1].get('ok'), [x.get('message') for x in turns if x['type']=='error']
     sessions = auto.panel(owner)['sessions']
@@ -121,11 +139,22 @@ def check(ready,queues,requests,cwd,stack):
             time.sleep(.05)
         raise RuntimeError((last, len(requests[role])))
     print('host',role,preset,'protocol',host['sessionSync'],'first due',when)
+    current = role
+    other = target = None
     for i in range(count+1):
+        if transfer and i == 2:
+            current = 'sdk' if role=='desktop' else 'desktop'
+            queues[current].extend(queues[role])
+            queues[role].clear()
+            other,target=ready(current)
+            stop(proc)
+            wait(lambda _: auto.panel(owner)['sessions'][0]['host']==current,30)
+            proc,host=ready(role,host['instance'])
+            print('Handover',role,'to',current,'and restarted',role)
         snap=wait(lambda s: len(s['turns'])>=i+1 and s['turns'][i]['status']=='completed', 81 if i else 8)
         turn=snap['turns'][i]
         print(i,turn,'rev',snap['revision'][:10],'published',snap['updated'],'read',int(time.time()*1000))
-        assert turn['reply']==labels[i] and turn['host']==role
+        assert turn['reply']==labels[i] and turn['host']==current
         assert turn['request']==('' if i else rid) and turn['source']==('schedule' if i else 'user')
         assert 'secret scheduler envelope' not in json.dumps(snap)
         state=mcp.get_codex_state(conversation_id=owner,last_fingerprint=fingerprint).structuredContent
@@ -140,21 +169,38 @@ def check(ready,queues,requests,cwd,stack):
             print('MCP read',routing.now_ms())
             if seen is not None:
                 wait(lambda _: i in seen,10)
-                print('Chromium rendered',seen[i], 'latency',seen[i]-turn['updated'],'ms')
-                assert 0<=seen[i]-turn['updated']<=6000
+                response,dom = seen[i]
+                print('HTTP response',response,'Chromium rendered',dom, 'latency',dom-turn['updated'],'ms')
+                assert turn['updated']<=response<=dom+5 and 0<=dom-turn['updated']<=6000
     with auto.ledger() as db:
-        assert db.execute("SELECT count(*) FROM notices").fetchone()[0]==0
+        notices = db.execute("SELECT state FROM notices").fetchall()
+        assert len(notices) == (count if notify else 0)
+        assert all(row[0] == ('recorded' if mode=='record' else 'queued') for row in notices)
         assert db.execute("SELECT count(*) FROM runs WHERE state='completed'").fetchone()[0]==count
-    assert sum(map(len,requests.values()))==count+2
+    def send(_,user,message,timeout):
+        assert user==owner
+        return subprocess.CompletedProcess([],0,json.dumps(dict(response=dict(sendMessage=dict(recipientId=user,content=message)))))
+    with patch.object(event_followup,'send_agentapi',side_effect=send) as out:
+        for _ in range(2):
+            auto.deliver(owner,cwd.parent,None,cwd.parent)
+        assert out.call_count==int(mode=='wake'),out.call_count
+    print('notifications',mode or 'no grant',len(notices),'mock receives',out.call_count)
+    requests_expected = count + 2 + int(notify)*count
+    assert sum(map(len,requests.values()))==requests_expected
     stop(proc)
+    if other:
+        stop(other)
     path.unlink()
     # Simulate an upgrade with neither the old preview nor the new filtered
     # history index. Only the original native session and binding remain.
     (auto.root()/'projections.sqlite').unlink()
-    _, restored=ready('desktop',host['instance'])
+    previous=target if current=='desktop' and target else host
+    _, restored=ready('desktop',previous['instance'])
     rebuilt=wait(lambda s: len(s['turns'])==count+1,12)
-    assert [t['reply'] for t in rebuilt['turns']]==labels and sum(map(len,requests.values()))==count+2
-    print('PASS', role, preset, 'no alerts, no extra model calls on cold replay', restored['sessionSync'])
+    assert [t['reply'] for t in rebuilt['turns']]==labels and sum(map(len,requests.values()))==requests_expected
+    with auto.ledger() as db:
+        assert db.execute('SELECT count(*) FROM notices').fetchone()[0]==len(notices)
+    print('PASS', role, preset, mode or 'no alerts', 'no extra model calls on cold replay', restored['sessionSync'])
 
 
 if __name__ == '__main__':

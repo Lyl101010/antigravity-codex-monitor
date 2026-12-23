@@ -44,7 +44,10 @@ def save_text(path, text):
     fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, mode="w", encoding="utf-8", newline="") as f:
-            f.write(text)
+            if isinstance(text,str):
+                f.write(text)
+            else:
+                f.writelines(text)
         if path.is_symlink():
             return False
         retry_sharing(os.replace, tmp, path)

@@ -104,10 +104,15 @@ export function installAutomation(ctx, role, instance=uid()) {
     const sid=agent.session.id;
     const s=session(sid), current=attached.get(agent);
     const h=agent.session.header;
-    const check=live.get(agent.session)?.converted;
+    // Native tool selection precedes pre-step. Expose the tool for an
+    // eligible conversion, but grant only a verified occurrence in pre-step.
+    const run=live.get(agent.session);
+    const check=run?.converted || (s && !run && !current && !paused() && one(
+      'SELECT 1 FROM converted_checks WHERE sid=? AND owner=? AND task IS NOT NULL AND expires>? AND stamp=?',
+      sid,s.owner,Date.now(),access(db,s).stamp));
     const should=s && !paused() && !retired(s) && !h.isSeeded && !h.parentSession &&
       !['subagent','side','rewind'].includes(h.origin) && !(h.delegationDepth>0) &&
-      current?.mode!=='off' && (access(db,s).allowed || current?.mode==='once' || check);
+      current?.mode!=='off' && !access(db,s).denied && (access(db,s).allowed || current?.mode==='once' || check);
     if(mounted.has(agent)&&!should){mounted.get(agent)();mounted.delete(agent)}
     if(should&&!mounted.has(agent)) {
       const remove=notifier(agent,{
@@ -147,6 +152,10 @@ export function installAutomation(ctx, role, instance=uid()) {
       const p=access(db,bound);
       if(t.mode==='session' && (p.stamp!==t.version || p.denied || (t.grant_scope==='inherit'&&!p.allowed)))
         throw Error('Refresh DSH notification authorization.');
+      if(t.grant_scope==='turn' && (t.mode!=='session' || !req.attempt || !write(
+        'UPDATE notice_turns SET consumed=? WHERE token=? AND owner=? AND attempt=? AND request=? AND consumed IS NULL',
+        Date.now(),req.automationToken,t.owner,req.attempt,req.request).changes))
+        throw Error('Expired notification request. Confirm this turn again.');
       const ceiling=sandbox(agent);
       if(!ranks.includes(ceiling))throw Error('Unverified DSH access');
       if(!write("INSERT OR IGNORE INTO dispatch_requests VALUES(?,?,?,'ready',?)",req.request,sid,instance,Date.now()).changes)
@@ -180,30 +189,39 @@ export function installAutomation(ctx, role, instance=uid()) {
     if(paused()||retired(s)||run.stamp!==p.stamp||p.denied||(!p.allowed&&!run.once))return 'permission_revoked';
   }
   function enqueue(a,run,data,call){
-    return transaction(db,()=>{
-      const reject=blocked(a,run);
-      if(reject)return reject;
-      const sid=a.session.id, source=hash([sid,run.owner,run.msg,call]);
-      const old=one('SELECT outcome FROM notices WHERE source=?',source);
-      if(old)return old.outcome;
-      const delivery=data.delivery??'wake', permit=run.once||'';
-      const fault=hash([data.dedupe_key?'key':'text',data.dedupe_key||data.message]);
-      const previous=one(`SELECT id FROM notices WHERE sid=? AND owner=? AND stamp=? AND permit=?
-          AND fault=? AND delivery=? AND created>? AND state IN ('queued','delivered','sending','recorded')
-          AND resolved=0 ORDER BY created DESC LIMIT 1`,sid,run.owner,run.stamp,permit,fault,delivery,
-          Date.now()-(data.dedupe_key?1800000:60000));
-      const state=previous?'merged':delivery==='record'?'recorded':'queued', id=uid();
-      const chunks=data.message.match(/[\s\S]{1,4000}/gu);
-      const length=4000*(chunks.length-1)+Array.from(chunks.at(-1)).length;
-      write(`INSERT INTO notices(id,sid,owner,stamp,source,delivery,body,fault,state,created,permit,length,outcome,digest)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,id,sid,run.owner,run.stamp,source,delivery,chunks[0],fault,
-             state,Date.now(),permit,length,state,hash(data.message));
-      if(chunks.length>1)chunks.forEach((chunk,index)=>write('INSERT INTO notice_payloads VALUES(?,?,?)',id,index,chunk));
-      if(previous)write('UPDATE notices SET repeats=repeats+1 WHERE id=?',previous.id);
-      write('UPDATE notice_failures SET recovered=? WHERE sid=? AND turn=? AND recovered IS NULL',
-        Date.now(),sid,hash(run.msg));
-      return state;
-    });
+    let committing=false;
+    try{
+      return transaction(db,()=>{
+        const reject=blocked(a,run);
+        if(reject)return reject;
+        const sid=a.session.id, source=hash([sid,run.owner,run.msg,call]);
+        const old=one('SELECT outcome FROM notices WHERE source=?',source);
+        if(old)return old.outcome;
+        const delivery=data.delivery??'wake', permit=run.once||'';
+        const fault=hash([data.dedupe_key?'key':'text',data.dedupe_key||data.message]);
+        const previous=one(`SELECT id FROM notices WHERE sid=? AND owner=? AND stamp=? AND permit=?
+            AND fault=? AND delivery=? AND created>? AND state IN ('queued','delivered','sending','recorded')
+            AND resolved=0 ORDER BY created DESC LIMIT 1`,sid,run.owner,run.stamp,permit,fault,delivery,
+            Date.now()-(data.dedupe_key?1800000:60000));
+        const state=previous?'merged':delivery==='record'?'recorded':'queued', id=uid();
+        const chunks=data.message.match(/[\s\S]{1,4000}/gu);
+        const length=4000*(chunks.length-1)+Array.from(chunks.at(-1)).length;
+        write(`INSERT INTO notices(id,sid,owner,stamp,source,delivery,body,fault,state,created,permit,length,outcome,digest)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,id,sid,run.owner,run.stamp,source,delivery,chunks[0],fault,
+               state,Date.now(),permit,length,state,hash(data.message));
+        if(chunks.length>1)chunks.forEach((chunk,index)=>write('INSERT INTO notice_payloads VALUES(?,?,?)',id,index,chunk));
+        if(previous){
+          write('INSERT INTO notice_merges VALUES(?,?)',id,previous.id);
+          write('UPDATE notices SET repeats=repeats+1 WHERE id=?',previous.id);
+        }
+        write('UPDATE notice_failures SET recovered=? WHERE sid=? AND turn=? AND recovered IS NULL',
+          Date.now(),sid,hash(run.msg));
+        committing=true;
+        return state;
+      });
+    }catch{
+      return committing?'outcome_unknown':'storage_unavailable';
+    }
   }
   const api={attach:bind,edit,sync,review,instance,peer,execute:manager.execute};
   services.set(ctx,api);
@@ -216,6 +234,10 @@ export function installAutomation(ctx, role, instance=uid()) {
       const h=a.session.header;
       if(role==='sdk'||h.origin==='subagent'||h.delegationDepth>0)
         return decline('Only bound main sessions can schedule');
+      // Native list results may include tasks in which a reserved session
+      // participated. Participant IDs do not convey Monitor ownership.
+      if(db && exec.arguments?.id && one('SELECT 1 FROM plans WHERE id=?',exec.arguments.id))
+        return decline('Schedule not found in this session');
       // Native forks inherit the transcript, including IDs, but ordinary
       // forks do not retain a parentSession. Do not inherit task access.
       if((h.isSeeded||h.parentSession||h.origin==='side'||h.origin==='rewind') && db &&
@@ -232,6 +254,13 @@ export function installAutomation(ctx, role, instance=uid()) {
               return decline('Schedule not found in this session');
           }
         }catch{return decline('Schedule not found in this session')}
+      }
+      if(db && exec.name==='schedule_list' && one('SELECT 1 FROM plans LIMIT 1')){
+        const result=await next();
+        const rows=result?.value?.items;
+        if(!Array.isArray(rows))return result;
+        const items=rows.filter(t=>!one('SELECT 1 FROM plans WHERE id=?',t.id));
+        return answer({...result.value,items,shown:items.length,total:items.length});
       }
       return next();
     }
@@ -262,7 +291,10 @@ export function installAutomation(ctx, role, instance=uid()) {
     throw Error('unmatched schedule delivery');
   }
   async function admit(s,messages,run,agent) {
-    const expected=new Map(messages.map(m=>[m.id,envelope(m)]));
+    const expected=new Map();
+    for(const m of messages){
+      try{expected.set(m.id,envelope(m))}catch{expected.set(m.id,[])}
+    }
     // Native delivery is committed after enqueue. Retain every task for a coalesced message.
     for(let retry=0;retry<80;retry++){
       // Desktop can restore an orphan into the current step before the
@@ -294,7 +326,7 @@ export function installAutomation(ctx, role, instance=uid()) {
       const complete=ids.filter(id=>{
         const entries=candidates.get(id);
         const receipts=found.filter(x=>x[3]===id);
-        return receipts.length===entries.length && entries.every(([plan,slot])=>
+        return entries.length>0 && receipts.length===entries.length && entries.every(([plan,slot])=>
           receipts.some(x=>x[0]===plan && x[1]===slot));
       });
       // A crash between inbox flush and schedule commit may leave a stale
@@ -309,18 +341,37 @@ export function installAutomation(ctx, role, instance=uid()) {
       const split=pending && complete.includes(pending.id) &&
         candidates.get(pending.id).length<batch.length && found.length===batch.length &&
         batch.every(([plan,slot])=>found.some(x=>x[0]===plan && x[1]===slot));
-      if(split || (complete.length && complete.length+stale.length===ids.length)){
+      // Keep valid whole envelopes even when a different message has no
+      // durable receipt. Never pass part of an unverified batch to the model.
+      const isolated=retry===79 && !pending && complete.length;
+      if(split || isolated || (complete.length && complete.length+stale.length===ids.length)){
         if(split)run.coalesced={original,pending:pending.id};
         if(pending && complete.includes(pending.id) && stale.includes(messages[0].id))
           run.replacement=pending;
-        run.ignore=new Set(stale);
-        run.msg=split?original:complete.join(',');
+        run.ignore=new Set(isolated?ids.filter(id=>!complete.includes(id)):stale);
         return transaction(db,()=>{
           if(!manager.primary(s))throw Error('scheduled access changed');
-          if(found.some(([id,slot])=>one('SELECT 1 FROM runs WHERE plan=? AND slot=?',id,slot)))
-            throw Error('duplicate or uncertain occurrence');
-          for(const args of found)write("INSERT INTO runs VALUES(?,?,?,?,'running',?,NULL,?)",...args,Date.now(),instance);
-          return found;
+          const seen=new Set();
+          const accepted=[];
+          for(const id of split?[original]:complete){
+            const rows=split?found:found.filter(x=>x[3]===id);
+            if(rows.some(([plan,slot])=>seen.has(hash([plan,slot])) ||
+               one('SELECT 1 FROM runs WHERE plan=? AND slot=?',plan,slot))){
+              run.ignore.add(id);
+              continue;
+            }
+            for(const row of rows){
+              seen.add(hash(row.slice(0,2)));
+              write("INSERT INTO runs VALUES(?,?,?,?,'running',?,NULL,?)",...row,Date.now(),instance);
+              accepted.push(row);
+            }
+          }
+          if(!accepted.length)throw Error('duplicate or uncertain occurrence');
+          // Preserve each delivery receipt in runs. In a split recovery the
+          // model consumes the intact original, including the reissued subset.
+          if(split)write('INSERT INTO run_inputs VALUES(?,?,?)',s.sid,pending.id,original);
+          run.msg=split?original:complete.filter(id=>!run.ignore.has(id)).join(',');
+          return accepted;
         });
       }
       await delay(40);
@@ -398,6 +449,8 @@ export function installAutomation(ctx, role, instance=uid()) {
           run.slots=await admit(s,reminders,run,a);
         }catch(e){
           if(!user.length || (current&&!own))throw e;
+          delete run.coalesced;
+          delete run.replacement;
           run.ignore=new Set(ids);
           run.msg=user[0].id;
           issue(sid,'unmatched schedule delivery');
@@ -412,7 +465,8 @@ export function installAutomation(ctx, role, instance=uid()) {
       if(live.has(a.session))finish(a.session,'uncertain');
       live.set(a.session,run);
       run.disabled=own && current.mode==='off' ? 'turn_disabled' :
-        (current && user.length && !own) || (!user.length&&!run.slots.length) ? 'unverified_source' : '';
+        (current && user.length && !own) || (!own && user.some(m=>m.source.rpcId &&
+          one('SELECT 1 FROM dispatch_requests WHERE request=?',m.source.rpcId))) || (!user.length&&!run.slots.length) ? 'unverified_source' : '';
       if(own && current.mode==='once' && current.permit && current.stamp===p.stamp){
         run.once=current.permit;
         current.permit='';
@@ -450,6 +504,17 @@ export function installAutomation(ctx, role, instance=uid()) {
       return {kind:'reject'};
     }
   },{prepend:true});
+  if(role==='desktop'){
+    ctx.on('schedule/resolve-agent',async(sid,next)=>{
+      const s=session(sid);
+      if(!s)return next();
+      if(!manager.primary(s))throw Error('Inactive desktop target');
+      const agent=await next();
+      await verifyEnvironment(agent,s);
+      if(!manager.primary(s))throw Error('Scheduler changed');
+      return agent;
+    },{prepend:true});
+  }
   if(role==='sdk'){
     ctx.on('schedule/resolve-agent',async sid=>{
       const s=session(sid);
@@ -489,15 +554,15 @@ export function installAutomation(ctx, role, instance=uid()) {
     syncing=true;
     try{
       await sync();
-      if(db && role==='sdk' && !paused() && Date.now()>driveAfter){
+      if(db && !paused() && Date.now()>driveAfter){
         // A failed activation is skipped until another native time input.
         // Request an ordinary due scan, never a manual run or a copy.
-        const due=many("SELECT id,due,sid FROM plans WHERE host='sdk' AND status='active'")
+        const due=many("SELECT id,due,sid FROM plans WHERE host=? AND status='active'",role)
           .filter(p=>Date.parse(p.due)+2000<Date.now());
         if(due.length){
           driveAfter=Date.now()+30000;
           if(typeof schedule.runtime?.requestDrive==='function')schedule.runtime.requestDrive();
-          else for(const p of due)issue(p.sid,'verify overdue task and restart original SDK');
+          else for(const p of due)issue(p.sid,'verify overdue task and restart original scheduler');
         }
       }
       for(const a of independentAgents){

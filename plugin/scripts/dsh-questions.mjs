@@ -1,4 +1,4 @@
-import { listenApprovals } from './dsh-approval.mjs';
+import { listenApprovals, approvalPolicy } from './dsh-approval.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -17,6 +17,7 @@ export function apply(ctx) {
   // Keep the private channel out of the environment inherited by subsequently spawned tools.
   delete process.env.AGCM_DSH_QDIR;
   let session = process.env.AGCM_DSH_SESSION;
+  const resume = !!session;
   const normal = process.env.AGCM_DSH_NORMAL === '1';
   const readonly = process.env.AGCM_DSH_READONLY === '1';
   delete process.env.AGCM_DSH_NORMAL;
@@ -24,6 +25,20 @@ export function apply(ctx) {
   ctx.on('agent/created', ({ agent }) => {
     if (!session && agent.session.header.origin !== 'subagent') session = agent.id;
     if (normal && session === agent.id && agent.session.header.origin !== 'subagent') {
+      const sandbox = ctx.get('sandboxPolicy');
+      const priorNever = resume && (sandbox.overrideOf(agent.session) ?? sandbox.defaultMode) !== 'read-only' &&
+        ctx.get('approval')?.overrideOf(agent.session) === 'never';
+      // The CLI runner applies its preset *after* agent/created. Restore a
+      // prior explicit never before the first model step or tool call.
+      ctx.on('agent/pre-step', async (step,next)=>{
+        if (step.agent === agent) {
+          if ((priorNever || readonly) && approvalPolicy(ctx,agent)!=='never')
+            agent.session.append('approval/policy', {policy:'never'});
+          process.stdout.write(JSON.stringify({type:'monitor_policy',sessionId:agent.session.id,
+            approvalPolicy:approvalPolicy(ctx,agent),permission:ctx.get('permissionPresets')?.current(agent.session)})+'\n');
+        }
+        return next();
+      }, {prepend:true});
       listenApprovals(ctx, agent, {dir,attempt,readonly,cwd:process.cwd(),
         current: () => ctx.get('agents')?.get(agent.id) === agent});
     }

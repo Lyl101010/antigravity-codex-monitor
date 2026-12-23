@@ -5,8 +5,7 @@ import { readFileSync, statSync, realpathSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
-import { setTimeout as delay } from 'node:timers/promises';
-import { home, activate, validate, binding } from './dsh-session.mjs';
+import { home, activate } from './dsh-session.mjs';
 
 const hash = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 const targets = ['this_session','new_once','new'];
@@ -20,9 +19,12 @@ const clean = value => String(value ?? '').split(/[\r\n]/,1)[0].slice(0,320)
   .replace(/(?:[A-Za-z]:[\\/]|\/(?:home|Users)\/|file:|https?:)\S+/gi,'[path]')
   .replace(/(?:sk-|bearer\s+|token[\s:=]+|password[\s:=]+|api[_-]?key[\s:=]+)\S+/gi,'[redacted]');
 function reason(e) {
-  const raw=e?.value?.code ? e.value : e?.error || e?.value || e;
+  let raw=e?.value?.code ? e.value : e?.error || e?.value || e;
+  if(!raw?.code && typeof e?.content?.[0]?.text==='string'){
+    try{const data=JSON.parse(e.content[0].text);if(data?.code)raw=data}catch{}
+  }
   const code=/^[a-z_]{2,40}$/.test(raw?.code) ? raw.code : 'outcome_unknown';
-  const detail=clean(raw?.message || e?.content?.[0]?.text);
+  const detail=clean(raw?.message || (typeof raw==='string'?raw:'') || e?.content?.[0]?.text);
   return {code,message:detail || 'No verifiable native result.'};
 }
 function model(t) {
@@ -90,6 +92,9 @@ async function forward(host,request) {
 export function schedules({ctx,role,instance,one,many,write,atomic,session,issue,paused,open,owned,answer,decline}) {
   const schedule=ctx.get('schedule');
   const creating=new Set(), moving=new Set();
+  // Expiry admits a contender, never a second native session writer.
+  // activate() must still obtain DSH's session lock before copying anything.
+  const unavailable=h=>!h || !alive(h.pid) || (Date.now()-h.heartbeat>20000);
   const host=h=>one('SELECT * FROM scheduler_hosts WHERE host=?',h);
   const target=id=>one('SELECT * FROM plan_targets WHERE id=?',id);
   const changing=sid=>one("SELECT 1 FROM handoffs WHERE sid=? AND phase='copying'",sid);
@@ -115,7 +120,9 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
       t.id,sid,role,t.title,t.prompt,t.rrule||'',t.status,t.scheduledAt||'',t.updatedAt,JSON.stringify(t.lastDelivery||null));
     write("INSERT INTO plan_targets VALUES(?,?,?,?,1) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,"+
       "reserved=excluded.reserved,revision=revision+1",t.id,kind,t.target.sessionId||'',role);
-    write("UPDATE replicas SET state='retired' WHERE plan=? AND generation<>? AND state='current'",t.id,instance);
+    write("UPDATE replicas SET state=CASE WHEN host=? THEN 'removed' ELSE 'retired' END "+
+      "WHERE plan=? AND generation<>? AND state='current'",role,t.id,instance);
+    write("UPDATE replicas SET state='removed' WHERE plan=? AND host=? AND state='retired'",t.id,role);
     write("INSERT OR REPLACE INTO replicas VALUES(?,?,?,?,'current',?)",t.id,role,t.id,instance,t.updatedAt);
   }
   function unresolved(row) {
@@ -151,7 +158,9 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
     if(matches.length>1 || (t && (!checkKind(sid,t,kind) || fingerprint(t)!==row.fingerprint ||
         (ev?.native && ev.native!==t.id) || (t.createdAt && Date.parse(t.createdAt)<row.created-1000))))
       throw Error('Ambiguous schedule creation. Check the original host.');
-    if(!t && ev?.native)throw Error('Native schedule not available');
+    if(!ev && storage(role) && statSync(folder(role)).birthtimeMs>row.created)
+      throw Error('Original schedule storage unavailable');
+    if(!t && (ev?.native || !storage(role) || !row.fingerprint))throw Error('Native schedule not available');
     const result={task:t?.id||'',modified:t?.updatedAt||'',status:t?.status||'',title:t?.title||''};
     if(manual){
       if(!manual.confirm)return result;
@@ -162,8 +171,7 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
       if(ev && !ev.native && ev.instance===instance && !inputCodes.has(ev.code))return;
       if(!t){
         if(!storage(role) || !row.fingerprint || (await candidates(row,ev)).length)return;
-        if(!ev && !existsSync(join(folder(role),'schedule.json')) &&
-           statSync(folder(role)).birthtimeMs>row.created)return;
+
       }else if(!ev?.native && (!t.createdAt || !t.involvedSessionIds?.includes(sid) ||
         Math.abs(Date.parse(t.createdAt)-row.created)>30000))return;
     }
@@ -194,16 +202,21 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
     if(prior){
       if(prior.task===null)return decline('Creation pending. Check schedule_list and review this attempt.');
       if(!prior.task)return decline((prior.code||'closed')+': '+(prior.detail||'No task created.')+' Correct the input in a new call.');
-      return answer({id:prior.task,code:'already_created',message:'Already created. Use schedule_view.'});
+      const plan=current(sid,prior.task);
+      if(plan && plan.host===role){
+        const linked=await schedule.view({id:prior.task});
+        if(linked?.target && active(sid,linked) && belongs(linked,sid))return answer(model(linked));
+      }
+      return decline('already_created: '+prior.task+' was already registered. Use schedule_list.');
     }
     if(!primary(s)||creating.has(sid))return decline('Another schedule creation or transfer is in progress.');
     creating.add(sid);
-    const row={key,sid,host:role,fingerprint:fingerprint(args)};
+    const row={key,sid,host:role,fingerprint:fingerprint(args),created:Date.now()};
     try{
       row.before_ids=JSON.stringify((await schedule.catalog()).filter(t=>belongs(t,sid)).map(t=>t.id));
       const ok=atomic(()=>{
         if(!primary(s)||one('SELECT 1 FROM creations WHERE sid=? AND task IS NULL',sid))return false;
-        write('INSERT INTO creations VALUES(?,?,?,?,NULL,?,?)',key,sid,role,row.before_ids,Date.now(),row.fingerprint);
+        write('INSERT INTO creations VALUES(?,?,?,?,NULL,?,?)',key,sid,role,row.before_ids,row.created,row.fingerprint);
         write("INSERT INTO creation_evidence VALUES(?,?,?,?,'writing',NULL,NULL,?,NULL)",key,instance,storage(role),args.target,Date.now());
         return true;
       });
@@ -268,8 +281,8 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
   }
   async function editTask(s,p,args,key,invoke){
     const task=await schedule.view({id:p.id});
-    if(!canEdit(s,p)||!active(s.sid,task)||!belongs(task,s.sid)||task.updatedAt!==args.expectedUpdatedAt)
-      return answer({id:p.id,code:'schedule_conflict',message:'Refresh with schedule_view before editing.'});
+    if(!canEdit(s,p)||!task?.target||!active(s.sid,task)||!belongs(task,s.sid)||task.updatedAt!==args.expectedUpdatedAt)
+      return answer({id:p.id,code:'schedule_conflict'});
     if(args.target!==undefined && (!targets.includes(args.target)||!primary(s)||task.executionActive))
       return decline('Select a valid target on the current scheduler after execution completes.');
     const patch={};
@@ -342,7 +355,7 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
     }
     if(name==='schedule_view'){
       const result=await schedule.view({id:p.id});
-      if(!active(sid,result)||!belongs(result,sid))return decline('Schedule changed. Check schedule_list.');
+      if(!result?.target || !active(sid,result)||!belongs(result,sid))return decline('Schedule changed. Check schedule_list.');
       return answer(model(result));
     }
     if(name==='schedule_edit')return editTask(s,p,args,key,invoke);
@@ -351,6 +364,20 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
   async function peer(req){
     if(!open() || req.destination!==instance || host(role==='sdk'?'desktop':'sdk')?.instance!==req.source)
       throw Error('Scheduler instance changed');
+    if(req.name==='offerTransfer'){
+      const s=session(req.sid);
+      if(!s || role!=='sdk' || s.owner!==req.owner || !primary(s) || ctx.get('agents').get(s.sid))
+        return {ready:false};
+      return schedule.serialize(async()=>atomic(()=>{
+        if(!primary(s) || ctx.get('agents').get(s.sid) ||
+          one("SELECT 1 FROM creations WHERE sid=? AND task IS NULL",s.sid))return {ready:false};
+        const plans=many("SELECT p.id FROM plans p LEFT JOIN plan_targets t ON p.id=t.id "+
+          "WHERE p.sid=? AND p.host=? AND p.status IN ('active','paused') AND coalesce(t.kind,'this_session')='this_session'",s.sid,role);
+        write("INSERT OR REPLACE INTO handoffs VALUES(?,?,?,?,?,'copying',?,NULL,?)",
+          s.sid,role,'desktop',instance,req.source,Date.now(),JSON.stringify(plans.map(p=>p.id)));
+        return {ready:true};
+      }));
+    }
     return execute(req);
   }
 
@@ -359,7 +386,9 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
   async function takeover(s,agent){
     if(s.host===role||moving.has(s.sid)||paused()||host(role)?.instance!==instance)return;
     const sid=s.sid,old=host(s.host);
-    if(old && alive(old.pid))return;
+    const offered=()=>one("SELECT 1 FROM handoffs WHERE sid=? AND source=? AND previous=? "+
+      "AND instance=? AND phase='copying'",sid,s.host,s.generation,instance);
+    if(!unavailable(old) && !offered())return;
     if(one('SELECT 1 FROM creations WHERE sid=? AND task IS NULL',sid))return;
     const items=many("SELECT p.* FROM plans p LEFT JOIN plan_targets t ON t.id=p.id "+
       "WHERE p.sid=? AND p.host=? AND coalesce(t.kind,'this_session')='this_session' "+
@@ -381,7 +410,7 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
         return {id:p.id,raw};
       });
       const same=()=>session(sid)?.host===s.host && session(sid)?.generation===s.generation &&
-        host(role)?.instance===instance && !alive(host(s.host)?.pid) && !paused();
+        host(role)?.instance===instance && (unavailable(host(s.host)) || offered()) && !paused();
       if(!atomic(()=>{
         if(!same()||one("SELECT 1 FROM handoffs WHERE sid=? AND phase='copying' AND destination<>?",sid,role))return false;
         write("INSERT OR REPLACE INTO handoffs VALUES(?,?,?,?,?,'copying',?,NULL,?)",
@@ -393,7 +422,7 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
         for(const {id,raw,deleted} of tasks){
           if(!same())throw Error('Scheduler ownership changed');
           const existing=table.get(id);
-          if(existing && hash(existing)!==hash(raw)){
+          if(existing && (deleted||hash(existing)!==hash(raw))){
             const retired=one("SELECT * FROM replicas WHERE host=? AND plan=? AND state='retired' ORDER BY rowid DESC LIMIT 1",role,id);
             if(!retired||retired.modified!==existing.updatedAt)throw Error('Conflicting native schedule');
           }
@@ -401,7 +430,10 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
           else if(!existing||hash(existing)!==hash(raw))await table.put(id,raw);
         }
         atomic(()=>{
-          if(!same())throw Error('Scheduler ownership changed');
+          if(!same() || !one("SELECT 1 FROM handoffs WHERE sid=? AND instance=? AND phase='copying'",sid,instance))
+            throw Error('Scheduler ownership changed');
+          const original=items.length?offline(s.host):{};
+          if(tasks.some(({id,raw})=>hash(raw||null)!==hash(original[id]||null)))throw Error('Schedule changed during transfer');
           for(const {id,raw,deleted} of tasks){
             if(deleted)write("UPDATE plans SET status='deleted' WHERE id=? AND sid=?",id,sid);
             else save(sid,schedule.entry(raw),'this_session',true);
@@ -412,13 +444,39 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
         schedule.emitChanged();
         schedule.runtime.requestDrive();
       });
-    }catch(e){issue(sid,'transfer pending: '+clean(e.message))}
+    }catch(e){
+      atomic(()=>{
+        if(session(sid)?.host===s.host){
+          write("UPDATE handoffs SET phase='aborted',finished=? WHERE sid=? AND instance=? AND phase='copying'",Date.now(),sid,instance);
+          issue(sid,'transfer pending: '+clean(e.message));
+        }
+      });
+    }
     finally{moving.delete(sid)}
   }
   function register(){
     const prev=host(role);
     if(prev && prev.instance!==instance && prev.pid!==process.pid && alive(prev.pid))return false;
-    write('INSERT OR REPLACE INTO scheduler_hosts VALUES(?,?,?,?,?)',role,instance,process.pid,Date.now(),storage(role));
+    const device=storage(role);
+    if(prev?.storage && prev.storage!==device &&
+       (one("SELECT 1 FROM plans WHERE host=? AND status IN ('active','paused')",role) ||
+        one('SELECT 1 FROM creations WHERE host=? AND task IS NULL',role))){
+      write("UPDATE sessions SET issue='original scheduler storage unavailable' WHERE host=?",role);
+      return false;
+    }
+    write('INSERT OR REPLACE INTO scheduler_hosts VALUES(?,?,?,?,?)',role,instance,process.pid,Date.now(),device);
+    // Source returned before commit. Fence an abandoned transfer and quarantine
+    // only replicas whose exact pre-copy revision is documented.
+    for(const row of many("SELECT * FROM handoffs WHERE source=? AND phase='copying'",role)){
+      const dest=host(row.destination);
+      if(dest?.instance===row.instance && !unavailable(dest))continue;
+      for(const id of JSON.parse(row.detail)){
+        const p=current(row.sid,id);
+        if(p?.host===role)write("INSERT OR IGNORE INTO replicas VALUES(?,?,?,?,'retired',?)",
+          id,row.destination,id,row.instance,p.modified);
+      }
+      write("UPDATE handoffs SET phase='aborted',finished=? WHERE sid=?",Date.now(),row.sid);
+    }
     write("UPDATE sessions SET generation=? WHERE host=? AND generation IS NOT ? "+
       "AND NOT EXISTS(SELECT 1 FROM handoffs h WHERE h.sid=sessions.sid AND phase='copying')",instance,role,instance);
     return true;
@@ -434,7 +492,7 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
       if(!t){
         if(existsSync(join(folder(role),'schedule.json')) && !offline(role)[p.id])
           write("UPDATE plans SET status='deleted' WHERE id=? AND host=? AND modified=?",p.id,role,p.modified);
-      }else if(t.target.kind && (!target(p.id)||t.updatedAt!==p.modified||t.status!==p.status||
+      }else if(t.target?.kind && (!target(p.id)||t.updatedAt!==p.modified||t.status!==p.status||
           !one("SELECT 1 FROM replicas WHERE plan=? AND generation=?",p.id,instance)))
         atomic(()=>observe(p.sid,t));
     }
@@ -443,7 +501,12 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
     for(const p of many("SELECT r.* FROM replicas r JOIN plans p ON p.id=r.plan WHERE r.host=? "+
         "AND r.state='retired' AND p.host<>? ORDER BY r.rowid DESC",role,role)){
       const t=tasks.get(p.native);
-      if(!t || t.updatedAt!==p.modified || t.executionActive)continue;
+      if(!t){
+        if(existsSync(join(folder(role),'schedule.json')) && !offline(role)[p.native])
+          write("UPDATE replicas SET state='removed' WHERE plan=? AND host=? AND state='retired'",p.plan,role);
+        continue;
+      }
+      if(t.updatedAt!==p.modified || t.executionActive)continue;
       await schedule.serialize(async()=>{
         if(!one("SELECT 1 FROM plans WHERE id=? AND host<>?",p.plan,role))return;
         const table=(await schedule.getDomain()).table('tasks');
@@ -457,7 +520,22 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
     for(const s of many("SELECT * FROM sessions WHERE host<>? AND EXISTS(SELECT 1 FROM plans p "+
       "LEFT JOIN plan_targets t ON p.id=t.id WHERE p.sid=sessions.sid AND p.host=sessions.host "+
       "AND p.status IN ('active','paused') AND coalesce(t.kind,'this_session')='this_session')",role)){
-      if(!alive(host(s.host)?.pid))await takeover(s);
+      const source=host(s.host);
+      if(unavailable(source))await takeover(s);
+      else if(role==='desktop' && s.host==='sdk'){
+        const writer=ctx.get('agents').get(s.sid);
+        if(!writer || writer.status!=='idle' || existsSync(join(home,'moving',s.sid+'.json')))continue;
+        // Only arbitrate near an actual due time. A direct desktop notification
+        // on its own never transfers the scheduler or releases a native writer.
+        const due=many("SELECT p.due FROM plans p LEFT JOIN plan_targets t ON p.id=t.id "+
+          "WHERE p.sid=? AND p.host=? AND p.status='active' AND coalesce(t.kind,'this_session')='this_session'",s.sid,s.host)
+          .some(p=>Date.parse(p.due)<=Date.now()+15000);
+        if(!due)continue;
+        try{
+          if(changing(s.sid) || (await forward('sdk',{name:'offerTransfer',sid:s.sid,owner:s.owner,
+               source:instance,destination:source.instance})).ready)await takeover(s,writer);
+        }catch{issue(s.sid,'waiting for active scheduler')}
+      }
     }
   }
   function dispose(){

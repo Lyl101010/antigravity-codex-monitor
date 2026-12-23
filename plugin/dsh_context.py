@@ -3,6 +3,7 @@
 import hashlib
 import json
 import sqlite3
+from collections import Counter
 from contextlib import closing
 import re
 import subprocess
@@ -37,14 +38,29 @@ def _legacy(path):
     if path.is_symlink() or path.resolve() != path:
         return {}
     # Atomic replacement can retain both timestamp and size on Windows.
-    return json.loads(path.read_bytes())
+    data = json.loads(path.read_bytes())
+    # v2 previews can be renamed just before a publication transaction rolls
+    # back. Only a corresponding committed head makes them visible.
+    return {} if isinstance(data,dict) and data.get("version") == 2 else data
 
 
 @lru_cache(maxsize=48)
 def _committed(path, sid, rev):
     with _index() as db:
+        db.execute("BEGIN")
         row = db.execute("SELECT snapshot FROM heads WHERE sid=? AND rev=?", (sid,rev)).fetchone()
-        return json.loads(row[0]) if row else {}
+        if not row:
+            return {}
+        data = json.loads(row[0])
+        if data.get("total",0) > len(data["turns"]):
+            data["counts"] = dict(db.execute("SELECT anchor,count(*) FROM turns WHERE sid=? GROUP BY anchor", (sid,)))
+        return data
+
+
+def _issues(db):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_issues'").fetchone():
+        return dict(db.execute("SELECT sid,reason FROM sync_issues"))
+    return {}
 
 
 def _snapshot(sid):
@@ -55,7 +71,9 @@ def _snapshot(sid):
                 return {}
             row = db.execute("SELECT rev FROM heads WHERE sid=?", (sid,)).fetchone()
             if row:
-                return _committed(folder, sid, row[0])
+                data = _committed(folder, sid, row[0])
+                issue = _issues(db).get(sid)
+                return dict(data,sync_issue=issue) if issue else data
     return _legacy(folder / "live" / (sid + ".json"))
 
 
@@ -63,10 +81,12 @@ def fingerprint(ids=None):
     """Include every committed revision even when the original dispatch is long finished."""
     folder = _root()
     snapshot = {}
+    issues = {}
     try:
         if (folder / "projections.sqlite").exists():
             with _index() as db:
                 snapshot = dict(db.execute("SELECT sid,rev FROM heads"))
+                issues = _issues(db)
         if ids is None:
             ids = snapshot.keys() | {p.stem for p in (folder / "live").glob("session-*.json")}
         result = []
@@ -78,7 +98,7 @@ def fingerprint(ids=None):
                     rev = hashlib.blake2s(json.dumps(body).encode(), digest_size=12).hexdigest()
                 except (OSError, ValueError):
                     continue
-            result.append((sid,rev))
+            result.append((sid,rev,issues.get(sid)))
         return result
     except (OSError, ValueError, sqlite3.Error):
         return None
@@ -99,6 +119,8 @@ def recent_sessions(owner, limit):
 
 def _erase(db, sid):
     db.execute("INSERT OR IGNORE INTO removed VALUES(?)", (sid,))
+    if sid in _issues(db):
+        db.execute("DELETE FROM sync_issues WHERE sid=?", (sid,))
     db.execute("DELETE FROM heads WHERE sid=?", (sid,))
     db.execute("DELETE FROM turns WHERE sid=?", (sid,))
     path = _root() / "live" / (sid + ".json")
@@ -214,7 +236,8 @@ def external_boundary(snapshot, row, request_id):
     if not events or not request_id:
         return None
     entry = events[-1]
-    if entry.get("request") == request_id or entry["time"] < (row["started"] or 0):
+    if (entry.get("request") == request_id or entry["time"] < (row["started"] or 0)
+            or entry.get("anchor") not in (None, "", request_id)):
         return None
     end = entry.get("end")
     return end + 1 if type(end) is int and end >= entry["seq"] else None
@@ -227,6 +250,9 @@ def merge(group, sid, traces):
     # A late native receipt may repair a disconnected display, never trigger a second prompt.
     last = traces[did]
     events = snapshot.get("turns", [])
+    if snapshot.get("sync_issue"):
+        turn["dsh_sync_issue"] = snapshot["sync_issue"]
+        turn["dsh_synced_ms"] = snapshot.get("updated")
     action = turn.get("compact_action")
     if action and row["status"] != "running":
         boundary = external_boundary(snapshot, row, last.get("dsh_request"))
@@ -238,10 +264,13 @@ def merge(group, sid, traces):
     anchored = {traces[key].get("dsh_request"): (key, job, item) for key,job,item in group
                 if traces[key].get("dsh_request")}
     if snapshot.get("revision"):
+        visible = Counter(e.get("anchor") for e in events)
         for rid,(key,job,item) in anchored.items():
-            item["dsh_history"] = _token(row["conversation"], sid, key, rid, snapshot["revision"])
-        if snapshot.get("total",0) > len(events):
-            turn["dsh_earlier"] = True
+            total = snapshot.get("counts",{}).get(rid,visible[rid])
+            if total:
+                item["dsh_history"] = _token(row["conversation"], sid, key, rid, snapshot["revision"])
+            if total > visible[rid]:
+                item["dsh_earlier"] = True
     for entry in events:
         if entry.get("request") and entry["request"] in seen:
             if entry.get("scheduled"):

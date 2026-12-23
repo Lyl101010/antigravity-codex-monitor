@@ -1,4 +1,7 @@
 {
+  "原生历史暂不可用": "Native history unavailable",
+  "正在补同步": "Syncing native history",
+  "上次同步 {0}": "Last synced {0}",
   "定时唤醒": "Scheduled wake",
   "含定时唤醒": "Includes scheduled wake",
   "{0} 个计划": "{0} schedules",

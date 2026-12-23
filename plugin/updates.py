@@ -394,8 +394,10 @@ def extract_package(archive, dest, version):
         raise ValueError(localize("安装包中的插件名称或版本不匹配"))
 
 
-def running_dispatches(db, log):
-    if db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='monitor_watch'").fetchone():
+def running_dispatches(db, log, *, include_legacy=True):
+    # An upgrade preflight lets the incoming installer request an acknowledged
+    # stop. The final writer gate still blocks all active legacy checks.
+    if include_legacy and db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='monitor_watch'").fetchone():
         if db.execute("""SELECT 1 FROM monitor_watch WHERE state IN ('active','changing','pending')
                          AND expires>? LIMIT 1""",(time.time_ns()//1_000_000,)).fetchone():
             return True
@@ -419,11 +421,11 @@ def running_dispatches(db, log):
                if isinstance(row, dict) and row.get("status") == "running")
 
 
-def active_jobs():
+def active_jobs(*,include_legacy=True):
     import routing
     routing.reap_interrupted()
     with routing.connection() as db:
-        return running_dispatches(db, dispatch_log.log_path())
+        return running_dispatches(db, dispatch_log.log_path(),include_legacy=include_legacy)
 
 
 class TasksRunning(RuntimeError):
@@ -438,7 +440,7 @@ def _busy(message):
 
 
 @contextmanager
-def idle_dispatches(home, *, timeout=12):
+def idle_dispatches(home, *, timeout=12, include_legacy=True):
     # Both gates already exist in older launchers. A routed worker must commit its
     # row, and a standalone launcher must publish its lease, before executing a CLI.
     home.mkdir(parents=True, exist_ok=True)
@@ -451,7 +453,7 @@ def idle_dispatches(home, *, timeout=12):
                 raise _busy("有任务正在启动，请在任务结束后重试更新。") from exc
             raise
         with dispatch_log.locked(log.with_suffix(".json.os-lock"), timeout=min(10, timeout)):
-            if running_dispatches(db, log):
+            if running_dispatches(db, log,include_legacy=include_legacy):
                 raise _busy("有任务正在运行，请在任务结束后重试更新。")
             yield
 
@@ -560,7 +562,7 @@ class MonitorUpdates:
                 return self.local_state()
             if version_number(version) <= version_number(current) or self.runtime_state()["reload_required"]:
                 raise ValueError(localize("本机版本已变化，请重新加载 Monitor MCP"))
-            if active_jobs():
+            if active_jobs(include_legacy=False):
                 return {**self.local_state(), "waiting_for_tasks": True}
             release = latest_release()
             if release["version"] != version:
@@ -574,7 +576,7 @@ class MonitorUpdates:
                 package = work / "source"
                 package.mkdir()
                 extract_package(work / "release.zip", package, version)
-                if active_jobs():
+                if active_jobs(include_legacy=False):
                     return {**self.local_state(), "waiting_for_tasks": True}
                 if self.runtime_state()["reload_required"]:
                     return self.local_state()

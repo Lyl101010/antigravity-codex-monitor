@@ -1,6 +1,6 @@
 /** Use the native /goal domain and round driver with the same CLI profile and
  * question, steer, permission and file-change bridges as ordinary dispatches. */
-import { listenApprovals, approvalPolicy } from './dsh-approval.mjs';
+import { listenApprovals, approvalPolicy, withdrawApprovals } from './dsh-approval.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFile, realpath, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -177,6 +177,7 @@ export async function driveGoal(ctx, agent, cfg, objective, emit) {
         const msg = JSON.parse(await readFile(control, 'utf8'));
         await unlink(control);
         if (msg.id === currentId && (msg.action === 'pause' || msg.action === 'clear')) {
+          withdrawApprovals(agent);
           goals[msg.action](agent, goals.get(agent));
         }
       } catch (e) {
