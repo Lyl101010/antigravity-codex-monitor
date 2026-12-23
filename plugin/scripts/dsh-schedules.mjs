@@ -23,6 +23,20 @@ export function completedReplica(raw,proof,completed) {
     raw.updatedAt===d.deliveredAt && definition(raw)===proof &&
     Number.isFinite(Date.parse(d.scheduledAt)) && completed(Date.parse(d.scheduledAt)));
 }
+// The first 2.8.11 candidate did not retain the pre-transfer digest.
+// Recover it only from the authoritative *ended* copy of a proven transfer.
+// Both native domains must match the committed generations, storage and slot.
+export function transferredDefinition(primary,plan) {
+  const d=primary?.lastDelivery, r=primary?.record;
+  if(!r || !d || primary.status!=='ended' || primary.pendingDelivery ||
+     r.id!==plan.id || r.title!==plan.title || r.prompt!==plan.prompt ||
+     (r.rrule||'')!==plan.rule || primary.updatedAt!==plan.modified ||
+     primary.updatedAt!==d.deliveredAt || primary.target?.kind!=='session' ||
+     primary.target.sessionId!==plan.sid || !primary.involvedSessionIds?.includes(plan.sid) ||
+     d.targetSessionId!==plan.sid || d.messageId!==plan.message ||
+     Date.parse(d.scheduledAt)!==plan.slot)return;
+  return definition(primary);
+}
 const fingerprint = t => hash([t.title,t.prompt,t.rrule]);
 const belongs = (t,sid) => t.involvedSessionIds?.includes(sid) ?? (t.target?.sessionId===sid);
 const targetFor = (kind,s) => kind==='this_session' ? {kind:'session',sessionId:s.sid} :
@@ -546,6 +560,26 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
       finally{obs?.[Symbol.dispose]?.()}
     }
   }
+  function previousDefinition(replica,raw){
+    if(raw.status!=='ended'||!raw.lastDelivery || replica.plan!==replica.native)return;
+    const slot=Date.parse(raw.lastDelivery.scheduledAt);
+    if(!Number.isFinite(slot))return;
+    const p=one("SELECT p.*,r.message,r.slot,h.detail FROM plans p "+
+      "JOIN handoffs h ON h.sid=p.sid AND h.phase='complete' AND h.destination=p.host "+
+      "JOIN replicas c ON c.plan=p.id AND c.host=p.host AND c.state='current' AND c.native=p.id "+
+      "AND c.generation=h.instance AND c.modified=p.modified "+
+      "JOIN runs r ON r.plan=p.id AND r.sid=p.sid AND r.state='completed' AND r.slot=? "+
+      "WHERE p.id=? AND p.status='ended' AND h.source=? AND h.previous=? "+
+      "AND json_extract(p.last,'$.messageId')=r.message",slot,replica.plan,role,replica.generation);
+    if(!p || !['sdk','desktop'].includes(p.host))return;
+    try{
+      const copied=JSON.parse(p.detail);
+      if(!Array.isArray(copied) || !copied.includes(p.id) ||
+         !host(p.host)?.storage || host(p.host).storage!==storage(p.host) ||
+         host(role)?.storage!==storage(role))return;
+      return transferredDefinition(offline(p.host)[p.id],p);
+    }catch{return} // Missing or changing peer data is never permission to delete.
+  }
   async function sync(){
     if(!open() || !schedule?.catalog || paused())return;
     if(!atomic(register))return;
@@ -580,7 +614,8 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
         if(!raw || raw.pendingDelivery || host(role)?.instance!==instance ||
            !one("SELECT 1 FROM replicas WHERE plan=? AND host=? AND generation=? AND state='retired'",
                 p.plan,role,p.generation))return;
-        const proof=one('SELECT value FROM metadata WHERE key=?',replicaKey(role,p.plan))?.value;
+        const proof=one('SELECT value FROM metadata WHERE key=?',replicaKey(role,p.plan))?.value ??
+          previousDefinition(p,raw);
         if(raw.updatedAt===p.modified || completedReplica(raw,proof,slot=>one(
           "SELECT 1 FROM runs WHERE plan=? AND sid=? AND slot=? AND state='completed'",
           p.plan,raw.target.sessionId,slot))){

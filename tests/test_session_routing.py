@@ -21,9 +21,9 @@ class RetiredReplica(unittest.TestCase):
         subprocess.run(['node','--input-type=module','-e',"""
           import assert from 'node:assert/strict';
           import {createHash} from 'node:crypto';
-          import {completedReplica} from './dsh-schedules.mjs';
+          import {completedReplica,transferredDefinition} from './dsh-schedules.mjs';
           const s='2026-12-21T08:00:00Z',d='2026-12-21T08:00:11Z';
-          const raw={record:{rrule:'FREQ=DAILY',prompt:'hello'},target:{kind:'session',sessionId:'sid'},
+          const raw={record:{id:'id',title:'Title',rrule:'FREQ=DAILY',prompt:'hello'},target:{kind:'session',sessionId:'sid'},
             createdAt:'2026-12-20T00:00:00Z',involvedSessionIds:['sid'],status:'ended',updatedAt:d,
             lastDelivery:{targetSessionId:'sid',scheduledAt:s,deliveredAt:d}};
           const proof=createHash('sha256').update(JSON.stringify(
@@ -36,6 +36,14 @@ class RetiredReplica(unittest.TestCase):
           }
           assert.ok(!completedReplica(raw,proof,()=>false));
           assert.ok(!completedReplica(raw,null,valid));
+          const current={...raw,updatedAt:s,lastDelivery:{...raw.lastDelivery,deliveredAt:s,messageId:'msg'}};
+          const plan={id:'id',title:'Title',prompt:'hello',rule:'FREQ=DAILY',modified:s,
+            sid:'sid',message:'msg',slot:Date.parse(s)};
+          assert.ok(completedReplica(raw,transferredDefinition(current,plan),valid));
+          for(const change of [{message:'different'},{slot:0},{sid:'other'},{modified:d},{prompt:'edited'}]){
+            assert.equal(transferredDefinition(current,{...plan,...change}),undefined);
+          }
+          assert.equal(transferredDefinition({...current,status:'active'},plan),undefined);
         """], cwd=base.PLUGIN/'scripts',check=True)
 
 
