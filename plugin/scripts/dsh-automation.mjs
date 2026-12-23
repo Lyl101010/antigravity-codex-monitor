@@ -112,12 +112,19 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
     // Native tool selection precedes pre-step. Expose the tool for an
     // eligible conversion, but grant only a verified occurrence in pre-step.
     const run=live.get(agent.session);
-    const check=run?.converted || (s && !run && !current && !paused() && one(
+    const check=run?.converted || (s && !run && !paused() && one(
       'SELECT 1 FROM converted_checks WHERE sid=? AND owner=? AND task IS NOT NULL AND expires>? AND stamp=?',
       sid,s.owner,Date.now(),access(db,s).stamp));
+    // A dispatch opt-out only covers that input. Before pre-step a frozen
+    // tool list must leave room for a coalesced occurrence. The ledger
+    // receipt, not a reminder string or a plan row, authorizes its use.
+    const scheduled=run ? run.slots.length>0 : current?.mode==='off' &&
+      one("SELECT 1 FROM plans WHERE sid=? AND host=? AND status!='deleted'",sid,role);
+    const permission=s && access(db,s);
     const should=s && !paused() && !retired(s) && !h.isSeeded && !h.parentSession &&
       !['subagent','side','rewind'].includes(h.origin) && !(h.delegationDepth>0) &&
-      current?.mode!=='off' && !access(db,s).denied && (access(db,s).allowed || current?.mode==='once' || (current?.preview && current.mode==='session') || check);
+      (current?.mode!=='off' || scheduled) && !permission.denied &&
+      (permission.allowed || current?.mode==='once' || (current?.preview && current.mode==='session') || check);
     if(mounted.has(agent)&&!should){mounted.get(agent)();mounted.delete(agent)}
     if(should&&!mounted.has(agent)) {
       const remove=notifier(agent,{
@@ -193,7 +200,7 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
       if(t.mode==='session' && ['session','chat','global'].includes(t.grant_scope)){
         const key={session:keyOf(bound),chat:'chat/'+t.owner,global:'global'}[t.grant_scope];
         write(`INSERT INTO settings VALUES(?,'allow',1) ON CONFLICT(scope) DO UPDATE SET
-               choice='allow',rev=rev+1`,key);
+                 choice='allow',rev=rev+1 WHERE choice!='allow'`,key);
       }
       write('DELETE FROM tickets WHERE token=?',req.automationToken);
       return t;
@@ -527,14 +534,14 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
       const form=visible?(tools.get('run_code',a)?'program':'native'):'unavailable';
       if(live.has(a.session))finish(a.session,'uncertain');
       live.set(a.session,run);
-      run.disabled=own && current.mode==='off' ? 'turn_disabled' :
+      run.disabled=own && current.mode==='off' && !run.slots.length ? 'turn_disabled' :
         (current && user.length && !own) || (!own && user.some(m=>m.source.rpcId &&
           one('SELECT 1 FROM dispatch_requests WHERE request=?',m.source.rpcId))) || (!user.length&&!run.slots.length) ? 'unverified_source' : '';
       if(own && current.mode==='once' && current.permit && current.stamp===p.stamp){
         run.once=current.permit;
         current.permit='';
       }
-      if(!run.once && !run.disabled && run.slots.length===1 && !user.length && !p.denied){
+      if(!run.once && !run.disabled && run.slots.length===1 && !p.denied){
         const check=one('SELECT * FROM converted_checks WHERE sid=? AND owner=? AND task=? AND stamp=? AND expires>?',
           sid,s.owner,run.slots[0][0],p.stamp,Date.now());
         if(check && sandbox(a)==='read-only'){

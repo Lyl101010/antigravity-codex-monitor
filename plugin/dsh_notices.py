@@ -106,12 +106,29 @@ def install(db):
     db.execute("INSERT OR REPLACE INTO metadata VALUES('notice_version','2')")
 
 
+def additive_change(row, policy):
+    """Keep a queued message's original authority. No grant may revive a
+    withdrawn one. Each changed scope must have advanced by a single allow
+    and an unchanged grant or the original one-shot must still cover it."""
+    old = (row['stamp'] or '').split('.')
+    now = policy['stamp'].split('.')
+    if len(old)!=3 or not all(re.fullmatch('[0-9]{1,19}', v) for v in old):
+        return False
+    covered = bool(row['permit'])
+    for previous,current,choice in zip(old,now,policy['choices']):
+        if previous==current:
+            covered |= choice=='allow'
+        elif choice!='allow' or int(current)!=int(previous)+1:
+            return False
+    return covered
+
+
 def valid(db, row):
     from dsh_automation import policy, profile
     if db.execute("SELECT 1 FROM metadata WHERE key IN ('rollback',?)", ('retired/'+row['owner'],)).fetchone():
         return False
     p = policy(db,row['owner'],row['sid'])
-    if p['stamp']!=row['stamp'] or 'deny' in p['choices']:
+    if 'deny' in p['choices'] or (p['stamp']!=row['stamp'] and not additive_change(row,p)):
         return False
     if row['permit']=='legacy/'+row['source']:
         return True  # converted in-flight item, no reusable session grant

@@ -3,7 +3,7 @@
  * transcript, shell command or model-supplied reason. */
 import { randomUUID, createHash } from 'node:crypto';
 import { readFile, unlink } from 'node:fs/promises';
-import { join, isAbsolute } from 'node:path';
+import { join, isAbsolute, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bridgeQuestion, publish } from './dsh-questions.mjs';
 
@@ -50,6 +50,75 @@ export function listenApprovals(ctx, agent, options) {
     for (const stop of stops) stop?.();
     return Promise.allSettled([...pending]);
   };
+  async function decide(report, exec) {
+    if (rejected.has(report.digest)) return 'Already declined. Do not retry.';
+    const stop = abortSignal(exec.signal);
+    const req = { agent, signal:stop, toolName:report.tool || reportName, callId:exec.callId, reason:report.operation || 'Create one new text report only.' };
+    reports.set(req, report);
+    const decision = await ctx.get('approval').request(req);
+    if (decision !== 'allowed-once') return 'Native approval: ' + decision;
+    if (!live() || !report.question || stop.aborted || sandbox() !== 'workspace-write' ||
+        approvalPolicy(ctx, agent) !== 'ask') return 'Approval no longer valid.';
+    const qid = report.question;
+    await write('execute-' + qid, {question_id:qid, native_id:report.id, call_id:exec.callId,
+      directory:report.directory, filename:report.filename, bytes:report.bytes, digest:report.digest});
+    const response = join(dir, 'report-' + qid + '.json');
+    try {
+      for (let i = 0; live() && i < 150; i++) {
+        stop.throwIfAborted();
+        const message = await readFile(response,'utf8').catch(e => {if (e.code !== 'ENOENT') throw e;});
+        if (message) {
+          const r = JSON.parse(message);
+          if (r.question_id === qid && r.native_id === report.id && r.attempt_id === attempt &&
+              r.session_id === session.id) return r.value || r.result;
+          break;
+        }
+        await delay(80, undefined, {signal:stop});
+      }
+      return 'Result unconfirmed. Check the panel before any further action.';
+    } finally {
+      await unlink(join(dir, 'execute-' + qid + '.json')).catch(()=>{});
+      await unlink(response).catch(()=>{});
+    }
+  }
+  // A native write/edit may ask for a narrower operation than an escalation.
+  // Only intercept a local, unprivileged call on the built-in file tool. An
+  // explicit full-access request always follows the native human decision.
+  async function scopedFile(exec,next) {
+    const args=exec.arguments, tool=exec.definition;
+    if (!['write','edit'].includes(exec.name) || exec.host!==undefined || !exec.callId ||
+        !tool || tool.name!==exec.name || tool.host!=='bound' ||
+        tool.guidance?.order!==(exec.name==='write'?'TOOL_WRITE':'TOOL_EDIT') ||
+        typeof args?.file_path!=='string' || !isAbsolute(args.file_path) ||
+        args.sandbox_permissions!==undefined || args.justification!==undefined ||
+        sandbox()!=='workspace-write' || approvalPolicy(ctx,agent)!=='ask' ||
+        !options.cwd || !live() || withdrawal.signal.aborted || session.header.origin==='subagent')
+      return next();
+    const path=relative(options.cwd,args.file_path);
+    if(!isAbsolute(path) && !path.startsWith('..'+sep))return next();
+    const token=randomUUID(), check=join(dir,'check-'+token+'.json'), reply=join(dir,'checked-'+token+'.json');
+    const error=message=>({isError:true,error:{message},content:[{type:'text',text:message}]});
+    const stop=abortSignal(exec.signal);
+    try{
+      await write('check-'+token,{call_id:exec.callId,tool:exec.name,args});
+      for(let i=0;i<100 && live();i++){
+        stop.throwIfAborted();
+        const result=await readFile(reply,'utf8').catch(e=>{if(e.code!=='ENOENT')throw e});
+        if(result){
+          const verified=JSON.parse(result);
+          if(verified.session_id!==session.id || verified.attempt_id!==attempt || verified.call_id!==exec.callId)
+            return error('File check changed.');
+          if(!verified.action)return next();
+          const value=await decide({...verified.action,tool:exec.name,token},exec);
+          return typeof value==='string'?error(value):{isError:false,value};
+        }
+        await delay(50,undefined,{signal:stop});
+      }
+      return error('File authorization check unavailable.');
+    }finally{
+      await Promise.all([check,reply].map(file=>unlink(file).catch(()=>{})));
+    }
+  }
   enabled.set(agent, withdrawal);
   try {
     stops.push(ctx.on('session/event', (owner, { type, data }) => {
@@ -84,10 +153,11 @@ export function listenApprovals(ctx, agent, options) {
       if (report) Object.assign(report, { question, id });
       const metadata = { native_id: id, tool: req.toolName, call_id: req.callId,
         expires: Date.now() + 300000, policy: approvalPolicy(ctx, agent), sandbox: sandbox(),
-        ...(report ? { report } : {}) };
+        ...(report?.token ? {file_token:report.token, report:Object.fromEntries(Object.entries(report)
+          .filter(([key])=>!['token','tool','question','id'].includes(key)))} : report ? { report } : {}) };
       try {
         const label = '允许本次操作';
-        const prompt = [req.toolName, !report && targets.get(req.callId), report ? [report.directory, report.filename, report.bytes + ' B', report.digest].join('\n')
+        const prompt = [req.toolName, !report && targets.get(req.callId), report ? [report.operation || reportName, report.directory, report.filename, report.bytes + ' B', report.digest].join('\n')
           : req.reason && '外部说明 / Untrusted reason\n' + req.reason, req.callId, options.cwd].filter(Boolean);
         const result = await bridgeQuestion(dir, attempt, {
           agent, signal: stop, questions: [{ id: 'decision', header: 'DSH 原生审批', question: prompt.join('\n'),
@@ -103,7 +173,8 @@ export function listenApprovals(ctx, agent, options) {
     }, { prepend: true }));
 
     stops.push(ctx.on('tools/execute', async (exec, next) => {
-      if (exec.agent !== agent || !live() || !readonly()) return next();
+      if (exec.agent !== agent || !live()) return next();
+      if (!readonly()) return scopedFile(exec,next);
       const result = await next();
       if (ids.has(exec.callId) || ['permission_denied', 'sandbox_denied', 'read_only'].includes(result?.value?.code)
           || (result?.isError && ['write','edit','apply_patch'].includes(exec.name) &&
@@ -132,34 +203,7 @@ export function listenApprovals(ctx, agent, options) {
           return 'Invalid report. Use an absolute local directory, a single .txt or .md filename and up to 64 KiB of text.';
         const report = { directory:input.directory, filename:input.filename, text:input.text,
           bytes:Buffer.byteLength(input.text), digest:createHash('sha256').update(input.text).digest('hex') };
-        if (rejected.has(report.digest)) return 'Already declined. Do not retry.';
-        const stop = abortSignal(exec.signal);
-        const req = { agent, signal:stop, toolName:reportName, callId:exec.callId, reason:'Create one new text report only.' };
-        reports.set(req, report);
-        const decision = await ctx.get('approval').request(req);
-        if (decision !== 'allowed-once') return 'Native approval: ' + decision;
-        if (!live() || !report.question || stop.aborted || sandbox() !== 'workspace-write' ||
-            approvalPolicy(ctx, agent) !== 'ask') return 'Approval no longer valid.';
-        const qid = report.question;
-        await write('execute-' + qid, {question_id:qid, native_id:report.id, call_id:exec.callId,
-          directory:report.directory, filename:report.filename, bytes:report.bytes, digest:report.digest});
-        const response = join(dir, 'report-' + qid + '.json');
-        try {
-          for (let i = 0; live() && i < 150; i++) {
-            stop.throwIfAborted();
-            const message = await readFile(response,'utf8').catch(e => {if (e.code !== 'ENOENT') throw e;});
-            if (message) {
-              const r = JSON.parse(message);
-              if (r.question_id === qid && r.native_id === report.id && r.attempt_id === attempt &&
-                  r.session_id === session.id) return r.result;
-              break;
-            }
-            await delay(80, undefined, {signal:stop});
-          }
-          return 'Result unconfirmed. Check the panel before any further action.';
-        } finally {
-          await unlink(join(dir, 'execute-' + qid + '.json')).catch(()=>{});
-        }
+        return decide(report,exec);
       },
     }));
     return cleanup;

@@ -1092,7 +1092,7 @@ ${dshLicense}
     </dialog>
     <div id="service-update" class="route-notice" role="status" hidden>监控服务仍在使用旧版。重新加载 Monitor MCP 或重启 Antigravity 即可启用对话隔离和历史搜索。</div>
     <div id="mixed-route" class="mixed-route" hidden></div>
-    <button type="button" id="reopen-choice" class="reopen-choice" hidden>待派任务 · 选择执行器</button>
+    <button type="button" id="reopen-choice" class="reopen-choice" hidden>为待派任务选择执行器</button>
     <span id="session-feedback" role="status" aria-atomic="true"></span>
     <div id="conversation-menu" role="menu" aria-label="对话操作" hidden>
       <button type="button" role="menuitem" data-copy-session hidden>${toolbarIcon('M8.5 7h7A1.5 1.5 0 0 1 17 8.5v7a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 7 15.5v-7A1.5 1.5 0 0 1 8.5 7ZM4 13a1.5 1.5 0 0 1-1-1.5v-7A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4')}复制 Session ID</button>
@@ -1249,11 +1249,11 @@ ${dshLicense}
           <div class="model-field-heading"><span id="defaults-models-label">默认模型与思考强度</span></div>
           <div class="defaults-model-links">
             <button type="button" class="defaults-model-btn" data-open-global-model="codex" aria-haspopup="dialog" aria-controls="model-settings">
-              <span>Codex 默认模型 / 强度</span><small id="defaults-codex-summary">跟随配置 · 智能分档</small>
+              <span>Codex 默认模型 / 强度</span><small id="defaults-codex-summary">跟随配置，思考强度：智能分档</small>
             </button>
             <button type="button" class="defaults-model-btn" data-dsh-options="global">DSH 工作区与长期目标</button>
             <button type="button" class="defaults-model-btn" data-open-global-model="dsh" aria-haspopup="dialog" aria-controls="model-settings">
-              <span>DSH 默认模型 / 强度</span><small id="defaults-dsh-summary">跟随配置 · 智能分档</small>
+              <span>DSH 默认模型 / 强度</span><small id="defaults-dsh-summary">跟随配置，思考强度：智能分档</small>
             </button>
           </div>
         </section>

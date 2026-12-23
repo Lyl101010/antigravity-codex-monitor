@@ -89,6 +89,80 @@ class Approvals(unittest.TestCase):
         with routing.connection() as db:
             self.assertEqual(db.execute("SELECT remaining FROM dsh_grants WHERE owner='room'").fetchone()[0],3)
 
+    def grant_files(self, operations, extensions=('.csv',), size=1024):
+        with patch.object(a,'select_directory',return_value=str(self.root)),patch.object(dsh_receipts,'confirm'):
+            return a.control('room',dict(action='grant',scope='session',sid='session-A',operations=operations,
+                extensions=list(extensions),minutes=15,count=5,max_bytes=size))['grants'][0]
+
+    def file_call(self, tool='write', filename='metrics.csv', **args):
+        return a.prepare_file(self.job,dict(tool=tool,session_id='session-A',call_id='file-test',
+            args=dict(file_path=str(self.root/filename),**args)))
+
+    def test_legacy_and_individual_file_permissions_are_distinct(self):
+        self.grant()
+        with routing.connection(True) as db:
+            db.execute('DELETE FROM dsh_grant_actions')
+        self.assertIsNone(self.file_call(filename='report.txt',content='new'))
+        self.assertTrue(self.ask()['nonce'])
+        self.grant_files(['create'])
+        self.assertIsNone(self.ask()['nonce'])
+        self.assertIsNone(self.file_call(filename='notes.md',content='hello'))
+        with self.assertRaises(ValueError):
+            self.file_call(content='hello',sandbox_permissions='danger-full-access')
+        plan=self.file_call(content='line 1')
+        report_writer.apply_file(plan,report_writer.describe_file(plan))
+        with self.assertRaises((OSError,ValueError)):
+            self.file_call(content='another')
+        self.assertIsNone(self.file_call('edit',old_string='line',new_string='title'))
+        self.assertEqual((self.root/'metrics.csv').read_text(),'line 1')
+        for operations in ([],['shell'],['delete'],['danger-full-access'],['network']):
+            with self.assertRaises(ValueError):
+                self.grant_files(operations)
+
+    def test_edit_is_bound_to_original_target_content_and_size(self):
+        self.grant_files(['edit'],size=14)
+        path=self.root/'metrics.csv'
+        path.write_bytes(b'one one')
+        with self.assertRaises(ValueError):
+            self.file_call('edit',old_string='one',new_string='two')
+        with self.assertRaises(ValueError):
+            self.file_call('edit',old_string='one',new_string='eight!!!',replace_all=True)
+        plan=self.file_call('edit',old_string='one',new_string='two',replace_all=True)
+        meta=report_writer.describe_file(plan)
+        path.write_bytes(b'changed')
+        with self.assertRaises(ValueError):
+            report_writer.apply_file(plan,meta)
+        self.assertEqual(path.read_bytes(),b'changed')
+        link=self.root/'other.csv'
+        os.link(path,link)
+        with self.assertRaises(ValueError):
+            self.file_call('edit',old_string='changed',new_string='two')
+        link.unlink()
+        self.grant_files(['replace'])
+        plan=self.file_call(content='verified')
+        with self.assertRaises(ValueError):
+            report_writer.apply_file(dict(plan,text='tampered'),report_writer.describe_file(plan))
+        self.assertEqual(path.read_bytes(),b'changed')
+
+    def test_ordinary_edit_rechecks_revocation_and_never_consumes_twice(self):
+        grant=self.grant_files(['edit'])
+        path=self.root/'metrics.csv'
+        path.write_bytes(b'one')
+        plan=self.file_call('edit',old_string='one',new_string='two')
+        self.qid=str(uuid.uuid4())
+        native=dict(native_id=self.qid,call_id=plan['call_id'],policy='ask',sandbox='workspace-write',
+                    tool='edit',report=report_writer.describe_file(plan),expires=routing.now_ms()+300000)
+        req=dict(question_id=self.qid,session_id='session-A',attempt_id='try',native=native,approval=True,
+                 questions=[dict(id='decision',question='edit',options=[dict(label=x) for x in a.LABELS.values()])])
+        a.register(self.job,req,plan)
+        self.assertTrue(self.row()['nonce'])
+        self.propose()
+        a.native_decision(self.qid,'allowed-once')
+        a.control('room',dict(action='revoke',id=grant['id'],revision=grant['revision']))
+        request=dict(call_id=plan['call_id'],native_id=self.qid,**report_writer.describe_file(plan))
+        self.assertIn('revoked',a.consume(self.qid,plan,request))
+        self.assertEqual(path.read_bytes(),b'one')
+
     def test_no_grant_wrong_attempt_wrong_owner_or_tool(self):
         self.assertIsNone(self.ask()['nonce'])
         for args in (dict(attempt="old"),dict(owner="wrong"),dict(revision=2)):

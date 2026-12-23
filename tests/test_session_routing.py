@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import shutil
+import sqlite3
 import unittest
 import uuid
 from unittest.mock import patch
@@ -189,6 +190,142 @@ class OwnershipTests(unittest.TestCase):
         self.assertIsNone(self.job('new'))
         with routing.connection() as db:
             self.assertEqual(routing.dsh_conversation_settings(db,'outside')[0],'inherit_only')
+
+    def app_project(self, app='antigravity'):
+        base=self.root/'.gemini'
+        (base/app).mkdir(parents=True,exist_ok=True)
+        projects=base/'config/projects'
+        projects.mkdir(parents=True,exist_ok=True)
+        pid=str(uuid.uuid4())
+        cfg=projects/(pid+'.json')
+        cfg.write_text(json.dumps(dict(id=pid,projectResources={})),encoding='utf8')
+        path=base/app/'conversation_summaries.db'
+        db=sqlite3.connect(path)
+        self.addCleanup(db.close)
+        db.execute('CREATE TABLE conversation_summaries(conversation_id PRIMARY KEY,workspace_uris,project_id)')
+        db.executemany('INSERT INTO conversation_summaries VALUES(?,?,?)',
+                       [(name,'',pid) for name in ('chat','fresh','third')])
+        db.commit()
+        return db,cfg,pid
+
+    @patch.object(routing,'executable',return_value=sys.executable)
+    def test_folderless_project_dsh_first_reply_then_switch(self,_):
+        self.app_project()
+        sid='session-fresh'
+        self.parent('root','dsh',sid)
+        info=dict(session_id=sid,cwd=str(self.cwd),workdir=str(self.cwd))
+        with patch.object(dsh_native,'query',return_value=info) as inspect:
+            routing.continue_dispatch('fresh','root','kept','reply',origin='panel',ownership='keep',
+                                      expected_owner_revision=1)
+            self.assertEqual(self.job('kept')['conversation'],'chat')
+            self.finish('kept',sid)
+            routing.prepare('fresh','taken','reply','',resume=sid,mode='read-only',ownership='switch')
+            self.assertEqual(self.job('taken')['conversation'],'fresh')
+            self.finish('taken',sid)
+            routing.continue_dispatch('third','root','again','reply')
+            self.assertEqual(self.job('again')['conversation'],'third')
+            self.assertGreaterEqual(inspect.call_count,3)
+        self.assertEqual(self.launches,['kept','taken','again'])
+
+    @patch.object(routing,'executable',return_value=sys.executable)
+    def test_folderless_project_codex_first_import_and_continuation(self,_):
+        self.app_project('antigravity-cli')
+        sid,_=self.rollout()
+        self.parent('root','codex',sid)
+        routing.prepare('fresh','proxy','reply','',resume=sid,mode='read-only',ownership='keep')
+        self.assertEqual(self.job('proxy')['conversation'],'chat')
+        self.finish('proxy',sid)
+        routing.continue_dispatch('third','root','taken','reply',ownership='switch')
+        self.assertEqual(self.job('taken')['conversation'],'third')
+        self.assertEqual(self.launches,['proxy','taken'])
+
+    def test_standalone_panel_first_reply_tokens_are_project_scoped(self):
+        host,cfg,pid=self.app_project()
+        self.parent('root','dsh','session-root')
+        other=str(uuid.uuid4())
+        host.execute("INSERT INTO conversation_summaries VALUES('outside','',?)",(other,))
+        host.commit()
+        state=dict(sessions=[dict(conversation_id='chat')])
+        tokens=routes.web_chats(state)
+        self.assertEqual(set(tokens),{'chat','fresh','third'})
+        args=dict(conversation_id='fresh',chat_token=tokens['fresh'])
+        self.assertEqual(routes.web_owner(args),'fresh')
+        with self.assertRaises(ValueError):
+            routes.web_owner(dict(args,chat_token=tokens['third']))
+        with routing.connection() as db:
+            routes.check_project(db,'fresh',self.cwd,require=True)
+            with self.assertRaises(ValueError):
+                routes.check_project(db,'fresh',self.root,require=True)
+            with self.assertRaises(ValueError):
+                routes.check_project(db,'outside',self.cwd,require=True)
+            with self.assertRaises(ValueError):
+                routes.check_project(db,'fresh',self.cwd,require=True,owner='outside')
+        host.execute("UPDATE conversation_summaries SET project_id=? WHERE conversation_id='fresh'",(other,))
+        host.commit()
+        self.assertNotIn('fresh',routes.web_chats(state))
+        with self.assertRaises(ValueError):
+            routes.web_owner(args)
+        host.execute("DELETE FROM conversation_summaries WHERE conversation_id='third'")
+        host.commit()
+        with self.assertRaises(ValueError):
+            routes.web_owner(dict(conversation_id='third',chat_token=tokens['third']))
+
+    def test_folderless_membership_must_match_the_verified_session(self):
+        host,cfg,pid=self.app_project()
+        self.parent('root','dsh','session-fresh')
+        other=self.root/'outside'
+        other.mkdir()
+        with routing.connection() as db:
+            prior=routes.latest(db,'dsh','session-fresh')
+            def check(path=self.cwd):
+                routes.check_project(db,'fresh',path,prior,require=True)
+            check()
+            with self.assertRaises(ValueError):check(other)
+            with self.assertRaises(ValueError):
+                routes.check_project(db,'fresh',self.cwd,dict(prior,status='failed'),require=True)
+            for changed in ('',None,'not-a-project',str(uuid.uuid4())):
+                host.execute("UPDATE conversation_summaries SET project_id=? WHERE conversation_id='fresh'",(changed,))
+                host.commit()
+                with self.assertRaises(ValueError):check()
+            host.execute("UPDATE conversation_summaries SET project_id=?",(pid,))
+            host.commit()
+            for uri in [other.as_uri(),(other/'missing').as_uri()]:
+                cfg.write_text(json.dumps(dict(id=pid,projectResources=dict(resources=[dict(folderUri=uri)]))))
+                with self.assertRaises(ValueError):check()
+            cfg.write_text('bad json')
+            with self.assertRaises(ValueError):check()
+        self.assertEqual(self.launches,[])
+
+    @patch.object(routing,'executable',return_value=sys.executable)
+    def test_folderless_project_rechecked_after_inspect(self,_):
+        host,_,_=self.app_project()
+        sid='session-changed'
+        self.parent('root','dsh',sid)
+        def inspect(*args,**kwargs):
+            host.execute("UPDATE conversation_summaries SET project_id=? WHERE conversation_id='fresh'",
+                         (str(uuid.uuid4()),))
+            host.commit()
+            return dict(session_id=sid,cwd=str(self.cwd),workdir=str(self.cwd))
+        with patch.object(dsh_native,'query',side_effect=inspect) as native:
+            with self.assertRaisesRegex(ValueError,'outside'):
+                routing.continue_dispatch('fresh','root','changed','reply',ownership='switch')
+            native.assert_called_once()
+        self.assertIsNone(self.job('changed'))
+        self.assertEqual(self.launches,[])
+
+    def test_folderless_app_and_cli_chats_share_only_the_matching_project(self):
+        host,_,pid=self.app_project()
+        cli,_,_=self.app_project('antigravity-cli')
+        host.execute("DELETE FROM conversation_summaries WHERE conversation_id='fresh'")
+        host.commit()
+        self.parent('root','dsh','session-fresh')
+        with routing.connection() as db:
+            prior=routes.latest(db,'dsh','session-fresh')
+            with self.assertRaisesRegex(ValueError,'outside'):
+                routes.check_project(db,'fresh',self.cwd,prior,require=True)
+            cli.execute("UPDATE conversation_summaries SET project_id=? WHERE conversation_id='fresh'",(pid,))
+            cli.commit()
+            routes.check_project(db,'fresh',self.cwd,prior,require=True)
 
 
 @unittest.skipUnless(audit.chromium(), "requires Chromium")

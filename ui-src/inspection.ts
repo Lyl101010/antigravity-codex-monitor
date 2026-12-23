@@ -116,7 +116,7 @@ export function openInspection(i=0,id='',from?:HTMLElement,next=false){
   invalidate();opener=from||byId('more-btn');tab=i;nextOnly=next;
   receipt=info?.preferences?.policy||'normal';
   byId('inspection-title').textContent=title();
-  byId('iw-owner').textContent=tr('当前对话 · ','Current chat · ')+owner.slice(0,8);
+  byId('iw-owner').textContent=tr('当前对话：','Current chat: ')+owner.slice(0,8);
   const x=byId('iw-close'); x.setAttribute('aria-label',tr('关闭','Close'));x.onclick=close;
   d.oncancel=e=>{e.preventDefault();close()};
   d.onclose=()=>{if(!d.open && (content().childNodes.length || byId('iw-approvals').childNodes.length))invalidate()};
@@ -128,7 +128,7 @@ export function openInspection(i=0,id='',from?:HTMLElement,next=false){
     node(content(),'h3',tr('请先选择要管理的对话','Choose a chat to manage'));
     if(target){
       node(content(),'p',tr('切换到「当前对话」即可管理回执、通知、定时与审批。','Switch to Current chat to manage receipts, notifications, schedules and approvals.'));
-      node(content(),'small',tr('目标对话 · ','Target chat · ')+target.slice(0,8));
+      node(content(),'small',tr('目标对话：','Target chat: ')+target.slice(0,8));
       button(actions(),tr('切换并打开','Switch and open'),()=>{close();select(target)},'iw-primary','switch-chat');
     }else{
       node(content(),'p',tr('请先在历史中选择一项属于反重力对话的任务，再打开这里。','Select a task linked to an Antigravity chat in history, then reopen this panel.'));
@@ -231,7 +231,7 @@ function automation(data:Automation){
       stamp:p.stamp}),'','policy-'+scope);
   }
   heading(c,tr('主动通知','Notifications'),'refresh-plans');
-  node(c,'p',tr('仅本次需在派单授权弹窗中选择，不会延续到下一轮。','Choose This turn in the dispatch permission dialog for one-time access.'));
+  node(c,'p',tr('只想允许这一轮发通知？派单时在授权弹窗里选择「仅本次」即可。','To allow notifications for one turn, choose “This turn” in the permission dialog when you send the task.'));
   const settings=disclosure(node(c,'div','','iw-group'),'defaults','settings',
     tr('对话与全局设置','Chat & global'),'',mode(data.policy));
   settings.dataset.allowed=String(data.policy.allowed);
@@ -242,7 +242,7 @@ function automation(data:Automation){
     heading(c,tr('旧版计划转换','Legacy schedules'));
     const migrations=node(c,'div','','iw-group');
     for(const item of data.migrations){
-      const entry=disclosure(migrations,item.id,'clock',label(item.state),item.host+' · '+stamp(item.expires));
+      const entry=disclosure(migrations,item.id,'clock',label(item.state),item.host+tr('，到期时间：',', expires ')+stamp(item.expires));
       entry.classList.add('iw-session');
       node(entry,'small',item.id);
       node(entry,'p',tr('间隔（分钟）','Interval (minutes) ')+item.minutes);
@@ -278,22 +278,23 @@ function automation(data:Automation){
   for(const s of data.sessions){
     const host=s.host==='sdk'?'SDK':tr('桌面','Desktop');
     const count=s.plans.length;
-    const row=disclosure(list,s.sid,s.host==='sdk'?'sdk':'desktop',host+' · '+s.preset,
-      (s.online?tr('在线','Online'):tr('离线','Offline'))+' · '+count+tr(' 个计划',count===1?' schedule':' schedules')+
-      (s.pending?.length?' · '+s.pending.length+tr(' 待核对',' to review'):''),mode(s.policy));
+    const row=disclosure(list,s.sid,s.host==='sdk'?'sdk':'desktop',host+tr('（',' (')+s.preset+tr('）',')'),
+      (s.online?tr('在线','Online'):tr('离线','Offline'))+tr('，共 ',', ')+count+tr(' 个计划',count===1?' schedule':' schedules')+
+      (s.pending?.length?tr('，',', ')+s.pending.length+tr(' 项待核对',' to review'):''),mode(s.policy));
     row.dataset.allowed=String(s.policy.allowed);
     node(row,'small',s.sid);
     if(s.handoff){
       const h=s.handoff;
-      node(row,'p',(h.phase==='complete'?tr('已接管','Transferred'):tr('交接中','Transferring'))+
-        ' · '+h.source+' → '+h.destination+' · '+stamp(h.finished||h.started));
+      node(row,'p',(h.phase==='complete'?tr('已从 ','Transferred from '):tr('正在从 ','Transferring from '))+
+        h.source+tr(' 移交到 ',' to ')+h.destination+tr('（',' (')+stamp(h.finished||h.started)+tr('）',')'));
     }
     if(s.environment?.length){
       const details=node(row,'details');details.dataset.key=s.sid+'-env';
       node(details,'summary',tr('执行目录与权限','Workspace and access'));
-      for(const e of s.environment)node(details,'p',stamp(e.changed)+' · '+e.preset+' · '+e.ceiling+'\n'+e.directory);
+      for(const e of s.environment)node(details,'p',tr('变更时间：','Changed: ')+stamp(e.changed)+
+        tr('\n模式：','\nPreset: ')+e.preset+tr('，权限上限：',', access limit: ')+e.ceiling+tr('\n工作目录：','\nWorking folder: ')+e.directory);
     }
-    node(row,'p',(s.tools||'—')+' · '+tr('通知来源 · ','Notification source · ')+
+    node(row,'p',tr('工具模式：','Tool mode: ')+(s.tools||'—')+tr('\n通知权限来源：','\nNotification setting: ')+
       (s.policy.source?names[['global','chat','session'].indexOf(s.policy.source)]:tr('默认','Default')));
     if(s.issue)node(row,'p',s.issue);
     for(const key of s.pending||[]){
@@ -304,21 +305,21 @@ function automation(data:Automation){
     for(const plan of s.plans){
       const group=node(row,'section','','iw-session');
       node(group,'h3',plan.title);
-      const targets:Record<string,string>={this_session:tr('当前会话','Current session'),
-        new_once:tr('独立 · 复用新会话','Independent · reuse new session'),
-        new:tr('独立 · 每次新建','Independent · new every time')};
-      node(group,'p',targets[plan.kind||'this_session']+' · '+(plan.host||s.host));
+      const targets:Record<string,string>={this_session:tr('在当前会话中运行','Run in this session'),
+        new_once:tr('首次新建会话，之后继续使用','Create one session and reuse it'),
+        new:tr('每次都新建会话','Create a new session for each run')};
+      node(group,'p',targets[plan.kind||'this_session']+tr('（运行环境：',' (host: ')+(plan.host||s.host)+tr('）',')'));
       node(group,'small',plan.id);
       if(plan.history?.length){
         const history=node(group,'details');history.dataset.key=plan.id+'-hosts';
         node(history,'summary',tr('原生编号与宿主','Native IDs and hosts'));
-        for(const h of plan.history)node(history,'p',h.host+' · '+stamp(Date.parse(h.modified))+' · '+h.native+
+        for(const h of plan.history)node(history,'p',tr('运行环境：','Host: ')+h.host+tr('\n更新时间：','\nUpdated: ')+stamp(Date.parse(h.modified))+tr('\n原生编号：','\nNative ID: ')+h.native+
           (h.state==='current'?tr('（当前）',' (current)') : tr('（历史）',' (previous)')));
         if(plan.reserved)node(history,'small',tr('目标会话 ','Target session ')+plan.reserved);
       }
-      node(group,'p',(plan.status==='active'?tr('运行中','Active'):label(plan.status))+' · '+
-        tr('最近执行 ','Last execution ')+(plan.execution?label(plan.execution):'—'));
-      if(plan.status==='active')node(group,'p',tr('下次 ','Next ')+stamp(Date.parse(plan.due)));
+      node(group,'p',tr('计划状态：','Schedule: ')+(plan.status==='active'?tr('已启用','Active'):label(plan.status))+
+        tr('\n上次执行结果：','\nLast run: ')+(plan.execution?label(plan.execution):tr('暂无记录','No record yet')));
+      if(plan.status==='active')node(group,'p',tr('下次执行时间：','Next run: ')+stamp(Date.parse(plan.due)));
       node(group,'p',plan.prompt);
       const modify=(operation:string,fields:Record<string,string>={})=>automate({
         operation,sid:s.sid,id:plan.id,modified:plan.modified,...fields});
@@ -443,7 +444,7 @@ function alerts(c:HTMLElement,expanded:(string|undefined)[]){
     }
     function controls(index=-1){
       bar.replaceChildren();
-      node(bar,'small',size+tr(' 字',' characters')+(index<0?'':' · '+(index+1)+' / '+pages));
+      node(bar,'small',size+tr(' 字',' characters')+(index<0?'':tr('，第 ',', page ')+(index+1)+tr(' 页，共 ',' of ')+pages+tr(' 页','')));
       if(index===-1&&size>Array.from(a.body).length)
         button(bar,tr('查看全文','Full text'),()=>show(reading.get(a.id)||0),'','notice-full');
       if(index>0)button(bar,tr('上一页','Previous'),()=>show(index-1),'','notice-prev');

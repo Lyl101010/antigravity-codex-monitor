@@ -133,16 +133,75 @@ def current(db, executor, sid, ledger=None):
     return prior["conversation"], int(json.loads(prior["trace"]).get("owner_revision", 1))
 
 
-def check_project(db, initiator, directory, prior=None, *, require=False):
-    """Use the host's folders, falling back to previously launched project paths."""
+def _project_chats(*owners):
+    """Use the App record first for each chat, just as for folder discovery."""
+    chats = {}
+    for rows in dsh_options.conversation_bindings(*owners):
+        for key, row in rows.items():
+            chats.setdefault(key, row)
+        if owners and len(chats) == len(owners):
+            break
+    return {key: row for key,row in chats.items() if isinstance(row[1],str) and UUID.fullmatch(row[1])}
+
+
+def _shared_project(initiator, owner):
+    chats = _project_chats(initiator, owner)
+    if initiator not in chats or owner not in chats:
+        return None
+    uris, project = chats[initiator]
+    peer = chats[owner][1]
+    if project.lower() != peer.lower():
+        raise ValueError("The native session is outside the current project. Check the chat and workspace.")
+    return project, uris
+
+
+def _folderless_peer(project, uris, prior, directory):
+    """A shared project without folders proves membership only for the verified session."""
+    try:
+        # Missing or stale folder paths are not a folderless project.
+        if json.loads(uris or '[]') != []:
+            return False
+        config = Path.home()/'.gemini/config/projects'/(project+'.json')
+        data = json.loads(config.read_bytes())
+        if data.get('id', project) != project:
+            return False
+        resources = data['projectResources'].get('resources', [])
+        if not isinstance(resources, list) or any(not isinstance(r, dict) or 'folderUri' in r for r in resources):
+            return False
+        trace = json.loads(prior['trace'])
+        accepted = (prior['status']=='completed' or trace.get('prompt_received') or prior['native_turn_id']
+                    or trace.get('dsh_delivery') in ('accepted','finished'))
+        return bool(accepted) and directory == _directory(trace.get('workdir'))
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError):
+        return False
+
+
+def check_project(db, initiator, directory, prior=None, *, require=False, owner=None):
+    """Prefer explicit folders. A first reply can use the selected session's exact directory."""
+    path = _directory(directory)
     roots = list(dsh_options.bound_folders(initiator))
+    if require and (owner or prior is not None):
+        recipient = owner or prior['conversation']
+        shared = _shared_project(initiator, recipient) if recipient != initiator else None
+        if not roots and shared and prior is not None and _folderless_peer(*shared, prior, path):
+            return
+    elif require and not roots and db:
+        # The standalone native picker has a directory but no session ID yet.
+        # Only list an exact, completed workdir from this same host project.
+        chats = _project_chats()
+        if initiator in chats:
+            uris, project = chats[initiator]
+            for job in db.execute("""SELECT conversation,status,trace FROM jobs WHERE started IS NOT NULL
+                    AND status='completed' AND json_extract(trace,'$.workdir')=?""",(str(path),)):
+                peer = chats.get(job['conversation'])
+                if peer and peer[1].lower() == project.lower() and _folderless_peer(project, uris, job, path):
+                    return
     if not roots and db:
         for row in db.execute("""SELECT DISTINCT coalesce(nullif(workspace_source,''),nullif(cwd,''),
                 json_extract(trace,'$.workdir')) FROM jobs WHERE conversation=? AND started IS NOT NULL
                 AND status='completed'""",(initiator,)):
             if row[0] and Path(row[0]).is_absolute() and Path(row[0]).is_dir():
                 roots.append(Path(row[0]).resolve())
-    path = _directory(directory)
     if prior and prior["workspace_checkout"] and prior["workspace_source"]:
         checkout = Path(prior["workspace_checkout"]).resolve()
         if path.is_relative_to(checkout):
@@ -177,7 +236,7 @@ def decision(db, initiator, executor, sid, ownership, expected, origin, *, paren
     if other or evidence:
         if not evidence:
             raise ValueError("Refresh and verify this native session before resuming.")
-        check_project(db, initiator, evidence["workdir"], prior, require=other)
+        check_project(db, initiator, evidence["workdir"], prior, require=other, owner=owner)
     receiver = owner if how == "keep" and owner else initiator
     route = dict(initiated_by=initiator, ownership=how, previous_owner=owner, recipient=receiver,
                  owner_revision=version+int(owner!=receiver), expected_owner_revision=version,
@@ -243,22 +302,30 @@ def discover(executor, cwd, offset, limit):
     return annotated(executor,result)
 
 
-# Standalone panels have no App context. Issue handles only for real chats
-# in their state. Revalidate the current folder when resolving a selection.
+# Standalone panels have no App context. Issue handles for displayed chats
+# and their host-confirmed project peers. Revalidate before dispatch.
 _web_key = secrets.token_bytes(32)
 
 
-def web_token(owner):
-    return hmac.digest(_web_key,owner.encode(),"sha256").hex()
+def web_token(owner, project=""):
+    identity = owner if not project else project.lower()+"\0"+owner
+    return hmac.digest(_web_key,identity.encode(),"sha256").hex()
 
 
 def web_chats(state):
+    import routing
     chats = {}
     for session in state["sessions"]:
         for item in [session,*session.get("turns",[])]:
             owner = item.get("conversation_id")
             if owner:
                 chats[owner] = web_token(owner)
+    if chats:
+        members = _project_chats()
+        projects = {members[c][1].lower() for c in chats if c in members}
+        for owner, (_, project) in members.items():
+            if project.lower() in projects and owner not in chats and routing.is_identity(owner):
+                chats[owner] = web_token(owner, project)
     return chats
 
 
@@ -266,9 +333,18 @@ def web_owner(data):
     import routing
     owner = routing.identity(data.get("conversation_id"))
     token = data.get("chat_token")
-    if not isinstance(token,str) or not token.isascii() or not hmac.compare_digest(web_token(owner),token):
+    if not isinstance(token,str) or not token.isascii():
         raise ValueError("Refresh the browser panel and select the initiating chat")
     with routing.connection() as db:
-        if not db or not db.execute("SELECT 1 FROM jobs WHERE conversation=? AND started IS NOT NULL", (owner,)).fetchone():
-            raise ValueError("This chat is no longer available")
-    return owner
+        if db and hmac.compare_digest(web_token(owner),token):
+            if db.execute("SELECT 1 FROM jobs WHERE conversation=? AND started IS NOT NULL", (owner,)).fetchone():
+                return owner
+        elif db:
+            members = _project_chats()
+            if owner in members:
+                project = members[owner][1]
+                if hmac.compare_digest(web_token(owner,project),token):
+                    for (peer,) in db.execute("SELECT DISTINCT conversation FROM jobs WHERE started IS NOT NULL"):
+                        if peer in members and members[peer][1].lower() == project.lower():
+                            return owner
+    raise ValueError("Refresh the browser panel and select the initiating chat")

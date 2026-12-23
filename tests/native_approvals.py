@@ -54,7 +54,7 @@ def answer_event(row, decision, owner='room'):
     (logs/'transcript_full.jsonl').write_text(json.dumps(msg)+'\n'+json.dumps(call)+'\n',encoding='utf8')
 
 
-def run(host,goal,delegated,readonly=False,control=''):
+def run(host,goal,delegated,readonly=False,control='',operation='create_text_report',preset='standard'):
     with ExitStack() as stack:
         # Keep the DSH session tree short enough for ordinary Windows path limits.
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))).resolve()
@@ -100,7 +100,7 @@ def run(host,goal,delegated,readonly=False,control=''):
         job = dict(id='approvaltest',attempt_id='attempt',conversation='room',cwd=str(cwd),mode='write',
                    effort='medium',resume='',status='running',executor='dsh',started=routing.now_ms(),
                    prompt='Test reports',dsh_options=dict(mode='goal' if goal else 'normal',rounds=1,
-                            agent='standard' if host!='headless' else '',permission='workspace-write'))
+                            agent=preset if host!='headless' else '',permission='workspace-write'))
         if readonly:
             job["mode"]='read-only'
             job["dsh_options"]["permission"]='read-only'
@@ -117,7 +117,10 @@ def run(host,goal,delegated,readonly=False,control=''):
         if delegated:
             with patch.object(approvals,"select_directory",return_value=str(reports)),patch.object(dsh_receipts,'confirm'):
                 approvals.control('room',dict(action='grant',scope='chat',max_bytes=2048,count=2,minutes=3,
-                                              operation='create_text_report'))
+                                              operation=operation,extensions=['.txt']))
+        if operation in ('edit','replace'):
+            for stem in ('first','second'):
+                (reports/(stem+'.txt')).write_text('before '+stem,encoding='utf8')
         calls=['first'] if control else ['first','second']
         choices=['allow','deny']
         def respond(_,r):
@@ -126,6 +129,13 @@ def run(host,goal,delegated,readonly=False,control=''):
             name=calls.pop(0)
             report=dict(directory=str(reports),filename=name+'.txt',text='approval '+name)
             tool='create_text_report'
+            if operation!='create_text_report':
+                tool='edit' if operation=='edit' else 'write'
+                report=dict(file_path=str(reports/(name+'.txt')))
+                if tool=='edit':
+                    report.update(old_string='before',new_string='approval')
+                else:
+                    report.update(content='approval '+name)
             if not delegated:
                 report=dict(file_path=str(reports/(name+'.txt')),content='approval '+name,
                             sandbox_permissions='danger-full-access',justification='Test one human-approved file.')
@@ -198,9 +208,14 @@ def run(host,goal,delegated,readonly=False,control=''):
         assert [r[2] for r in records]==['allowed-once','rejected'],records
         assert [r[0] for r in records]==['agent' if delegated else 'user']*2,records
         assert (reports/'first.txt').read_text()=='approval first'
-        assert not (reports/'second.txt').exists()
+        if operation in ('edit','replace'):
+            assert (reports/'second.txt').read_text()=='before second'
+        else:
+            assert not (reports/'second.txt').exists()
+        if operation!='create_text_report':
+            assert records[0][-1]=='Verified file operation: '+operation,records
         assert trace['transport_kind']==dict(desktop='dsh_desktop',sdk='dsh_sdk_preset',headless='dsh_headless_bridge')[host]
-        print("PASS",host,"goal" if goal else "normal","delegated" if delegated else "human",records,flush=True)
+        print("PASS",host,preset,"goal" if goal else "normal","delegated" if delegated else "human",records,flush=True)
 
 
 if __name__=='__main__':
@@ -212,3 +227,5 @@ if __name__=='__main__':
         for mode in [True,False]:
             for delegated in [False,True]:
                 run(host,mode,delegated)
+            for operation in ['create','edit','replace']:
+                run(host,mode,True,operation=operation)

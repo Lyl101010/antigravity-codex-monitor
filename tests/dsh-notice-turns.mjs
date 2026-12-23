@@ -37,7 +37,35 @@ const start=(messages,step=1)=>handlers['agent/pre-step']({agent,messages,step},
 const finish=()=>handlers['session/event'](session,{type:'turn/end',data:{reason:{kind:'completed'}}});
 const call=(id,args)=>tool.execute(args,{agent,callId:id});
 try{
-  if(process.argv[3]==='mixed'){
+  if(process.argv[3]==='switch'){
+    session.seq=1;
+    const direct=await start([user('from-A')]);
+    assert.equal(direct.kind,'enter');
+    assert.equal(await call('A-note',{message:'A'.repeat(4110)}),'queued');
+    finish();
+    const ticket=db.prepare("SELECT * FROM tickets WHERE request='dispatch'").get();
+    const req={request:ticket.request,session:sid,automationToken:ticket.token,attempt:'try'};
+    session.seq=2;
+    const release=await api.attach(agent,req,expected,'standard');
+    assert.equal((await start([user(req.request)])).kind,'enter');
+    assert.equal(db.prepare('select owner from sessions where sid=?').get(sid).owner,'case-b');
+    if(tool)assert.equal(await call('B-note',{message:'Message B'}),'queued');
+    finish(); release();
+  }else if(process.argv[3]==='off-mixed'){
+    const ticket=db.prepare("SELECT * FROM tickets WHERE request='dispatch'").get();
+    const req={request:ticket.request,session:sid,automationToken:ticket.token,attempt:'try'};
+    assert.equal(ticket.mode,'off');
+    const release=await api.attach(agent,req,expected,'standard');
+    assert.ok(tool,'native tool discovery precedes the mixed turn');
+    const incoming=[reminder,user(req.request)];
+    assert.deepEqual(await start(incoming),{kind:'enter',messages:incoming});
+    assert.equal(await call('notice',{message:'timed alert'}),'queued');
+    finish();
+    assert.equal((await start(incoming)).kind,'enter');
+    assert.equal(tool,undefined,'a duplicate delivery does not authorize this dispatch');
+    finish();release();
+    assert.equal(db.prepare("SELECT count(*) AS n FROM runs WHERE state='completed'").get().n,1);
+  }else if(process.argv[3]==='mixed'){
     const ticket=db.prepare("SELECT * FROM tickets WHERE grant_scope='turn'").get();
     const req={request:ticket.request,session:sid,automationToken:ticket.token,attempt:'try'};
     await assert.rejects(api.attach(agent,{...req,attempt:'different'},expected,'standard'));

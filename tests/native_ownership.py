@@ -8,6 +8,8 @@ from native_schedulers import main, auto, native, call, routing
 from native_2811 import wait
 import dsh_notices
 import dsh_context
+import dsh_alerts
+import event_followup
 
 
 def scenario(ready, queues, requests, cwd):
@@ -16,6 +18,10 @@ def scenario(ready, queues, requests, cwd):
     sid = ''
     anchors = []
     recipient = 'chat-a'
+    # B has no chat grant. At switch, B grants session access while A's
+    # earlier chat-authorized message is still waiting for an idle receiver.
+    with auto.ledger(True) as db:
+        auto.change(db,'chat-b','','chat','inherit',auto.policy(db,'chat-b')['stamp'])
     for n, (chat, how, answer) in enumerate([
         ('chat-a', 'switch', 'chat-a'), ('chat-b', 'keep', 'chat-a'),
         ('chat-b', 'switch', 'chat-b'), ('chat-a', 'switch', 'chat-a')
@@ -31,6 +37,15 @@ def scenario(ready, queues, requests, cwd):
         body = dict(action='run', request=request, session=sid, agent=preset, attempt=job['attempt_id'],
                     cwd=str(cwd), sandbox='read-only', permission='read-only', prompt='turn '+str(n),
                     effort='low', noSubagents=True,monitorResume=bool(sid))
+        if n==2:
+            with auto.ledger() as db:
+                p=auto.policy(db,chat,sid)
+                assert not p['allowed']
+            with routing.connection(True) as db, patch.object(event_followup,'register_in_transaction',return_value=True):
+                db.execute("""INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,executor,resume,attempt_id,
+                               status,created,updated) VALUES(?,?,'transfer',?,'read-only','low','dsh',?,?,
+                               'pending',1,1)""",(job['id'],chat,str(cwd),sid,job['attempt_id']))
+                dsh_alerts.bind(db,chat,job['id'],dict(receipt=None,notify='session',_grant=('session',p['stamp'])))
         target=auto.prepare(job,body,host if role=='desktop' else None)
         if sid:
             assert auto.panel(recipient)['sessions'][0]['sid']==sid
@@ -50,6 +65,7 @@ def scenario(ready, queues, requests, cwd):
         print([(r['owner'],r['state']) for r in rows])
         assert [(r['owner'],r['state']) for r in rows]==[('chat-a','queued'),('chat-b','queued'),('chat-a','queued')]
         assert all(dsh_notices.valid(db,r) for r in rows)
+        assert rows[0]['stamp']!=auto.policy(db,'chat-a',sid)['stamp']
         assert routing.session_routes.binding(db,sid)==('chat-a',3)
     for who, indices in [('chat-b',[2]),('chat-a',[0,1,3])]:
         def visible():

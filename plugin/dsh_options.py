@@ -385,9 +385,8 @@ def project_title(owner):
     return bound_folders(owner, title_only=True)
 
 
-def bound_folders(owner, *, title_only=False):
-    import dispatch_workspace as ws
-
+def conversation_bindings(*owners):
+    """Read chat identities from a single host snapshot, never from task input."""
     base = Path.home() / ".gemini"
     for app in ("antigravity", "antigravity-cli"):
         path = base / app / "conversation_summaries.db"
@@ -396,14 +395,36 @@ def bound_folders(owner, *, title_only=False):
         try:
             db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)
             try:
-                row = db.execute(
-                    "SELECT workspace_uris,project_id FROM conversation_summaries WHERE conversation_id=?",
-                    (owner,),
-                ).fetchone()
+                query = "SELECT conversation_id,workspace_uris,project_id FROM conversation_summaries"
+                if owners:
+                    marks = ','.join('?' for _ in owners)
+                    query += f" WHERE conversation_id IN ({marks})"
+                else:
+                    # Standalone panel discovery only needs top-level, live project chats.
+                    columns = {r[1] for r in db.execute("PRAGMA table_info(conversation_summaries)")}
+                    query += " WHERE project_id IS NOT NULL"
+                    if "parent_conversation_id" in columns:
+                        query += " AND coalesce(parent_conversation_id,'')=''"
+                    if "killed" in columns:
+                        query += " AND coalesce(killed,0)=0"
+                rows = db.execute(query, owners).fetchall()
             finally:
                 db.close()
-            if not row:
-                continue
+            if rows:
+                yield {r[0]: r[1:] for r in rows}
+        except (OSError, sqlite3.Error):
+            continue
+
+
+def bound_folders(owner, *, title_only=False):
+    import dispatch_workspace as ws
+
+    base = Path.home() / ".gemini"
+    for bindings in conversation_bindings(owner):
+        row = bindings.get(owner)
+        if not row:
+            continue
+        try:
             uris = json.loads(row[0] or "[]")
             if not isinstance(uris, list):
                 uris = []

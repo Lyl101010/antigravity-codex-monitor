@@ -218,6 +218,68 @@ class Notices(unittest.TestCase):
             self.assertEqual(t['mode'],'off')
             self.assertFalse(auto.policy(db,self.owner,self.sid)['allowed'])
 
+    def test_transfer_preserves_previous_recipients(self):
+        self.probe_case('session')
+
+    def test_transfer_chat_grant(self):
+        self.probe_case('chat')
+
+    def test_transfer_does_not_override_real_revocation(self):
+        self.probe_case('session', revoke=True)
+
+    def probe_case(self,scope,revoke=False):
+        self.change('chat','allow')
+        self.set_host('CASCADE_RUN_STATUS_RUNNING')
+        self.add_job('second','case-b')
+        with routing.connection(True) as db,patch.object(routing.dsh_options,'bound_folders',return_value=[self.root]),patch.object(events,'register_in_transaction',return_value=True):
+            route=routing.session_routes.decision(db,'case-b','dsh',self.sid,'switch',1,'agent',evidence=dict(workdir=str(self.root)))
+            if scope:
+                with auto.ledger() as ledger: stamp=auto.policy(ledger,'case-b',self.sid)['stamp']
+                alerts.bind(db,'case-b','second',dict(receipt=None,notify='session',_grant=(scope,stamp)))
+        host=dict(automation=2,instance='fixture',sessionOwnership=1)
+        body=dict(session=self.sid,request='dispatch',attempt='try')
+        job=dict(id='second',conversation='case-b',attempt_id='try',trace=json.dumps(dict(session_route=route)))
+        with patch('dsh_native.connect'):
+            auto.prepare(job,body,host)
+        self.probe('switch')
+        with auto.ledger() as db:
+            r=db.execute('SELECT * FROM notices WHERE owner=?',(self.owner,)).fetchone()
+            p=auto.policy(db,self.owner,self.sid)
+            self.assertEqual((r['state'],p['allowed']),('queued',True))
+        if revoke:
+            with auto.ledger(True) as db:
+                auto.change(db,self.owner,'','chat','deny',auto.policy(db,self.owner)['stamp'])
+        self.set_host('CASCADE_RUN_STATUS_IDLE')
+        self.send()
+        with auto.ledger() as db:
+            row=db.execute('SELECT owner,state,length FROM notices WHERE owner=?',(self.owner,)).fetchone()
+            self.assertEqual(tuple(row),(self.owner,'revoked',0) if revoke else (self.owner,'delivered',4110))
+            self.assertEqual([e['recipientId'] for e in self.journal_entries()],[] if revoke else [self.owner])
+            self.assertEqual(db.execute("SELECT state FROM notices WHERE owner='case-b'").fetchone()[0],'queued')
+
+    def test_mixed_verified_schedule_survives_dispatch_opt_out(self):
+        self.change('session','allow')
+        self.mixed_opt_out()
+
+    def test_converted_occurrence_survives_dispatch_opt_out_without_persistent_grant(self):
+        with auto.ledger(True) as db:
+            db.execute("INSERT INTO converted_checks(sid,owner,expires,stamp,task) VALUES(?,?,?,?,?)",
+                       (self.sid,self.owner,routing.now_ms()+60000,auto.policy(db,self.owner,self.sid)['stamp'],'once'))
+        self.mixed_opt_out()
+        with auto.ledger() as db:
+            self.assertFalse(auto.policy(db,self.owner,self.sid)['allowed'])
+            self.assertEqual(db.execute("SELECT permit FROM notices").fetchone()[0],'converted/once')
+
+    def mixed_opt_out(self):
+        with routing.connection(True) as db:
+            alerts.bind(db,self.owner,'first',alerts.options(notify_mode='off'))
+        with patch('dsh_native.connect'):
+            auto.prepare(dict(id='first',conversation=self.owner,attempt_id='try'),
+                         dict(session=self.sid,request='dispatch',attempt='try'),dict(automation=2,instance='fixture'))
+        self.probe('off-mixed')
+        self.send()
+        self.assertEqual(len(self.journal_entries()),1)
+
     def test_direct_cross_host_permissions_and_content_dedupe(self):
         self.probe('direct')
         self.send()

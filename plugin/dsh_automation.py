@@ -165,8 +165,12 @@ def change(db, owner, sid, scope, choice, stamp):
     if scope=='session' and not sid:
         raise ValueError('Select a bound session.')
     key = {'session':'session/'+sid,'chat':'chat/'+owner,'global':'global'}[scope]
+    if choice=='allow' and p['choices'][('global','chat','session').index(scope)]=='allow':
+        return
     db.execute("""INSERT INTO settings VALUES(?,?,1) ON CONFLICT(scope) DO UPDATE SET
                   choice=excluded.choice,rev=rev+1""",(key,choice))
+    if choice=='allow':
+        return  # Adding a permission never cancels an earlier delivery.
     constraint, args = {'session':('sid=?',(sid,)), 'chat':('owner=?',(owner,)), 'global':('1',())}[scope]
     db.execute("UPDATE notices SET state='revoked' WHERE state='queued' AND "+constraint, args)
 

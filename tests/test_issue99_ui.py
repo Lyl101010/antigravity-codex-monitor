@@ -118,7 +118,7 @@ run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.re
   if(name==='control_dsh_approvals'){
     const a=data.params.arguments.data;
     writes.push(a);
-    if(a.action==='grant') grants=[{id:'g1',revision:1,sid:a.sid,status:'active',scope:'session',
+    if(a.action==='grant') grants=[{id:'g1',revision:1,sid:a.sid,status:'active',scope:'session',operations:a.operations,extensions:a.extensions,
         expires:Date.now()+60000,directory:'/reports/'+'long-folder-'.repeat(60),remaining:3,max_bytes:a.max_bytes}];
     if(a.action==='revoke')grants=[];
     if(a.action==='take')pending=[];
@@ -167,10 +167,16 @@ async function run(){
     await hit('#approval-sid-picker');
     await hit('#approval-sid-picker-options [data-value=session-x]');
     await hit('#approval-operation');
+    check(q('#approval-types').hidden,'legacy report grant is isolated');
+    await hit('#approval-create');await hit('#approval-edit');await hit('#approval-replace');
+    check(!q('#approval-types').hidden,'native file controls');
+    q('#approval-extensions').value='.csv, .TXT';
     q('#approval-count').value='3';
     await hit(button('grant'));
     await until(()=>q(button('revoke')),'created');
     check(writes.at(-1).sid==='session-x'&&writes.at(-1).count===3,'scope');
+    check(writes.at(-1).operations.join()==='create_text_report,create,edit,replace'&&
+      writes.at(-1).extensions.join()==='.csv,.txt','file limits');
     check(q('#approval-content').scrollWidth<=q('#approval-content').clientWidth+1,'overflow '+width);
     await hit(button('filter'));await until(()=>writes.at(-1).filter_grant==='g1','filter');
     check(!q('#approval-content details b'),'escaped');

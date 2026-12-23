@@ -229,7 +229,7 @@ def open_codex_monitor(
     dsh_mode: Annotated[Literal["normal", "goal"] | None, Field(description="DSH only. Use goal for an explicitly requested /goal objective, normal for one turn, null for chat settings.")] = None,
     goal_rounds: Annotated[int | None, Field(description="Maximum automatic DSH goal rounds (1-1000).")] = None,
     receipt_policy: Annotated[Literal["normal","silent"] | None, Field(description="DSH only. Silent suppresses ordinary success only and needs the App event sidecar. Omit to inherit.")] = None,
-    notify_mode: Annotated[Literal["off","session"] | None, Field(description="For normal DSH, omit to inherit, off to disable this turn, or session to request local consent including a This turn choice. Use native schedules for recurring tasks.")] = None,
+    notify_mode: Annotated[Literal["off","session"] | None, Field(description="For normal DSH, omit to inherit, off to silence this dispatch only (separately authorized schedules may notify), or session to request local consent including a This turn choice. Use native schedules for recurring tasks.")] = None,
     report_minutes: Annotated[int | None, Field(description="DSH goal progress interval in minutes, 0 disables progress events.")] = None,
     ownership: Annotated[Literal["switch","keep"] | None, Field(description="On native resume switch receipts to this chat (default), or keep the current recipient.")] = None,
     expected_owner_revision: Annotated[int | None, Field(description="Ownership revision shown by the panel. Reject stale decisions.", ge=0)] = None,
@@ -315,7 +315,7 @@ def continue_monitor_dispatch(
         bool | None, Field(description="DSH subagent permission for this dispatch. Null uses the saved setting.")
     ] = None,
     receipt_policy: Annotated[Literal["normal","silent"] | None, Field(description="DSH only. Silent suppresses ordinary success only and needs the App event sidecar. Omit to inherit.")] = None,
-    notify_mode: Annotated[Literal["off","session"] | None, Field(description="For normal DSH, omit to inherit, off to disable this turn, or session to request local consent including a This turn choice. Use native schedules for recurring tasks.")] = None,
+    notify_mode: Annotated[Literal["off","session"] | None, Field(description="For normal DSH, omit to inherit, off to silence this dispatch only (separately authorized schedules may notify), or session to request local consent including a This turn choice. Use native schedules for recurring tasks.")] = None,
     mode: Annotated[Literal["read-only", "write"] | None, Field(description="Only for an explicitly authorized DSH access change. Omit to inherit.")] = None,
     dsh_permission: Annotated[str | None, Field(description="Explicit DSH permission preset within mode limits.")] = None,
     ownership: Annotated[Literal["switch","keep"] | None, Field(description="On native resume switch receipts to this chat (default), or keep the current recipient.")] = None,
@@ -452,7 +452,7 @@ def control_dsh_watch(
 
 @mcp.tool(
     name="control_dsh_approvals", title="DSH 审批 / DSH approvals",
-    description="Panel only. Inspect, delegate or revoke one limited DSH report permission with local confirmation.",
+    description="Panel only. Inspect, delegate or revoke limited DSH file permissions with local confirmation.",
     meta=APP_ONLY_META,
     annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
 )
@@ -471,7 +471,7 @@ def control_dsh_approvals(
 @mcp.tool(
     meta={"ui":{"visibility":["model","app"]}},
     name="respond_to_dsh_delegation", title="提交委托意见 / Propose a delegated DSH decision",
-    description="Only for a current Monitor delegation event in this chat. Propose one decision on the exact new text report under the user's existing grant. The dispatch worker checks the original host event and model tool call independently. This call does not confirm approval or execution.",
+    description="Only for a current Monitor delegation event in this chat. Propose one decision on the exact scoped file operation under the user's existing grant. The dispatch worker checks the original host event and model tool call independently. This call does not confirm approval or execution.",
     annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
 )
 def respond_to_dsh_delegation(

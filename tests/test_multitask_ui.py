@@ -173,7 +173,7 @@ assert.equal(activity(),'命令退出 7：$ git status');
 turn.events.push({kind:'file_change',changes:[{path:'/repo/a.ts',kind:'add'},{path:'b.ts'}]});
 assert.equal(activity(),'新建文件：a.ts 等 2 个文件');
 task.status='failed'; assert.equal(activity(),'命令退出 7：$ git status');
-task.status='aborted'; assert.equal(activity(),'任务已中止 · 共执行 1 条命令');
+task.status='aborted'; assert.equal(activity(),'任务已中止，共执行 1 条命令');
 task.status='completed'; assert.equal(activity(),'共执行 1 条命令');
 turn.final_message='\n### **完成** [检查](https://example.com)\n第二行';
 assert.equal(activity(),'完成 检查');
@@ -457,7 +457,7 @@ async function run(){
     }
   }
   check(card('later')===list.firstElementChild && card('older-31')===list.lastElementChild,'large deck order');
-  check(q('#multi-deck-summary').textContent==='共 32 笔 · 1 运行中 · 30 已完成 · 1 已中止','status summary');
+  check(q('#multi-deck-summary').textContent==='共 32 笔，1 运行中，30 已完成，1 已中止','status summary');
   check(list.clientHeight<=36 && qa('.mt-card').filter(c=>c.offsetHeight).length===1,'compact list');
   expand.click();
   check(deck.classList.contains('is-deck-expanded') && expand.getAttribute('aria-expanded')==='true' &&

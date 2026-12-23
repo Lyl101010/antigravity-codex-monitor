@@ -82,7 +82,7 @@ export function bindPicker(
       'aria-label',
       [label(), selected?.label || placeholder(), selected?.badge, selected?.detail]
         .filter(Boolean)
-        .join(' · '),
+        .join(document.documentElement.lang==='en'?', ':'，'),
     );
     menu.setAttribute('aria-label', label());
   }
@@ -218,7 +218,7 @@ export function syncSelects(container: HTMLElement) {
         trigger.disabled = field.disabled || !field.options.length;
         refresh();
         const selected = field.selectedOptions[0];
-        trigger.title = [selected?.label, selected?.dataset.detail].filter(Boolean).join(' · ');
+        trigger.title = [selected?.label, selected?.dataset.detail].filter(Boolean).join(document.documentElement.lang==='en'?', ':'，');
         trigger.classList.toggle('is-placeholder', field.required && !field.value);
       };
       trigger.addEventListener('change', event => {

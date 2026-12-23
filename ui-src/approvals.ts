@@ -45,28 +45,43 @@ export function mountApprovals(panel:HTMLElement){
   function draw(result:any){
     const {grants,sessions,audit,pending}=result;
     const choices=sessions.map((sid:string)=>option(sid,sid)).join('');
-    const notices=pending.map((p:any,i:number)=>'<section>'+text('等待反重力答复','Delegated decision pending')+
-      '<p>'+escapeText(p.sid)+' · '+time(p.deadline)+'</p><p>'+escapeText(p.action)+'</p>'+
+    const notices=pending.map((p:any,i:number)=>'<section>'+text('正在等待反重力审批','Waiting for Antigravity to decide')+
+      '<p>'+text('会话：','Session: ')+escapeText(p.sid)+'\n'+text('答复截止时间：','Reply due: ')+time(p.deadline)+'</p><p>'+escapeText(p.action)+'</p>'+
       control('take',text('本人接管','Take over'),String(i))+'</section>').join('');
-    const states:Record<string,string>={active:text('有效','Active'),paused:text('暂停','Paused'),blocked:text('仅人审','Human only')};
-    const list=grants.map((g:any,i:number)=>'<section><b>'+scopeName(g.scope)+' · '+
-      (g.status==='active'&&(g.expires<=Date.now()||!g.remaining)?text('已失效','Expired'):states[g.status])+'</b>'+
-      '<p>'+escapeText(g.sid)+'</p><p>'+escapeText(g.directory)+'</p>'+
-      (g.directory?'<p>'+g.max_bytes+' B · '+text('剩余 ','Remaining ')+g.remaining+' · '+time(g.expires)+'</p>':'')+
+    const states:Record<string,string>={active:text('已开启委托','Delegation active'),paused:text('已暂停委托','Delegation paused'),blocked:text('仅限本人审批','Only you can approve')};
+    const operations:Record<string,string>={
+      create_text_report:text('新建报告','New report')+' (.txt / .md)',
+      create:text('新建文件','Create file'), edit:text('编辑匹配文本','Edit matching text'),
+      replace:text('覆盖整个文件','Replace entire file'),
+    };
+    const box=(name:string)=>field(name==='create_text_report'?'operation':name);
+    const selected=()=>Object.keys(operations).filter(k=>box(k).checked);
+    const list=grants.map((g:any,i:number)=>'<section><b>'+scopeName(g.scope)+text('：',': ')+
+      (g.status==='active'&&(g.expires<=Date.now()||!g.remaining)?text('授权已失效','Grant expired'):states[g.status])+'</b>'+
+      '<p>'+(g.sid?text('会话：','Session: ')+escapeText(g.sid):'')+'</p><p>'+(g.directory?text('允许的目录：','Allowed folder: ')+escapeText(g.directory):'')+'</p>'+
+      (g.directory?'<p>'+text('允许的操作：','Allowed actions: ')+escapeText((g.operations||['create_text_report']).map((k:string)=>operations[k]).join(text('、',', ')))+
+       (g.extensions?.length?'\n'+text('文件类型：','File types: ')+escapeText(g.extensions.join(', ')):'')+'</p>':'')+
+      (g.directory?'<p>'+text('单个文件上限：','Limit per file: ')+g.max_bytes+text(' 字节\n剩余审批次数：',' bytes\nRemaining decisions: ')+g.remaining+
+        text('\n授权到期时间：','\nExpires: ')+time(g.expires)+'</p>':'')+
       '<div class="approval-row">'+(g.status==='active'?control('pause',text('暂停','Pause'),String(i)):'')+
       control('revoke',text('撤销','Revoke'),String(i))+control('filter',text('查看审计','View audit'),String(i))+'</div></section>').join('');
     const limit=(key:string,label:string,max:number,value:number)=>'<label>'+label+
       '<input type="number" min="1" required step="1" id="approval-'+key+'" max="'+max+'" value="'+value+'"></label>';
     const translations:Record<string,string>={'agent allow':'反重力允许','agent deny':'反重力拒绝','user allow':'用户允许','user deny':'用户拒绝',
-      'user cancel':'用户取消',consume:'使用许可',manual:'转人工',native:'原生决定',file:'写入结果',request:'审批请求',revoke:'撤销',active:'开启委托',pause:'暂停',blocked:'仅人审'};
-    const events=audit.map((a:any)=>'<details><summary>'+time(a.stamp)+' · '+
-      escapeText(!english&&translations[a.event]||a.event)+'</summary><p>'+escapeText(a.sid)+'<br>'+
-      escapeText(a.detail)+'</p><small>'+escapeText([a.grant_id,a.qid].filter(Boolean).join(' · '))+'</small></details>').join('');
-    content.innerHTML='<p>'+text('默认由你审批。委托只允许在选定目录新建单个文本报告，不允许覆盖、删除、运行命令或联网。仅支持工作区可写模式。','You decide by default. Only a new text report in the selected folder may be delegated. No overwrite, deletion, commands or network. Requires workspace-write.')+'</p>'+
+      'user cancel':'用户取消',consume:'使用许可',manual:'转人工',native:'原生决定',file:'写入结果',request:'审批请求',revoke:'撤销',active:'开启委托',pause:'暂停',blocked:'仅限本人审批'};
+    const events=audit.map((a:any)=>'<details><summary>'+escapeText(!english&&translations[a.event]||a.event)+
+      text('（',' (')+time(a.stamp)+text('）',')')+'</summary><p>'+escapeText(a.sid)+'<br>'+
+      escapeText(a.detail)+'</p><small>'+[a.grant_id&&text('授权编号：','Grant ID: ')+escapeText(a.grant_id),
+        a.qid&&text('审批编号：','Request ID: ')+escapeText(a.qid)].filter(Boolean).join('<br>')+'</small></details>').join('');
+    content.innerHTML='<p>'+text('默认由你审批。委托仅适用于工作区可写模式下指定目录内的单个 UTF-8 文件。删除文件、命令、联网和完全访问仍需本人审批。','You decide by default. Delegate a single UTF-8 file in the selected folder with workspace-write. File deletion, commands, network and full access still require you.')+'</p>'+
       notices+list+'<form id="approval-form"><label>'+text('范围','Scope')+'<select id="approval-scope">'+
       ['session','chat','global'].map(v=>option(v,scopeName(v))).join('')+'</select></label>'+
       '<label id="approval-session-label">'+text('DSH 会话','DSH session')+'<select id="approval-sid">'+option('',text('选择会话','Choose a session'))+choices+'</select></label>'+
-      '<label><input type="checkbox" id="approval-operation"> '+text('允许反重力代答新建报告审批','Delegate report decisions')+' (.txt / .md)</label>'+
+      '<fieldset><legend>'+text('允许反重力代答','Delegate decisions')+'</legend>'+
+      Object.entries(operations).map(([k,label])=>'<label><input type="checkbox" id="approval-'+
+        (k==='create_text_report'?'operation':k)+'"> '+label+'</label>').join('')+
+      '<label id="approval-types" hidden>'+text('普通写入与编辑的扩展名','Extensions for write and edit')+
+      '<input id="approval-extensions" type="text" value=".txt, .md" maxlength="240" required></label></fieldset>'+
       '<div class="approval-limits">'+limit('size',text('字节上限','Bytes'),65536,65536)+limit('count',text('次数','Uses'),100,1)+limit('minutes',text('分钟','Minutes'),1440,60)+'</div>'+
       '<div class="approval-row">'+control('grant',text('选择目录并确认','Select folder and confirm'))+control('block',text('仅限本人审批','Human only'))+'</div></form>'+
       '<h3>'+text('审批记录','Audit')+'</h3><label>'+text('按会话筛选','Filter by session')+
@@ -80,7 +95,10 @@ export function mountApprovals(panel:HTMLElement){
       const sessionScope=field('scope').value==='session';
       id('session-label').hidden=!sessionScope;
       const missing=sessionScope&&!field('sid').value;
-      (content.querySelector('[data-approval=grant]') as HTMLButtonElement).disabled=missing||!field('operation').checked;
+      const files=selected().some(k=>k!=='create_text_report');
+      id('types').hidden=!files;
+      field('extensions').disabled=!files;
+      (content.querySelector('[data-approval=grant]') as HTMLButtonElement).disabled=missing||!selected().length;
       (content.querySelector('[data-approval=block]') as HTMLButtonElement).disabled=missing;
     };
     id('form').onchange=validate;validate();
@@ -92,7 +110,8 @@ export function mountApprovals(panel:HTMLElement){
       if(key==='grant'||key==='block'){
         if(key==='grant'&&!(id('form') as HTMLFormElement).reportValidity())return;
         void update(key,{scope:field('scope').value,sid:field('sid').value,
-          operation:field('operation').checked?'create_text_report':'',max_bytes:Number(field('size').value),
+          operations:selected(),extensions:field('extensions').value.toLowerCase().split(/[,，\s]+/).filter(Boolean),
+          max_bytes:Number(field('size').value),
           count:Number(field('count').value),minutes:Number(field('minutes').value)});
       }else if(key==='pause'||key==='revoke')void update(key,{id:grants[i].id,revision:grants[i].revision});
       else if(key==='take')void update(key,{qid:pending[i].qid,attempt:pending[i].attempt});
