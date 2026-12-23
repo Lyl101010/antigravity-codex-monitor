@@ -1,4 +1,5 @@
 """Real DSH web / resident SDK with a local Messages fixture. No notification tools."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,33 @@ from http.server import ThreadingHTTPServer
 from native_schedulers import auto, call, main, native, routing, stop, PLUGIN
 from test_multitask_ui import chromium
 import event_followup
+
+
+def close_browser(proc):
+    # On macOS SIGKILL leaves Chrome helpers writing the short profile after
+    # the parent has exited. Allow the browser to shut them down first.
+    if sys.platform == 'darwin' and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=8)
+            return
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            pass
+    stop(proc)
+
+
+def remove_browser_profile(folder):
+    # A helper can flush its final writes during rmdir even after Chrome
+    # exits. Retry that race only, never suppress a persistent failure.
+    deadline = time.monotonic() + 4
+    while True:
+        try:
+            folder.cleanup()
+            return
+        except OSError as error:
+            if error.errno != errno.ENOTEMPTY or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
 
 
 def browser(stack, dashboard, root, labels):
@@ -102,7 +130,9 @@ def browser(stack, dashboard, root, labels):
     if sys.platform == 'darwin':
         # A runner's /private/var/folders/... TMPDIR can exceed the macOS
         # sockaddr_un limit once Chrome adds its socket and profile suffixes.
-        short = stack.enter_context(tempfile.TemporaryDirectory(prefix='ms-',dir='/tmp'))
+        folder = tempfile.TemporaryDirectory(prefix='ms-',dir='/tmp')
+        stack.callback(remove_browser_profile, folder)
+        short = folder.name
         env['TMPDIR'] = short
         profile = Path(short)/'profile'
         args += ['--use-mock-keychain','--password-store=basic']
@@ -113,7 +143,7 @@ def browser(stack, dashboard, root, labels):
     log = root/'browser.log'
     with log.open('wb') as err:
         proc=subprocess.Popen(args,env=env,stdin=subprocess.DEVNULL,stdout=err,stderr=err)
-    stack.callback(stop,proc)
+    stack.callback(close_browser,proc)
     def diagnostics():
         if sys.exc_info()[0]:
             print('Chromium status',proc.poll(),dict(progress),'visible',dict(seen),
