@@ -19,6 +19,8 @@ permissions:
 
 jobs:
   verify:
+    # Keep the OS and Python version in the required check names on main.
+    name: verify (${{ matrix.os }}, ${{ matrix.os == 'ubuntu-latest' && '3.10' || '3.12' }})
     strategy:
       fail-fast: false
       matrix:
