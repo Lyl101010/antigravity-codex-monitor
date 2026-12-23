@@ -326,7 +326,15 @@ def scenario(ready, queues, requests, cwd):
     sid, plan = state()['sid'], state()['plans'][0]
     if mode == 'peer':
         _, dst = ready(second)
-        time.sleep(9)
+        # The idle release threshold is checked on a periodic scan. Wait for
+        # this SDK instance to release its agent, not an assumed poll count.
+        def released_writer():
+            rows = list(native.desktop_rows(dict(host=host, action='sessionWriter', sid=sid), timeout=5))
+            descriptor = next(r['data'] for r in rows if r['type'] == 'result')
+            assert descriptor['instance'] == host['instance']
+            return descriptor['attached'] is False
+        wait(released_writer, 25)
+        print('PASS original SDK released idle writer before direct desktop input')
         queues[second].extend([call('schedule_list', {}, preset),
             call('schedule_create', schedule('this_session',when+600), preset),
             call('schedule_edit', dict(id=plan['id'],action='update',active=False,expectedUpdatedAt=plan['modified']),preset),
