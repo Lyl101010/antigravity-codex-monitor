@@ -38,8 +38,11 @@ function node<K extends keyof HTMLElementTagNameMap>(parent:HTMLElement,tag:K,te
   const el=document.createElement(tag); if(text) el.textContent=text;
   if(cls) el.className=cls; parent.append(el); return el;
 }
+// A refresh or chat change replaces the controls and may also rebind the MCP caller.
+const currentControl=(el:HTMLElement)=>sheet().open&&sheet().contains(el);
 function button(parent:HTMLElement,text:string,click:()=>void,cls='',op=''){
-  const b=node(parent,'button',text,cls); b.type='button'; b.onclick=click;
+  const b=node(parent,'button',text,cls); b.type='button';
+  b.onclick=()=>{if(currentControl(b)&&!b.disabled)click()};
   if(op) b.dataset.operation=op;
   return b;
 }
@@ -354,7 +357,10 @@ function receipts(cap:Caps){
     const radio=node(row,'input');
     radio.type='radio';radio.name='iw-policy';radio.value=value;radio.checked=receipt===value;
     radio.disabled=value==='silent'&&!cap.events;
-    radio.onchange=()=>{receipt=value;submit.disabled=receipt===savedReceipt(cap)};
+    radio.onchange=()=>{
+      if(!currentControl(radio)||radio.disabled)return;
+      receipt=value;submit.disabled=receipt===savedReceipt(cap);
+    };
   }
   const note=node(c,'details','','iw-help');note.dataset.key='receipt-help';
   icon(node(note,'summary',tr('通知例外与默认设置','Exceptions and defaults')),'info');

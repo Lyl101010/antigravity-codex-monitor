@@ -7,6 +7,63 @@ from test_audit_panel import PAGE, chromium, exercise_panel
 
 @unittest.skipUnless(chromium(),"requires Chromium")
 class ApprovalUi(unittest.TestCase):
+    def test_late_decision_and_delegation_do_not_rebind_to_new_chat(self):
+        prefix=PAGE.split("async function run(){",1)[0].replace("  const name=data.params?.name;",r"""
+  const name=data.params?.name, args=data.params?.arguments;
+  if(name==='approve_dsh_action'){
+    decisions.push(args);
+    if(args.conversation_id==='chat'){held=data.id;return}
+    return reply(data.id,{reply_receipt:{...args,delivery_state:'accepted'}});
+  }
+  if(name==='control_dsh_approvals'){
+    if(args.data.action==='inspect')return reply(data.id,view(args.conversation_id));
+    actions.push(args);delayed=data.id;return;
+  }
+""")
+        page=prefix+r"""
+const decisions=[],actions=[];
+let delayed;
+const view=owner=>({sessions:['session-'+owner],grants:[],audit:[],
+  pending:owner==='chat'?[{qid:'old',attempt:'original',sid:'session-chat',deadline:Date.now()+60000}]:[]});
+async function run(){
+  first.executor=t.executor=state.route_executor='dsh';
+  frame.src='panel.html';await until(()=>q('#chat-feed .round-pair'),'initial panel');
+  const form='form[data-native-approval][data-open="true"]';
+  const decision=owner=>{
+    state.conversation_id=first.conversation_id=t.conversation_id=owner;
+    t.pending_questions=[{question_id:'same',kind:'approval',source:'dsh_question',attempt_id:owner,
+      reply_route:'dsh_bridge',revision:1,native:{policy:'ask',sandbox:'workspace-write',expires:Date.now()+300000},
+      questions:[{id:'decision',question:'write '+owner,options:[{label:'allow'},{label:'deny'}]}]}];
+    state.history_version++;push();
+  };
+  const open=async owner=>{
+    q('#more-btn').click();q('#approval-entry').click();
+    await until(()=>q('#approval-sid')?.textContent.includes('session-'+owner),'approval settings '+owner);
+  };
+  decision('chat');await until(()=>q(form),'first request');
+  const old=q(form);
+  old.querySelector('[data-choice="0"]').click();old.querySelector('[type=submit]').click();
+  await until(()=>held!=null,'pending native decision');
+  await open('chat');
+  const take=q('[data-approval=take]');take.click();await until(()=>delayed!=null,'pending takeover');
+  decision('other');
+  await until(()=>!q('#approval-dialog').open&&q(form)?.textContent.includes('write other'),'switched');
+  await open('other');
+  reply(delayed,view('chat'));reply(held,{reply_receipt:{...decisions[0],delivery_state:'accepted'}});
+  await wait(100);
+  check(q('#approval-sid').textContent.includes('session-other')&&!q('[data-approval=take]'),'old view returned');
+  take.click();q('[data-approval=close]').click();await wait(60);
+  check(actions.length===1&&actions[0].conversation_id==='chat'&&decisions.length===1,'old action repeated');
+  check(q(form+' [type=submit]').disabled,'old decision selected');
+  q(form+' [data-choice="1"]').click();q(form+' [type=submit]').click();
+  await until(()=>decisions.length===2,'new decision');
+  check(decisions[1].conversation_id==='other'&&decisions[1].attempt_id==='other'&&
+      decisions[1].answers.decision.answers[0]==='deny','new decision bound to old request');
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>"""
+        self.assertEqual(exercise_panel(Path(__file__).resolve().parents[1]/'plugin/ui/app.html',page),'passed')
+
     def test_human_approval_card_with_countdown(self):
         prefix = PAGE.split("async function run(){",1)[0].replace('  const name=data.params?.name;',r"""
   const name=data.params?.name;
