@@ -160,7 +160,10 @@ def live(owner, sid, *, requests=None):
         return {}
     try:
         data = _snapshot(sid)
-        if not isinstance(data, dict) or data.get("conversation") != owner:
+        if not isinstance(data, dict):
+            return {}
+        current = data.get("conversation") == owner
+        if not current and not requests:
             return {}
         events = data.get("turns", [])
         if not isinstance(events, list) or not isinstance(data.get("pressure"), (dict, type(None))) or type(data.get("updated",0)) is not int:
@@ -170,6 +173,8 @@ def live(owner, sid, *, requests=None):
         for entry in events:
             if not isinstance(entry,dict) or any(not isinstance(entry.get(k,""),str) for k in ("request","anchor")):
                 own = False
+                continue
+            if entry.get("owner",data.get("conversation")) != owner:
                 continue
             rid = entry.get("request","")
             if requests is not None:
@@ -182,6 +187,11 @@ def live(owner, sid, *, requests=None):
                     and type(entry.get("updated",0)) is int
                     and all(isinstance(entry.get(k,""),str) for k in ("prompt","reply","status"))):
                 visible.append(dict(entry))
+        if not current:
+            # Access to an older segment is anchored by this chat's dispatch.
+            return dict(conversation=owner, turns=visible, revision=data.get("revision"),
+                        counts={k:v for k,v in data.get("counts",{}).items() if k in requests},
+                        updated=data.get("updated"))
         return dict(data,turns=visible)
     except (OSError, ValueError, sqlite3.Error):
         return {}
@@ -207,8 +217,10 @@ def history_page(turn, field, revision, start, max_bytes):
         anchor = row[0]
     with _index() as db:
         db.execute("BEGIN")
-        head = db.execute("SELECT rev FROM heads WHERE sid=? AND json_extract(snapshot,'$.conversation')=?",
-                          (sid,owner)).fetchone()
+        head = db.execute("""SELECT rev FROM heads WHERE sid=? AND
+            (json_extract(snapshot,'$.conversation')=? OR EXISTS(
+                SELECT 1 FROM turns WHERE sid=? AND anchor=? AND json_extract(body,'$.owner')=?))""",
+                          (sid,owner,sid,anchor,owner)).fetchone()
         if not head or _token(owner,sid,did,anchor,head[0]) != revision:
             raise ValueError(invalid)
         key = (sid,anchor)

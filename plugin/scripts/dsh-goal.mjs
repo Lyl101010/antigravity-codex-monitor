@@ -1,6 +1,7 @@
 /** Use the native /goal domain and round driver with the same CLI profile and
  * question, steer, permission and file-change bridges as ordinary dispatches. */
 import { listenApprovals, approvalPolicy, withdrawApprovals } from './dsh-approval.mjs';
+import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { readFile, realpath, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -72,12 +73,51 @@ async function run(ctx) {
   }
 }
 
+// A native goal/change event acknowledges this request. Goals never use
+// the ordinary automation grant or inherit its one-turn capabilities.
+function goalRecipient(proof,session,commit) {
+  if(!proof)return;
+  const { DatabaseSync }=createRequire(import.meta.url)('node:sqlite');
+  const db=new DatabaseSync(proof.file,{allowExtension:false});
+  const get=(sql,...values)=>db.prepare(sql).get(...values);
+  const write=(sql,...values)=>db.prepare(sql).run(...values);
+  const sid=session.id, token=proof.token;
+  try{
+    db.exec('PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=3500; BEGIN IMMEDIATE');
+    const route=JSON.parse(get('SELECT value FROM metadata WHERE key=?','route-ticket/'+token)?.value||'null');
+    const t=get("SELECT * FROM tickets WHERE token=? AND host='goal' AND instance=? AND request=? AND resume=?",
+      token,proof.attempt,proof.request,sid);
+    const before=get('SELECT * FROM sessions WHERE sid=?',sid);
+    const version=Number(get('SELECT value FROM metadata WHERE key=?','owner-version/'+sid)?.value||1);
+    if(!t || !route || !before || before.profile!==t.profile || t.expires<Date.now() ||
+       route.bound_owner!==before.owner || version!==route.bound_version || route.recipient!==t.owner ||
+       get("SELECT 1 FROM metadata WHERE key IN ('rollback',?)",'retired/'+t.owner))
+      throw Error('Expired goal ownership request. Refresh the session.');
+    if(commit){
+      if(t.owner!==before.owner){
+        write("INSERT OR IGNORE INTO metadata SELECT 'notice-route/'||id,owner FROM notices "+
+          "WHERE sid=? AND owner=? AND state IN ('queued','sending')",sid,before.owner);
+        write('UPDATE sessions SET owner=?,updated=? WHERE sid=?',t.owner,Date.now(),sid);
+        write('UPDATE converted_checks SET owner=? WHERE sid=? AND owner=?',t.owner,sid,before.owner);
+      }
+      write('INSERT OR REPLACE INTO metadata VALUES(?,?)','owner-version/'+sid,String(route.owner_revision));
+      write('INSERT INTO metadata VALUES(?,?)','owner-event/'+sid+'/'+t.request,
+        JSON.stringify({before:before.owner,owner:t.owner,version:route.owner_revision,seq:session.seq,goal:true}));
+      write('DELETE FROM tickets WHERE token=?',token);
+      write('DELETE FROM metadata WHERE key=?','route-ticket/'+token);
+    }
+    db.exec('COMMIT');
+  }finally{db.close()}
+}
+
 export async function driveGoal(ctx, agent, cfg, objective, emit) {
   const session = agent.session,
     sessionId = session.id,
     goals = ctx.get('goals');
   const stops = [];
   try {
+    goalRecipient(cfg.ownerTicket,session,false);
+    let accepted=false;
     let lastText = '',
       lastReason = '',
       currentId = '',
@@ -112,6 +152,10 @@ export async function driveGoal(ctx, agent, cfg, objective, emit) {
           // An edit to increase an exhausted limit is still in the blocked phase.
           // Only the subsequent resume starts the new dispatch.
           if (cfg.resume_goal && !currentId && data.operation === 'edit') return;
+          if(!accepted && data.operation!=='clear'){
+            goalRecipient(cfg.ownerTicket,session,true);
+            accepted=true;
+          }
           if (data.operation === 'clear') report(undefined, 'cleared');
           else report({ ...data.goal, roundsStarted: data.roundsStarted });
         } else if (

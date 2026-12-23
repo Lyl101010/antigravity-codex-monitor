@@ -58,6 +58,8 @@ def ticket(owner, args, spec):
               args.get('resume_session_id') or '', args.get('dsh_permission'), args.get('dsh_mode'),
               args.get('dsh_agent'), args.get('dsh_model'), args.get('dsh_allow_subagents'),
               args.get('expected_parent_revision') or '', args.get('followup_mode') or '']
+    if args.get('ownership') is not None or args.get('expected_owner_revision') is not None:
+        values.extend([args.get('ownership'),args.get('expected_owner_revision')])
     return routing.database().parent / 'monitor-grants' / digest(values)
 
 

@@ -146,7 +146,7 @@ def panel_action(owner, revision, action, data):
         raise ValueError("Open the original App conversation.")
     if action=='override':
         # Issue a one-use receipt choice for this exact panel continuation. Never grant execution.
-        if set(data)!={'dispatch_id','parent_dispatch_id','expected_parent_revision','reply','receipt_policy'}:
+        if set(data)-{'ownership','expected_owner_revision'}!={'dispatch_id','parent_dispatch_id','expected_parent_revision','reply','receipt_policy'}:
             raise ValueError('Invalid reply settings.')
         parent=routing.identity(data['parent_dispatch_id'])
         routing.identity(data['dispatch_id'])

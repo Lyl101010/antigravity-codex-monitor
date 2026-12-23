@@ -11,6 +11,18 @@ const hash = data => createHash('sha256').update(JSON.stringify(data)).digest('h
 const targets = ['this_session','new_once','new'];
 const inputCodes = new Set(['invalid_rule','invalid_prompt','invalid_time_zone','not_future',
   'frequency_too_high','invalid_selector','subagent_session','invalid_arguments','invalid_parameters']);
+// A stale native writer may acknowledge a delivered slot before Monitor
+// finishes starting. Preserve the actual pre-transfer definition separately
+// from the delivery timestamp. Never use the ID alone to remove a copy.
+const replicaKey=(host,id)=>'retired-definition/'+host+'/'+id;
+const definition=t=>hash([t.record,t.target,t.createdAt,t.involvedSessionIds]);
+export function completedReplica(raw,proof,completed) {
+  const d=raw?.lastDelivery;
+  return !!(proof && d && raw.status==='ended' && !raw.pendingDelivery &&
+    raw.target?.kind==='session' && d.targetSessionId===raw.target.sessionId &&
+    raw.updatedAt===d.deliveredAt && definition(raw)===proof &&
+    Number.isFinite(Date.parse(d.scheduledAt)) && completed(Date.parse(d.scheduledAt)));
+}
 const fingerprint = t => hash([t.title,t.prompt,t.rrule]);
 const belongs = (t,sid) => t.involvedSessionIds?.includes(sid) ?? (t.target?.sessionId===sid);
 const targetFor = (kind,s) => kind==='this_session' ? {kind:'session',sessionId:s.sid} :
@@ -441,7 +453,10 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
           if(tasks.some(({id,raw})=>hash(raw||null)!==hash(original[id]||null)))throw Error('Schedule changed during transfer');
           for(const {id,raw,deleted} of tasks){
             if(deleted)write("UPDATE plans SET status='deleted' WHERE id=? AND sid=?",id,sid);
-            else save(sid,schedule.entry(raw),'this_session',true);
+            else {
+              write('INSERT OR REPLACE INTO metadata VALUES(?,?)',replicaKey(s.host,id),definition(raw));
+              save(sid,schedule.entry(raw),'this_session',true);
+            }
           }
           write('UPDATE sessions SET host=?,generation=?,updated=?,issue=NULL WHERE sid=?',role,instance,Date.now(),sid);
           write("UPDATE handoffs SET phase='complete',finished=? WHERE sid=? AND instance=?",Date.now(),sid,instance);
@@ -557,11 +572,18 @@ export function schedules({ctx,role,instance,one,many,write,atomic,session,issue
           write("UPDATE replicas SET state='removed' WHERE plan=? AND host=? AND state='retired'",p.plan,role);
         continue;
       }
-      if(t.updatedAt!==p.modified || t.executionActive)continue;
+      if(t.executionActive)continue;
       await schedule.serialize(async()=>{
         if(!one("SELECT 1 FROM plans WHERE id=? AND host<>?",p.plan,role))return;
         const table=(await schedule.getDomain()).table('tasks');
-        if(table.get(p.native)?.updatedAt===p.modified){
+        const raw=table.get(p.native);
+        if(!raw || raw.pendingDelivery || host(role)?.instance!==instance ||
+           !one("SELECT 1 FROM replicas WHERE plan=? AND host=? AND generation=? AND state='retired'",
+                p.plan,role,p.generation))return;
+        const proof=one('SELECT value FROM metadata WHERE key=?',replicaKey(role,p.plan))?.value;
+        if(raw.updatedAt===p.modified || completedReplica(raw,proof,slot=>one(
+          "SELECT 1 FROM runs WHERE plan=? AND sid=? AND slot=? AND state='completed'",
+          p.plan,raw.target.sessionId,slot))){
           await table.delete(p.native);
           write("UPDATE replicas SET state='removed' WHERE plan=? AND host=? AND state='retired'",p.plan,role);
           schedule.emitChanged();

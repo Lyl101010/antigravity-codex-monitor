@@ -55,7 +55,7 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
     const candidate=new driver.DatabaseSync(file,{allowExtension:false});
     candidate.exec('PRAGMA trusted_schema=OFF;PRAGMA busy_timeout=3500');
     try {
-      const meta=Object.fromEntries(candidate.prepare('SELECT key,value FROM metadata').all().map(r=>[r.key,r.value]));
+      const meta=Object.fromEntries(candidate.prepare("SELECT key,value FROM metadata WHERE key IN ('instance','home')").all().map(r=>[r.key,r.value]));
       if(!meta.instance || realpathSync(meta.home)!==realpathSync(resolve(home,'..'))) throw Error('DSH profile changed');
       if(!candidate.prepare("SELECT 1 FROM sqlite_master WHERE name='scheduler_hosts'").get())return false;
       database=meta.instance;
@@ -106,7 +106,8 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
   },{prepend:true});
   function mount(agent){
     const sid=agent.session.id;
-    const s=session(sid), current=attached.get(agent);
+    const current=attached.get(agent);
+    const s=current?.preview || session(sid);
     const h=agent.session.header;
     // Native tool selection precedes pre-step. Expose the tool for an
     // eligible conversion, but grant only a verified occurrence in pre-step.
@@ -116,7 +117,7 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
       sid,s.owner,Date.now(),access(db,s).stamp));
     const should=s && !paused() && !retired(s) && !h.isSeeded && !h.parentSession &&
       !['subagent','side','rewind'].includes(h.origin) && !(h.delegationDepth>0) &&
-      current?.mode!=='off' && !access(db,s).denied && (access(db,s).allowed || current?.mode==='once' || check);
+      current?.mode!=='off' && !access(db,s).denied && (access(db,s).allowed || current?.mode==='once' || (current?.preview && current.mode==='session') || check);
     if(mounted.has(agent)&&!should){mounted.get(agent)();mounted.delete(agent)}
     if(should&&!mounted.has(agent)) {
       const remove=notifier(agent,{
@@ -144,12 +145,20 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
     const original=session(sid);
     if(!manager.register())throw Error('Another scheduler owns this domain.');
     if(original && original.host!==role)await manager.takeover(original,agent);
-    const grant=transaction(db,()=>{
+    const proof=one('SELECT value FROM metadata WHERE key=?','route-ticket/'+req.automationToken);
+    const route=proof && JSON.parse(proof.value);
+    const commit=seq=>transaction(db,()=>{
       const t=one('SELECT * FROM tickets WHERE token=?',req.automationToken);
       const prev=session(sid);
       if(!t||t.request!==req.request||t.expires<Date.now()||t.resume!==(req.session||'')||t.host!==role||
           t.instance!==instance||t.profile!==database|| (t.resume && t.resume!==sid)||
-          (prev && prev.owner!==t.owner))
+          (prev && prev.owner!==t.owner && route?.ownership!=='switch'))
+        throw Error('DSH session ownership changed');
+      const version=prev?Number(one('SELECT value FROM metadata WHERE key=?','owner-version/'+sid)?.value||1):0;
+      if(route && (route.recipient!==t.owner || route.route_session!==sid ||
+          route.bound_owner!==(prev?.owner||'') || route.bound_version!==version ||
+          (route.ownership==='switch' && route.initiated_by!==t.owner) ||
+          one('SELECT value FROM metadata WHERE key=?','route-ticket/'+req.automationToken)?.value!==proof.value))
         throw Error('DSH session ownership changed');
       const bound={sid,owner:t.owner};
       if(retired(bound))throw Error('Original Monitor conversation removed.');
@@ -166,9 +175,21 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
         throw Error('Dispatch already registered. Check native history.');
       environment(sid,req.request,JSON.stringify(expected),preset,ceiling);
       write(`INSERT INTO sessions(sid,owner,host,preset,cwd,ceiling,generation,updated,profile)
-        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(sid) DO UPDATE SET preset=excluded.preset,cwd=excluded.cwd,
+        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(sid) DO UPDATE SET owner=excluded.owner,preset=excluded.preset,cwd=excluded.cwd,
         ceiling=excluded.ceiling,generation=CASE WHEN sessions.host=excluded.host THEN excluded.generation ELSE sessions.generation END,updated=excluded.updated,issue=NULL`,
         sid,t.owner,role,preset,JSON.stringify(expected),ceiling,instance,Date.now(),database);
+      if(route){
+        if(prev && prev.owner!==t.owner){
+          write("INSERT OR IGNORE INTO metadata SELECT 'notice-route/'||id,owner FROM notices "+
+            "WHERE sid=? AND owner=? AND state IN ('queued','sending')",sid,prev.owner);
+          write('UPDATE converted_checks SET owner=?,stamp=? WHERE sid=? AND owner=?',
+            t.owner,p.stamp,sid,prev.owner);
+        }
+        write('INSERT OR REPLACE INTO metadata VALUES(?,?)','owner-version/'+sid,String(route.owner_revision));
+        write('INSERT INTO metadata VALUES(?,?)','owner-event/'+sid+'/'+req.request,
+          JSON.stringify({before:route.previous_owner,owner:t.owner,version:route.owner_revision,seq}));
+        write('DELETE FROM metadata WHERE key=?','route-ticket/'+req.automationToken);
+      }
       if(t.mode==='session' && ['session','chat','global'].includes(t.grant_scope)){
         const key={session:keyOf(bound),chat:'chat/'+t.owner,global:'global'}[t.grant_scope];
         write(`INSERT INTO settings VALUES(?,'allow',1) ON CONFLICT(scope) DO UPDATE SET
@@ -177,11 +198,38 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
       write('DELETE FROM tickets WHERE token=?',req.automationToken);
       return t;
     });
-    const current={mode:grant.grant_scope==='turn'?'once':grant.mode,request:req.request,
-      permit:hash([req.automationToken,req.attempt,req.request,sid]),stamp:grant.version};
+    const current={request:req.request, mode:'off'};
+    const accept=seq=>{
+      if(current.committed)return;
+      const grant=commit(seq);
+      delete current.preview;
+      Object.assign(current,{committed:true,mode:grant.grant_scope==='turn'?'once':grant.mode,
+        permit:hash([req.automationToken,req.attempt,req.request,sid]),stamp:grant.version});
+      mount(agent);
+    };
     attached.set(agent,current);
+    try{
+      if(route){
+        // DSH freezes the tool list before its first pre-step. Project the
+        // ticket's recipient for discovery only. enqueue still requires the
+        // committed ledger binding, mode and the actual admitted run.
+        const t=one('SELECT * FROM tickets WHERE token=?',req.automationToken);
+        if(!t || t.request!==req.request || t.resume!==sid || t.owner!==route.recipient ||
+           t.instance!==instance || t.expires<Date.now())throw Error('Expired route ticket');
+        current.preview={sid,owner:t.owner};
+        current.mode=t.mode;
+        current.accept=accept;
+      }else accept(agent.session.seq);
+    }catch(e){attached.delete(agent);throw e}
     mount(agent);
-    return ()=>{attached.delete(agent);mount(agent)};
+    return ()=>{
+      attached.delete(agent);
+      if(route && !current.committed)transaction(db,()=>{
+        write('DELETE FROM tickets WHERE token=?',req.automationToken);
+        write('DELETE FROM metadata WHERE key=?','route-ticket/'+req.automationToken);
+      });
+      mount(agent);
+    };
   }
   function blocked(a,run){
     if(live.get(a.session)!==run||!run.valid)return 'turn_ended';
@@ -202,7 +250,9 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
         const old=one('SELECT outcome FROM notices WHERE source=?',source);
         if(old)return old.outcome;
         const delivery=data.delivery??'wake', permit=run.once||'';
-        const fault=hash([data.dedupe_key?'key':'text',data.dedupe_key||data.message]);
+        const revision=one('SELECT value FROM metadata WHERE key=?','owner-version/'+sid)?.value;
+        const fault=hash([data.dedupe_key?'key':'text',data.dedupe_key||data.message,
+          ...(Number(revision)>1?[revision]:[])]);
         const previous=one(`SELECT id FROM notices WHERE sid=? AND owner=? AND stamp=? AND permit=?
             AND fault=? AND delivery=? AND created>? AND state IN ('queued','delivered','sending','recorded')
             AND resolved=0 ORDER BY created DESC LIMIT 1`,sid,run.owner,run.stamp,permit,fault,delivery,
@@ -392,8 +442,11 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
         reason,Date.now(),id,slot,instance);
   };
   ctx.on('session/event',(s,e)=>{
-    if(e.type==='user/message' && e.data.source?.rpcId && open())
+    if(e.type==='user/message' && e.data.source?.rpcId && open()){
+      const pending=attached.get(ctx.get('agents')?.get?.(s.id));
+      if(pending?.accept && pending.request===e.data.source.rpcId)pending.accept(e.seq);
       write("UPDATE dispatch_requests SET state='accepted',updated=? WHERE sid=? AND request=?",Date.now(),s.id,e.data.source.rpcId);
+    }
     if(e.type==='turn/end')finish(s,e.data.reason?.kind==='completed'?'completed':'failed');
   });
   async function independent(sid){
@@ -424,6 +477,12 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
   }
   admitWith('agent/pre-step',async(step,next)=>{
     const a=step.agent, sid=a.session.id;
+    const pending=attached.get(a);
+    if(pending?.accept && !pending.committed){
+      if(!step.messages?.some(m=>m.source?.kind==='user' && m.source.rpcId===pending.request))
+        return {kind:'reject'};
+      try{pending.accept(a.session.seq)}catch{return {kind:'reject'}}
+    }
     const s=session(sid);
     if(!s||a.session.header.origin==='subagent'){
       if(role==='sdk' && step.messages?.some(m=>m.source?.kind==='schedule') && !await independent(sid))return {kind:'reject'};

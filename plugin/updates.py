@@ -156,7 +156,7 @@ dsh-native.yml dsh-resident.yml dsh-no-subagent.yml dsh-stored-auth.yml dsh_auto
 dsh_file_changes.py dsh_groups.py dsh_history.py dsh_native.py dsh_options.py dsh_project.py
 event_followup.py dsh_alerts.py dsh_approvals.py report_writer.py dsh_notices.py dsh_receipts.py dsh_upgrade.py executables.py followup_hook.py hooks.json install_recovery.py interaction_io.py
 legacy_dispatch.py manual_compaction.py mcp_handoff.py messages.en.json model_catalog.py monitor_language.py
-monitor_source.py question_detect.py rollout_compat.py routing.py run_models.py scripts/conversation.py
+monitor_source.py question_detect.py rollout_compat.py session_routes.py routing.py run_models.py scripts/conversation.py
 scripts/dsh-catalog.mjs scripts/dsh-compaction.mjs scripts/dsh-effort.mjs scripts/dsh-file-changes.mjs
 scripts/dsh-goal.mjs scripts/dsh-management.mjs scripts/dsh-native.mjs scripts/dsh-questions.mjs
 scripts/dsh-alerts.mjs scripts/dsh-approval.mjs scripts/dsh-schedules.mjs scripts/dsh-upgrade.mjs scripts/dsh-automation.mjs scripts/dsh-resident.mjs scripts/dsh-storage.mjs scripts/dsh-session.mjs scripts/dsh-steer.mjs scripts/dsh-transfer.mjs scripts/dsh-workspaces.mjs

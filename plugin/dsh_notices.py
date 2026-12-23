@@ -115,9 +115,17 @@ def valid(db, row):
         return False
     if row['permit']=='legacy/'+row['source']:
         return True  # converted in-flight item, no reusable session grant
-    return bool((p['allowed'] or row['permit']) and db.execute(
-        'SELECT 1 FROM sessions WHERE sid=? AND owner=? AND profile=?',
-        (row['sid'],row['owner'],profile())).fetchone())
+    if not (p['allowed'] or row['permit']):
+        return False
+    current = db.execute('SELECT owner FROM sessions WHERE sid=? AND profile=?',
+                         (row['sid'],profile())).fetchone()
+    if not current:
+        return False
+    if current[0] == row['owner']:
+        return True
+    # Only the individual messages present at handover remain deliverable.
+    return bool(db.execute("SELECT 1 FROM metadata WHERE key=? AND value=?",
+                           ('notice-route/'+row['id'],row['owner'])).fetchone())
 
 
 def prompt(nid):

@@ -123,6 +123,9 @@ jobs:
             python -u tests/native_sync.py "$cli" $pair 2 || fail=1
             python -u tests/native_notices.py "$cli" $pair || fail=1
           done
+          for pair in "desktop ptc" "desktop standard" "sdk standard" "sdk ptc"; do
+            python -u tests/native_ownership.py "$cli" $pair || fail=1
+          done
           exit "$fail"
       - name: Check Codex model resumption with a loopback provider
         if: success() || failure()
@@ -132,6 +135,7 @@ jobs:
           codex --version
           python -c 'import test_codex_resume_model as c; assert c.executables.executable("codex")'
           python -m unittest -v test_codex_resume_model
+          python -u native_codex_route.py
       - name: Run the DSH-dependent regressions with a loopback provider
         if: success() || failure()
         working-directory: tests

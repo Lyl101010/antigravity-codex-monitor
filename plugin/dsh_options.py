@@ -201,17 +201,17 @@ def session_access(db, owner, session, *, skip_stale=False):
     Only a confirmed native turn can establish a wider permission.
     """
     return db.execute("""
-        SELECT CASE WHEN json_extract(t.config,'$.permission')='read-only'
+        SELECT j.conversation,CASE WHEN json_extract(t.config,'$.permission')='read-only'
                       OR json_extract(t.request,'$.permission')='read-only'
                     THEN 'read-only' ELSE j.mode END AS mode
         FROM jobs j LEFT JOIN dsh_tasks t USING(id)
-        WHERE j.conversation=? AND j.executor='dsh' AND j.started IS NOT NULL
+        WHERE j.executor='dsh' AND j.started IS NOT NULL
           AND (j.native_session_id=? OR json_extract(j.trace,'$.session_id')=?
                OR (j.resume=? AND (j.mode='read-only' OR json_extract(t.request,'$.permission')='read-only'
                                    OR json_extract(t.config,'$.permission')='read-only')))
           AND (NOT ? OR j.mode='read-only' OR coalesce(json_extract(t.config,'$.permission'),'')<>''
                OR coalesce(json_extract(j.trace,'$.dsh_permission'),'')<>'read-only')
-        ORDER BY j.started DESC,j.rowid DESC LIMIT 1""", (owner, session, session, session, skip_stale)).fetchone()
+        ORDER BY j.started DESC,j.rowid DESC LIMIT 1""", (session, session, session, skip_stale)).fetchone()
 
 
 def _resume_permission(db, job, request, saved):
@@ -226,13 +226,13 @@ def _resume_permission(db, job, request, saved):
     selected = db.execute("""
         SELECT json_extract(t.request,'$.permission')
         FROM jobs j JOIN dsh_tasks t USING(id)
-        WHERE j.conversation=? AND j.executor='dsh' AND j.started IS NOT NULL
+        WHERE j.executor='dsh' AND j.started IS NOT NULL
           AND (j.native_session_id=? OR json_extract(j.trace,'$.session_id')=?
                OR (j.resume=? AND json_extract(t.request,'$.permission')='read-only'))
           AND nullif(json_extract(t.request,'$.permission'),'') IS NOT NULL
           AND (json_extract(t.request,'$.permission')='read-only' OR
                (j.mode='write' AND coalesce(json_extract(t.config,'$.permission'),'')<>'read-only'))
-        ORDER BY j.started DESC,j.rowid DESC LIMIT 1""", (owner, session, session, session)).fetchone()
+        ORDER BY j.started DESC,j.rowid DESC LIMIT 1""", (session, session, session)).fetchone()
     if selected and selected[0] == "read-only":
         return "read-only"
     if not request.get("explicit_write"):
@@ -241,7 +241,8 @@ def _resume_permission(db, job, request, saved):
     # through those turns, but never infer temporary access from an
     # unexplained read-only preset on an imported session.
     prior = session_access(db, owner, session, skip_stale=True)
-    if prior and prior["mode"] == "read-only":
+    if prior and prior["mode"] == "read-only" and (prior["conversation"] == owner or
+            ("trace" in job.keys() and json.loads(job["trace"]).get("session_route", {}).get("verified_directory"))):
         return "workspace-write"
     return ""
 
@@ -279,9 +280,9 @@ def freeze(db, job, executor, retry):
                 opts["native_imported"] = True
         if not opts.get("native_origin"):
             previous = db.execute("""SELECT json_extract(trace,'$.dsh_origin') FROM jobs
-                WHERE conversation=? AND executor='dsh' AND native_session_id=?
+                WHERE executor='dsh' AND native_session_id=?
                 AND json_extract(trace,'$.dsh_origin') IS NOT NULL ORDER BY started DESC LIMIT 1""",
-                (job["conversation"], job["resume"])).fetchone()
+                (job["resume"],)).fetchone()
             if previous:
                 opts["native_origin"] = previous[0]
     elif defaults["permission"] == "read-only":

@@ -995,6 +995,7 @@ ${dshLicense}
         </button>
           <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
             <span id="more-menu" role="menu" aria-label="更多操作" hidden>
+              <button role="menuitem" type="button" id="native-entry" hidden aria-haspopup="dialog">${toolbarIcon('M4 5h9a5 5 0 0 1 0 10H8M8 1 4 5l4 4')}<span></span></button>
               <button role="menuitem" type="button" id="approval-entry" hidden aria-haspopup="dialog" aria-controls="approval-dialog">${toolbarIcon('M10 2 17 5v5c0 4-3 6-7 8-4-2-7-4-7-8V5Zm-3 8 2 2 4-5')}<span></span></button>
               <button role="menuitem" type="button" id="inspection-entry" hidden aria-haspopup="dialog" aria-controls="inspection-dialog">${toolbarIcon('M4.5 8a5.5 5.5 0 0 1 11 0c0 3.5.8 4.6 1.8 5.9H2.7C3.7 12.6 4.5 11.5 4.5 8ZM8 16a2.2 2.2 0 0 0 4 0')}<span></span><small></small></button>
               <button role="menuitem" id="menu-check-update" title="检查插件更新" hidden>${toolbarIcon('M10 2.5v10m-4-4 4 4 4-4M3 13v3.5h14V13')}检查更新</button>
@@ -1050,8 +1051,9 @@ ${dshLicense}
       </details>
     </div>
 
+    <div id="single-owner" hidden><strong></strong><span class="session-owner"></span></div>
     <section id="multi-task-deck" aria-labelledby="mt-heading" hidden>
-      <div class="mt-deck-head"><button type="button" id="mt-heading" aria-controls="multi-deck-list" aria-expanded="true">本对话任务</button><span id="multi-deck-summary"></span>
+      <div class="mt-deck-head"><button type="button" id="mt-heading" aria-controls="multi-deck-list" aria-expanded="true">本对话任务</button><span id="multi-deck-summary"></span><span id="session-owner" class="session-owner" hidden></span>
         <button id="mt-expand-btn" type="button" aria-controls="multi-deck-list" aria-expanded="false" hidden>展开全部</button>
         <button id="mt-history-btn" type="button" aria-controls="task-picker" aria-expanded="false">历史${pickerChevron}</button>
       </div>

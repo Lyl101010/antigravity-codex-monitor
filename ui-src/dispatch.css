@@ -107,8 +107,8 @@
 #more-wrap{display:none;position:relative}
 #more-btn{font-size:19px;line-height:1}
 @media(min-width:781px){
-  #more-wrap:has(#menu-export-all:not([hidden])) { display:block; }
-  #more-menu button:not(#menu-export-all,#menu-detect,#inspection-entry) { display:none; }
+  #more-wrap:has(#menu-export-all:not([hidden]),#native-entry:not([hidden])) { display:block; }
+  #more-menu button:not(#menu-export-all,#menu-detect,#inspection-entry,#approval-entry,#native-entry) { display:none; }
 }
 #more-menu{position:absolute;z-index:10;right:0;top:calc(100% + 5px);width:min(226px,calc(100vw - 24px));max-height:calc(100vh - 90px);overflow-y:auto;overscroll-behavior:contain;padding:5px;background:var(--surface);color:var(--ink);border:1px solid var(--border);border-radius:13px;box-shadow:0 8px 22px #0002}
 #more-menu[hidden],#more-menu [hidden]{display:none!important}
@@ -994,3 +994,21 @@ html[lang="en"] #model-settings[data-executor="dsh"] {
 @media (prefers-reduced-motion:reduce) {
   .pulse-dot, .header-run-dot, .status-dot.running, .typing-dots span, .spinner { animation:none; }
 }
+
+.session-owner { color:var(--ink-2); min-width:0; text-overflow:ellipsis; white-space:nowrap; overflow:hidden; font:11px/1.4 var(--sans) }
+#session-owner:not([hidden]) { max-width:42%; flex:1 0 72px; text-align:right }
+#single-owner:not([hidden]) { display:flex; flex:none; gap:8px; align-items:center; min-width:0; padding:6px 14px; font:12px/1.4 var(--sans) }
+#single-owner strong { flex:none }
+#single-owner .session-owner { margin-left:auto }
+.recipient-choice, .native-resume label { display:grid; gap:5px; min-width:0; font:12px/1.5 var(--sans); color:var(--ink-2); overflow-wrap:anywhere }
+.recipient-choice { margin:6px 0 }
+.recipient-choice select, .native-resume :is(select,input,textarea) { display:block; width:100%; min-width:0; max-width:100%; font:inherit; color:var(--ink); background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:7px }
+.native-resume { width:min(460px,calc(100vw - 22px)); padding:16px; max-height:90vh; overflow:auto; border:1px solid var(--border); border-radius:15px; color:var(--ink); background:var(--surface); box-shadow:0 16px 48px #0002 }
+.native-resume::backdrop { background:#0004 }
+.native-resume form { display:grid; gap:10px; min-width:0; grid-template-columns:minmax(0,1fr) }
+.native-resume button { color:var(--ink); background:var(--surface-warm); padding:7px 12px; border:1px solid var(--border); border-radius:9px; font:12px/1.5 var(--sans); cursor:pointer }
+.native-resume button:disabled { opacity:.55; cursor:default }
+.native-resume button[type=submit] { background:var(--clay); color:white }
+.native-resume textarea { min-height:80px; resize:vertical }
+.native-resume [role=status] { color:var(--ink-2); overflow-wrap:anywhere; font:12px/1.5 var(--sans) }
+.native-resume footer { display:flex; gap:8px; justify-content:flex-end; flex-wrap:wrap }

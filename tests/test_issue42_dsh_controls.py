@@ -133,13 +133,18 @@ class Issue42ControlsTests(unittest.TestCase):
 
     def test_feature1_dsh_per_dispatch_model_policy_and_catalog_visibility(self):
         with patch.object(routing, "executable", side_effect=lambda name: name == "dsh" and "dsh" or None):
-            # Default policy is inherit_only -> explicit dsh_model must be rejected.
-            locked = dump_result(mcp_server.open_codex_monitor(
+            # Explicit models opt this executor into custom selection.
+            first = dump_result(mcp_server.open_codex_monitor(
                 dispatch_id="d1", conversation_id="chat", prompt="hello", cwd=str(self.cwd),
                 dsh_model="magpie/claude-opus-4",
             ))
-            self.assertTrue(locked["isError"])
-            self.assertEqual(locked["structuredContent"]["code"], "model_override_locked")
+            self.assertFalse(first["isError"])
+            with routing.connection(True) as db:
+                self.assertEqual(tuple(db.execute("SELECT policy,model FROM dsh_settings WHERE conversation='chat'").fetchone()),
+                                 ("allow_override", None))
+                self.assertEqual(db.execute("SELECT model FROM dsh_launch_settings WHERE id='d1'").fetchone()[0],
+                                 "magpie/claude-opus-4")
+                db.execute("UPDATE jobs SET status='completed' WHERE id='d1'")
 
             routing.save_dsh_model_settings("chat", policy="allow_override", effort="low")
             ok = dump_result(mcp_server.open_codex_monitor(

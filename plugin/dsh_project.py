@@ -383,9 +383,12 @@ def _write_origin(db, item, origin, tx):
                    AND (native_session_id=? OR resume=? OR json_extract(trace,'$.session_id')=?)""",
                   (sid, sid, sid)).fetchone():
         raise ValueError("busy")
-    rows = db.execute("""SELECT id,conversation FROM jobs WHERE executor='dsh'
-                       AND (native_session_id=? OR json_extract(trace,'$.session_id')=?)""", (sid, sid)).fetchall()
-    if item["dispatch"] not in {r["id"] for r in rows} or any(r["conversation"] != item["conversation"] for r in rows):
+    rows = db.execute("""SELECT id,conversation,json_extract(trace,'$.session_route.recipient') AS recipient
+                       FROM jobs WHERE executor='dsh' AND (native_session_id=? OR json_extract(trace,'$.session_id')=?)
+                       ORDER BY started,rowid""", (sid, sid)).fetchall()
+    if (item["dispatch"] not in {r["id"] for r in rows} or rows[-1]["conversation"] != item["conversation"]
+            or any(a["conversation"] != b["conversation"] and b["recipient"] != b["conversation"]
+                   for a,b in zip(rows,rows[1:]))):
         raise ValueError("changed")
     updated = db.execute("""UPDATE jobs SET trace=json_set(coalesce(trace,'{}'),'$.dsh_origin',?)
                           WHERE executor='dsh' AND (native_session_id=? OR json_extract(trace,'$.session_id')=?)""",

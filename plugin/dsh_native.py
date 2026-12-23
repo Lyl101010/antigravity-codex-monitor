@@ -327,7 +327,9 @@ def prepare(job, trace, private, env, *, action="run"):
     if switch:
         body["checkoutSwitch"] = switch
     if opts.get("mode") == "goal" and action == "run":
-        body["goal"] = dict(rounds=opts["rounds"], dir=str(private), resume_goal=opts.get("resume_goal"))
+        body["goal"] = dict(rounds=opts["rounds"], dir=str(private), resume_goal=opts.get("resume_goal"), ownerTicket=opts.get("owner_ticket"))
+        if host and opts.get("owner_ticket") and host.get("sessionOwnership")!=1:
+            raise ValueError("Reload the Monitor desktop bridge before transferring the goal.")
     if action=="run" and not body.get("goal"):
         import dsh_automation
         host=dsh_automation.prepare(job,body,host)

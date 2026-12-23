@@ -1,0 +1,274 @@
+"""Project-scoped native session discovery and continuation routing."""
+from pathlib import Path
+import json
+import hmac
+import secrets
+import re
+import time
+
+import dsh_options
+import rollout_compat
+from codex_paths import codex_home
+
+UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", re.I)
+WARNING = "Recent Codex activity. Exit other CLI sessions, including idle prompts, before resuming."
+
+
+def _directory(value):
+    if not isinstance(value, (str, Path)):
+        raise ValueError("Missing session directory")
+    path = Path(value)
+    if not path.is_absolute() or not path.is_dir():
+        raise ValueError("Expected an existing absolute session directory")
+    return path.resolve(strict=True)
+
+
+def _files(sid=""):
+    root = codex_home() / "sessions"
+    if not root.is_dir() or root.resolve() != root:
+        return
+    for file in root.rglob("rollout-*-" + (sid or "*") + ".jsonl"):
+        try:
+            if file.is_file() and file.resolve(strict=True) == file:
+                yield file.stat().st_mtime_ns, file
+        except (OSError, RuntimeError):
+            continue
+
+
+def _rollout(file, modified):
+    # Limit reads even for malformed files and unusually large first messages.
+    with file.open("rb") as stream:
+        row = json.loads(stream.readline(4 << 20))
+        meta = row["payload"]
+        sid = meta["id"]
+        if (row["type"] != "session_meta" or not UUID.fullmatch(sid)
+                or not file.name.endswith("-" + sid + ".jsonl") or meta.get("parent_thread_id")
+                or isinstance(meta.get("source"), dict) and "subagent" in meta["source"]):
+            raise ValueError("Not a Codex root session")
+        cwd = _directory(meta["cwd"])
+        prompt = ""
+        while stream.tell() < 8 << 20:
+            line = stream.readline(2 << 20)
+            if not line or not line.endswith(b"\n"):
+                break
+            event = json.loads(line)
+            p = event.get("payload") or {}
+            if event.get("type") == "event_msg" and p.get("type") == "user_message":
+                text = p.get("message", "")
+            elif event.get("type") == "response_item" and p.get("type") == "message" and p.get("role") == "user":
+                text = rollout_compat.message_text(p)
+            else:
+                continue
+            if (not isinstance(text, str) or not text.strip() or rollout_compat.is_user_context(text)
+                    or text.lstrip().startswith(("# AGENTS.md instructions", "<environment_context>", "<user_instructions>",
+                                                "<permissions instructions>", "<system-reminder>", "<app-context>"))):
+                continue
+            prompt = " ".join(text.split())[:180]
+            break
+    return dict(session_id=sid, cwd=str(cwd), updated_ms=modified // 1_000_000, prompt=prompt,
+                warning=WARNING if time.time_ns() - modified < 120_000_000_000 else "")
+
+
+def list_codex(cwd, offset=0, limit=30):
+    project = _directory(cwd)
+    if not 1 <= limit <= 100 or offset < 0:
+        raise ValueError("Invalid page")
+    rows = []
+    for modified, file in sorted(_files(), reverse=True):
+        try:
+            item = _rollout(file, modified)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+            continue
+        if Path(item["cwd"]).is_relative_to(project):
+            rows.append(item)
+            if len(rows) > offset + limit:
+                break
+    return dict(sessions=rows[offset:offset+limit], next_offset=offset+limit if len(rows)>offset+limit else None)
+
+
+def codex_session(sid, cwd):
+    if not UUID.fullmatch(sid):
+        raise ValueError("Invalid Codex session ID")
+    files = list(_files(sid))
+    if len(files) != 1:
+        raise ValueError("Expected one local Codex rollout for this session")
+    try:
+        item = _rollout(files[0][1], files[0][0])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+        raise ValueError("Invalid Codex rollout or original cwd") from exc
+    if item["session_id"] != sid or (cwd and _directory(cwd) != Path(item["cwd"])):
+        raise ValueError("Use the original Codex cwd or omit cwd")
+    return item
+
+
+def latest(db, executor, sid):
+    if db is None or db.execute("PRAGMA user_version").fetchone()[0] < 9:
+        return None
+    # Opening a session is not evidence that the executor processed the prompt.
+    return db.execute("""SELECT * FROM jobs WHERE executor=? AND started IS NOT NULL
+        AND (native_session_id=? OR json_extract(trace,'$.session_id')=?)
+        AND (status='completed' OR json_extract(trace,'$.prompt_received')=1
+            OR native_turn_id IS NOT NULL OR json_extract(trace,'$.dsh_delivery') IN ('accepted','finished')
+            OR (status<>'running' AND json_extract(trace,'$.initiated_by') IS NULL))
+        ORDER BY started DESC,rowid DESC LIMIT 1""", (executor,sid,sid)).fetchone()
+
+
+def binding(ledger, sid):
+    if ledger is not None:
+        row = ledger.execute("""SELECT owner,coalesce((SELECT value FROM metadata WHERE key='owner-version/'||sid),1)
+            FROM sessions WHERE sid=? AND profile=(SELECT value FROM metadata WHERE key='instance')""",(sid,)).fetchone()
+        if row:
+            return row[0], int(row[1])
+    return "", 0
+
+
+def current(db, executor, sid, ledger=None):
+    if executor == "dsh":
+        owner, version = binding(ledger, sid)
+        if owner:
+            return owner, version
+    prior = latest(db, executor, sid)
+    if not prior:
+        return "", 0
+    return prior["conversation"], int(json.loads(prior["trace"]).get("owner_revision", 1))
+
+
+def check_project(db, initiator, directory, prior=None, *, require=False):
+    """Use the host's folders, falling back to previously launched project paths."""
+    roots = list(dsh_options.bound_folders(initiator))
+    if not roots and db:
+        for row in db.execute("""SELECT DISTINCT coalesce(nullif(workspace_source,''),nullif(cwd,''),
+                json_extract(trace,'$.workdir')) FROM jobs WHERE conversation=? AND started IS NOT NULL
+                AND status='completed'""",(initiator,)):
+            if row[0] and Path(row[0]).is_absolute() and Path(row[0]).is_dir():
+                roots.append(Path(row[0]).resolve())
+    path = _directory(directory)
+    if prior and prior["workspace_checkout"] and prior["workspace_source"]:
+        checkout = Path(prior["workspace_checkout"]).resolve()
+        if path.is_relative_to(checkout):
+            path = _directory(prior["workspace_source"])
+    if (roots or require) and not any(path.is_relative_to(Path(root).resolve()) for root in roots):
+        raise ValueError("The native session is outside the current project. Check the chat and workspace.")
+
+
+def choice(value):
+    if value not in (None, "switch", "keep"):
+        raise ValueError("ownership must be switch or keep")
+    return value or "switch"
+
+
+def decision(db, initiator, executor, sid, ownership, expected, origin, *, parent="", evidence=None):
+    import routing
+    import dsh_automation
+    how = choice(ownership)
+    if executor == "dsh":
+        with dsh_automation.ledger() as ledger:
+            owner, version = current(db, executor, sid, ledger)
+            bound, bound_version = binding(ledger, sid)
+    else:
+        owner, version = current(db, executor, sid)
+        bound, bound_version = "", 0
+    if expected is not None and (type(expected) is not int or expected != version):
+        raise routing.ParentRevisionError("Session ownership changed. Refresh and choose again.")
+    other = bool(owner and owner != initiator)
+    if other and origin == "panel" and (ownership is None or expected is None):
+        raise routing.ParentRevisionError("Choose whether to switch ownership or keep the current recipient.")
+    prior = latest(db, executor, sid)
+    if other or evidence:
+        if not evidence:
+            raise ValueError("Refresh and verify this native session before resuming.")
+        check_project(db, initiator, evidence["workdir"], prior, require=other)
+    receiver = owner if how == "keep" and owner else initiator
+    route = dict(initiated_by=initiator, ownership=how, previous_owner=owner, recipient=receiver,
+                 owner_revision=version+int(owner!=receiver), expected_owner_revision=version,
+                 selected_parent=parent, route_session=sid, route_executor=executor,
+                 bound_owner=bound, bound_version=bound_version)
+    if evidence:
+        route["verified_directory"] = evidence["workdir"]
+        if evidence.get("warning"):
+            route["session_warning"] = evidence["warning"]
+    return route
+
+
+def replay(trace, initiator, ownership, sid, parent=""):
+    route = trace.get("session_route") or {}
+    if route:
+        if (route["initiated_by"] != initiator or choice(ownership) != route["ownership"]
+                or route["route_session"] != sid or parent != route.get("selected_parent","")):
+            raise ValueError("Dispatch ID already used with another session, initiator or ownership choice")
+    elif ownership == "keep":
+        raise ValueError("Dispatch ID predates this ownership choice")
+    return route
+
+
+def stamp(db, did, route):
+    if route:
+        db.execute("UPDATE jobs SET trace=? WHERE id=?", (json.dumps({
+            "initiated_by":route["initiated_by"], "owner_revision":route["owner_revision"],
+            "session_route":route}), did))
+
+
+def trace_fields(trace):
+    return {k:trace[k] for k in ("session_route","initiated_by","owner_revision") if k in trace}
+
+
+def follow(db, did, route):
+    if not route:
+        return
+    receiver = route["recipient"]
+    import event_followup
+    if receiver != route["initiated_by"] or (route["previous_owner"] and receiver != route["previous_owner"]
+            and event_followup.available(db, receiver)):
+        # A cross-chat receipt must survive a temporarily disconnected recipient.
+        event_followup.install_schema(db)
+        db.execute("INSERT OR IGNORE INTO event_watches(dispatch,owner) VALUES(?,?)", (did,receiver))
+
+def annotated(executor, result):
+    import routing
+    import dsh_automation
+    with routing.connection() as db, dsh_automation.ledger() as ledger:
+        for row in result.get("sessions",[]):
+            row["session_owner"], row["owner_revision"] = current(db,executor,row["session_id"],ledger)
+    return result
+
+
+def discover(executor, cwd, offset, limit):
+    import dsh_native
+    if executor == "codex":
+        result = list_codex(cwd,offset,limit)
+    elif executor == "dsh":
+        result = dsh_native.query("sessions", cwd=cwd, offset=offset, limit=limit)
+    else:
+        raise ValueError("Choose Codex or DSH")
+    return annotated(executor,result)
+
+
+# Standalone panels have no App context. Issue handles only for real chats
+# in their state. Revalidate the current folder when resolving a selection.
+_web_key = secrets.token_bytes(32)
+
+
+def web_token(owner):
+    return hmac.digest(_web_key,owner.encode(),"sha256").hex()
+
+
+def web_chats(state):
+    chats = {}
+    for session in state["sessions"]:
+        for item in [session,*session.get("turns",[])]:
+            owner = item.get("conversation_id")
+            if owner:
+                chats[owner] = web_token(owner)
+    return chats
+
+
+def web_owner(data):
+    import routing
+    owner = routing.identity(data.get("conversation_id"))
+    token = data.get("chat_token")
+    if not isinstance(token,str) or not token.isascii() or not hmac.compare_digest(web_token(owner),token):
+        raise ValueError("Refresh the browser panel and select the initiating chat")
+    with routing.connection() as db:
+        if not db or not db.execute("SELECT 1 FROM jobs WHERE conversation=? AND started IS NOT NULL", (owner,)).fetchone():
+            raise ValueError("This chat is no longer available")
+    return owner

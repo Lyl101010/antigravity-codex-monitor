@@ -148,10 +148,36 @@ function ownerOf(sid, ledger) {
   if (existsSync(join(home,'pending','removed-'+sid+'.json'))) return;
   const bound = ledger?.prepare("SELECT owner FROM sessions WHERE sid=? AND profile=(SELECT value FROM metadata WHERE key='instance')").get(sid)?.owner;
   const registered = marker(sid);
-  if (bound && registered && registered !== bound) return;
+  if (bound && registered && registered !== bound &&
+      !ledger.prepare('SELECT 1 FROM metadata WHERE key=?').get('owner-version/'+sid)) return;
   const owner = bound || registered;
   if (!owner || ledger?.prepare("SELECT 1 FROM metadata WHERE key=?").get('retired/'+owner)) return;
   return owner;
+}
+function segments(ledger,sid,owner,turns) {
+  if(!ledger) return turns;
+  const prefix='owner-event/'+sid+'/';
+  const claims=new Map(ledger.prepare('SELECT key,value FROM metadata WHERE key GLOB ?').all(prefix+'*')
+    .map(r=>[r.key.slice(prefix.length),JSON.parse(r.value)]));
+  if(!claims.size)return turns;
+  const ordered=[...claims.entries()].sort((a,b)=>a[1].seq-b[1].seq);
+  let chat=ordered[0][1].before,version=Math.max(1,ordered[0][1].version-1);
+  let index=0;
+  for(const turn of turns){
+    while(index<ordered.length && (ordered[index][1].seq<=turn.seq || ordered[index][0]===turn.anchor)){
+      const event=ordered[index++][1];
+      chat=event.owner;
+      version=event.version;
+    }
+    if(claims.has(turn.anchor) && claims.get(turn.anchor).version>=version){
+      const event=claims.get(turn.anchor);
+      chat=event.owner;
+      version=event.version;
+    }
+    turn.owner=chat;
+    turn.owner_revision=version;
+  }
+  return turns;
 }
 function evidence(sid, ledger) {
   const receipts = new Map();
@@ -237,7 +263,7 @@ function write(db, path, cut) {
     if (host && prev && typeof prev.startTime === 'number' && prev.startTime !== events[0]?.time) return;
     if (!host && last?.writer && alive(last.writer) && (interrupted || rollback)) return;
     const turns = automation(ledger => ownerOf(sid,ledger) === owner ?
-      assemble(events,evidence(sid,ledger)) : undefined);
+      segments(ledger,sid,owner,assemble(events,evidence(sid,ledger))) : undefined);
     if (!turns) return;
     const old = new Map((prev?.turns || []).map(t => [t.seq,t]));
     if (prev && turns.length > old.size) {

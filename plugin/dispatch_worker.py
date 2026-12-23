@@ -280,7 +280,12 @@ def run_dsh(job, trace, diagnostics, control=None):
         if goal_mode:
             pos = args.index("--json")
             args[pos:pos] = ["--patch", str(routing.ROOT / "dsh-goal.yml")]
-            env["AGCM_GOAL"] = json.dumps(dict(attempt=job.get("attempt_id"), rounds=options["rounds"], dir=private, resume_goal=options.get("resume_goal")))
+            import dsh_automation
+            owner_ticket = dsh_automation.goal_route(job,trace)
+            if owner_ticket:
+                options["owner_ticket"] = owner_ticket
+            env["AGCM_GOAL"] = json.dumps(dict(attempt=job.get("attempt_id"), rounds=options["rounds"],
+                dir=private, resume_goal=options.get("resume_goal"),ownerTicket=owner_ticket))
             interval = options.get("minutes", 0) * 60
             next_report = time.monotonic() + interval
             control_sent = False
@@ -292,6 +297,26 @@ def run_dsh(job, trace, diagnostics, control=None):
             env.update(AGCM_DSH_NORMAL="0" if goal_mode else "1", AGCM_DSH_READONLY="1" if sandbox=="read-only" else "0")
             trace["transport_kind"] = "dsh_headless_bridge"
             body = job["prompt"].encode("utf-8")
+        def register_workspace(session):
+            if job.get("conversation"):
+                try:
+                    names = workspace_names.WorkspaceNames([job["conversation"]])
+                    title = names.for_dispatch(job["conversation"], cwd, job["prompt"])
+                    group = "existing" if options.get("group") == "existing" else "project"
+                    source = dsh_options.source_project(job["conversation"], cwd, job.get("workspace_source")) if group == "project" else None
+                    if options.get("scratch"):
+                        source = trace.get("dsh_origin")
+                    dsh_groups.enqueue(session, cwd, title, group=group, source=str(source or ""),
+                        imported=bool(options.get("imported") or options.get("native_imported")),
+                        automatic=bool(options.get("project_bound") or group == "project"),
+                        skipLocal=options.get("skip_local"), scratch=options.get("scratch"),
+                        conversation=job["conversation"], dispatch=job.get("id",""), resume=bool(job.get("resume")),
+                        chat=str(names.titles.get(job["conversation"]) or "")[:100],
+                        native_origin=trace.get("dsh_origin"),summary=workspace_names.prompt_title(re.sub(
+                            r"(?i)(?:sk-[\w-]{8,}|(?:password|api[_-]?key|token|密码|密钥)\s*[:=：]\s*\S+)", "…", job["prompt"]))[:72])
+                except OSError as error:
+                    trace["events"].append(dict(kind="commentary", ts="", text=localize("DSH 工作区登记失败：{0}", error)))
+
         save(job, trace)
         task.write(body)
         task.seek(0)
@@ -377,24 +402,8 @@ def run_dsh(job, trace, diagnostics, control=None):
                     if record.get("permission"):
                         trace["dsh_permission"] = record["permission"]
                     publish_session(job, trace, session)
-                    if job.get("conversation"):
-                        try:
-                            names = workspace_names.WorkspaceNames([job["conversation"]])
-                            title = names.for_dispatch(job["conversation"], cwd, job["prompt"])
-                            group = "existing" if options.get("group") == "existing" else "project"
-                            source = dsh_options.source_project(job["conversation"], cwd, job.get("workspace_source")) if group == "project" else None
-                            if options.get("scratch"):
-                                source = trace.get("dsh_origin")
-                            dsh_groups.enqueue(session, cwd, title, group=group, source=str(source or ""),
-                                imported=bool(options.get("imported") or options.get("native_imported")),
-                                automatic=bool(options.get("project_bound") or group == "project"),
-                                skipLocal=options.get("skip_local"), scratch=options.get("scratch"),
-                                conversation=job["conversation"], dispatch=job.get("id",""), resume=bool(job.get("resume")),
-                                chat=str(names.titles.get(job["conversation"]) or "")[:100],
-                                native_origin=trace.get("dsh_origin"),summary=workspace_names.prompt_title(re.sub(
-                                    r"(?i)(?:sk-[\w-]{8,}|(?:password|api[_-]?key|token|密码|密钥)\s*[:=：]\s*\S+)", "…", job["prompt"]))[:72])
-                        except OSError as error:
-                            trace["events"].append(dict(kind="commentary", ts="", text=localize("DSH 工作区登记失败：{0}", error)))
+                    if not trace.get("session_route"):
+                        register_workspace(session)
                 elif native and record.get("type") == "final" and current_assistant_message(trace, record):
                     trace.update(dsh_delivery="finished", dsh_end_seq=record.get("seq"))
                     project_event(trace,record,routing.now_ms(),detect_final=not goal_mode)
@@ -402,6 +411,12 @@ def run_dsh(job, trace, diagnostics, control=None):
                 elif record.get("type") == "final" and not current_assistant_message(trace, record):
                     continue
                 elif project_event(trace, record, routing.now_ms(), detect_final=not goal_mode):
+                    if trace.get("session_route") and record.get("type") in ("accepted","monitor_goal","tool_call","text","final") and not trace.get("route_registered"):
+                        if record.get("type") == "monitor_goal":
+                            trace.update(prompt_received=True, dsh_delivery="accepted")
+                        if trace.get("session_id") and (trace.get("prompt_received") or not native):
+                            register_workspace(trace["session_id"])
+                            trace["route_registered"] = True
                     if record.get("type") in ("text", "tool_call", "final") and not trace.get("prompt_received"):
                         trace.update(prompt_received=True, _ack_forwarded=True)
                     save(job, trace)
@@ -616,12 +631,13 @@ def main(job_id, attempt=None):
         launch = json.loads(job["trace"])
         planned = launch.get("workspace_plan")
         parent = launch.get("wait_for_parent")
-        db.execute("UPDATE jobs SET trace=? WHERE id=?", (json.dumps({"worker": os.getpid()}), job_id))
+        audit = routing.session_routes.trace_fields(launch)
+        db.execute("UPDATE jobs SET trace=? WHERE id=?", (json.dumps({**audit, "worker": os.getpid()}), job_id))
     def check_cancel():
         if routing.attempt_cancelled(job_id, attempt):
             raise Cancelled()
 
-    trace = {"events": EventJournal(), "worker": os.getpid()}
+    trace = {**audit, "events": EventJournal(), "worker": os.getpid()}
     with tempfile.TemporaryFile() as diagnostics, ExitStack() as resources:
         try:
             while parent:

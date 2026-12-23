@@ -21,6 +21,7 @@ from interaction_io import answer_items
 import codex_context
 import legacy_dispatch
 import run_models
+import session_routes
 import dsh_options
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -160,6 +161,7 @@ def connection(write=False, *, timeout=12):
 
 def _ensure_schema(db):
     if db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION:
+        _session_indexes(db)
         return
     db.execute("CREATE TABLE IF NOT EXISTS routes (conversation TEXT PRIMARY KEY, executor TEXT NOT NULL)")
     db.execute("""CREATE TABLE IF NOT EXISTS jobs (
@@ -334,6 +336,12 @@ def _ensure_schema(db):
             db.execute("ALTER TABLE global_defaults ADD COLUMN codex_transport TEXT")
         db.execute("PRAGMA user_version=21")
     db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
+    _session_indexes(db)
+
+
+def _session_indexes(db):
+    db.execute("CREATE INDEX IF NOT EXISTS job_native ON jobs(native_session_id,executor)")
+    db.execute("CREATE INDEX IF NOT EXISTS job_trace_session ON jobs(json_extract(trace,'$.session_id'),executor)")
 
 
 def migrate_questions(db):
@@ -636,10 +644,18 @@ def dsh_conversation_settings(db, conversation):
     return tuple(row) if row else ("inherit_only", None, None, 1)
 
 
-def require_dsh_override(policy):
-    if policy != "allow_override":
-        raise ModelPolicyError("model_override_locked",
-            localize("DSH 模型当前跟随配置。请在面板的 DSH 模型设置中开启「自定义」。"))
+def enable_requested_model(db, initiator, codex_model, dsh_model):
+    """Enable custom selection only for the chat submitting this new request."""
+    if not (codex_model or dsh_model):
+        return
+    if codex_model and POLICY_ENV in os.environ:
+        require_override(conversation_settings(db, initiator)[0])
+        return
+    snapshot_model_settings(db, initiator)
+    table = "conversation_settings" if codex_model else "dsh_settings"
+    # A disabled picker's old model must not become the next task's default.
+    db.execute(f"UPDATE {table} SET policy='allow_override',model=NULL "
+               "WHERE conversation=? AND policy='inherit_only'", (initiator,))
 
 
 def conversation_settings(db, conversation):
@@ -660,7 +676,7 @@ def require_override(policy):
 
 def freeze_model(db, job, executor, retry, policy, panel_model):
     requested = job["requested_codex_model"]
-    if requested or (retry and job["codex_model_source"] == "panel"):
+    if (requested and POLICY_ENV in os.environ) or (retry and job["codex_model_source"] == "panel"):
         require_override(policy)
     if executor != "codex":
         if requested:
@@ -702,7 +718,7 @@ def check_resume(db, conversation, session, executor):
                          else localize("当前对话找不到该原生会话，请核对会话编号或新开任务"))
 
 
-def _native_resume(conversation, job_id, session, cwd):
+def _native_resume(conversation, job_id, session, cwd, *, force=False):
     """Validate an external DSH root before acquiring the write transaction."""
     import dsh_native
 
@@ -714,7 +730,7 @@ def _native_resume(conversation, job_id, session, cwd):
             if old:
                 frozen = json.loads(old[0])
                 return {k: frozen[k] for k in ("imported", "native_origin", "native_workdir") if k in frozen}
-            if db.execute("""SELECT 1 FROM jobs WHERE conversation=? AND executor='dsh' AND started IS NOT NULL
+            if not force and db.execute("""SELECT 1 FROM jobs WHERE conversation=? AND executor='dsh' AND started IS NOT NULL
                     AND (native_session_id=? OR json_extract(trace,'$.session_id')=? OR resume=?)""",
                     (conversation, session, session, session)).fetchone():
                 return {}
@@ -750,8 +766,12 @@ def start_job(db, job_id, executor, *, retry=False, handing_off="", panel_receip
     if requested_dsh:
         if executor != "dsh":
             raise ModelPolicyError("model_requires_dsh", localize("本单指定了 DSH 模型，请切换到 DSH 或移除 DSH 模型参数。"))
-        require_dsh_override(dsh_policy)
-    if not job["parent_dispatch_id"] and not (executor == "dsh" and options.get("imported")):
+    routing_trace = session_routes.trace_fields(json.loads(job["trace"]))
+    route = routing_trace.get("session_route", {})
+    if route and (route["route_executor"] != executor or route["route_session"] != job["resume"]):
+        raise ValueError("Select the original executor to resume this native session")
+    verified = route.get("verified_directory")
+    if not job["parent_dispatch_id"] and not verified and not (executor == "dsh" and options.get("imported")):
         check_resume(db, job["conversation"], job["resume"], executor)
     if executor == "dsh" and not retry:
         launch_model = requested_dsh or (dsh_panel_model if dsh_policy == "allow_override" else None)
@@ -799,7 +819,10 @@ def start_job(db, job_id, executor, *, retry=False, handing_off="", panel_receip
         launch["mode"] = "read-only"
         if previous_plan and previous_plan.target and previous_plan.resume_source != previous_plan.directory:
             previous_plan = None
-    if options.get("imported"):
+    if verified:
+        launch["cwd"] = verified
+        launch["verified_resume"] = True
+    elif options.get("imported"):
         launch["cwd"] = options["native_workdir"]
     if executor == "dsh" and job["parent_dispatch_id"] and launch["mode"] == "write":
         parent = dsh_options.session_access(db, job["conversation"], job["resume"])
@@ -825,7 +848,7 @@ def start_job(db, job_id, executor, *, retry=False, handing_off="", panel_receip
         threading.Thread(target=worker.wait, name="monitor-worker-reaper", daemon=True).start()
     except RuntimeError:
         pass  # The worker is already launched. Do not roll its job back.
-    trace = {"launch_pid": worker.pid, "workspace_plan": plan.record()}
+    trace = {**routing_trace, "launch_pid": worker.pid, "workspace_plan": plan.record()}
     if handing_off:
         trace["wait_for_parent"] = handing_off
     db.execute("UPDATE jobs SET trace=? WHERE id=?", (json.dumps(trace), job_id))
@@ -844,7 +867,13 @@ def _dispatch_receipt(db, conversation, job_id, *, replayed):
                      FROM jobs WHERE conversation=? AND id=?""",
                      (conversation, job_id)).fetchone()
     native = row["native_session_id"]
+    route = json.loads(db.execute("SELECT trace FROM jobs WHERE id=?", (job_id,)).fetchone()[0]).get("session_route")
     receipt = {**dict(row), "resume_session_id": native, "can_resume": bool(native), "replayed": replayed}
+    if route:
+        receipt.update({k:route[k] for k in ("initiated_by","recipient","ownership","previous_owner",
+                                            "owner_revision","session_warning") if k in route})
+        receipt["resume_session_id"] = route["route_session"]
+        receipt["first_binding"] = not route["previous_owner"]
     if row["executor"] == "dsh" or row["status"] == "pending":
         receipt.update(dsh_alerts.public(db, job_id))
     if row["executor"] == "dsh":
@@ -858,7 +887,12 @@ def native_session_head(db, executor, session):
     # Include the input ID while a child is starting, on failed pre-session children,
     # and when DSH moves to a new ID. A live owner takes precedence.
     registered = " OR native_session_id=:sid" if db.execute("PRAGMA user_version").fetchone()[0] >= 9 else ""
+    turn_column = "native_turn_id" if registered else "NULL"
     return db.execute(f"""SELECT id,status,conversation FROM jobs WHERE executor=:executor AND started IS NOT NULL
+        AND NOT (status IN ('failed','aborted') AND json_extract(trace,'$.initiated_by') IS NOT NULL
+            AND coalesce(json_extract(trace,'$.session_route.previous_owner'),'')<>conversation
+            AND coalesce(json_extract(trace,'$.prompt_received'),0)=0 AND {turn_column} IS NULL
+            AND coalesce(json_extract(trace,'$.dsh_delivery'),'') NOT IN ('accepted','finished'))
         AND (resume=:sid OR json_extract(trace,'$.session_id')=:sid{registered})
         ORDER BY (status='running') DESC, started DESC, rowid DESC LIMIT 1""",
         {"executor": executor, "sid": session}).fetchone()
@@ -886,7 +920,9 @@ def _resolve_lineage_workdir(db, row, trace=None):
         parent_id = current["parent_dispatch_id"] if "parent_dispatch_id" in current.keys() else None
         if not parent_id:
             break
-        current = db.execute("SELECT * FROM jobs WHERE id=? AND conversation=?", (parent_id, current["conversation"])).fetchone()
+        current = db.execute("""SELECT * FROM jobs WHERE id=? AND executor=? AND (conversation=?
+            OR (?<>'' AND (native_session_id=? OR json_extract(trace,'$.session_id')=?)))""",
+            (parent_id,current["executor"],current["conversation"],current["resume"],current["resume"],current["resume"])).fetchone()
         current_trace = json.loads(current["trace"]) if current else {}
     return None
 
@@ -910,21 +946,59 @@ def _matches_dsh_request(row, options):
     return saved == options
 
 
+def _continuation_evidence(conversation, parent_id, did):
+    """Probe outside the SQLite write transaction. Re-check the selected ID on commit."""
+    with connection() as db:
+        if not db or db.execute("SELECT 1 FROM jobs WHERE id=?", (did,)).fetchone():
+            return None
+        parent = db.execute("SELECT * FROM jobs WHERE id=?", (parent_id,)).fetchone()
+        if not parent:
+            return None
+        executor = parent["executor"]
+        sid = continuation_session(executor, json.loads(parent["trace"]), parent["native_session_id"], parent["resume"])
+        if not sid:
+            return None
+        last = session_routes.latest(db, executor, sid)
+        if parent["conversation"] == conversation and (not last or last["conversation"] == conversation):
+            if executor != "dsh":
+                return None
+            import dsh_automation
+            with dsh_automation.ledger() as ledger:
+                if session_routes.binding(ledger, sid)[0] in ("", conversation):
+                    return None
+        path = _resolve_lineage_workdir(db, last or parent)
+        if not path:
+            raise ValueError("Missing native working directory")
+        session_routes.check_project(db, conversation, path, last or parent, require=True)
+    if executor == "dsh":
+        checked = _native_resume(conversation, did, sid, path, force=True)
+        if not checked or checked["native_workdir"] != str(pathlib.Path(path).resolve()):
+            raise ValueError("Unverified DSH working directory")
+        return dict(session_id=sid, workdir=checked["native_workdir"])
+    checked = session_routes.codex_session(sid, path)
+    return dict(checked, workdir=checked["cwd"])
+
+
 def continue_dispatch(conversation, parent_dispatch_id, dispatch_id, reply, *, expected_parent_revision="",
                       origin="agent", effort=None, codex_speed=None, codex_model=None,
-                      dsh_model=None, dsh_allow_subagents=None, dsh_permission=None, mode=None, alerts=None):
+                      dsh_model=None, dsh_allow_subagents=None, dsh_permission=None, mode=None, alerts=None,
+                      ownership=None, expected_owner_revision=None):
+    session_routes.choice(ownership)
     reap_interrupted()
+    evidence = _continuation_evidence(conversation, parent_dispatch_id, dispatch_id)
     with connection(True) as db:
         return _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, reply,
             expected_parent_revision=expected_parent_revision, origin=origin, effort=effort,
             codex_speed=codex_speed, codex_model=codex_model,
             dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents,
-            dsh_permission=dsh_permission, mode=mode, alerts=alerts)
+            dsh_permission=dsh_permission, mode=mode, alerts=alerts,
+            ownership=ownership, expected_owner_revision=expected_owner_revision, evidence=evidence, external=True)
 
 
 def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, reply, *, expected_parent_revision="",
                              origin="agent", effort=None, codex_speed=None, codex_model=None,
-                             dsh_model=None, dsh_allow_subagents=None, dsh_permission=None, mode=None, from_question=False, alerts=None):
+                             dsh_model=None, dsh_allow_subagents=None, dsh_permission=None, mode=None, from_question=False, alerts=None,
+                             ownership=None, expected_owner_revision=None, evidence=None, external=False):
     import dispatch_status
     identity(conversation)
     identity(parent_dispatch_id)
@@ -942,10 +1016,30 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
     dsh_allow_flag = normalize_bool_flag(dsh_allow_subagents)
     if codex_model and dsh_model:
         raise ValueError(localize("单次派单不能同时指定 Codex 和 DSH 模型"))
-    parent = db.execute("SELECT * FROM jobs WHERE id=? AND conversation=?",
-                        (parent_dispatch_id, conversation)).fetchone()
-    if not parent:
+    initiator = conversation
+    parent = db.execute("SELECT * FROM jobs WHERE id=?", (parent_dispatch_id,)).fetchone()
+    if not parent or (not external and parent["conversation"] != conversation):
         raise ValueError(localize("当前对话找不到该父派单"))
+    selected = parent
+    executor = parent["executor"]
+    sid = continuation_session(executor, json.loads(parent["trace"]), parent["native_session_id"], parent["resume"])
+    existing = db.execute("SELECT * FROM jobs WHERE id=?", (dispatch_id,)).fetchone()
+    route = {}
+    if existing:
+        route = session_routes.replay(json.loads(existing["trace"]),initiator,ownership,sid,parent_dispatch_id)
+        if route:
+            conversation = route["recipient"]
+            parent = db.execute("SELECT * FROM jobs WHERE id=?", (existing["parent_dispatch_id"],)).fetchone() or parent
+    elif external and sid:
+        if evidence and evidence["session_id"] != sid:
+            raise ParentRevisionError("Native session changed")
+        if parent["conversation"] != initiator and not evidence:
+            raise ValueError("Verify the current project before continuing")
+        route = session_routes.decision(db,initiator,executor,sid,ownership,expected_owner_revision,origin,
+                                        parent=parent_dispatch_id,evidence=evidence)
+        conversation = route["recipient"]
+    if conversation != initiator and alerts and alerts.get("notify") == "session":
+        raise ValueError("Only the recipient can grant notification access. Omit notify_mode to inherit.")
     if mode is not None and (mode not in ("write", "read-only") or parent["executor"] != "dsh"):
         raise ValueError("Invalid DSH continuation mode")
     overrides = dsh_options.validate(None, None, None, permission=dsh_permission)
@@ -970,7 +1064,7 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
         if not _matches_dsh_request(settings, overrides) or (mode and prior_mode != mode):
             raise ValueError("Dispatch ID already used with different DSH options")
         recorded_parent = old["parent_dispatch_id"]
-        same_parent = recorded_parent == parent_dispatch_id or (
+        same_parent = bool(route) or recorded_parent == parent_dispatch_id or (
             bool(recorded_parent) and _is_lineage_ancestor(db, conversation, parent_dispatch_id, recorded_parent)
         )
         if not same_parent or tuple(old[:len(spec_rest)]) != spec_rest:
@@ -987,18 +1081,21 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
     cwd = _resolve_lineage_workdir(db, parent, trace)
     if not cwd:
         raise ValueError(localize("找不到父派单的工作目录"))
-    if expected_parent_revision and expected_parent_revision != dispatch_status.summary(conversation, parent_dispatch_id, db=db)["revision"]:
+    if expected_parent_revision and expected_parent_revision != dispatch_status.summary(selected["conversation"], parent_dispatch_id, db=db)["revision"]:
         raise ParentRevisionError(localize("会话已更新，请刷新后重试"))
     head = native_session_head(db, executor, session)
     actual_parent_id = parent_dispatch_id
     if head and head["id"] != parent_dispatch_id and head["status"] != "running":
-        head_row = db.execute("SELECT * FROM jobs WHERE id=? AND conversation=?", (head["id"], conversation)).fetchone()
+        head_row = db.execute("SELECT * FROM jobs WHERE id=?", (head["id"],)).fetchone()
         head_trace = json.loads(head_row["trace"]) if head_row else {}
         can_auto_advance = (
             not expected_parent_revision
             and head_row is not None
             and not (executor == "dsh" and head_trace.get("handoff_from") == session)
-            and _is_lineage_ancestor(db, conversation, parent_dispatch_id, head["id"])
+            and ((external and (evidence or head_row["conversation"] == initiator) and
+                  (head_row["native_session_id"] or head_trace.get("session_id")) == session
+                  and (evidence or head_trace.get("session_route"))) or
+                 _is_lineage_ancestor(db, conversation, parent_dispatch_id, head["id"]))
         )
         if not can_auto_advance:
             raise ValueError(localize("原生会话已有更新的轮次，请刷新后从最新一轮续跑"))
@@ -1009,6 +1106,11 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
         cwd = _resolve_lineage_workdir(db, parent, trace) or cwd
     # start_job claims the session and workspace before spawning. A running head
     # produces the same structured lease conflict as any other dispatch.
+    if evidence and str(pathlib.Path(cwd).resolve()) != evidence["workdir"]:
+        raise ParentRevisionError("Native working directory changed. Refresh before continuing.")
+    if external:
+        snapshot_model_settings(db, initiator)
+    enable_requested_model(db, initiator, codex_model, dsh_model)
     if executor == "dsh" and mode is None:
         prior = dsh_options.session_access(db, conversation, session)
         if prior and prior["mode"] == "read-only":
@@ -1023,11 +1125,14 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
         overrides["explicit_write"] = True
     if overrides:
         db.execute("INSERT INTO dsh_tasks(id,request) VALUES (?,?)", (dispatch_id, json.dumps(overrides)))
-    dsh_alerts.bind(db, conversation, dispatch_id, alerts, parent=actual_parent_id)
+    session_routes.stamp(db, dispatch_id, route)
+    inherited_parent = actual_parent_id if parent["conversation"] == conversation else None
+    dsh_alerts.bind(db, conversation, dispatch_id, alerts, parent=inherited_parent)
     # The insert trigger inherits the parent's event watch. A new child also needs a live receiver.
     import event_followup
     if event_followup.watched(db, dispatch_id) and not event_followup.available(db, conversation):
         db.execute("DELETE FROM event_watches WHERE dispatch=?", (dispatch_id,))
+    session_routes.follow(db, dispatch_id, route)
     # Reserve the exact resources and launch once. If the finishing parent still owns the
     # connection, the child waits for its terminal commit before opening the native session.
     start_job(db, dispatch_id, executor, handing_off=parent_dispatch_id if waiting else "")
@@ -1610,7 +1715,7 @@ def failed_before_launch(raw_trace):
     return message.startswith("Command '['git', '-C', ") and "'worktree', 'add', '--detach'" in message
 
 
-def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resume="", codex_speed=None, codex_model=None, *, followup_mode="", dsh_model=None, dsh_allow_subagents=None, workspace_mode=None, dsh_mode=None, goal_rounds=None, report_minutes=None, dsh_agent=None, dsh_permission=None, alerts=None):
+def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resume="", codex_speed=None, codex_model=None, *, followup_mode="", dsh_model=None, dsh_allow_subagents=None, workspace_mode=None, dsh_mode=None, goal_rounds=None, report_minutes=None, dsh_agent=None, dsh_permission=None, alerts=None, ownership=None, expected_owner_revision=None, origin="agent"):
     import event_followup
     identity(conversation)
     identity(job_id)
@@ -1639,8 +1744,36 @@ def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resum
     if mode not in (None, "write", "read-only") or effort not in EFFORTS:
         raise ValueError(localize("无效的任务模式或推理档位"))
     cwd = str(pathlib.Path(cwd).resolve()) if cwd else ""
-    if resume and resume.startswith("session-"):
-        options.update(_native_resume(conversation, job_id, resume, cwd))
+    initiator = conversation
+    session_routes.choice(ownership)
+    if not resume and (ownership is not None or expected_owner_revision is not None):
+        raise ValueError("ownership requires a native resume_session_id")
+    evidence = None
+    resumed_executor = ""
+    if resume:
+        with connection() as prior_db:
+            prior_job = prior_db and prior_db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if resume.startswith("session-"):
+                resumed_executor = "dsh"
+            elif session_routes.UUID.fullmatch(resume):
+                resumed_executor = "codex"
+            prior = session_routes.latest(prior_db,resumed_executor,resume) if resumed_executor else None
+            foreign = bool(prior and prior["conversation"] != initiator)
+            if resumed_executor == "dsh":
+                import dsh_automation
+                with dsh_automation.ledger() as ledger:
+                    foreign |= session_routes.binding(ledger,resume)[0] not in ("", initiator)
+        if resumed_executor == "dsh":
+            opts = _native_resume(initiator,job_id,resume,cwd,force=foreign)
+            if opts:
+                evidence = dict(session_id=resume,workdir=opts["native_workdir"])
+                if not prior or prior_job:
+                    options.update(opts)
+        elif resumed_executor == "codex" and not prior_job:
+            item = session_routes.codex_session(resume,cwd)
+            evidence = dict(item,workdir=item["cwd"])
+        elif not resumed_executor and ownership is not None:
+            raise ValueError("Unknown native session type")
     # Version probes can start external programs. They must not hold the job ledger's write lock.
     available = [key for key in EXECUTORS if executable(key)]
     unhealthy = {key for key in EXECUTORS if key not in available and discover_executable(key)}
@@ -1653,10 +1786,23 @@ def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resum
         old = db.execute("""SELECT conversation,prompt,cwd,mode,coalesce((SELECT effort FROM dispatch_inputs WHERE id=jobs.id),effort),
                             resume,requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,requested_workspace_mode,status,executor,trace,parent_dispatch_id,requested_speed FROM jobs WHERE id=?""",
                          (job_id,)).fetchone()
-        dsh_resume = bool(resume and resume.startswith("session-"))
+        dsh_resume = resumed_executor == "dsh"
+        session_route = {}
+        if resumed_executor:
+            if old:
+                session_route = session_routes.replay(json.loads(old["trace"]),initiator,ownership,resume)
+            else:
+                session_route = session_routes.decision(db,initiator,resumed_executor,resume,ownership,
+                                                        expected_owner_revision,origin,evidence=evidence)
+            if session_route:
+                conversation = session_route["recipient"]
+            if initiator != conversation and alerts and alerts.get("notify") == "session":
+                raise ValueError("Only the recipient can grant notification access. Omit notify_mode to inherit.")
         explicit_write = mode == "write"
         if mode is None:
             mode = "write"
+            if resumed_executor == "codex" and session_route.get("verified_directory"):
+                mode = (old or prior or {"mode":"read-only"})["mode"]
             if dsh_resume:
                 prior = old or dsh_options.session_access(db, conversation, resume)
                 if prior:
@@ -1681,10 +1827,12 @@ def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resum
                 return _dispatch_receipt(db, conversation, job_id, replayed=True)
         else:
             snapshot_model_settings(db, conversation)
+            enable_requested_model(db, initiator, codex_model, dsh_model)
             stamp = now_ms()
             db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,requested_workspace_mode,status,created,updated,requested_speed)
                           VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)""", (job_id, *spec, stamp, stamp, codex_speed))
             db.execute("INSERT INTO dispatch_inputs(id,speed) VALUES (?,?)", (job_id, codex_speed))
+            session_routes.stamp(db,job_id,session_route)
             if dsh_resume and explicit_write:
                 options["explicit_write"] = True
             if options:
@@ -1693,6 +1841,13 @@ def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resum
                 event_followup.register_in_transaction(db, conversation, job_id)
         if not old and alerts:
             dsh_alerts.bind(db, conversation, job_id, alerts, followup_mode=followup_mode)
+        if not old:
+            session_routes.follow(db,job_id,session_route)
+        if session_route and (evidence or initiator != conversation or origin == "panel"):
+            if resumed_executor not in available:
+                raise ValueError(localize("未找到 {0} 命令，请重试检测或改选执行器",resumed_executor))
+            start_job(db, job_id, resumed_executor)
+            return _dispatch_receipt(db,conversation,job_id,replayed=False)
         request = executor_request(db, conversation)
         if request:
             target, confirmed = request
@@ -1709,10 +1864,8 @@ def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resum
         if not available:
             raise ValueError(localize("未检测到 Codex 或 DSH，请安装并配置其中一个执行器后重试派单"))
         if old and len(available) > 1:
-            if codex_model:
+            if codex_model and POLICY_ENV in os.environ:
                 require_override(conversation_settings(db, conversation)[0])
-            if dsh_model:
-                require_dsh_override(dsh_conversation_settings(db, conversation)[0])
             return _dispatch_receipt(db, conversation, job_id, replayed=True)
         effective = effective_executor(route, available, conversation_default_executor(db, conversation))
         # In Ask mode the panel is the only way to choose the first executor.
@@ -1722,10 +1875,8 @@ def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resum
         elif effective:
             start_selected(db, conversation, effective, job_id)
         else:
-            if codex_model:
+            if codex_model and POLICY_ENV in os.environ:
                 require_override(conversation_settings(db, conversation)[0])
-            if dsh_model:
-                require_dsh_override(dsh_conversation_settings(db, conversation)[0])
             return _dispatch_receipt(db, conversation, job_id, replayed=old is not None)
         return _dispatch_receipt(db, conversation, job_id, replayed=False)
 
@@ -2349,12 +2500,25 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                     traces[sdid] = strace
         continuation = {}
         heads = {}
+        recipients = {}
+        import dsh_automation
+        with dsh_automation.ledger() as ledger:
+            if ledger:
+                for binding in ledger.execute("""SELECT sid,owner,coalesce((SELECT value FROM metadata
+                        WHERE key='owner-version/'||sid),1) FROM sessions
+                        WHERE profile=(SELECT value FROM metadata WHERE key='instance')"""):
+                    recipients[("dsh",binding[0])] = (binding[1],int(binding[2]))
         for did, row in rows.items():
             native = row["native_session_id"] if version >= 9 else None
             sid = continuation_session(row["executor"], traces[did], native, row["resume"])
             fields = dict(followup_mode=row["followup_mode"], parent_dispatch_id=row["parent_dispatch_id"] if "parent_dispatch_id" in row.keys() else None,
                           origin=row["origin"] if "origin" in row.keys() else "agent", can_continue=False,
                           native_session_id=sid)
+            if sid and version >= 21:
+                key = (row["executor"],sid)
+                if key not in recipients:
+                    recipients[key] = session_routes.current(db,*key)
+                fields["session_owner"],fields["owner_revision"] = recipients[key]
             if traces[did].get("goal"):
                 fields.update(goal=traces[did]["goal"], goal_attempt=row["attempt_id"])
             fields.update(interaction_snapshot(db, did, row["attempt_id"] if version >= 6 else "", version))
@@ -2373,6 +2537,16 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
             if heads[key] and heads[key]["id"] == did:
                 fields["can_continue"] = fields.get("compact_action", {}).get("state") != "running"
                 fields["continue_revision"] = dispatch_status.summary(row["conversation"], did, db=db)["revision"]
+            elif (version >= 21 and heads[key] and heads[key]["conversation"] != row["conversation"]
+                  and heads[key]["status"] in ("completed", "aborted", "failed")):
+                # Old chats can select their own last visible turn. Pin the
+                # request to the real head so a concurrent reply invalidates it.
+                head = db.execute("SELECT * FROM jobs WHERE id=?", (heads[key]["id"],)).fetchone()
+                trace = json.loads(head["trace"])
+                if (trace.get("session_route") and (head["native_session_id"] or trace.get("session_id")) == sid
+                        and trace.get("handoff_from") != sid and _resolve_lineage_workdir(db, head, trace)):
+                    fields.update(can_continue=True, latest_parent=head["id"], continue_revision=
+                                  dispatch_status.summary(head["conversation"], head["id"], db=db)["revision"])
     for s in sessions:
         for t in s["turns"]:
             row = rows.get(t.get("dispatch_id"))

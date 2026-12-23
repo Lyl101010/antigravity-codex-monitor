@@ -741,7 +741,8 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), par
     conversation = job["conversation"]
     cwd = physical_path(job["cwd"]) if job["cwd"] else None
     native = None
-    if "parent_dispatch_id" in job.keys() and job["parent_dispatch_id"]:
+    if (("parent_dispatch_id" in job.keys() and job["parent_dispatch_id"]) or
+            ("verified_resume" in job.keys() and job["verified_resume"] and job["executor"] == "codex")):
         # Parent continuations inherit the mode and the already selected physical workspace.
         # Running the checkout selector again could move DSH to a different native session.
         checkouts = root / "worktrees"
@@ -752,7 +753,8 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), par
         return WorkspacePlan(cwd, repo=resource, resume_source=cwd,
                              plain_folder=job["mode"] == "write" and resource is None)
     if job["resume"]:
-        cwd = resume_directory or previous_directory(job, root, cwd) or cwd
+        if "verified_resume" not in job or not job["verified_resume"]:
+            cwd = resume_directory or previous_directory(job, root, cwd) or cwd
         if cwd is None:
             raise ValueError(localize("找不到续跑会话的工作目录，请传入该轮记录的 cwd"))
         cwd = native = physical_path(cwd)

@@ -68,7 +68,18 @@ with sqlite3.connect(routing.database()) as c:
         expected=c.execute(inventory).fetchall()
         assert sorted(r[3] for r in expected)==['archived','draft','draft']
     c.close()
+    previous=temp/'early.zip'
+    subprocess.run(['git','archive','--format=zip','--prefix=early/','-o',str(previous),
+                    '207abb4817ce9194b91fef6041878ea1921feead'],cwd=repo,check=True)
+    with zipfile.ZipFile(previous) as bundle:
+        bundle.extractall(temp)
+    install(temp/'early',candidate,'--force')
+    assert not (target/'session_routes.py').exists()
     install(new,candidate,'--force')
+    assert (target/'session_routes.py').is_file()
+    assert 'sessionOwnership' in (target/'scripts/monitor-view/bridge.mjs').read_text(encoding='utf8')
+    assert (target/'ui/app.html').read_bytes()==(new/'plugin/ui/app.html').read_bytes()
+    print('PASS 207abb4 to current candidate, same version, route and bridge files refreshed')
     with sqlite3.connect(db) as c:
         assert c.execute(inventory).fetchall()==expected
     c.close()

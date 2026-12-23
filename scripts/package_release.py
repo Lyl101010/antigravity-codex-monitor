@@ -16,7 +16,7 @@ HELPERS = {"plugin/install_recovery.py", "plugin/mcp_handoff.py", "plugin/monito
 
 WATCH_FILES = {"plugin/dsh_watch.py", "plugin/dsh_alerts.py", "plugin/dsh-watch.yml",
                "plugin/scripts/dsh-alerts.mjs"}
-SESSION_FILES = {"plugin/dsh_automation.py","plugin/dsh-resident.yml","plugin/scripts/dsh-automation.mjs",
+SESSION_FILES = {"plugin/session_routes.py", "plugin/dsh_automation.py","plugin/dsh-resident.yml","plugin/scripts/dsh-automation.mjs",
                  "plugin/scripts/dsh-storage.mjs","plugin/scripts/dsh-resident.mjs"}
 
 

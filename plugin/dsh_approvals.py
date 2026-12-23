@@ -184,6 +184,11 @@ def match(db, row, *, reserved=False):
     if not grants or any(g['status']!='active' for g in grants):
         return None
     g = grants[0]
+    if g["scope"] == "session" and db.execute("""SELECT 1 FROM jobs WHERE executor='dsh'
+            AND native_session_id=? AND conversation<>? AND created>=? AND
+            (status='completed' OR json_extract(trace,'$.prompt_received')=1) LIMIT 1""",
+            (row["sid"],row["owner"],g["created"])).fetchone():
+        return None
     # New worktrees do not inherit even a chat/global grant for an existing
     # session. Check the latest binding at authorization and each subsequent one.
     prior = db.execute("""SELECT trace,cwd FROM jobs WHERE executor='dsh' AND native_session_id=?

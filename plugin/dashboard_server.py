@@ -1921,10 +1921,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         action = {"/api/language": "language", "/api/conversation/delete": "delete", "/api/dispatch/stop": "stop",
-                  "/api/dispatch/continue": "continue", "/api/dispatch/steer": "steer",
+                  "/api/dispatch/continue": "continue", "/api/dispatch/native":"native", "/api/dispatch/steer": "steer",
                   "/api/dispatch/question/reply": "question_reply", "/api/dispatch/compact": "compact",
                   "/api/update/install": "update", "/api/update/cli": "update", "/api/update/dismiss": "update"}.get(self.path)
-        reply_action = action in ("continue", "question_reply", "steer")
+        reply_action = action in ("continue", "question_reply", "steer", "native")
         if not action:
             self.send_error(404)
             return
@@ -1963,16 +1963,31 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     data.get("question_id"), data.get("reply_id"), data.get("answers"), attempt_id=data.get("attempt_id", ""),
                     expected_question_revision=data.get("expected_question_revision"), origin="panel", dsh_approval=True)
                 result = {"reply_receipt": receipt, "requested": True}
-            elif action == "continue":
-                parent = routing.identity(data.get("parent_dispatch_id"))
+            elif action == "native":
+                initiator = routing.session_routes.web_owner(data)
                 with routing.connection() as db:
-                    owner = db.execute("SELECT conversation FROM jobs WHERE id=?", (parent,)).fetchone() if db else None
-                if not owner or data.get("conversation_id", owner[0]) != owner[0]:
-                    raise ValueError(localize("当前对话找不到该父派单"))
-                receipt = routing.continue_dispatch(owner[0], parent, data.get("dispatch_id"), data.get("reply"),
-                    expected_parent_revision=data.get("expected_parent_revision", ""), origin="panel",
-                    effort=data.get("effort"), codex_speed=data.get("codex_speed"), codex_model=data.get("codex_model"),
-                    dsh_model=data.get("dsh_model"), dsh_allow_subagents=data.get("dsh_allow_subagents"))
+                    routing.session_routes.check_project(db, initiator, data.get("cwd") or "", require=True)
+                result = routing.session_routes.discover(data.get("executor"),data["cwd"],data.get("offset",0),30)
+            elif action == "continue":
+                options = dict(ownership=data.get("ownership"),expected_owner_revision=data.get("expected_owner_revision"),
+                               origin="panel")
+                if data.get("resume_session_id"):
+                    initiator = routing.session_routes.web_owner(data)
+                    receipt = routing.prepare(initiator, data.get("dispatch_id"), data.get("reply"), "",
+                                              resume=data["resume_session_id"], **options)
+                else:
+                    parent = routing.identity(data.get("parent_dispatch_id"))
+                    with routing.connection() as db:
+                        owner = db.execute("SELECT conversation FROM jobs WHERE id=?", (parent,)).fetchone() if db else None
+                    if not owner:
+                        raise ValueError(localize("当前对话找不到该父派单"))
+                    initiator = data.get("conversation_id",owner[0])
+                    if initiator != owner[0] or "chat_token" in data:
+                        initiator = routing.session_routes.web_owner(data)
+                    receipt = routing.continue_dispatch(initiator, parent, data.get("dispatch_id"), data.get("reply"),
+                        expected_parent_revision=data.get("expected_parent_revision", ""), **options,
+                        effort=data.get("effort"), codex_speed=data.get("codex_speed"), codex_model=data.get("codex_model"),
+                        dsh_model=data.get("dsh_model"), dsh_allow_subagents=data.get("dsh_allow_subagents"))
                 result = {"dispatch_receipt": receipt, "requested": True}
             elif action == "steer":
                 target = routing.identity(data.get("dispatch_id"))
@@ -2054,6 +2069,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             return
                         add_conversation_tasks(data, selected, 25, sid, did, preview_history=preview)
                     data.update(language=language, changed=True, fingerprint=fp, history_query=query, conversation_id=selected)
+                    data["chat_tokens"] = routing.session_routes.web_chats(data)
                     data["supports_history_previews"] = True
                     if preview and not did:
                         history_previews(data, sid)

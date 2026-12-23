@@ -177,15 +177,15 @@ def request_scope(owner, args):
     parent = args.get('parent_dispatch_id')
     if parent:
         with routing.connection() as db:
-            row = db and db.execute("SELECT native_session_id FROM jobs WHERE id=? AND conversation=? AND executor='dsh'",
-                                    (parent,owner)).fetchone()
+            row = db and db.execute("SELECT native_session_id FROM jobs WHERE id=? AND executor='dsh'",
+                                    (parent,)).fetchone()
             sid = row[0] if row and row[0] else ''
     with ledger() as db:
         p = policy(db,owner,sid)
         if sid and db:
             row = db.execute('SELECT owner FROM sessions WHERE sid=?',(sid,)).fetchone()
-            if row and row[0] != owner:
-                raise ValueError('This session belongs to another conversation.')
+            if row and row[0] != owner and args.get('ownership')=='keep':
+                raise ValueError('Only the recipient may grant access. Omit notify_mode to inherit.')
         if 'deny' in p['choices']:
             raise ValueError('Notifications disabled. Review the local panel or continue with notify_mode="off".')
         if p['allowed']:
@@ -268,6 +268,25 @@ def resident():
     raise ValueError('Could not verify the isolated DSH scheduler. Check DSH version, storage and credentials.')
 
 
+def goal_route(job,trace):
+    """A goal may take over an existing binding, without mounting notification tools."""
+    route=trace.get('session_route')
+    if not route or not route.get('bound_version'):
+        return None
+    sid=route['route_session']
+    with ledger(True) as db:
+        if (routing.session_routes.binding(db,sid)!=(route['bound_owner'],route['bound_version'])
+                or db.execute("SELECT 1 FROM metadata WHERE key IN ('rollback',?)",('retired/'+job['conversation'],)).fetchone()):
+            raise ValueError('DSH session ownership changed. Refresh before starting the goal.')
+        token=secrets.token_hex(32)
+        request=trace.setdefault('dsh_request','monitor-'+secrets.token_hex(16))
+        db.execute('INSERT INTO tickets VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                   (token,request,sid,job['conversation'],'goal',routing.now_ms()+120000,'off',
+                    'inherit','',profile(),job['attempt_id']))
+        db.execute('INSERT INTO metadata VALUES(?,?)',('route-ticket/'+token,json.dumps(route)))
+    return dict(token=token,file=str(root()/'automation.sqlite'),request=request,attempt=job['attempt_id'])
+
+
 def prepare(job, body, desktop):
     """One-use capability, only over authenticated native RPC. Prefer the verified current owner, then resume through the surviving host."""
     import dsh_alerts
@@ -286,18 +305,22 @@ def prepare(job, body, desktop):
         known=db and db.execute("SELECT 1 FROM sqlite_master WHERE name='monitor_session_requests'").fetchone()
         approved=db.execute("SELECT * FROM monitor_session_requests WHERE dispatch=?",(job['id'],)).fetchone() if known else None
         active=bool(db and event_followup.watched(db,job['id']))
-        if sid and db and db.execute("""SELECT 1 FROM jobs WHERE executor='dsh' AND native_session_id=?
-                                      AND conversation<>? LIMIT 1""",(sid,owner)).fetchone():
-            raise ValueError('Ambiguous DSH session ownership. Resume in the original conversation.')
+        route = json.loads(job.get('trace') or '{}').get('session_route')
+        if route and (route.get('recipient')!=owner or route.get('route_session')!=sid or
+                      route.get('route_executor')!='dsh'):
+            raise ValueError('Invalid DSH session route.')
     with ledger() as db:
         prior=db.execute("SELECT * FROM sessions WHERE sid=?",(sid,)).fetchone() if db and sid else None
         blocked=db and db.execute("SELECT 1 FROM metadata WHERE key='rollback'").fetchone()
+        bound,version = routing.session_routes.binding(db,sid) if sid else ('',0)
     if blocked and (explicit or prior):
         raise ValueError('Automation is paused for rollback.')
     if blocked:
         return desktop
-    if prior and prior['owner'] != owner:
-        raise ValueError('Session already bound to another conversation.')
+    if route and (bound,version)!=(route['bound_owner'],route['bound_version']):
+        raise ValueError('DSH session ownership changed. Refresh the session.')
+    if prior and prior['owner'] != owner and (not route or route['ownership']!='switch'):
+        raise ValueError('DSH session ownership changed. Refresh the session.')
     if desktop and desktop.get('automation')!=2:
         raise ValueError('Reload the Monitor v2.8.11 desktop bridge before continuing.')
     role='desktop' if desktop else 'sdk'
@@ -320,15 +343,17 @@ def prepare(job, body, desktop):
                     role='desktop'
             except (OSError,ValueError,RuntimeError):
                 pass
+    # Without a persistent host or an existing binding, a plain SDK
+    # continuation is tracked by its accepted job. Do not start an idle
+    # scheduler just to resume a CLI session.
     if not (prior or active or explicit or (desktop and desktop.get('automation')==2) or event_followup.host_state(owner)[0]):
         return desktop
-    if not prior and sid and not body.get('monitorResume'):
-        import dsh_receipts
-        dsh_receipts.confirm(f"绑定外部 DSH 会话？ / Bind external DSH session? \n{sid}\n{owner}\n{body['cwd']}")
     with ledger(True) as db:
         if role=='sdk':
             db.execute("INSERT OR IGNORE INTO metadata VALUES('sdk', '1')")
     host=desktop if role=='desktop' else resident()
+    if route and host.get('sessionOwnership')!=1:
+        raise ValueError('Reload the Monitor desktop bridge or resident SDK to enable session routing.')
     token=secrets.token_hex(32)
     evidence = _chat_evidence(owner)
     with ledger(True) as db:
@@ -336,7 +361,12 @@ def prepare(job, body, desktop):
             raise ValueError('Original Monitor conversation removed.')
         if evidence and evidence[0]:
             db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", ('observed/'+owner,evidence[1]))
+        db.execute("DELETE FROM metadata WHERE key IN (SELECT 'route-ticket/'||token FROM tickets WHERE expires<?)",(routing.now_ms(),))
         db.execute('DELETE FROM tickets WHERE expires<?',(routing.now_ms(),))
+        if route:
+            if routing.session_routes.binding(db,sid)!=(bound,version):
+                raise ValueError('Session recipient changed.')
+            db.execute('INSERT INTO metadata VALUES(?,?)',('route-ticket/'+token,json.dumps(route)))
         scope = approved['scope'] if approved else 'inherit'
         if scope=='turn':
             attempt = job.get('attempt_id')
@@ -540,7 +570,8 @@ def reconcile_chats():
     with ledger() as db:
         if not db:
             return
-        rows = db.execute("""SELECT DISTINCT s.owner,m.value FROM sessions s
+        rows = db.execute("""SELECT DISTINCT s.owner,m.value FROM
+            (SELECT owner FROM sessions UNION SELECT owner FROM notices WHERE state IN ('queued','sending')) s
             LEFT JOIN metadata m ON m.key='observed/'||s.owner
             WHERE s.owner>? AND NOT EXISTS(SELECT 1 FROM metadata WHERE key='retired/'||s.owner)
             ORDER BY s.owner LIMIT 16""",(_chat_cursor,)).fetchall()

@@ -99,7 +99,7 @@ export async function startBridge(ctx, role='desktop') {
   const nativeMove = typeof provider?.locate === 'function' &&
     typeof provider?.acquireWriteLease === 'function' &&
     typeof ctx.get('workspaceRegistry')?.indexHeader === 'function';
-  const info = { ...caps, sessionSync:2, role, instance, automation:2, monitorAlerts:2, monitorSchedule:scheduleCapable(ctx)?1:0, nativeMove, port: server.address().port, key: key.toString('hex') };
+  const info = { ...caps, sessionSync:2, sessionOwnership:1, role, instance, automation:2, monitorAlerts:2, monitorSchedule:scheduleCapable(ctx)?1:0, nativeMove, port: server.address().port, key: key.toString('hex') };
   // Report the generation that actually started, even if a later installer
   // has already replaced the files on disk.
   const revision = basename(dirname(dirname(fileURLToPath(import.meta.url))));
