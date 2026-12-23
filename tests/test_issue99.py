@@ -1,6 +1,7 @@
 """Attempt, approval revision, host identity and filesystem invariants."""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import os
 import threading
 import json
 from pathlib import Path
@@ -70,6 +71,23 @@ class Approvals(unittest.TestCase):
     def human(self,choice="deny",revision=1,attempt="try",owner="room",reply="reply"):
         return routing.submit_question_reply(owner,"job",self.qid,reply,{"decision":[a.LABELS[choice]]},
                  attempt_id=attempt,dsh_approval=True,expected_question_revision=revision)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows native directory picker')
+    def test_directory_picker_separators_match_the_verified_report_root(self):
+        # Windows Tk returns forward slashes. Previously persisted grants
+        # need to work without changing their scope, revision or quota.
+        with patch.object(a, 'select_directory', return_value=self.root.as_posix()), \
+                patch.object(dsh_receipts, 'confirm'):
+            a.control('room', dict(action='grant',scope='chat',operation='create_text_report',
+                                   minutes=15,count=4,max_bytes=64))
+        with routing.connection(True) as db:
+            db.execute("UPDATE dsh_grants SET directory=? WHERE owner='room'",(self.root.as_posix(),))
+        row=self.ask()
+        self.assertIsNotNone(row['nonce'])
+        self.propose()
+        self.assertEqual(self.row()['choice'], 'allow')
+        with routing.connection() as db:
+            self.assertEqual(db.execute("SELECT remaining FROM dsh_grants WHERE owner='room'").fetchone()[0],3)
 
     def test_no_grant_wrong_attempt_wrong_owner_or_tool(self):
         self.assertIsNone(self.ask()['nonce'])

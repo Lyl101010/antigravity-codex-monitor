@@ -111,6 +111,7 @@ def control(owner, data):
             minutes = positive(data.get("minutes"),1440)
             folder = select_directory()
             root_id = report_writer.identity(folder)
+            folder = str(Path(folder))  # Match report_writer.describe with the native Tk picker.
         import dsh_receipts
         action = (f"仅新建 UTF-8 文本 / New .txt or .md reports only\n{folder}\n"
                   f"≤ {size} B  ·  {count} 次 / uses  ·  {minutes} 分钟 / min\n"
@@ -194,7 +195,7 @@ def match(db, row, *, reserved=False):
                    (row['sid'],g['id'],row['cwd'])).fetchone():
         return None
     if (g["expires"]<=routing.now_ms() or g["remaining"]<int(not reserved)
-            or g["cwd"] and row["cwd"]!=g["cwd"] or action["directory"]!=g["directory"]
+            or g["cwd"] and row["cwd"]!=g["cwd"] or action["directory"]!=str(Path(g["directory"]))
             or action["root_id"]!=g["root_id"] or action["bytes"]>g["max_bytes"]):
         return None
     return g
