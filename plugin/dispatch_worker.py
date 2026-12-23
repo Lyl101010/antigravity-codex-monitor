@@ -187,6 +187,8 @@ def project_event(trace, record, stamp, *, detect_final=True):
             marker = re.search(r"(?:^|\n)\[exit code: (-?\d+)\]\s*$", output)
             code = int(marker[1]) if marker else None
         failed = record.get("status") == "error"
+        if trace.get("dsh_permission")=="read-only" and 'Read-only dispatch. After user authorization, re-dispatch with mode="write"' in output:
+            trace["dsh_read_only_hint"] = 'Read-only dispatch. After user authorization, re-dispatch with mode="write".'
         event.update(output=output or str((record.get("error") or {}).get("code", "")), exit_code=code,
                      phase="error" if failed else "returned", duration_s=round((stamp-event["started_ms"])/1000, 1))
         pending = trace.get("pending_files", {}).pop(event["call_id"], None)
@@ -195,6 +197,8 @@ def project_event(trace, record, stamp, *, detect_final=True):
             if changes:
                 trace["events"].append({"kind": "file_change", "ts": "", "changes": changes})
                 trace.setdefault("files", []).extend({"path": row["path"], "kind": row["kind"]} for row in changes)
+    elif kind == "monitor_policy" and record.get("sessionId") == trace.get("session_id"):
+        trace.update(dsh_approval_policy=record.get("approvalPolicy","unknown"),dsh_permission=record.get("permission"))
     elif kind == "monitor_goal" and record.get("sessionId") == trace.get("session_id"):
         goal = trace.setdefault("goal", {})
         goal.update({k: record.get(k) for k in ("id","phase","rounds","limit","reason")})
@@ -260,7 +264,9 @@ def run_dsh(job, trace, diagnostics, control=None):
     if job.get("dsh_allow_subagents") == 0:
         args += ["--patch", str(routing.ROOT / "dsh-no-subagent.yml")]
     args += ["--json", "--permission-mode",
-             "danger-full-access" if sandbox == "full-access" else sandbox, "--approval-policy", "never"]
+             "danger-full-access" if sandbox == "full-access" else sandbox]
+    if sandbox == "read-only":
+        args += ["--approval-policy", "never"]
     if job["resume"]:
         args += ["--session-id", job["resume"]]
     with (tempfile.TemporaryFile() as task, tempfile.TemporaryDirectory(prefix="dsh-questions-") as private,
@@ -274,19 +280,43 @@ def run_dsh(job, trace, diagnostics, control=None):
         if goal_mode:
             pos = args.index("--json")
             args[pos:pos] = ["--patch", str(routing.ROOT / "dsh-goal.yml")]
-            env["AGCM_GOAL"] = json.dumps(dict(rounds=options["rounds"], dir=private, resume_goal=options.get("resume_goal")))
+            import dsh_automation
+            owner_ticket = dsh_automation.goal_route(job,trace)
+            if owner_ticket:
+                options["owner_ticket"] = owner_ticket
+            env["AGCM_GOAL"] = json.dumps(dict(attempt=job.get("attempt_id"), rounds=options["rounds"],
+                dir=private, resume_goal=options.get("resume_goal"),ownerTicket=owner_ticket))
             interval = options.get("minutes", 0) * 60
             next_report = time.monotonic() + interval
             control_sent = False
         native = dsh_native.prepare(job,trace,private,env) if job.get("dsh_options") is not None else None
-        if job.get("notify_turn") and not native:
-            raise ValueError("Turn notifications require a native DSH session.")
         if native:
             args, body = native
         else:
             args += ["-"]
+            env.update(AGCM_DSH_NORMAL="0" if goal_mode else "1", AGCM_DSH_READONLY="1" if sandbox=="read-only" else "0")
             trace["transport_kind"] = "dsh_headless_bridge"
             body = job["prompt"].encode("utf-8")
+        def register_workspace(session):
+            if job.get("conversation"):
+                try:
+                    names = workspace_names.WorkspaceNames([job["conversation"]])
+                    title = names.for_dispatch(job["conversation"], cwd, job["prompt"])
+                    group = "existing" if options.get("group") == "existing" else "project"
+                    source = dsh_options.source_project(job["conversation"], cwd, job.get("workspace_source")) if group == "project" else None
+                    if options.get("scratch"):
+                        source = trace.get("dsh_origin")
+                    dsh_groups.enqueue(session, cwd, title, group=group, source=str(source or ""),
+                        imported=bool(options.get("imported") or options.get("native_imported")),
+                        automatic=bool(options.get("project_bound") or group == "project"),
+                        skipLocal=options.get("skip_local"), scratch=options.get("scratch"),
+                        conversation=job["conversation"], dispatch=job.get("id",""), resume=bool(job.get("resume")),
+                        chat=str(names.titles.get(job["conversation"]) or "")[:100],
+                        native_origin=trace.get("dsh_origin"),summary=workspace_names.prompt_title(re.sub(
+                            r"(?i)(?:sk-[\w-]{8,}|(?:password|api[_-]?key|token|密码|密钥)\s*[:=：]\s*\S+)", "…", job["prompt"]))[:72])
+                except OSError as error:
+                    trace["events"].append(dict(kind="commentary", ts="", text=localize("DSH 工作区登记失败：{0}", error)))
+
         save(job, trace)
         task.write(body)
         task.seek(0)
@@ -368,32 +398,12 @@ def run_dsh(job, trace, diagnostics, control=None):
                     if native:
                         trace.update(dsh_agent=record.get("agent"), dsh_permission=record.get("permission"),
                                      dsh_origin=record.get("origin"), dsh_delivery="opened")
+                    trace["dsh_approval_policy"] = record.get("approvalPolicy", "unknown")
+                    if record.get("permission"):
+                        trace["dsh_permission"] = record["permission"]
                     publish_session(job, trace, session)
-                    if job.get("conversation"):
-                        try:
-                            names = workspace_names.WorkspaceNames([job["conversation"]])
-                            title = names.for_dispatch(job["conversation"], cwd, job["prompt"])
-                            group = "existing" if options.get("group") == "existing" else "project"
-                            source = dsh_options.source_project(job["conversation"], cwd, job.get("workspace_source")) if group == "project" else None
-                            if options.get("scratch"):
-                                source = trace.get("dsh_origin")
-                            dsh_groups.enqueue(session, cwd, title, group=group, source=str(source or ""),
-                                imported=bool(options.get("imported") or options.get("native_imported")),
-                                automatic=bool(options.get("project_bound") or group == "project"),
-                                skipLocal=options.get("skip_local"), scratch=options.get("scratch"),
-                                conversation=job["conversation"], dispatch=job.get("id",""), resume=bool(job.get("resume")),
-                                chat=str(names.titles.get(job["conversation"]) or "")[:100],
-                                native_origin=trace.get("dsh_origin"),summary=workspace_names.prompt_title(re.sub(
-                                    r"(?i)(?:sk-[\w-]{8,}|(?:password|api[_-]?key|token|密码|密钥)\s*[:=：]\s*\S+)", "…", job["prompt"]))[:72])
-                        except OSError as error:
-                            trace["events"].append(dict(kind="commentary", ts="", text=localize("DSH 工作区登记失败：{0}", error)))
-                elif native and job.get("notify_turn") and record.get("type")=="monitor_alert":
-                    try:
-                        with routing.connection(True) as db:
-                            routing.dsh_alerts.enqueue(db,job["id"],job["attempt_id"],record.get("sessionId"),
-                                                      record.get("callId"),record.get("data"))
-                    except (ValueError, OSError, sqlite3.Error):
-                        trace["events"].append(dict(kind="commentary", ts="", text="Monitor rejected a DSH alert."))
+                    if not trace.get("session_route"):
+                        register_workspace(session)
                 elif native and record.get("type") == "final" and current_assistant_message(trace, record):
                     trace.update(dsh_delivery="finished", dsh_end_seq=record.get("seq"))
                     project_event(trace,record,routing.now_ms(),detect_final=not goal_mode)
@@ -401,6 +411,12 @@ def run_dsh(job, trace, diagnostics, control=None):
                 elif record.get("type") == "final" and not current_assistant_message(trace, record):
                     continue
                 elif project_event(trace, record, routing.now_ms(), detect_final=not goal_mode):
+                    if trace.get("session_route") and record.get("type") in ("accepted","monitor_goal","tool_call","text","final") and not trace.get("route_registered"):
+                        if record.get("type") == "monitor_goal":
+                            trace.update(prompt_received=True, dsh_delivery="accepted")
+                        if trace.get("session_id") and (trace.get("prompt_received") or not native):
+                            register_workspace(trace["session_id"])
+                            trace["route_registered"] = True
                     if record.get("type") in ("text", "tool_call", "final") and not trace.get("prompt_received"):
                         trace.update(prompt_received=True, _ack_forwarded=True)
                     save(job, trace)
@@ -615,12 +631,13 @@ def main(job_id, attempt=None):
         launch = json.loads(job["trace"])
         planned = launch.get("workspace_plan")
         parent = launch.get("wait_for_parent")
-        db.execute("UPDATE jobs SET trace=? WHERE id=?", (json.dumps({"worker": os.getpid()}), job_id))
+        audit = routing.session_routes.trace_fields(launch)
+        db.execute("UPDATE jobs SET trace=? WHERE id=?", (json.dumps({**audit, "worker": os.getpid()}), job_id))
     def check_cancel():
         if routing.attempt_cancelled(job_id, attempt):
             raise Cancelled()
 
-    trace = {"events": EventJournal(), "worker": os.getpid()}
+    trace = {**audit, "events": EventJournal(), "worker": os.getpid()}
     with tempfile.TemporaryFile() as diagnostics, ExitStack() as resources:
         try:
             while parent:
@@ -673,12 +690,7 @@ def main(job_id, attempt=None):
                 job["dsh_options"] = json.loads(config[0])
             check_cancel()
             if job["executor"] == "dsh":
-                import dsh_watch
-                if dsh_watch.await_setup(job,trace):
-                    publish_session(job,trace,trace["session_id"])
-                    status="completed"
-                else:
-                    status = run_dsh(job, trace, diagnostics, control)
+                status = run_dsh(job, trace, diagnostics, control)
             else:
                 status = run_codex(job, trace, diagnostics)
             if status == "failed":

@@ -7,6 +7,53 @@ import test_audit_panel as audit
 
 @unittest.skipUnless(audit.chromium(), 'requires Chromium')
 class SessionPanel(unittest.TestCase):
+    def test_stale_controls_and_late_reply_cannot_cross_chats(self):
+        prefix=audit.PAGE.split("async function run(){",1)[0].replace("  const name=data.params?.name;", """
+  const name=data.params?.name;
+  if(name==='control_dsh_watch'){
+    const a=data.params.arguments;
+    if(a.action==='inspect')return reply(data.id,{events:true,policy:'normal',revision:1,automation});
+    writes.push(a);
+    if(a.action==='automation'){held=data.id;return}
+    return reply(data.id,{...a.data,revision:2});
+  }
+""")
+        page=prefix+r"""
+const writes=[],automation={policy:{choices:['inherit','inherit','inherit']},sessions:[],notices:[]};
+async function run(){
+  frame.src='panel.html';await until(()=>q('#chat-feed .round-pair'),'initial panel');
+  const op=k=>'[data-operation="'+k+'"]';
+  const open=async()=>{
+    q('#more-btn').click();q('#inspection-entry').click();
+    await until(()=>q(op('settings')),'receipt settings');
+  };
+  await open();
+  const oldRadio=q('#iw-content input[value=silent]');
+  q(op('schedules')).click();
+  await until(()=>q(op('policy-chat')),'notification settings');
+  const stale=q(op('policy-chat'));
+  q(op('refresh-plans')).click();
+  await until(()=>!stale.isConnected&&q(op('policy-chat')),'refreshed controls');
+  stale.click();await wait(60);
+  check(!writes.length,'stale action after refresh');
+  q(op('policy-chat')).click();await until(()=>held!=null,'pending change');
+  check(writes.length===1&&writes[0].conversation_id==='chat','original action');
+  state.conversation_id=first.conversation_id=t.conversation_id='other';push();
+  await until(()=>!q('#inspection-dialog').open,'close on chat switch');
+  await open();
+  const submit=q(op('settings'));
+  q('#iw-content input[value=inherit]').click();
+  reply(held,automation);await wait(100);
+  check(submit.isConnected&&!submit.disabled,'late response replaced the new form');
+  stale.click();oldRadio.dispatchEvent(new Event('change'));await wait(60);
+  check(writes.length===1,'old control called new chat');
+  submit.click();await until(()=>writes.length===2,'receipt change');
+  check(writes[1].conversation_id==='other'&&writes[1].data.policy==='inherit','new chat settings');
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>"""
+        self.assertEqual(audit.exercise_panel(Path(__file__).resolve().parents[1]/'plugin/ui/app.html',page),'passed')
+
     def test_automation(self):
         prefix=audit.PAGE.split("async function run(){",1)[0].replace("  const name=data.params?.name;", """
   const name=data.params?.name,a=data.params?.arguments;
@@ -41,15 +88,24 @@ async function run(){
     const n=writes.length;await hit(op(s));await until(()=>writes.length>n,what);
     await wait(50);check(writes.at(-1).operation===what,'expected '+what);
   };
-  for(const language of ['zh-CN','en'])for(const width of [320,360,480,481,780,781,1080]){
+  for(const language of ['zh-CN','en'])for(const width of [320,330,331,360,480,481,780,781,1080]){
     frame.style.width=width+'px';frame.style.height='540px';
-    policy={choices:['inherit','inherit','inherit'],source:'',response:'diagnose',allowed:false,stamp:'0.0.0'};
-    plan={id:'schedule-1',title:'<img src=invalid>'+'a'.repeat(150),prompt:'test',rule:'RRULE:COUNT=5',status:'active',modified:'version1'};
+    policy={choices:['inherit','inherit','inherit'],source:'',allowed:false,stamp:'0.0.0'};
+    plan={kind:'new_once',host:'sdk',history:[{host:'sdk',native:'schedule-1',state:'current',modified:'2026-12-23T01:00:00Z'}],id:'schedule-1',title:'<img src=invalid>'+'a'.repeat(150),prompt:'test',rule:'RRULE:COUNT=5',status:'active',modified:'version1'};
     automation={policy,sessions:[{sid:'session-a',host:'sdk',preset:'ptc',tools:'program',online:true,policy,plans:[plan],pending:['attempt']}],
+      migrations:[{id:'legacy',state:'draft',host:'sdk',revision:1,minutes:5,expires:Date.now()+360000,
+        targets:['owned'],logs:['very-long-log-path'.repeat(15)],review:'<img src=invalid>'}],
       notices:[{id:'n',state:'queued',body:'<img src=invalid>',created:Date.now(),repeats:0,sid:'session-a'}]};
     state.language=language;push();await wait(80);
     await until(()=>doc().documentElement.lang===language,'language');
     await hit('#more-btn');await hit('#inspection-entry');await hit(op('schedules'));
+    await hit('details[data-key=legacy] summary');
+    q('details[data-key=legacy] input[type=number]').value='10';
+    await hit('details[data-key=legacy] input[type=checkbox]');
+    await write('edit-draft','edit_draft');
+    check(writes.at(-1).minutes===10&&writes.at(-1).keep.join(',')==='1','preserve scope');
+    await write('convert','convert');
+    check(writes.at(-1).id==='legacy'&&writes.at(-1).revision===1,'conversion revision');
     await hit('details[data-key=defaults] summary');
     await write('policy-chat','policy');check(writes.at(-1).scope==='chat','chat');
     await write('policy-global','policy');check(writes.at(-1).scope==='global','global');
@@ -57,15 +113,21 @@ async function run(){
     await write('review-creation','review');
     check(writes.at(-1).key==='attempt'&&writes.at(-1).sid==='session-a','review ownership');
     for(const value of ['allow','deny','inherit']){
-      const picker=q('select[data-scope=session]');picker.value=value;picker.onchange();
+      const trigger=q('select[data-scope=session]').closest('label').querySelector('.field-picker');
+      await hit('#'+trigger.id);await hit('#'+trigger.id+'-options [data-value='+value+']');
       await write('policy-session','policy');
       check(writes.at(-1).choice===value&&writes.at(-1).sid==='session-a','session');
     }
     check(!q('#iw-content img'),'unsafe title');
+    await hit('details[data-key=schedule-1-hosts] summary');
     await hit('details[data-key=schedule-1] summary');
+    const picker=q('details[data-key=schedule-1] select');
+    check(picker.value==='new_once'&&picker.options.length===3,'target');
+    const target=picker.closest('label').querySelector('.field-picker');
+    await hit('#'+target.id);await hit('#'+target.id+'-options [data-value=new]');
     q('details[data-key=schedule-1] textarea').value='new instructions';
     await write('schedule-update','update');
-    check(writes.at(-1).prompt==='new instructions'&&writes.at(-1).modified==='version1','version');
+    check(writes.at(-1).target==='new'&&writes.at(-1).prompt==='new instructions'&&writes.at(-1).modified==='version1','version');
     await write('schedule-pause','pause');await write('schedule-resume','resume');
     await write('schedule-delete','delete');
     await hit('#inspection-dialog nav button:nth-child(3)');await hit('details[data-key=n] summary');

@@ -13,3 +13,5 @@ plugin/mcp_config.json
 *.sqlite-shm
 *.jsonl
 *.jsonl.zstd
+
+.github/native-ci/node_modules/

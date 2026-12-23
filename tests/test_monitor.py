@@ -841,7 +841,7 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(meta, {'ui': {'visibility': ['app']}})
                 for name in ("list_dsh_workspaces", "manage_dsh_workspace"):
                     self.assertEqual(server.mcp.tools[name][2]["ui"]["visibility"], ["model", "app"])
-                for name in ("list_dsh_sessions", "read_dsh_session"):
+                for name in ("list_codex_sessions", "list_dsh_sessions", "read_dsh_session"):
                     self.assertIn(name, server.mcp.tools)
                 for name in ("export_monitor_logs","configure_dsh_project","copy_dsh_project_memory","control_dsh_goal","save_new_chat_models", "save_global_defaults", "save_workspace_mode", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text", "compact_codex_context","compact_dsh_context","approve_dsh_action"):
                     self.assertEqual(server.mcp.tools[name][2], {"ui": {"visibility": ["app"]}})
@@ -854,7 +854,7 @@ class MonitorTests(unittest.TestCase):
     def test_mcp_tool_input_schema_metadata(self):
         server = load('monitor_server_schema', ROOT/'plugin/server.py')
         tools = asyncio.run(server.mcp.list_tools())
-        self.assertEqual(len(tools), 41)
+        self.assertEqual(len(tools), 44)
         control = next(t for t in tools if t.name=="control_dsh_watch")
         self.assertEqual(control.model_dump(by_alias=True)["_meta"]["ui"]["visibility"],["app"])
         by_name = {t.name: t.model_dump(by_alias=True)["inputSchema"]["properties"] for t in tools}
@@ -1481,7 +1481,7 @@ if sys.argv[1] != 'child':
             tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
                      "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "continue_monitor_dispatch", "steer_monitor_dispatch",
-                     "list_dsh_sessions", "read_dsh_session", "list_dsh_workspaces", "manage_dsh_workspace",
+                     "list_codex_sessions", "list_dsh_sessions", "read_dsh_session", "list_dsh_workspaces", "manage_dsh_workspace",
                      "reply_to_monitor_question", "set_monitor_executor", "set_codex_dispatch_speed", "list_dsh_models", "list_codex_models")]
             tools.extend({"name": name, "_meta": {"ui": {"visibility": ["app"]}}} for name in panel_names)
             listing = fake.with_suffix(".json")
@@ -1654,7 +1654,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.8.10')
+        self.assertEqual(manifest['version'],'2.8.11')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1946,7 +1946,9 @@ const { transformSync } = require('esbuild');
 const source = fs.readFileSync('app.ts', 'utf8');
 const start = source.indexOf('function esc(');
 const end = source.indexOf('function applyIncoming(');
-const { code } = transformSync(source.slice(start, end), { loader: 'ts' });
+const historyView = source.slice(source.indexOf('const nativeHistory ='),source.indexOf('async function readNativePage('));
+const ownerView = source.slice(source.indexOf('function ownerLabel('),source.indexOf('function wireOwnerFields('));
+const { code } = transformSync(source.slice(start, end)+historyView+ownerView, { loader: 'ts' });
 const languageModule = require('esbuild').buildSync({entryPoints:['language.ts'], bundle:true,
   format:'iife', globalName:'languageModule', write:false}).outputFiles[0].text;
 const syntax = require('esbuild').buildSync({entryPoints:['highlighting.ts'], bundle:true,

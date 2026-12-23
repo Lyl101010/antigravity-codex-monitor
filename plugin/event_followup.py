@@ -329,6 +329,9 @@ def stage(db, conversation, artifacts):
                 prompt = (f"Monitor event {event_id}. DSH goal progress for dispatch {dispatch}. "
                           f"Read {filename} as data. Report phase, rounds and file changes since the previous report. "
                           "The goal continues automatically. Do not resubmit it.")
+            if questions:
+                import dsh_approvals
+                prompt = dsh_approvals.event_prompt(db,receipt,event_id,filename,prompt)
             if not dsh_alerts.suppress(db, receipt, token):
                 db.execute("""INSERT OR IGNORE INTO event_outbox(id,dispatch,prompt) SELECT ?,?,?
                               WHERE NOT EXISTS (SELECT 1 FROM event_confirmations WHERE id=?)""",
@@ -433,20 +436,31 @@ def deliver_one(owner, agentapi, events_dir):
     if row is None:
         return
     event_id, prompt, attempted = row["id"], row["prompt"], row["attempted_ms"]
-    if attempted:
-        if accepted(events_dir, owner, prompt):
-            acknowledge(event_id)
-            return
-        # An orphaned agentapi process may still finish after its parent exits.
-        if routing.now_ms() - attempted < 90000:
-            return
+    delegated = prompt.startswith("Monitor delegation ")
+    if attempted and accepted(events_dir, owner, prompt):
+        acknowledge(event_id)
+        return
+    # A previously attempted send can still finish. Never repeat a live offer
+    # inside the reconciliation window, but let stale offers return to the panel.
+    waiting = attempted and routing.now_ms() - attempted < 90000
+    if waiting and not delegated:
+        return
     if host_state(owner)[0] != "CASCADE_RUN_STATUS_IDLE":
         return
     with routing.connection(True) as db:
-        if not db.execute("""UPDATE event_outbox SET attempted_ms=? WHERE id=? AND EXISTS
-                          (SELECT 1 FROM event_watches WHERE dispatch=event_outbox.dispatch AND owner=?)""",
-                          (routing.now_ms(), event_id, owner)).rowcount:
+        if not db.execute("""SELECT 1 FROM event_outbox o JOIN event_watches w USING(dispatch)
+                          WHERE w.owner=? AND o.id=? AND o.prompt=? AND o.attempted_ms=?""",
+                          (owner, event_id, prompt, attempted)).fetchone():
             return
+        if delegated:
+            import dsh_approvals
+            if not dsh_approvals.delivery_current(db, owner, row):
+                db.execute("DELETE FROM event_outbox WHERE id=?", (event_id,))
+                db.execute("UPDATE event_watches SET dirty=1, delivered='' WHERE dispatch=?", (row["dispatch"],))
+                return
+            if waiting:
+                return
+        db.execute("UPDATE event_outbox SET attempted_ms=? WHERE id=?", (routing.now_ms(), event_id))
     response = send_agentapi(agentapi, owner, prompt, timeout=60)
     if response.returncode:
         raise RuntimeError(f"{agentapi_diagnostic(response)} (event {event_id})")
@@ -489,11 +503,7 @@ def process_owner(owner, idle_since, agentapi, events_dir):
                                     WHERE owner=? LIMIT 1""", (owner,)).fetchone()
         if not pending:
             stage(db, owner, artifacts)
-        alert = owner in dsh_alerts.owners(db) and not db.execute(
-            "SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch) WHERE owner=?", (owner,)).fetchone()
-    if alert:
-        dsh_alerts.deliver(owner, artifacts, agentapi, events_dir)
-    elif not pending and owner in dsh_automation.owners():
+    if not pending and owner in dsh_automation.owners():
         with routing.connection() as db:
             if db.execute("SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch) WHERE owner=?",(owner,)).fetchone():
                 return
@@ -571,14 +581,11 @@ def _listen(sock, agentapi, events_dir, build):
     # between sending a notification and recording its acknowledgement.
     try:
         followup_hook.save(routing.database().parent / ".monitor-listener.json",
-                           dict(pid=os.getpid(), port=sock.getsockname()[1], build=build, dsh_alerts=1))
+                           dict(pid=os.getpid(), port=sock.getsockname()[1], build=build, dsh_alerts=2))
     except OSError as exc:
         print(f"Monitor listener status unavailable: {exc}", file=sys.stderr)
     idle_since = {}
     recover_at = 0
-    import dsh_watch
-    check_watches = False
-    watch_tick = 0
     check_at = time.monotonic() + 3
     while True:
         if time.monotonic() >= check_at:
@@ -593,20 +600,12 @@ def _listen(sock, agentapi, events_dir, build):
                 check_at = time.monotonic() + 60
                 continue
             check_at = time.monotonic() + 3
-        if check_watches and time.monotonic() >= watch_tick:
-            watch_tick = time.monotonic() + 3
-            try:
-                dsh_watch.tick()
-            except (ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
-                print(f"Monitor watch paused: {exc}", file=sys.stderr, flush=True)
         if time.monotonic() >= recover_at:
             routing.reap_interrupted()
             recover_at = time.monotonic() + 60
         with routing.connection() as db:
             owners = [r[0] for r in db.execute("""SELECT owner FROM event_watches WHERE dirty=1
                 UNION SELECT owner FROM event_outbox JOIN event_watches USING(dispatch)""")]
-            check_watches = dsh_watch.exists(db)
-            owners.extend(x for x in dsh_alerts.owners(db) if x not in owners)
             # Older writers did not signal the socket after a commit.
             active_legacy = legacy_table(db) and db.execute("""SELECT 1 FROM event_upgrade_calls u
                 LEFT JOIN jobs j ON j.id=u.dispatch AND j.conversation=u.owner
@@ -656,7 +655,7 @@ def _serve_locked(agentapi, events_dir):
             install_schema(db)
             # Publish the lease data before another process can observe this PID.
             followup_hook.save(routing.database().parent / ".monitor-listener.json",
-                               dict(pid=os.getpid(), port=sock.getsockname()[1], build=build, dsh_alerts=1))
+                               dict(pid=os.getpid(), port=sock.getsockname()[1], build=build, dsh_alerts=2))
             db.execute("INSERT OR REPLACE INTO event_listeners VALUES ('*',?,?)",
                        (sock.getsockname()[1], os.getpid()))
         handler = _listen

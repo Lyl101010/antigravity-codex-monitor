@@ -152,14 +152,14 @@ _yaml/__init__.py _yaml/composer.py _yaml/error.py _yaml/events.py _yaml/nodes.p
 _yaml/reader.py _yaml/resolver.py _yaml/scanner.py _yaml/tokens.py cli_updates.py codex_app_server.py
 codex_context.py codex_paths.py codex_sidebar.py conversation_delete.py dashboard_server.py dispatch_log.py
 dispatch_status.py dispatch_worker.py dispatch_workspace.py dsh-catalog.yml dsh-effort.yml dsh-goal.yml
-dsh-native.yml dsh-watch.yml dsh-resident.yml dsh-no-subagent.yml dsh-stored-auth.yml dsh_automation.py dsh_bridge.py dsh_context.py dsh_control.py
+dsh-native.yml dsh-resident.yml dsh-no-subagent.yml dsh-stored-auth.yml dsh_automation.py dsh_bridge.py dsh_context.py dsh_control.py
 dsh_file_changes.py dsh_groups.py dsh_history.py dsh_native.py dsh_options.py dsh_project.py
-event_followup.py dsh_alerts.py dsh_watch.py executables.py followup_hook.py hooks.json install_recovery.py interaction_io.py
+event_followup.py dsh_alerts.py dsh_approvals.py report_writer.py dsh_notices.py dsh_receipts.py dsh_upgrade.py executables.py followup_hook.py hooks.json install_recovery.py interaction_io.py
 legacy_dispatch.py manual_compaction.py mcp_handoff.py messages.en.json model_catalog.py monitor_language.py
-monitor_source.py question_detect.py rollout_compat.py routing.py run_models.py scripts/conversation.py
+monitor_source.py question_detect.py rollout_compat.py session_routes.py routing.py run_models.py scripts/conversation.py
 scripts/dsh-catalog.mjs scripts/dsh-compaction.mjs scripts/dsh-effort.mjs scripts/dsh-file-changes.mjs
 scripts/dsh-goal.mjs scripts/dsh-management.mjs scripts/dsh-native.mjs scripts/dsh-questions.mjs
-scripts/dsh-alerts.mjs scripts/dsh-automation.mjs scripts/dsh-resident.mjs scripts/dsh-storage.mjs scripts/dsh-session.mjs scripts/dsh-steer.mjs scripts/dsh-transfer.mjs scripts/dsh-workspaces.mjs
+scripts/dsh-alerts.mjs scripts/dsh-approval.mjs scripts/dsh-schedules.mjs scripts/dsh-upgrade.mjs scripts/dsh-automation.mjs scripts/dsh-resident.mjs scripts/dsh-storage.mjs scripts/dsh-session.mjs scripts/dsh-steer.mjs scripts/dsh-transfer.mjs scripts/dsh-workspaces.mjs
 scripts/monitor-view/bridge.mjs scripts/monitor-view/client.js scripts/monitor-view/host.mjs scripts/monitor-view/package.json
 scripts/monitor-view/remote.mjs scripts/monitor-view/sync.mjs scripts/run-codex.ps1 scripts/run-codex.sh
 scripts/supervise_codex.py server.py session_export.py sidecars/followup/sidecar.json state_payload.py
@@ -394,8 +394,10 @@ def extract_package(archive, dest, version):
         raise ValueError(localize("安装包中的插件名称或版本不匹配"))
 
 
-def running_dispatches(db, log):
-    if db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='monitor_watch'").fetchone():
+def running_dispatches(db, log, *, include_legacy=True):
+    # An upgrade preflight lets the incoming installer request an acknowledged
+    # stop. The final writer gate still blocks all active legacy checks.
+    if include_legacy and db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='monitor_watch'").fetchone():
         if db.execute("""SELECT 1 FROM monitor_watch WHERE state IN ('active','changing','pending')
                          AND expires>? LIMIT 1""",(time.time_ns()//1_000_000,)).fetchone():
             return True
@@ -419,11 +421,11 @@ def running_dispatches(db, log):
                if isinstance(row, dict) and row.get("status") == "running")
 
 
-def active_jobs():
+def active_jobs(*,include_legacy=True):
     import routing
     routing.reap_interrupted()
     with routing.connection() as db:
-        return running_dispatches(db, dispatch_log.log_path())
+        return running_dispatches(db, dispatch_log.log_path(),include_legacy=include_legacy)
 
 
 class TasksRunning(RuntimeError):
@@ -438,7 +440,7 @@ def _busy(message):
 
 
 @contextmanager
-def idle_dispatches(home, *, timeout=12):
+def idle_dispatches(home, *, timeout=12, include_legacy=True):
     # Both gates already exist in older launchers. A routed worker must commit its
     # row, and a standalone launcher must publish its lease, before executing a CLI.
     home.mkdir(parents=True, exist_ok=True)
@@ -451,7 +453,7 @@ def idle_dispatches(home, *, timeout=12):
                 raise _busy("有任务正在启动，请在任务结束后重试更新。") from exc
             raise
         with dispatch_log.locked(log.with_suffix(".json.os-lock"), timeout=min(10, timeout)):
-            if running_dispatches(db, log):
+            if running_dispatches(db, log,include_legacy=include_legacy):
                 raise _busy("有任务正在运行，请在任务结束后重试更新。")
             yield
 
@@ -560,7 +562,7 @@ class MonitorUpdates:
                 return self.local_state()
             if version_number(version) <= version_number(current) or self.runtime_state()["reload_required"]:
                 raise ValueError(localize("本机版本已变化，请重新加载 Monitor MCP"))
-            if active_jobs():
+            if active_jobs(include_legacy=False):
                 return {**self.local_state(), "waiting_for_tasks": True}
             release = latest_release()
             if release["version"] != version:
@@ -574,7 +576,7 @@ class MonitorUpdates:
                 package = work / "source"
                 package.mkdir()
                 extract_package(work / "release.zip", package, version)
-                if active_jobs():
+                if active_jobs(include_legacy=False):
                     return {**self.local_state(), "waiting_for_tasks": True}
                 if self.runtime_state()["reload_required"]:
                     return self.local_state()

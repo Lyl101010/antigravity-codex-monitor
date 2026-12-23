@@ -303,10 +303,19 @@ def install(args):
             config = read_install_config(target)
             active, protected = configured_homes(target, config)
             previous = updates.version_number(updates.installed_version(target))
+            incoming = updates.installed_version(ROOT/"plugin")
+            expected = getattr(args,'update_from',None)
+            if expected and (updates.installed_version(target)!=expected or not previous
+                             or updates.version_number(incoming)<=previous):
+                raise ValueError(localize("本机版本已变化，请重新检查更新"))
+            if previous and previous <= updates.version_number(incoming):
+                from plugin import dsh_upgrade
+                with updates.idle_dispatches(active,include_legacy=False):
+                    if previous < updates.version_number(incoming):
+                        backup_ledger(active,incoming)
+                # Old sidecars must be able to commit the stop acknowledgment.
+                dsh_upgrade.prepare(active)
             with updates.idle_dispatches(active):
-                incoming = updates.installed_version(ROOT/"plugin")
-                if previous and previous < updates.version_number(incoming):
-                    backup_ledger(active, incoming)
                 result = install_locked(args, target, config, protected=protected)
             if previous and previous < (2, 5, 0):
                 wait_for_upgraded_sidecar(target, active)
@@ -617,7 +626,7 @@ def verify(args):
                        'cancel_pending_dispatch', 'get_monitor_text', 'manage_codex_cli_update', 'compact_codex_context','compact_dsh_context','approve_dsh_action'}
         required = {'open_codex_monitor', 'get_codex_state', 'get_dispatch_status', 'get_monitor_events', 'cancel_monitor_dispatch', 'delete_monitor_chat',
                     'confirm_monitor_dispatch', 'continue_monitor_dispatch', 'steer_monitor_dispatch', 'reply_to_monitor_question', 'set_monitor_executor', 'set_codex_dispatch_speed',
-                    'list_dsh_sessions', 'read_dsh_session', 'list_dsh_workspaces', 'manage_dsh_workspace',
+                    'list_codex_sessions', 'list_dsh_sessions', 'read_dsh_session', 'list_dsh_workspaces', 'manage_dsh_workspace',
                     'list_dsh_models', 'list_codex_models', 'check_monitor_update', 'install_monitor_update', 'dismiss_monitor_upgrade'} | panel_tools
         invalid = [name for name in names if len("mcp_antigravity-codex-monitor_monitor_" + name) > 64]
         if invalid:

@@ -235,6 +235,8 @@ def delete_dsh(sid, expected=None):
                     shutil.rmtree(directory)
                 if dsh_directory(sid):
                     raise ValueError(localize("无法确认原生会话已删除，请刷新后重试。"))
+                import dsh_context
+                dsh_context.forget_session(sid)
                 for path in [cache, *metadata]:
                     path.unlink(missing_ok=True)
                 os.replace(notice, pending / ("removed-" + sid + ".json"))
@@ -395,6 +397,10 @@ def finish_deletion(db, group, launches):
     if retired:
         db.execute("CREATE TABLE IF NOT EXISTS deleted_launchers(record TEXT PRIMARY KEY)")
         db.executemany("INSERT OR IGNORE INTO deleted_launchers VALUES(?)", retired)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='dsh_grants'").fetchone():
+        db.executemany("""UPDATE dsh_grants SET status='revoked',revision=revision+1
+                          WHERE owner=? AND scope='session' AND sid=? AND status!='revoked'""",
+                       [(entry.owner,entry.native) for entry in group.values() if entry.executor=='dsh'])
     ids = [(did,) for did in group]
     db.execute("CREATE TABLE IF NOT EXISTS retained_route_owners(conversation TEXT PRIMARY KEY)")
     db.executemany("""INSERT OR IGNORE INTO retained_route_owners

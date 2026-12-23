@@ -513,7 +513,7 @@ async function run() {
       for (const [primary, secondary, absent, label, titles] of [
         [short, null, false, '5h 82%', [en ? '5-hour window' : '5小时窗口']],
         [null, long, false, en ? '7d 27%' : '周 27%', [en ? '7-day window' : '7日窗口']],
-        [short, long, false, en ? '5h 82% · 7d 27%' : '5h 82% · 周 27%', en ? ['5-hour window','7-day window'] : ['5小时窗口','7日窗口']],
+        [short, long, false, en ? '5h 82%, 7d 27%' : '5h 82%，周 27%', en ? ['5-hour window','7-day window'] : ['5小时窗口','7日窗口']],
         [null, null, false, en ? 'Quota unavailable' : '额度暂无', []],
         [null, null, true, en ? 'Quota unavailable' : '额度暂无', []],
         [{...short, resets_at_ms:updated, window_minutes:30}, null, false, en ? '30m Stale' : '30分钟 待刷新',

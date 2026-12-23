@@ -326,7 +326,7 @@ async function start(){
   for(const b of q('#first-choice').querySelectorAll('button:not([hidden])')){
     const rect=b.getBoundingClientRect();if(rect.width)check(rect.left>=0&&rect.right<=361,'clipped first-dispatch action');
   }
-  check(q('#choice-followup').textContent==='Follow-up · Timer follow-up','pending dispatch mode');
+  check(q('#choice-followup').textContent==='Follow-up: Timer follow-up','pending dispatch mode');
   check(q('#choice-summary').textContent===raw,'prompt translated');
   q('#first-choice [data-open-language]').click();q('[data-language="en"]').click();
   delete state.pending_choice;push();

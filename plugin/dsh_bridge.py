@@ -7,6 +7,7 @@ import re
 from urllib.parse import quote
 
 import routing
+import dsh_approvals
 from interaction_io import answer_values
 
 
@@ -28,11 +29,68 @@ class QuestionBridge:
         self.pending = {}
         self.seen = set()
         self.question_texts = set()
+        self.approvals = {}
+        self.reports = {}
+        self.prepared = {}
+
+    def file_checks(self, attempt, session):
+        """Use the private attempt directory shared with the native tool hook."""
+        for path in self.dir.glob("check-*.json"):
+            token=path.stem[6:]
+            if not re.fullmatch(r"[a-f0-9-]{36}",token):
+                continue
+            response=self.dir / f"checked-{token}.json"
+            if response.exists():
+                continue
+            request=read_record(path)
+            if (request.get('attempt_id')!=attempt or request.get('session_id')!=session
+                    or not request.get('call_id')):
+                continue
+            try:
+                plan=dsh_approvals.prepare_file(self.job,request)
+            except (OSError,KeyError,ValueError,TypeError):
+                plan=None
+            if plan:
+                self.prepared[token]=plan
+            tmp=response.with_suffix('.tmp')
+            tmp.write_text(json.dumps(dict(attempt_id=attempt,session_id=session,call_id=request['call_id'],
+                action=dsh_approvals.report_writer.describe_file(plan) if plan else None)),encoding='utf8')
+            os.replace(tmp,response)
+
+    def native_results(self, attempt, session):
+        for qid,native in list(self.approvals.items()):
+            key = dict(question_id=qid, attempt_id=attempt, session_id=session, native_id=native.get("native_id"))
+            def valid(row):
+                return all(row.get(k)==v for k,v in key.items())
+            result = read_record(self.dir / f"native-{qid}.json")
+            if not valid(result):
+                continue
+            outcome = result.get("outcome")
+            dsh_approvals.native_decision(qid,outcome,(self.dir / f"timeout-{qid}.json").exists())
+            if outcome == "allowed-once" and (native.get("tool")=="create_text_report" or native.get('file_token')):
+                request = read_record(self.dir / f"execute-{qid}.json")
+                if not valid(request):
+                    continue
+                report = self.reports.pop(qid,None)
+                message = dsh_approvals.consume(qid,report,request) if report else "Target unavailable."
+                tmp = self.dir / f"report-{qid}.tmp"
+                value=None
+                if report and message.startswith("Verified file operation: "):
+                    value=dict(path=str(Path(report['directory'])/report['filename']),
+                               before=report['before'],after=report['text'])
+                    if report['tool']=='write':
+                        value['operation']='create' if report['before'] is None else 'update'
+                tmp.write_text(json.dumps(dict(key,result=message,value=value)),encoding='utf8')
+                os.replace(tmp,self.dir / f"report-{qid}.json")
+            self.reports.pop(qid,None)
+            del self.approvals[qid]
 
     def poll(self, session, *, exiting=False):
         attempt = self.job.get("attempt_id")
         if not attempt or not session:
             return
+        if not exiting:
+            self.file_checks(attempt,session)
         for path in self.dir.glob("req-*.json"):
             qid = path.stem[4:]
             if qid in self.seen or not re.fullmatch(r"[a-f0-9-]{36}", qid):
@@ -41,9 +99,17 @@ class QuestionBridge:
             if (req.get("attempt_id") != attempt or req.get("question_id") != qid or
                     req.get("session_id") != session or not isinstance(req.get("questions"), list)):
                 continue
-            routing.record_question(self.job["conversation"], self.job["id"], qid, attempt_id=attempt,
-                kind="approval" if req.get("approval") is True else "user_input", source="dsh_question", source_event_key="dsh:" + qid,
-                reply_route="dsh_bridge", native_session_id=session, is_blocking=True, payload=req)
+            if req.get("approval") is True and isinstance(req.get("native"),dict):
+                token=req['native'].get('file_token')
+                prepared=self.prepared.pop(token,None) if token else None
+                if token and not prepared:
+                    continue
+                self.reports[qid] = dsh_approvals.register(self.job, req, prepared)
+                self.approvals[qid] = req["native"]
+            else:
+                routing.record_question(self.job["conversation"], self.job["id"], qid, attempt_id=attempt,
+                    kind="approval" if req.get("approval") is True else "user_input", source="dsh_question", source_event_key="dsh:" + qid,
+                    reply_route="dsh_bridge", native_session_id=session, is_blocking=True, payload=req)
             self.forms[qid] = req["questions"]
             self.question_texts.update(str(q.get("question") or q.get("title") or "").strip() for q in req["questions"])
             self.seen.add(qid)
@@ -65,6 +131,8 @@ class QuestionBridge:
                 continue
             if qid in self.pending or exiting:
                 continue
+            if qid in self.approvals and self.approvals[qid].get("delegated_until"):
+                dsh_approvals.consider(qid)
             reply = routing.claim_pending_reply(self.job["id"], attempt, qid)
             if not reply:
                 continue
@@ -82,6 +150,8 @@ class QuestionBridge:
             tmp = self.dir / f"ans-{qid}.tmp"
             tmp.write_text(json.dumps(dict(receipt, answers=answers), ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, self.dir / f"ans-{qid}.json")
+        if self.approvals:
+            self.native_results(attempt,session)
 
 
 def steer_key(value):

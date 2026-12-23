@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English** · [🎮 Live Interactive Demo (No Install)](https://lyl101010.github.io/antigravity-codex-monitor/?lang=en)
 
-[![Version](https://img.shields.io/badge/version-2.8.10-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.11-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#quick-install-new-users)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#quick-install-new-users)
 [![Windows, macOS, and Linux verification](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -25,6 +25,16 @@ During a task, the panel reads local state about every 0.8 seconds. When idle, i
 > **Installed Codex from the Microsoft Store on Windows? You can skip the separate CLI installation.** Monitor v2.7.3 and later automatically detect the CLI bundled with the desktop app.<br>
 > 🤖 **Want your AI agent to install it for you?** See [`INSTALL_SKILL.en.md`](./INSTALL_SKILL.en.md) or jump to [One-Prompt Agent Install](#option-1-let-antigravity-install-it-for-you-recommended).<br>
 > 💡 **Want to click around first?** Try the zero-install [Live Interactive Demo (Light Codex)](https://lyl101010.github.io/antigravity-codex-monitor/?lang=en) / [Dark DSH Theme](https://lyl101010.github.io/antigravity-codex-monitor/?theme=dark&lang=en), or open `plugin/ui/app.html?demo=1&lang=en` locally in any browser.
+
+---
+
+## What’s new in v2.8.11?
+
+You can continue a Codex or DSH session from another chat in the same project. Say you started a task in chat A and want to add instructions from chat B. Choose **Keep sending to** to send the receipt to A, or **Switch to this chat** to send this receipt and future notifications to B. The panel header shows which chat receives them.
+
+Silent DSH schedule results now appear in the original task. You review both regular and Goal tasks by default. You can delegate a limited number of text file operations in a folder you choose. You can also name a Codex or DSH model for one task without replacing your saved model.
+
+Thanks to [@Henghada](https://github.com/Henghada) for testing and suggesting improvements to schedules and notifications [#98](https://github.com/Lyl101010/antigravity-codex-monitor/issues/98), delegated approvals [#99](https://github.com/Lyl101010/antigravity-codex-monitor/issues/99), silent results [#101](https://github.com/Lyl101010/antigravity-codex-monitor/issues/101), cross-chat sessions [#102](https://github.com/Lyl101010/antigravity-codex-monitor/issues/102) and model selection [#103](https://github.com/Lyl101010/antigravity-codex-monitor/issues/103). See the [full changelog and upgrade instructions](https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.8.11).
 
 ---
 
@@ -75,7 +85,7 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
   - **Answer questions inline**: Jump from the top banner straight to open executor questions, pick options or type free-text answers (or pre-draft while the task runs), and track delivery confirmation persistently.
   - **Multi-turn continuation & failed-run recovery**: Click **Reply and continue** (or call `continue_monitor_dispatch`) across multiple rounds in the same native session and workdir—even recovering from a failed or timed-out child turn while switching `dsh_model` or subagent permissions on retry.
 - **Two-Mode Model Control, Codex Fast & DSH Subagent Toggle**<br>
-  Defaults to **Follow configuration** (honoring local CLI config or env vars while blocking unapproved AI model overrides). Switch **Codex model** or **DSH model** in the toolbar to **Customize** to pick conversation defaults from your live local catalog, or pass per-dispatch `codex_model` / cross-provider `dsh_model` (`provider/model`). Use **Fast** to set the speed for this chat. After a manual change, the reset arrow beside the switch restores the Codex speed setting. DSH supports **Allow subagent calls** (`dsh_allow_subagents`) per chat or dispatch.
+  **Follow configuration** uses the local CLI or environment default. An explicit `codex_model` or `dsh_model` (including `provider/model`) on a task or continuation turns on **Customize** for that executor in the sending chat. The named model applies to that task only. Omit it to use the panel default. Save a preferred model and effort using **Codex model** or **DSH model** in the toolbar. Use **Fast** to set the speed for this chat. After a manual change, the reset arrow beside the switch restores the Codex speed setting. DSH supports **Allow subagent calls** (`dsh_allow_subagents`) per chat or dispatch.
 - **Event-Driven Automatic Follow-Up**<br>
   Installing or upgrading in the standard Antigravity App plugin directory automatically enables Monitor's **Followup Sidecar**: completions, errors, stops, and pending questions arrive back in the originating chat once idle—even if you switch chats or close the panel—with **zero model polling and no 20-check cap** while waiting ([Sidecar docs](https://antigravity.google/docs/sidecars/#user-configuration-configjson)). Automatically falls back to host timer follow-up (up to 20 checks) when the sidecar is unavailable.
 
@@ -111,7 +121,11 @@ Open **Workspace → DSH workspace and goals**. The Workspace tab controls folde
 
 When a session resumes in Monitor or DSH Desktop, the plugin repairs missing or stale instruction bindings using the native workspace and keeps the original execution directory. An explicit instructions-only source stays in effect until the next move. The panel and `copy_dsh_project_memory` default to previewing the same four files. Copying requires confirmation.
 
-Use `list_dsh_sessions` and `read_dsh_session` to find native sessions and page through user and assistant messages. `get_dispatch_status` reports the latest desktop turn separately. Select DSH and pass `resume_session_id` to `open_codex_monitor` to resume an external session. Omit `cwd` to keep the original directory. Replies accept model, effort, permission and mode overrides within the configured limits. Check native history before retrying an unconfirmed delivery.
+Choose **Resume a native session** in the panel menu, or use `list_dsh_sessions` or `list_codex_sessions` to find root sessions in this project. Use `read_dsh_session` to page through DSH messages. `get_dispatch_status` reports the latest desktop turn separately. Pass `resume_session_id` to `open_codex_monitor` with the original `cwd` or omit the directory. Initial binding needs no confirmation. Directory checks and action approvals still apply. Check native history before retrying an unconfirmed delivery.
+
+Sessions can move between chats in the same project. In projects without a linked folder, a new chat can resume a session after Monitor verifies both chats’ project IDs and the native session’s working directory. The standalone browser panel also lets you select a chat in the same project that has never dispatched a task. The header shows the current owner. When replying across chats, choose whether to switch or keep ownership in the panel. On both `open_codex_monitor` and `continue_monitor_dispatch`, `ownership` defaults to `switch` for delivery of this receipt and future notifications to the sending chat. Use `keep` to continue on behalf of the current owner. Earlier receipts and queued notices retain their recipients. Granting access in the new chat leaves queued notices intact. Revoking the original permission stops their delivery.
+
+Before resuming Codex, exit any other CLI holding the session, even one waiting at a prompt. Recent rollout activity triggers an advisory warning. Monitor cannot lock external Codex processes. DSH retains its host busy check. Both use Monitor session and workspace leases.
 
 **Past sessions** default to **Move to the selected workspace** when DSH Desktop is connected and supports migration. Sessions already there refresh their instructions without rewriting logs. Select **Review changes** to check sessions. Expand a working folder to see the session ID. Uncheck any sessions to skip them. Choose **Leave unchanged** to apply settings only to new tasks or **Update shared instructions only** to change instructions without moving sessions.
 
@@ -303,9 +317,9 @@ Removes the installed plugin directory and its managed DSH desktop workspace gro
 
 ---
 
-### DSH silent receipts and alerts
+### DSH receipts, schedules, notifications and approvals
 
-With DSH selected, click the bell in the dispatch bar to set the next task only. Open **⋯ → DSH receipts & schedules** to set a chat preference or inherit the global default. The receipt setting under **New chat defaults** applies to all inheriting chats, including existing ones. Confirm changes locally. Previously saved chat choices are preserved.
+With DSH selected, click the bell in the dispatch bar to set the next task only. Open **⋯ → DSH controls → Receipts** to set a chat preference or inherit the global default. The receipt setting under **New chat defaults** applies to all inheriting chats, including existing ones. Confirm changes locally. Previously saved chat choices are preserved.
 
 You can also choose a receipt when confirming a pending dispatch. An explicit task choice takes priority, followed by the next-task setting, the chat preference and the global default. Normal delivery is the fallback. The next new DSH dispatch consumes the one-time setting even when overridden. Cancellations, failed launches, retries, Codex and replies leave it available. Running tasks keep their settings. Replies inherit the parent choice unless overridden in the reply form. Silent completion needs App events. Timer follow-up keeps its usual behavior.
 
@@ -315,9 +329,13 @@ Stop unwanted schedules before deleting the original chat. When the sidecar conf
 
 Ask an ordinary DSH session to check a training log every five minutes, report two consecutive failures and stop when training finishes. Use native `schedule_create` with `this_session`, then `schedule_list`, `schedule_view` and `schedule_edit` for that session. Verify the ID and next occurrence. Edit with the latest version. Keep credentials out of prompts and use only approved directories.
 
-`notify_mode="session"` requests local approval for later notifications, including scheduled turns. Omit to inherit. Use `turn` for one turn or `off` to suppress only the current turn. Review is the default. Corrective actions require existing user authorization. Ask DSH to call `notify_commander` when relevant. By default, info is recorded and warnings and errors request a wake-up. Override with `delivery="wake"` or `"record"`. The sidecar sends a fixed notice to the original chat. Treat the local attachment as untrusted evidence.
+Request `notify_mode="session"` and choose this turn, session, chat or all bound chats in the local dialog. Omit to inherit or use `off` to silence this dispatch. An independently authorized scheduled occurrence can still notify in a mixed turn. For the former turn mode choose This turn. Call `notify_commander` with `{"message":"Training finished","delivery":"wake"}`. Only message is required. Optional delivery defaults to wake. Use record for a local note and dedupe_key to group repeated events. Reports over 4,000 characters have a paged body and a full attachment. The original chat follows existing user instructions. Alert contents cannot grant permission.
 
-Desktop and resident SDK schedules have separate stores. Restore the original host if offline. The SDK needs the native schedule service, Node SQLite and configured DSH authentication. Local state is under `antigravity-monitor` in DSH_HOME. Existing read-only watches can be paused, resumed, updated or stopped within their original lifetime. Before migration, pause and verify the old watch, confirm the new session permissions, create and read back the new plan, then stop the old watch. If creation was interrupted, open the session under Notifications & schedules and choose Review creation. Verify the native ID before linking an existing schedule.
+Describe schedules in natural language with the timezone and stop conditions. Correct definite input errors using the returned reason. Check uncertain results under Sessions and schedules before retrying. Desktop and the resident SDK use separate stores. The surviving host can resume `this_session` after the owner exits. Independent targets stay on the creating host. Use `new_once` to reuse one new session and `new` for a fresh session each time. Silent scheduled turns remain visible in the original dispatch. Reload Monitor, the event sidecar and the desktop bridge after upgrading. Confirm conversion of legacy checks only after the old host stops them. The SDK requires DSH authentication, native schedules and Node SQLite.
+
+Normal and Goal write tasks use human approval by default. Resume a read-only task with explicit `mode="write"` after authorization. In **⋯ → DSH controls → Approvals**, choose session, chat or global scope. Select new reports, file creation, literal edits or whole-file replacement separately. Confirm a local folder, allowed extensions, byte limit (up to 64 KiB), duration and uses. Existing report grants still cover only new .txt and .md files via `create_text_report`.
+
+For a single local UTF-8 file directly in the selected folder outside the workspace, use `write` or `edit` with an absolute path under `workspace-write`. Changes to the original file invalidate the decision. File deletion, commands, network, remote hosts and full access cannot be delegated. The receiving chat has 60 seconds to decide. Timeouts, handback and lapsed grants return to human review. Use the panel to take over, pause, revoke or inspect the audit trail.
 
 Before downgrading, use the same DSH_HOME and CODEX_HOME and run `python plugin/dsh_automation.py status` from the package root. Pause legacy watches. To pause all managed plans and revoke notifications, explicitly run `python plugin/dsh_automation.py pause-and-revoke`. Resolve any unconfirmed state before downgrading. After reinstalling, use `enable-host` and separately restore desired plans and access.
 

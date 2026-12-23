@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md) · [🎮 在线交互试玩（免安装）](https://lyl101010.github.io/antigravity-codex-monitor/)
 
-[![Version](https://img.shields.io/badge/version-2.8.10-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.11-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#快速安装新用户)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#快速安装新用户)
 [![Windows、macOS 和 Linux 验证](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -25,6 +25,16 @@
 > **Windows 上已装微软商店版 Codex？无需额外安装 Codex CLI。** Monitor 从 v2.7.3 起会自动识别桌面端自带的 CLI。<br>
 > 🤖 **想让 AI 直接帮你装？** 看 [`INSTALL_SKILL.md`](./INSTALL_SKILL.md) 或跳到下方 [复制一句话一键安装](#方式一让-antigravity-帮你一键装推荐)。<br>
 > 💡 **还没装也想先点着玩？** 直接点开浏览器 [在线交互面板（浅色 Codex）](https://lyl101010.github.io/antigravity-codex-monitor/) / [深色 DSH 视角](https://lyl101010.github.io/antigravity-codex-monitor/?theme=dark)，或克隆仓库后用浏览器打开 `plugin/ui/app.html?demo=1`。
+
+---
+
+## v2.8.11 有哪些变化？
+
+在同一个项目里，你可以换个聊天继续原来的 Codex 或 DSH 会话。比如在聊天 A 里布置任务，再到聊天 B 里补充要求。选「继续发到原对话」，回执仍发给 A。选「切换到当前对话」，本次回执和后续通知就发给 B。面板标题会显示当前收件对话。
+
+DSH 定时检查即使没有发通知，结果也能在原派单里看到。普通任务和 Goal 任务默认都由你审批。需要代批时，可以只授权指定目录里的几次文本操作。派单时也可以直接指定 Codex 或 DSH 模型，常用型号保持不变。
+
+感谢 [@Henghada](https://github.com/Henghada) 提供实测记录和改进建议，涵盖定时与通知 [#98](https://github.com/Lyl101010/antigravity-codex-monitor/issues/98)、委托审批 [#99](https://github.com/Lyl101010/antigravity-codex-monitor/issues/99)、静默结果 [#101](https://github.com/Lyl101010/antigravity-codex-monitor/issues/101)、跨对话续接 [#102](https://github.com/Lyl101010/antigravity-codex-monitor/issues/102) 和指定模型 [#103](https://github.com/Lyl101010/antigravity-codex-monitor/issues/103)。查看[完整更新日志与升级说明](https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.8.11)。
 
 ---
 
@@ -75,7 +85,7 @@
   - **卡片内直接拍板**：执行器提问时点顶部提醒直达题卡，点选或手填答案后实时显示「已送达」，重开面板随时回看（执行中也可提前写好草稿）。
   - **同会话多轮追问与失败换模重试**：任务结束后点「回复并继续」（或由主对话调用 `continue_monitor_dispatch`）即可在原会话与原目录连续追问多轮；子单超时或报错后还能自动回溯原生会话，并在重试时直接切换模型或子代理开关。
 - **双模式选模、Codex Fast 与 DSH 子代理控制**<br>
-  默认「**跟随配置**」走本机 CLI 默认模型或环境变量，从服务端拦住 AI 擅自换模。在顶栏点「**Codex 模型**」或「**DSH 模型**」切到「**自定义**」后，可从本机实时模型目录为当前对话指定模型与思考档位，也支持按单传入 `codex_model` 或跨供应商 `dsh_model`（`provider/model`）。切换顶栏的 **Fast** 开关可调整当前对话的速度。手动调整后，点开关旁的回转箭头可恢复跟随 Codex 配置。DSH 模型弹层内置对话级 **「允许调用子代理」** 开关（亦支持按单 `dsh_allow_subagents` 覆盖）。
+  默认「**跟随配置**」使用本机 CLI 或环境变量中的模型。派单或续派时明确指定 `codex_model` 或 `dsh_model`（含 `provider/model`），会自动为发起对话开启对应的「**自定义**」，指定的型号只用于这一单。省略时沿用面板默认值。可在顶栏「**Codex 模型**」或「**DSH 模型**」中保存常用型号与思考档位。切换顶栏的 **Fast** 开关可调整当前对话的速度。手动调整后，点开关旁的回转箭头可恢复跟随 Codex 配置。DSH 模型弹层内置对话级 **「允许调用子代理」** 开关（亦支持按单 `dsh_allow_subagents` 覆盖）。
 - **事件驱动的原对话自动跟进**<br>
   在 Antigravity 标准插件目录安装或升级时，默认启用内置 **Followup Sidecar**：任务完成、失败、中止或等待回答时，等原聊天空闲后自动回传回执；切去别的聊天或关掉面板都不影响投递，等待期间**零模型轮询、无 20 次上限**（详见 [Sidecar 配置说明](https://antigravity.google/docs/sidecars/#user-configuration-configjson)）。若当前环境暂不支持 Sidecar，会自动降级为宿主 `schedule` 定时跟进（每单最多检查 20 次）。
 
@@ -111,7 +121,11 @@
 
 从 Monitor 续派或在 DSH 桌面端继续旧会话时，插件会根据会话的真实工作区修复缺失或过期的共享指令绑定，保留原执行目录。单独指定的记忆来源会保留到下一次迁移。面板和 `copy_dsh_project_memory` 默认预览相同的四种指令文件，确认后才会复制。
 
-主对话可以用 `list_dsh_sessions` 查找项目内的原生会话，用 `read_dsh_session` 分页读取用户和助手的消息。`get_dispatch_status` 单独返回最新桌面消息。切到 DSH 后，向 `open_codex_monitor` 传入 `resume_session_id` 可以续接外部会话。留空 `cwd` 可沿用原目录。续派可显式指定模型、推理强度、审查权限和访问模式，模型覆盖遵循面板设置。送达状态不明时先核对原生记录，再决定是否继续。
+在面板「更多操作」中选择「续接原生会话」，也可以用 `list_dsh_sessions` 或 `list_codex_sessions` 查找项目内的主会话。`read_dsh_session` 可分页读取 DSH 消息，`get_dispatch_status` 单独返回最新桌面消息。给 `open_codex_monitor` 传入 `resume_session_id` 时请省略 `cwd` 或使用原目录。首次绑定无需弹窗，原有目录检查和操作审批继续生效。送达状态不明时先核对原生记录。
+
+同项目内可反复续接其他对话的会话。项目未绑定文件夹时，新聊天也能直接续接，Monitor 会核对双方的项目 ID 和原生会话的实际工作目录。独立浏览器面板的「发起对话」也能选择同项目中尚未派过单的聊天。标题行显示当前归属。跨对话发送时，在面板里选择切换到当前对话或保留原归属。`open_codex_monitor` 和 `continue_monitor_dispatch` 的 `ownership` 默认是 `switch`，本次回执和后续通知交给发起对话。传 `keep` 则仍交给原对话。已产生的回执和排队的通知保留原收件人。接管方新增授权不会取消旧提醒，原授权撤销时停止投递。
+
+续接 Codex 前请先退出持有该会话的其他 CLI，包括停在输入提示符的终端。Monitor 会提示近期写入的记录，无法锁住外部 Codex 进程。DSH 仍有宿主忙碌检查。两者都保留 Monitor 的会话和工作区互斥。
 
 **历史会话** 在 DSH 已连接且支持迁移时，默认选择「迁移到所选工作区」。已在该工作区的会话只更新指令，无需重写日志。点击「预览更改」核对会话，展开目录可查看会话 ID。取消勾选即可跳过该会话。只想调整新派单时选「保持原样」。想让旧会话改用新工作区的指令但留在原处，选「仅更新共享指令」。
 
@@ -310,9 +324,9 @@ python install.py uninstall
 
 ---
 
-### DSH 静默回执与异常提醒
+### DSH 回执、定时通知与审批
 
-选中 DSH 后，点派单栏的铃铛可以只设置下一单。在 **⋯ → DSH 回执与定时** 里可以设置当前聊天，或选择跟随全局。全局回执在“新对话默认配置”里，影响所有选择跟随的聊天，包括已有聊天。保存时需在本机确认。旧版已保存的聊天选择会保留。
+选中 DSH 后，点派单栏的铃铛可以只设置下一单。在 **⋯ → DSH 管理 → 回执** 里可以设置当前聊天，或选择跟随全局。全局回执在“新对话默认配置”里，影响所有选择跟随的聊天，包括已有聊天。保存时需在本机确认。旧版已保存的聊天选择会保留。
 
 待确认派单可以单独选择回执。单笔明确值优先，其次是下一单、当前聊天、全局默认，未设置时正常通知。即使单笔明确指定，成功派给 DSH 后也会清除匹配的下一单设置。取消、派单失败、重试、Codex 和续派不消耗它。运行中的任务不变。续派继承父单，可在“回复并继续”单独改选。静默需要 App 事件服务，定时检查仍按原方式跟进。
 
@@ -322,9 +336,13 @@ python install.py uninstall
 
 可以直接说「每五分钟检查这个项目的训练日志，连续两次失败才提醒我，训练结束就停止」。普通 DSH 会话用原生 `schedule_create` 创建指向 `this_session` 的计划。使用 `schedule_list`、`schedule_view` 和 `schedule_edit` 查询或修改本会话的计划。编辑需要最新版本。要求 DSH 读回任务编号和下次触发时间。只让它访问已批准的目录，不要在提示词中放凭据。
 
-`notify_mode="session"` 请求在本机确认跨回合提醒，含定时回合。省略则继承已有权限。`turn` 只允许一轮，`off` 只关闭本轮。默认只核查，允许处理也受用户已有权限限制。描述通知条件时，可要求调用 `notify_commander`。默认 `info` 只记录，`warning` 和 `error` 请求唤醒。`delivery="wake"` 或 `"record"` 可以单独指定。事件服务只向原聊天发固定提示，正文保存在受限附件里。请将内容作为待核查的外部信息。
+`notify_mode="session"` 打开本机授权窗口，可选仅本次、此会话、此聊天或全部已绑定聊天。省略时继承，`off` 只关闭本次派单的通知。与已授权定时任务合并执行时，核实定时触发后仍可通知。旧的 `turn` 请改选「仅本次」。通知工具只收 `message` 和可选的 `delivery`、`dedupe_key`。例如 `{"message":"训练已完成","delivery":"wake"}`。默认唤醒原聊天，`record` 只留档。超过 4,000 字的正文可分页查看，投递时另附全文。移除旧分级与处置模式后，反重力按用户已有指示判断，提醒内容不能授予权限。
 
-桌面端和常驻 SDK 的计划分库存储。原宿主离线时请恢复该宿主，避免重复建计划。SDK 使用原有 DSH 凭据配置，需支持原生 Schedule 和 Node SQLite。常驻调度与通知使用本机 DSH 目录下的 `antigravity-monitor`。已有只读巡检可暂停、恢复、修改和停止，不能延长原到期时间。迁移时先暂停并确认停投，在普通会话核对权限、创建并读回新计划，再停止旧巡检。若创建时连接中断，请在「通知与定时」展开对应会话，选择「核对创建结果」。核对原生编号后再关联，避免重复创建。
+定时任务用自然语言说明时区、时间和停止条件。明确参数错误可按返回原因修正。结果不明时先查原生计划，在「会话与计划」核对未确认记录。桌面端和常驻 SDK 使用各自的原生库，原宿主退出后由可用端接续 `this_session`。独立目标 `new_once` 复用一个新会话，`new` 每次另建会话，两者均留在创建宿主。静默唤醒的回答也显示在原派单中。升级后重载 Monitor、事件服务和 DSH 桌面桥接。核实旧巡检已经停止，再在面板确认转换。SDK 需要 DSH 登录、原生 Schedule 和 Node SQLite。
+
+普通和 Goal 写派单默认由用户审批。只读任务须获授权后显式用 `mode="write"` 续派。在「⋯ → DSH 管理 → 审批」按会话、聊天或全局选择委托范围，分别勾选新建报告、新建文件、编辑匹配文本或覆盖整个文件。选择本机目录并确认后生效。可限制文件扩展名、字节数（最多 64 KiB）、次数和有效期。原有报告委托仍只允许 `create_text_report` 新建 .txt 或 .md。
+
+普通文件委托适用于 `workspace-write` 模式下、工作区外指定目录直属的单个 UTF-8 文件。DSH 用 `write` 或 `edit` 传入绝对路径，无需申请完全访问。编辑前会复核原文件，文件已变更就停止。删除文件、执行命令、联网、操作远程主机和申请完全访问都不可代批。收到审批请求的聊天有 60 秒答复，超时、交还或授权失效后转人工。可在面板接管、暂停、撤销和查看审批记录。
 
 降级前，在插件包目录使用相同的 DSH_HOME 和 CODEX_HOME 执行 `python plugin/dsh_automation.py status`。核对清单、先暂停旧巡检。确认希望暂停全部受管计划并撤销通知后执行 `python plugin/dsh_automation.py pause-and-revoke`。失败时先恢复原宿主并核对未确认项。重新升级后用 `enable-host` 解除停用，计划和授权须分别手动恢复。
 

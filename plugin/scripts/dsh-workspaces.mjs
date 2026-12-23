@@ -24,6 +24,25 @@ async function saveOrigin(origin, record) {
   } finally { await unlink(tmp).catch(()=>{}); }
 }
 
+// Headless work happens in a different process. The desktop can retain
+// a cached blank list projection from before the first persisted turn.
+async function currentSummary(ctx, summary) {
+  if (!summary?.blank || summary.running || summary.agentAvailable) return summary;
+  const query = ctx.get?.('sessionQuery');
+  if (!query?.observeSession) return summary;
+  const obs = await query.observeSession(summary.sessionId);
+  try {
+    if (obs.source !== 'prepared' || obs.header.id !== summary.sessionId ||
+        obs.inheritedEventCount || ['subagent','side'].includes(obs.header.origin)) return summary;
+    // Same blankness boundary as DSH SessionQuery. Synthesized repair
+    // events from the observation must never turn a blank session live.
+    const started = obs.events.some((e,i) => i < obs.persistedEventCount && e.type === 'turn/start');
+    return started ? { ...summary, blank:false, cwd:obs.header.cwd || summary.cwd } : summary;
+  } finally {
+    obs[Symbol.dispose]?.();
+  }
+}
+
 async function drain(ctx, pending, failures, changed) {
   const names = await readdir(pending).catch(error => {
     if (error.code === 'ENOENT') return [];
@@ -72,7 +91,7 @@ async function drain(ctx, pending, failures, changed) {
       // The desktop tree joins workspace members with its own in-memory session list.
       // Headless dispatches run in another process and do not emit the desktop's session-added event.
       summaries ??= (await ctx.sessionController.list({}, new AbortController().signal)).items;
-      const summary = summaries.find(item => item.sessionId === session);
+      const summary = await currentSummary(ctx, summaries.find(item => item.sessionId === session));
       if (!summary || summary.blank) throw new Error('Waiting for the DSH session list');
       const registry = ctx.workspaceRegistry;
       let saved = {};
@@ -85,6 +104,7 @@ async function drain(ctx, pending, failures, changed) {
       const workspace = current || await registry.create(path, req.group === 'project' ? basename(path) : title);
       if (!current && workspace.title === title) await rememberTitle(pending, workspace);
       if (!workspace.sessionIds.includes(session)) await workspace.attachSession(session);
+      if (!workspace.sessionIds.includes(session)) throw new Error('DSH workspace membership not confirmed');
       const target = workspace.id;
       const automatic = req.resume && saved.target ? saved.automatic : req.automatic;
       await saveOrigin(origin, {target,imported,native:true,automatic,group:req.group === 'existing' ? 'existing' : 'project',

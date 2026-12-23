@@ -66,7 +66,7 @@ export function goalTools(t: RecordTurn, esc: Props['escape']) {
       : ['paused', 'blocked', 'interrupted'].includes(g.phase) && t.can_continue
         ? `<button data-goal-action="resume">${tr('恢复目标')}</button>`
         : '';
-  return `<div class="goal-tools" data-tools-id="${esc(t.dispatch_id)}"><span class="goal-label">${tr('长期目标')} · ${esc(phase[g.phase] || g.phase)} · ${esc(g.rounds)} / ${esc(g.limit)} ${tr('轮')}</span>${controls}</div>`;
+  return `<div class="goal-tools" data-tools-id="${esc(t.dispatch_id)}"><span class="goal-label">${tr('长期目标')}${tr('：')}${esc(phase[g.phase] || g.phase)}${tr('（{0}）',esc(g.rounds)+' / '+esc(g.limit)+' '+tr('轮'))}</span>${controls}</div>`;
 }
 
 async function copy(value: string) {

@@ -2,8 +2,9 @@ import {
   App,
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
+import { bindApprovals } from './approvals';
 import { openInspection, renderInspection, type Inspection } from './inspection';
-import { bindPicker, positionPicker, togglePicker } from './picker';
+import { bindPicker, positionPicker, togglePicker, syncSelects } from './picker';
 import { wireDeckSize } from './deck-size';
 import { wireTaskTools, goalTools, type DshOptions, type Goal } from './task-tools';
 import { bindShell, language, tr, type Language } from './language';
@@ -35,8 +36,12 @@ type QuestionReceipt = QuestionAddress & {reply_id: string; delivery_state: stri
   child_dispatch_id?: string; error_message?: string; updated_ms?: number};
 type QuestionItem = {id?: string; header?: string; title?: string; question?: string; approval_label_lines?: number[]; multi_select?: boolean;
   multiSelect?: boolean; options?: {label: string; description?: string}[]};
-type PendingQuestion = {detail_revision?: string; question_id: string; attempt_id: string; revision: number; kind: string; source: string;
+type PendingQuestion = {native?:{policy:string; sandbox:string; expires:number; delegated_until?:number}; detail_revision?: string; question_id: string; attempt_id: string; revision: number; kind: string; source: string;
   reply_route: string; notification_state: string; questions: QuestionItem[]; latest_reply?: QuestionReceipt};
+type DshEntry = {seq:number; prompt?:string; reply?:string; status:string; source?:string; time?:number;
+  host?:string; scheduled?:boolean; plan_count?:number; truncated?:boolean; has_earlier?:boolean};
+type NativePage = {entry:DshEntry; text:string; start:number; length:number; next:number|null;
+  previous_seq:number|null; next_seq:number|null};
 type Turn = {
   pending_questions?: PendingQuestion[];
   question_replies?: QuestionReceipt[];
@@ -60,6 +65,9 @@ type Turn = {
   parent_dispatch_id?: string | null;
   origin?: 'agent' | 'panel';
   can_continue?: boolean;
+  session_owner?: string;
+  owner_revision?: number;
+  latest_parent?: string;
   continue_revision?: string;
   started_ms: number | null;
   started_fmt: string;
@@ -89,11 +97,17 @@ type Turn = {
   compact_action?: {state: 'idle' | 'queued' | 'running' | 'completed' | 'failed'; turn_id: string; error?: string};
   dsh_context?: {used?:number; window?:number; updated_ms?:number; compactions?:number; compacting?:boolean; estimated?:boolean};
   omitted_dsh_external?:number;
-  dsh_external?: Array<{seq:number;prompt:string;reply:string;status:string}>;
+  dsh_external?: DshEntry[];
+  dsh_history?:string;
+  dsh_earlier?:boolean;
+  dsh_sync_issue?:string;
+  dsh_synced_ms?:number;
+  dsh_scheduled?:boolean;
   dsh_permission?:string;
+  dsh_approval_policy?:string;
   dsh_agent?:string;
   dsh_delivery?:string;
-  dsh_observed?:{status:string;reply:string};
+  dsh_observed?:DshEntry;
   transport_kind?:string;
   codex_context?: {used?: number; window?: number; updated_ms?: number; compacting?: boolean; compactions?: number};
 };
@@ -130,6 +144,7 @@ type DashboardState = {
   history_query?: string;
   history_session_ids?: string[];
   history_keys?: [string, string, string][];
+  chat_tokens?: Record<string,string>;
   write_sandbox?: string;
   configured_fast?: boolean | null;
   dsh_inspection?: Inspection;
@@ -177,7 +192,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 const isWebMode = window.parent === window;
 let demoMode = false;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.10' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.11' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -437,9 +452,12 @@ function filePathLabel(file: FileSummary, cwd: string): string {
 
 function latestTaskActivity(s: Session): {text: string; waiting?: boolean} {
   const t = s.turns.at(-1);
+  const latest = t?.dsh_external?.at(-1);
+  if (latest) return {text:[nativeTitle(latest), cleanActivityLine(latest.reply)].filter(Boolean).join(tr('：')),
+    waiting:latest.status==='running'};
   const events = t?.events || [];
   const commands = t?.cmd_count ?? events.filter(e => e.kind === 'command').length;
-  if (s.status === 'aborted') return {text: tr("任务已中止") + (commands ? tr(" · 共执行 {0} 条命令", commands) : '')};
+  if (s.status === 'aborted') return {text: tr("任务已中止") + (commands ? tr("，共执行 {0} 条命令", commands) : '')};
   if (s.status === 'completed' || s.status === 'failed') {
     const final = cleanActivityLine(t?.final_message);
     if (final) return {text: final};
@@ -448,7 +466,7 @@ function latestTaskActivity(s: Session): {text: string; waiting?: boolean} {
       return {text: failed ? commandActivity(failed) : tr("执行失败，点击查看日志")};
     }
     const counts = [commands && tr("共执行 {0} 条命令", commands), t?.files?.length && tr("涉及 {0} 个文件", t.files.length)];
-    return {text: counts.filter(Boolean).join(' · ') || tr("已完成")};
+    return {text: counts.filter(Boolean).join(tr('，')) || tr("已完成")};
   }
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i];
@@ -478,7 +496,7 @@ function taskTitle(session: Session): string {
 function conversationRow(session: Session, list: string, selectButton: string): string {
   if (!session.dispatch_ids?.length) return selectButton;
   return `<div class="conversation-row">${selectButton}<button type="button" class="conversation-more"
-    data-more-session="${esc(session.session_id)}" data-row="${esc(rowKey(session))}" data-list="${list}" aria-label="${tr("{0} · 更多操作", esc(taskTitle(session)))}"
+    data-more-session="${esc(session.session_id)}" data-row="${esc(rowKey(session))}" data-list="${list}" aria-label="${tr("{0}的更多操作", esc(taskTitle(session)))}"
     aria-haspopup="menu" aria-controls="conversation-menu" aria-expanded="false" title="${tr("更多操作")}">
     <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="3" r="1.35"/><circle cx="8" cy="8" r="1.35"/><circle cx="8" cy="13" r="1.35"/></svg></button></div>`;
 }
@@ -506,7 +524,7 @@ function sessionMeta(session: Session): string {
     let width = 4;
     const id = session.session_id;
     while (width < id.length && ties.some(s => s !== session && s.session_id.slice(-width) === id.slice(-width))) width++;
-    suffix = ' · ID ' + id.slice(-width);
+    suffix = tr('（ID {0}）',id.slice(-width));
   }
   let time = '—';
   if (started != null) {
@@ -518,12 +536,12 @@ function sessionMeta(session: Session): string {
   }
   const last = session.turns.at(-1);
   const model = last ? turnModel(last) : session.model || '';
-  const rounds = tr('{0} 轮', session.turns.length) + (session.direction === 'local_codex' ? tr(" · 独立 Codex") : '');
-  const modelHtml = model ? '<span class="model"><span class="long-model"> · ' + esc(model)
-    + '</span><span class="short-model"> · ' + esc(model.replace(/^DeepSeek-/, 'DS-')) + '</span></span>' : '';
+  const rounds = tr('{0} 轮', session.turns.length) + (session.direction === 'local_codex' ? tr("（独立 Codex）") : '');
+  const modelHtml = model ? '<span class="model"><span class="long-model">' + tr("，") + esc(model)
+    + '</span><span class="short-model">' + tr("，") + esc(model.replace(/^DeepSeek-/, 'DS-')) + '</span></span>' : '';
   return '<span class="session-fields' + (suffix ? ' same-second' : '') + '" title="'
-    + esc([time + suffix, model, rounds].filter(Boolean).join(' · ')) + '"><span class="when">'
-    + esc(time + suffix) + '</span>' + modelHtml + '<span class="rounds"> · ' + rounds + '</span></span>';
+    + esc([time + suffix, model, rounds].filter(Boolean).join(tr('，'))) + '"><span class="when">'
+    + esc(time + suffix) + '</span>' + modelHtml + '<span class="rounds">' + tr("，") + rounds + '</span></span>';
 }
 
 function speedHint(speed: CodexSpeed, enabled: boolean): string {
@@ -563,7 +581,7 @@ function freezeClocks(frozen: boolean): void {
 function updateQuietTimes(): void {
   document.querySelectorAll<HTMLElement>('.quiet-time').forEach((el) => {
     const seconds = (displayTime() - Number(el.dataset.since)) / 1000;
-    el.textContent = seconds >= 15 ? ' · ' + (el.dataset.first === 'true' ? tr("已等待 ") : tr("距上次更新 ")) + fmtDur(seconds) : '';
+    el.textContent = seconds >= 15 ? tr('，') + (el.dataset.first === 'true' ? tr("已等待 ") : tr("距上次更新 ")) + fmtDur(seconds) : '';
   });
 }
 
@@ -574,7 +592,7 @@ function runLabel(model: string | undefined, effort: string | undefined, status:
   const name = knownModel ? model : waiting ? tr("模型待确认") : tr("模型未记录");
   const level = effort ? effort.replace(/^./, c => c.toUpperCase()) : waiting ? tr("强度待确认") : tr("强度未记录");
   const bolt = fast ? '<span class="run-fast" role="img" aria-label="Codex Fast" title="Codex Fast"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="m9.8 1-7 8.4h4.5l-1.1 5.7 7.1-9H8.9z"/></svg></span>' : '';
-  return `<span class="model-tag" title="${esc(name)} · ${esc(level)}">${esc(name)} · ${esc(level)}${bolt}</span>`;
+  return `<span class="model-tag" title="${esc(name)}${tr("（{0}）",esc(level))}">${esc(name)}${tr("（{0}）",esc(level))}${bolt}</span>`;
 }
 
 function relPath(full: string, cwd: string): string {
@@ -1113,7 +1131,7 @@ function renderContext(turn?: Turn, executor?: Executor): void {
   if (compactions) meta.push(tr("本轮压缩 {0} 次", compactions));
   if (updated_ms && !compacting) meta.push(tr("更新于 {0}", new Date(updated_ms).toLocaleTimeString(
     language === 'en' ? 'en-US' : 'zh-CN', {hour12:false})));
-  bar.querySelector('.ctx-meta')!.textContent = meta.join(' · ');
+  bar.querySelector('.ctx-meta')!.textContent = meta.join(tr('，'));
   const info = bar.querySelector<HTMLElement>('.ctx-info')!;
   const error = compactError || action?.error;
   info.classList.toggle('ctx-error', !!error && !confirming);
@@ -1151,7 +1169,7 @@ function renderContext(turn?: Turn, executor?: Executor): void {
 
 function usageSummary(tokens: TokenStats): string {
   const percent = typeof tokens.input === 'number' && tokens.input > 0 && typeof tokens.cached === 'number'
-    ? tr(" · 缓存 ") + Math.round(tokens.cached / tokens.input * 100) + '%' : '';
+    ? tr("，缓存占比 ") + Math.round(tokens.cached / tokens.input * 100) + '%' : '';
   return fmtCompactTok(tokens.total) + ' tokens' + percent;
 }
 
@@ -1161,12 +1179,12 @@ function usageDetails(tokens: TokenStats | null, sessionTotal: number | undefine
   let summary: string;
   if (tokens && typeof tokens.total === 'number') {
     const scope = {request: tr("最近一次调用"), turn: tr("本轮合计"), session: tr("会话累计")}[tokens.scope!] || tr("已记录用量");
-    summary = scope + ' · ' + usageSummary(tokens);
+    summary = scope + ' ' + usageSummary(tokens);
     counts.push([tr("总计"), tokens.total], [tr("输入"), tokens.input], [tr("其中缓存命中"), tokens.cached],
       [tr("输出"), tokens.output], [tr("其中推理"), tokens.reasoning]);
     if (sessionTotal && tokens.scope !== 'session') counts.push([tr("会话累计"), sessionTotal]);
   } else {
-    summary = tr("会话累计 · ") + fmtCompactTok(sessionTotal!) + ' tokens';
+    summary = tr("会话累计 ") + fmtCompactTok(sessionTotal!) + ' tokens';
     counts.push([tr("会话累计"), sessionTotal]);
   }
   const values = counts.filter(([, n]) => typeof n === 'number').map(([name, n]) =>
@@ -1303,7 +1321,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const note = document.getElementById('choice-model');
   if (note) {
     note.hidden = !requested;
-    note.textContent = requested ? tr("本单指定 Codex 模型 · ") + requested : '';
+    note.textContent = requested ? tr("本次指定的 Codex 模型：") + requested : '';
   }
   document.documentElement.setAttribute('data-route', route || 'neutral');
   const brand = document.getElementById('brand-executor');
@@ -1371,7 +1389,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     btn.disabled = !bound || choiceBusy || state.executors?.codex.available === false;
     btn.setAttribute('data-speed-unknown', String(unknown));
     btn.setAttribute('aria-checked', String(enabled));
-    btn.title = `Codex Fast · ${unknown ? tr("待确认") : enabled ? tr("开") : tr("关")}${tr('（{0}）', speedDescription)}`;
+    btn.title = `Codex Fast${tr('：')}${unknown ? tr("待确认") : enabled ? tr("开") : tr("关")}${tr('（{0}）', speedDescription)}`;
   });
   document.querySelectorAll<HTMLButtonElement>('[data-reset-speed]').forEach((btn) => {
     btn.hidden = !showCodexSpeed || fast === 'inherit';
@@ -1385,10 +1403,17 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   }
   const owner = state.conversation_id;
   const inspectOwner = app && !demoMode && bound && !allHistory && owner && (!hostConversation || hostConversation === owner) ? owner : '';
+  bindApprovals(inspectOwner,language==='en',async (data)=>{
+    if (!app || !owner || state.conversation_id!==owner || allHistory || (hostConversation && hostConversation!==owner)) throw Error();
+    const result=await app.callServerTool({name:'control_dsh_approvals',arguments:{conversation_id:owner,data}},{timeout:380000});
+    if(result.isError)throw Error(String(result.structuredContent?.error||''));
+    if(data.action!=='inspect'){lastFingerprint='';void pollNow()}
+    return result.structuredContent;
+  });
   renderInspection(inspectOwner, inspectOwner ? state.dsh_inspection : undefined, language === 'en', async (action,id,revision,data) => {
     if (!app || !owner || state.conversation_id !== owner || allHistory || (hostConversation && hostConversation!==owner)) throw Error();
     const result = await app.callServerTool({name:'control_dsh_watch', arguments:{
-      conversation_id:owner, watch_id:id, watch_revision:revision, action,data,
+      conversation_id:owner, revision, action,data,
     }}, {timeout:260000});
     if(action!=='inspect'){lastFingerprint='';void pollNow()}
     const reply=result.structuredContent as any;
@@ -1417,7 +1442,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     nextReceipt.disabled = choiceBusy;
     nextReceipt.dataset.silent = String(silent);
     nextReceipt.querySelector('span')!.textContent = language==='en' ? (silent?'Silent':'Receipts') : (silent?'静默':'回执');
-    nextReceipt.title = (language==='en'?'Next DSH receipt · ':'下一单 DSH 回执 · ')+(silent?silentLabel:normalLabel);
+    nextReceipt.title = (language==='en'?'Next DSH task: ':'下一笔 DSH 任务的回执方式：')+(silent?silentLabel:normalLabel);
     nextReceipt.setAttribute('aria-label',nextReceipt.title);
     nextReceipt.onclick = () => openInspection(0,'',nextReceipt,true);
   }
@@ -1428,8 +1453,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     document.getElementById('pending-receipt')!.hidden = !visible;
     const timer = pending?.followup_mode==='timer';
     const needsEvents = timer && pref?.next_policy==='silent';
-    picker.options[0].textContent = (language==='en'?'Inherit · ':'继承 · ')+
-      (silent && (!timer || needsEvents) ? silentLabel : normalLabel);
+    picker.options[0].textContent = tr('沿用当前设置（{0}）', silent && (!timer || needsEvents) ? silentLabel : normalLabel);
     picker.querySelector<HTMLOptionElement>('option[value=silent]')!.disabled = timer;
     picker.value = pending?.receipt_policy || pendingReceipt?.value || '';
     picker.disabled = !visible || choiceBusy || !!sendingTo || verifying || !!pending?.receipt_policy;
@@ -1437,12 +1461,13 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
       if (owner && pending) pendingReceipt = {owner,id:pending.dispatch_id,value:picker.value};
       render();
     };
+    syncSelects(picker.parentElement!);
     const hint = document.getElementById('pending-receipt-hint')!;
     hint.hidden = !visible || !(pref?.next_policy && picker.value || pending?.receipt_policy || timer && silent);
     hint.textContent = timer && silent && !picker.value ? (needsEvents ?
-      (language==='en'?'Silent needs App events. Choose Normal for this task to continue.':'静默需要 App 事件。请选择本单正常通知后继续。') :
+      (language==='en'?'Silent needs App events. Choose Normal for this task to continue.':'静默完成需要应用内事件通知。请为这笔任务选择「正常通知」后继续。') :
       (language==='en'?'Timer follow-up keeps normal delivery.':'定时检查仍按正常方式跟进。')) : pref?.next_policy ?
-      (language==='en'?'This choice overrides and consumes the next DSH setting.':'本单指定优先，派给 DSH 后清除下一单设置。') :
+      (language==='en'?'This choice overrides and consumes the next DSH setting.':'这次选择会覆盖「下一单」的回执设置，派单后该设置会自动清除。') :
       (language==='en'?'Receipt specified by this dispatch.':'派单已指定回执方式。');
   }
   (document.getElementById('cancel-pending') as HTMLButtonElement).disabled = !waiting || choiceBusy || !!sendingTo || verifying;
@@ -1451,7 +1476,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   reopen.hidden = !waiting || show || !!sendingTo || verifying;
   document.getElementById('choice-summary')!.textContent = pending?.prompt || '';
   const choiceFollowup = document.getElementById('choice-followup');
-  if (choiceFollowup) choiceFollowup.textContent = pending?.followup_mode ? tr("本单跟进 · {0}", followupLabel(pending.followup_mode)) : '';
+  if (choiceFollowup) choiceFollowup.textContent = pending?.followup_mode ? tr("本次跟进方式：{0}", followupLabel(pending.followup_mode)) : '';
   const workspaceHint = document.getElementById('choice-worktree');
   if (workspaceHint) {
     workspaceHint.hidden = pending?.mode !== 'write';
@@ -1474,13 +1499,18 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     if (btn.dataset.routePick) btn.setAttribute('aria-label', destination);
   });
   const missing = bound && state.executors ? Object.values(state.executors).filter(e => !e.available) : [];
-  const reason = missing.length === 2 ? missing.map(e => e.reason).filter(Boolean).join(' · ') : '';
+  const reason = missing.length === 2 ? missing.map(e => e.reason).filter(Boolean).join(' ') : '';
   const detect = document.getElementById('menu-detect');
   if (detect) detect.hidden = !bound || demoMode;
+  const nativeEntry = document.getElementById('native-entry');
+  if (nativeEntry) {
+    nativeEntry.hidden = demoMode || !hostConversation && !chatsForPanel().length;
+    nativeEntry.querySelector('span')!.textContent = language==='en' ? 'Resume a native session' : '续接原生会话';
+  }
   const exportChat = document.getElementById('menu-export-all');
   if (exportChat) exportChat.hidden = !bound || demoMode || !state.conversation_id;
   const progress = sendingTo ? tr("正在派给 {0}…", executorLabel(sendingTo)) : verifying ? tr("正在确认待派任务…") : choiceBusy ? tr("正在保存…") : choiceError;
-  const message = [progress, reason].filter(Boolean).join(' · ');
+  const message = [progress, reason].filter(Boolean).join(' ');
   document.getElementById('choice-notice')!.textContent = message;
   const routeNotice = document.getElementById('route-notice')!;
   routeNotice.hidden = show || !message;
@@ -1496,7 +1526,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   }
   const mixed = document.getElementById('mixed-route')!;
   mixed.hidden = !route || !executor || route === executor;
-  mixed.textContent = mixed.hidden ? '' : multitask ? tr("正在查看 {0} · 下次派发给 {1}", executorLabel(executor), executorLabel(route)) : tr("下一个派发任务给 {0} · {1}", executorLabel(route), status === 'running'
+  mixed.textContent = mixed.hidden ? '' : multitask ? tr("正在查看 {0} 的任务，下次派发给 {1}", executorLabel(executor), executorLabel(route)) : tr("{1}，下一笔任务将发给 {0}", executorLabel(route), status === 'running'
     ? tr("当前由 {0} 执行", executorLabel(executor)) : tr("正在查看 {0} 历史任务", executorLabel(executor)));
 }
 
@@ -1640,7 +1670,7 @@ function renderQuestionNotices(): void {
   if (!bar) return;
   const notices = state.pending_questions || [];
   const html = notices.map(n => `<button type="button" data-sid="${esc(n.session_id)}" data-target-question="${esc(questionKey(n))}">
-    <strong>${tr("{0} 等你回复", executorLabel(n.executor))}</strong> · ${esc(n.task_title)}<small>${esc(n.source === "codex_approval" && n.header ? tr(n.header) : n.header || n.question)}</small></button>`).join('');
+    <strong>${tr("{0} 等你回复", executorLabel(n.executor))}</strong>${tr('：')}${esc(n.task_title)}<small>${esc(n.source === "codex_approval" && n.header ? tr(n.header) : n.header || n.question)}</small></button>`).join('');
   if (html !== noticeHtml) bar.innerHTML = noticeHtml = html;
   bar.hidden = !notices.length;
 }
@@ -1778,10 +1808,13 @@ function questionCards(turn: Turn, owned: boolean): string {
         data-choice="${j}" aria-pressed="false"><strong>${esc(approval ? tr(option.label) : option.label)}</strong>${option.description ? `<small>${esc(option.description)}</small>` : ''}</button>`).join('');
       return `<fieldset data-item="${i}"><legend>${item.header && item.header !== title ? `<small>${esc(approval ? tr(item.header) : item.header)}</small>` : ''}${esc(title)}</legend>
         <div class="question-options">${options}</div>
-        <textarea rows="2" data-editor="${esc(key)}:${i}" aria-label="${tr("{0} · 自由输入", esc(title))}" placeholder="${q?.kind === 'approval' ? tr("可输入上方审批选项…") : tr("自由输入…")}"></textarea></fieldset>`;
+        <textarea rows="2" data-editor="${esc(key)}:${i}" aria-label="${tr("{0}，自由输入", esc(title))}" placeholder="${q?.kind === 'approval' ? tr("可输入上方审批选项…") : tr("自由输入…")}"></textarea></fieldset>`;
     }).join('');
-    cards.push(`<form class="reply-compose question-card" tabindex="-1" data-question="${esc(key)}"
-      data-open="${!!open && owned}">${questions}
+    const native=q?.kind==='approval'&&q.source==='dsh_question'?q.native:null;
+    const by=native?.delegated_until&&native.delegated_until>Date.now()?'Antigravity':language==='en'?'You':'本人';
+    cards.push(`<form class="reply-compose question-card" ${native?'data-native-approval':''} tabindex="-1" data-question="${esc(key)}"
+      data-open="${!!open && owned}">
+      ${native?`<small data-countdown="${Number(native.expires)}">${language==='en'?'Reviewer: ':'审批人：'}${by}${language==='en'?', sandbox: ':'，沙箱：'}${esc(native.sandbox)}${language==='en'?', policy: ':'，审批策略：'}${esc(native.policy)}${language==='en'?', ':'，'}<span></span></small>`:''}${questions}
       ${open && q?.reply_route === 'continue_session' ? `<small class="question-route">${tr("本轮已结束，回复将在原会话继续。")}</small>` : ''}
       <div class="reply-actions"><small class="notification">${open ? (q?.notification_state === 'notified' ? tr("已提醒原对话") : tr("面板已提醒，等待原对话同步")) : ''}</small>
         <button type="submit">${tr("回复本次提问")}</button></div>
@@ -1789,6 +1822,14 @@ function questionCards(turn: Turn, owned: boolean): string {
   }
   const omitted = turn.omitted_question_replies || 0;
   return (omitted ? `<p class="question-reply-note">${tr("另有 {0} 条较早的回复", esc(omitted))}</p>` : '') + cards.join('');
+}
+
+function refreshApprovalClocks(){
+  for(const node of document.querySelectorAll<HTMLElement>('[data-countdown]')){
+    const seconds=Math.max(0,Math.ceil((Number(node.dataset.countdown)-Date.now())/1000));
+    node.querySelector('span')!.textContent=language==='en'?seconds+' s left':'剩余 '+seconds+' 秒';
+    if(!seconds)node.closest('form')?.querySelectorAll<HTMLButtonElement>('button').forEach(b=>b.disabled=true);
+  }
 }
 
 function syncQuestion(form: HTMLFormElement): void {
@@ -1845,7 +1886,7 @@ function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now
     return count ? [count + ' ' + tr(label)] : [];
   });
   if (cohort.length >= 3) counts.unshift(tr("共 {0} 笔", cohort.length));
-  if (summary) summary.textContent = counts.join(' · ');
+  if (summary) summary.textContent = counts.join(tr('，'));
 
   const existing = new Map([...list.children].map(el => [(el as HTMLElement).dataset.row, el as HTMLButtonElement]));
   const featured = cohort.find(s=>s.status==='running' && rowKey(s)===selectedKey)
@@ -1917,7 +1958,7 @@ function turnText(sessionId: string, turn: Turn, field: TextField) {
   const saved = expandedTurnTexts.get(key);
   if (saved?.text !== undefined) return {text:saved.text, button:''};
   const name = field === 'prompt' ? tr("派单内容") : tr("答复");
-  const label = saved?.loading ? tr("正在加载完整") + name + '…' : saved?.error ? tr("加载失败，点击重试") : tr("仅显示部分内容 · 查看完整") + name;
+  const label = saved?.loading ? tr("正在加载完整") + name + '…' : saved?.error ? tr("加载失败，点击重试") : tr("内容未显示完整，点击查看全部") + name;
   const button = `<button type="button" class="older-events" data-text-field="${field}" data-turn="${esc(turn.turn_id)}"${saved?.loading ? ' disabled' : ''}>${label}</button>`;
   return {text:turn[field], button};
 }
@@ -2133,7 +2174,10 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     return;
   }
   const sameTask = !!sess && rowKey(sess) === previousSid;
-  if (!sameTask) expandedTurnTexts.clear();
+  if (!sameTask) { expandedTurnTexts.clear(); nativeHistory.clear(); }
+  if (sess) for (const rev of nativeHistory.keys()) {
+    if (!sess.turns.some(t => t.dsh_history === rev)) nativeHistory.delete(rev);
+  }
   if (!sameTask && previousSid) {
     if (scroller) taskScrollPositions.set(previousSid, prevScrollTop);
     const open = [...feedEl.querySelectorAll<HTMLElement>('details[open][data-key]')].map(el => el.dataset.key!);
@@ -2147,6 +2191,18 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const retainedMeters = new Set<string>();
   const now = displayTime();
   renderMultiTaskDeck(cohort, retainedMeters, now);
+  const currentOwner=ownerLabel(sess?.turns.at(-1));
+  const ownerNode=document.getElementById('session-owner');
+  const singleOwner=document.getElementById('single-owner');
+  if(singleOwner){
+    singleOwner.hidden=!currentOwner || cohort.length>=2;
+    singleOwner.querySelector('strong')!.textContent=language==='en'?'Tasks in this chat':'本对话任务';
+    singleOwner.querySelector('span')!.textContent=singleOwner.title=currentOwner;
+  }
+  if(ownerNode){
+    ownerNode.textContent=ownerNode.title=currentOwner;
+    ownerNode.hidden=!currentOwner;
+  }
 
   if (!sess) {
     renderContext();
@@ -2329,7 +2385,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
         ? `<span class="step-pill st-err">${tr("执行失败")}</span>`
         : t.status === 'aborted'
           ? `<span class="step-pill st-run">${tr("已中止")}</span>`
-          : t.status === 'unverified' ? `<span class="step-pill">${tr("旧任务 · 状态待核实")}</span>` : '';
+          : t.status === 'unverified' ? `<span class="step-pill">${tr("旧任务的状态待核实")}</span>` : '';
       const waitingCall = t.events.some((ev) => ev.kind === 'command' && ev.phase === 'waiting');
       const waitingFirst = executor === 'dsh' && !t.events.length && !t.last_event_ms;
       const progress = finishing ? tr("执行完成") : waitingFirst ? tr("已派出，等待执行记录") : waitingCall ? tr("等待命令结果") : tr("正在执行");
@@ -2351,7 +2407,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       const summaryTag = hasSteps ? 'summary' : 'div';
       const traceSummary = `<${summaryTag} class="trace-summary"${t.status === 'completed' ? ' data-complete' : ''}${turnRail ? ` data-progress-key="${esc(tKey)}:task-progress"` : ''}>
           <span class="trace-icon">${finishing ? '✓' : isRun ? '<span class="spinner"></span>' : '✦'}</span>
-          <span class="trace-label">${summaryBits.join(' · ')}${quiet}</span>
+          <span class="trace-label">${summaryBits.join(tr('，'))}${quiet}</span>
           ${isRun && durHtml ? `<span class="turn-time">${durHtml}</span>` : ''}
           ${turnRail}${t.status === 'completed' ? `<svg class="success-tick" viewBox="0 0 16 16" aria-label="${tr("已完成")}"><path d="m3 8.5 3 3 7-8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>` : ''}${hasSteps ? '<span class="trace-chevron">▾</span>' : ''}
         </${summaryTag}>`;
@@ -2383,7 +2439,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               : failed ? (ev.exit_code != null ? tr("退出 {0}", ev.exit_code) : tr("调用失败")) : ev.exit_code === 0 ? tr("通过") : tr("已返回");
             const open = ev.call_id ? (commandExpansion.get(eKey) ?? pending) : expandedKeys.has(eKey);
             const time = pending && ev.started_ms != null ? ' ' + liveTimer(ev.started_ms)
-              : ev.duration_s != null ? ' · ' + fmtDur(ev.duration_s) : '';
+              : ev.duration_s != null ? tr('（{0}）', fmtDur(ev.duration_s)) : '';
             let commandProgress = '';
             if (ev.is_shell !== false && !failed && ev.phase !== 'interrupted') {
               if (pending && isRun) {
@@ -2471,8 +2527,19 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           <div class="msg-col ${executorOnRight ? 'exec-right-col' : 'codex-col'}">
             ${execSpeaker}
             ${received.dsh_delivery==='unknown'?`<div class="dsh-native">${tr('尚未确认送达，请先核对 DSH 记录，再决定是否继续。')}</div>`:''}
-            ${received.dsh_observed?`<div class="dsh-external"><small>${tr('原生会话')} · ${esc(received.dsh_observed.status)}</small><p>${esc(received.dsh_observed.reply)}</p></div>`:''}
-            ${received.dsh_agent ? `<div class="dsh-native">${esc([received.transport_kind==='dsh_desktop'?tr('DSH 桌面端'):'SDK-Preset',received.dsh_agent,received.dsh_permission].filter(Boolean).join(' · '))}</div>` : ''}
+            ${received.dsh_sync_issue ? '<div class="dsh-native">'+esc([
+              received.dsh_sync_issue==='missing' ? tr('原生历史暂不可用') : tr('正在补同步'),
+              received.dsh_synced_ms ? tr('上次同步 {0}',new Date(received.dsh_synced_ms).toLocaleString(language)):''
+            ].filter(Boolean).join(tr('，')))+'</div>' : ''}
+            ${received.dsh_scheduled ? '<div class="dsh-native">'+tr('含定时唤醒')+'</div>' : ''}
+            ${received.dsh_observed && received.dsh_observed.reply !== received.final_message ?
+              nativeEntry(received, received.dsh_observed, true) : ''}
+            ${received.dsh_agent || received.dsh_approval_policy ? `<div class="dsh-native">${esc([
+              received.transport_kind==='dsh_desktop'?tr('DSH 桌面端'):received.transport_kind==='dsh_headless_bridge'?'Headless':'SDK-Preset',
+              received.dsh_agent && tr('模式：{0}',received.dsh_agent),
+              received.dsh_permission && tr('权限：{0}',received.dsh_permission),
+              received.dsh_approval_policy && tr('审批策略：{0}',received.dsh_approval_policy)
+            ].filter(Boolean).join(tr('，')))}</div>` : ''}
             ${parent && owned && app && received.goal ? goalTools(received, esc) : ''}
 
             <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
@@ -2511,9 +2578,10 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               }
             </div>
           </div>
-        </div>${received.omitted_dsh_external?`<div class="dsh-external"><small>${tr('DSH 桌面端')} · ${received.omitted_dsh_external} ${tr('条消息请在原生会话中查看')}</small></div>`:''}${(received.dsh_external||[]).map(entry=>`<div class="dsh-external"><small>${tr('DSH 桌面端')} · ${entry.status==='running'?tr('执行中'):esc(entry.status)}</small><p>${esc(entry.prompt)}</p><p>${esc(entry.reply)}</p></div>`).join('')}`;
+        </div>${nativeEntries(received)}`;
 
-      const composing = parent && owned && !received.pending_questions?.length && (canContinue(received) ||
+      const canResumeHere = canContinue(received) && received.session_owner !== undefined && !!received.native_session_id;
+      const composing = parent && (owned || canResumeHere) && !received.pending_questions?.length && (canContinue(received) ||
         (received === latest && (received.worker_running || received.status === 'running')) || replyDrafts.has(parent));
       return `<div class="round-pair${finishing ? ' finishing-turn' : ''}" data-executor="${executor}"${received.origin ? ` data-origin="${esc(received.origin)}"` : ''}>${agBubble}${codexBubble}
         ${parent && received.conversation_id ? questionCards(received, !!owned) : ''}
@@ -2521,8 +2589,9 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           <summary><span>${canSteer(received) ? tr("插队补充") : tr("回复并继续")}</span><small></small></summary>
           <form class="reply-compose" data-parent="${esc(parent)}">
           <textarea rows="2" required data-editor="reply:${esc(parent)}" maxlength="1000000" aria-label="${tr("回复本轮")}" placeholder="${tr("写下给执行器的回复…")}"></textarea>
+          ${canResumeHere?chatSelect()+ownershipField(received):''}
           ${executor==='dsh' && app && !allHistory && !demoMode && received.continue_revision && !canSteer(received) &&
-            received.conversation_id===state.conversation_id ? `<label class="receipt-choice">${language==='en'?'Receipt':'本次回执'}
+            received.conversation_id===state.conversation_id && (!received.session_owner || received.session_owner===senderChat()) ? `<label class="receipt-choice">${language==='en'?'Receipt':'本次回执'}
             <select data-receipt><option value="">${language==='en'?'Inherit':'继承父单'}</option><option value="normal">${language==='en'?'Normal':'正常通知'}</option><option value="silent">${language==='en'?'Silent':'静默完成'}</option></select></label>` : ''}
           <div class="reply-actions"><small></small><button type="submit">${tr("回复并继续")}</button></div>
           <p role="alert" hidden></p></form></details>` : ''}</div>`;
@@ -2551,6 +2620,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   lastRoundMarkup = blocks;
   feedEl.querySelectorAll<HTMLFormElement>('form[data-parent]').forEach(form => syncReply(form));
   feedEl.querySelectorAll<HTMLFormElement>('form[data-question]').forEach(syncQuestion);
+  refreshApprovalClocks();
   lastRenderedSid = rowKey(sess);
   if (typeof syncRailVisibility === 'function') syncRailVisibility();
   paintRunningMeters();
@@ -2809,6 +2879,83 @@ function questionTextKey(turn: Turn, question: PendingQuestion) {
   return JSON.stringify([turn.conversation_id, turn.dispatch_id, question.attempt_id, question.question_id, question.detail_revision]);
 }
 
+const nativeHistory = new Map<string,NativePage>();
+function nativeTitle(entry:DshEntry, observed=false) {
+  const origin = observed ? tr('原生回合') : entry.source==='schedule' ? tr('定时唤醒') :
+    entry.source==='user' ? tr('桌面输入') : tr('原生回合');
+  const host = entry.host==='desktop' ? tr('DSH 桌面端') : entry.host==='sdk' ? tr('常驻 SDK') : '';
+  const status = entry.status==='running' ? tr('执行中') : entry.status==='completed' ? tr('已完成') :
+    entry.status==='cancelled' ? tr('已取消') : entry.status==='interrupted' ? tr('已中断') : tr('执行失败');
+  const date = entry.time ? new Date(entry.time).toLocaleString(language, {month:'2-digit',day:'2-digit',
+    hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}) : '';
+  return [origin+tr('（{0}）',status), entry.scheduled && !observed ? tr('含定时唤醒') : '',
+    (entry.plan_count||0)>1 ? tr('{0} 个计划',entry.plan_count) : '',host,date].filter(Boolean).join(tr('，'));
+}
+function nativeButton(turn:Turn,label:string,seq:number|string,start=0) {
+  return `<button type="button" class="older-events" data-native-seq="${esc(String(seq))}"
+    data-turn="${esc(turn.turn_id)}" data-start="${start}">${esc(label)}</button>`;
+}
+function nativeEntry(turn:Turn,entry:DshEntry,observed=false) {
+  const full = (entry.truncated || entry.has_earlier) && turn.dsh_history;
+  const message = entry.reply || (entry.status==='running'||entry.truncated ? '' : tr('本轮无文字回复'));
+  return `<div class="dsh-external"><small>${esc(nativeTitle(entry,observed))}</small>
+    ${entry.prompt && !observed ? '<p class="dsh-prompt">'+esc(entry.prompt)+'</p>' : ''}
+    <p>${esc(message)}${entry.truncated ? '…' : ''}</p>
+    ${full ? nativeButton(turn,tr('查看完整回合'),entry.seq) : ''}</div>`;
+}
+function nativeEntries(turn:Turn) {
+  const page = turn.dsh_history && nativeHistory.get(turn.dsh_history);
+  if (!page) {
+    const previous = turn.dsh_history && (turn.dsh_earlier || turn.omitted_dsh_external)
+      ? nativeButton(turn,tr('浏览原生历史'),'latest') : '';
+    return previous+(turn.dsh_external||[]).map(entry=>nativeEntry(turn,entry)).join('');
+  }
+  const {entry,length,start,next,previous_seq,next_seq} = page;
+  const controls = [
+    previous_seq===null?'':nativeButton(turn,tr('上一回合'),previous_seq),
+    start ? nativeButton(turn,tr('上一页'),entry.seq,Math.max(0,start-4000)) : '',
+    next===null?'':nativeButton(turn,tr('下一页'),entry.seq,next),
+    next_seq===null?'':nativeButton(turn,tr('下一回合'),next_seq),
+    nativeButton(turn,tr('收起'),'close')
+  ].join('');
+  return `<div class="dsh-external dsh-reader" tabindex="-1"><small>${esc(nativeTitle(entry))}</small>
+    <div class="dsh-pages">${controls}</div><p>${esc(page.text||tr('本轮无文字回复'))}</p>
+    <small>${length ? start+1 : 0}–${next ?? length} / ${length}</small></div>`;
+}
+async function readNativePage(button:HTMLButtonElement) {
+  const session = state.sessions?.find(s => rowKey(s) === selectedKey);
+  const turn = session?.turns.find(t => t.turn_id === button.dataset.turn);
+  const revision = turn?.dsh_history, seq=button.dataset.nativeSeq;
+  if (!session || !turn || !revision || !seq) return;
+  if (seq==='close') { nativeHistory.delete(revision); render(); return; }
+  const epoch = stateEpoch;
+  const args={session_id:session.session_id,turn_id:turn.turn_id,dispatch_id:turn.dispatch_id||'',
+    field:'dsh:'+seq, revision};
+  const start=Number(button.dataset.start||0);
+  button.disabled=true;
+  try {
+    let result: NativePage|undefined;
+    if (isWebMode) {
+      const response=await fetch('/api/text?'+new URLSearchParams({...args,start:String(start)}));
+      if (response.ok) result=await response.json();
+    } else if (app) {
+      const response=await app.callServerTool({name:'get_monitor_text',arguments:{...args,start,
+        conversation_id:panelConversation()||state.conversation_id||'',all_history:allHistory}});
+      if (!response.isError) result=response.structuredContent as NativePage|undefined;
+    }
+    if (stateEpoch!==epoch || selectedKey!==rowKey(session) ||
+        !state.sessions?.some(s=>rowKey(s)===selectedKey && s.turns.some(t=>t.dsh_history===revision))) return;
+    if (!result?.entry || typeof result.text!=='string' || result.start!==start) throw Error();
+    nativeHistory.clear();
+    nativeHistory.set(revision,result);
+    render();
+    const reader=document.querySelector<HTMLElement>('.dsh-reader');
+    reader?.focus({preventScroll:true});
+    reader?.scrollIntoView({block:'start',behavior:'instant'});
+  } catch { button.textContent=tr('加载失败，点击重试'); }
+  finally { button.disabled=false; }
+}
+
 async function loadTurnText(button: HTMLButtonElement): Promise<void> {
   const field = button.dataset.textField;
   const session = state.sessions?.find(s => rowKey(s) === selectedKey);
@@ -2935,10 +3082,12 @@ function scheduleClock() {
   window.clearTimeout(clockTimer);
   const live = !clockFrozen && turnMeters.size > 0;
   const quotaOpen = document.getElementById('codex-quota-card')?.matches?.(':popover-open');
-  if (!live && !quotaOpen) return;
+  const approvalOpen = document.querySelectorAll('[data-countdown]').length > 0;
+  if (!live && !quotaOpen && !approvalOpen) return;
   clockTimer = window.setTimeout(() => {
     if (live) { updateQuietTimes(); paintRunningMeters(); updateLiveTimers(); }
     if (quotaOpen) updateQuota();
+    if (approvalOpen) refreshApprovalClocks();
     scheduleClock();
   }, 1000);
 }
@@ -3171,6 +3320,7 @@ function wireOverflowMenu(): void {
     close(true);
     // A check can disable its own button before this click bubbles up.
     if (button.disabled) return;
+    if (button.id === 'native-entry') { openNativeSessions(); return; }
     if (button.id === 'inspection-entry') { openInspection(); return; }
     if (button.id === 'menu-detect') {
       refreshExecutors = true; lastFingerprint = ''; void pollNow();
@@ -3691,7 +3841,7 @@ function syncWorkspace(visible: boolean): void {
   const mode = state.workspace_mode;
   const label = mode === 'auto' ? tr("智能决定") : mode === 'in-place' ? tr("原地") : 'Worktree';
   trigger.disabled = menu.disabled = choiceBusy;
-  trigger.title = tr("当前对话的工作区 · {0}", label);
+  trigger.title = tr("当前对话的工作区：{0}", label);
   trigger.setAttribute('aria-label', trigger.title);
   document.getElementById('workspace-current')!.textContent = label;
   document.getElementById('menu-workspace-value')!.textContent = label;
@@ -3761,7 +3911,7 @@ function syncDefaultsDialog(): void {
     const s = settingsFor(exec, true);
     const m = s.policy === 'allow_override' ? (s.model || tr("自定义")) : tr("跟随配置");
     const e = s.effort || tr("智能分档");
-    return `${m} · ${e}`;
+    return tr('{0}，思考强度：{1}',m,e);
   };
   const cs = document.getElementById('defaults-codex-summary');
   if (cs) cs.textContent = formatSummary('codex');
@@ -3956,6 +4106,207 @@ async function sendQuestion(form: HTMLFormElement): Promise<void> {
   }
 }
 
+type RouteTarget = {session_owner?:string;owner_revision?:number;native_session_id?:string};
+const ownerPicks = new Map<string,string>();
+const nativeDrafts = new Map<string,{text:string;id:string}>();
+let selectedInitiator = '';
+function chatsForPanel() {
+  return isWebMode ? Object.keys(state.chat_tokens || {}) :
+    Array.from(new Set((state.sessions || []).flatMap(s=>s.turns.map(t=>t.conversation_id).filter(Boolean)))) as string[];
+}
+function senderChat() {
+  if (hostConversation) return hostConversation;
+  const chats=chatsForPanel();
+  if (selectedInitiator && chats.includes(selectedInitiator)) return selectedInitiator;
+  return chats.length===1 ? chats[0] : '';
+}
+function chatSelect() {
+  if (hostConversation) return '';
+  const chats=chatsForPanel();
+  const sender=senderChat();
+  return '<label class="recipient-choice">'+(language==='en'?'Sending from':'发起对话')+
+    '<select required data-initiator><option value="">'+(language==='en'?'Select a chat':'选择发起对话')+'</option>'+
+    chats.map(c=>'<option value="'+esc(c)+'"'+(sender===c?' selected':'')+'>'+esc(c)+'</option>').join('')+'</select></label>';
+}
+function ownershipKey(t:RouteTarget) {
+  return JSON.stringify([senderChat(),t.native_session_id,t.session_owner,t.owner_revision]);
+}
+function ownershipField(t:RouteTarget) {
+  const from=senderChat(), to=t.session_owner;
+  if(!from || !to || from===to)return '';
+  const en=language==='en', key=ownershipKey(t);
+  const options=[['',en?'Choose a chat':'请选择接收回执的对话'],
+    ['switch',(en?'Switch to this chat ':'切换到当前对话 ')+from],['keep',(en?'Keep sending to ':'继续发到原对话 ')+to]];
+  return '<label class="recipient-choice">'+(en?'Where should replies and future notices go?':'本次回执和后续通知发到哪里？')+
+    '<select required data-ownership data-choice="'+esc(key)+'">'+options.map(([v,label])=>
+      '<option value="'+v+'"'+(v && ownerPicks.get(key)===v?' selected':'')+'>'+esc(label)+'</option>').join('')+
+    '</select></label>';
+}
+function ownershipArgs(t:RouteTarget,form:HTMLFormElement) {
+  const sender=senderChat(), field=form.querySelector<HTMLSelectElement>('[data-ownership]');
+  if(!sender || (t.session_owner && t.session_owner!==sender && (!field?.value || field.dataset.choice!==ownershipKey(t))))
+    throw Error(language==='en'?'Choose a sending chat and recipient.':'请选择发起对话和收件对话。');
+  return {conversation_id:sender,...(field?.value?{ownership:field.value}:{}),
+    ...(t.owner_revision!==undefined?{expected_owner_revision:t.owner_revision}:{}),
+    ...(isWebMode && state.chat_tokens?.[sender]?{chat_token:state.chat_tokens[sender]}:{})};
+}
+function ownerLabel(target?:RouteTarget) {
+  if(target?.session_owner===undefined)return '';
+  if(!target.session_owner)return language==='en'?'No linked chat':'尚未绑定对话';
+  return (language==='en'?'Linked chat: ':'所属对话：')+target.session_owner;
+}
+function wireOwnerFields(form:HTMLFormElement, refresh:()=>void) {
+  const initiator=form.querySelector<HTMLSelectElement>('[data-initiator]');
+  if(initiator)initiator.onchange=()=>{
+    selectedInitiator=initiator.value;
+    ownerPicks.clear();
+    refresh();
+  };
+  const field=form.querySelector<HTMLSelectElement>('[data-ownership]');
+  if(field)field.value=ownerPicks.get(field.dataset.choice!)||'';
+  if(field)field.onchange=()=>{
+    ownerPicks.set(field.dataset.choice!,field.value);
+    if(form.dataset.parent)syncReply(form);
+  };
+}
+function openNativeSessions() {
+  const en=language==='en';
+  const dialog=document.createElement('dialog');
+  dialog.className='native-resume';
+  dialog.setAttribute('aria-label',en?'Resume a native session':'续接原生会话');
+  const selected=state.sessions?.find(s=>rowKey(s)===selectedKey);
+  const path=hostCatalogCwd || state.catalog_cwd || selected?.project_root || selected?.cwd || '';
+  dialog.innerHTML='<form><strong>'+(en?'Resume a native session':'续接原生会话')+'</strong><div class="native-fields"><div class="native-origin">'+chatSelect()+
+    '<label>'+(en?'Executor':'执行器')+'<select data-engine><option value="dsh">DSH</option><option value="codex">Codex</option></select></label></div><div class="native-folder">'+
+    '<label>'+(en?'Project directory':'项目目录')+'<input required data-cwd value="'+esc(path)+'"></label>'+
+    '<button type="button" data-load>'+(en?'Find sessions':'查找会话')+'</button></div>'+
+    '<label>'+(en?'Session':'会话')+'<select required data-sessions></select></label>'+
+    '<button type="button" data-more hidden>'+(en?'Load more':'加载更多')+'</button>'+
+    '<div role="status"></div><div data-recipient></div><label>'+(en?'Message':'消息')+
+    '<textarea required maxlength="1000000"></textarea></label></div><footer><button type="button" data-close>'+
+    (en?'Cancel':'取消')+'</button><button type="submit" disabled>'+(en?'Send':'发送')+'</button></footer></form>';
+  document.body.append(dialog);
+  const form=dialog.querySelector('form')!;
+  const select=form.querySelector<HTMLSelectElement>('[data-sessions]')!;
+  const load=form.querySelector<HTMLButtonElement>('[data-load]')!;
+  const more=form.querySelector<HTMLButtonElement>('[data-more]')!;
+  const engine=form.querySelector<HTMLSelectElement>('[data-engine]')!;
+  const folder=form.querySelector<HTMLInputElement>('[data-cwd]')!;
+  const status=form.querySelector<HTMLElement>('[role=status]')!;
+  const send=form.querySelector<HTMLButtonElement>('[type=submit]')!;
+  const input=form.querySelector('textarea')!;
+  const recipient=form.querySelector<HTMLElement>('[data-recipient]')!;
+  engine.value=selected?.executor || state.route_executor || 'dsh';
+  type Native = RouteTarget & {session_id:string;title?:string;prompt?:string;warning?:string;cwd:string};
+  const sessions=new Map<string,Native>();
+  let next:number|null=null, epoch=0, busy=false;
+  const context=()=>JSON.stringify([senderChat(),engine.value,folder.value]);
+  let requested='';
+  const draftKey=()=>JSON.stringify([requested,select.value]);
+  const clear=()=>{
+    epoch++; requested=''; select.replaceChildren(); sessions.clear();
+    more.hidden=true; status.textContent=''; recipient.innerHTML='';
+    input.value=''; send.disabled=true; load.disabled=false;
+    syncSelects(form);
+  };
+  const display=()=>{
+    const row=sessions.get(select.value);
+    if(!row)return;
+    input.value=nativeDrafts.get(draftKey())?.text || '';
+    row.native_session_id=row.session_id;
+    const owner=row.session_owner==='' ?
+      (en?'No chat is linked yet. Sending a message will link this session to '+(isWebMode?'the selected chat.':'this chat.') :
+        '尚未绑定对话。发送后将自动绑定到'+(isWebMode?'所选对话。':'当前对话。')) : ownerLabel(row);
+    const warning=row.warning && engine.value==='codex' ?
+      (en?'This session was active recently. If it’s open in another terminal, exit Codex there first, even if it’s waiting for input.' :
+        '这个会话最近有活动。如果你在其他终端也打开了它，请先退出那里的 Codex，即使它正在等待输入。') : row.warning;
+    status.innerText=[owner,row.cwd && (en?'Working folder: ':'工作目录：')+row.cwd,warning].filter(Boolean).join('\n');
+    recipient.innerHTML=ownershipField(row);
+    wireOwnerFields(form,clear);
+    syncSelects(form);
+    const choice=recipient.querySelector<HTMLSelectElement>('[data-ownership]');
+    const sync=()=>send.disabled=busy || !!(choice && !choice.value);
+    choice?.addEventListener('change',sync);
+    sync();
+  };
+  wireOwnerFields(form,clear);
+  syncSelects(form);
+  engine.onchange=folder.oninput=clear;
+  select.onchange=display;
+  input.oninput=()=>nativeDrafts.set(draftKey(),{text:input.value,id:''});
+  const request=async(name:string,args:any)=>{
+    if(!isWebMode){
+      if(!app || !connected)throw Error(tr("面板尚未连接，请稍后重试"));
+      const result=await app.callServerTool({name,arguments:args});
+      const data=result.structuredContent as any;
+      if(result.isError || !data)throw Error(data?.error || tr("发送失败，请重试"));
+      return data;
+    }
+    const action=name==='open_codex_monitor'?'continue':'native';
+    const response=await fetch('/api/dispatch/'+action,{method:'POST',
+      headers:{'Content-Type':'application/json','X-Monitor-Action':action},
+      body:JSON.stringify({...args,reply:args.prompt,executor:engine.value,conversation_id:senderChat(),chat_token:state.chat_tokens?.[senderChat()]})});
+    const data=await response.json();
+    if(!response.ok || data.error)throw Error(data.error || tr("发送失败，请重试"));
+    return data;
+  };
+  const find=async(offset:number)=>{
+    if(!senderChat() || !folder.value.trim()){status.textContent=en?'Choose the chat and project first.':'请先选择发起对话和项目目录。';return}
+    if(!offset)clear();
+    requested=context();
+    const ticket=++epoch;
+    load.disabled=more.disabled=true;
+    status.textContent=en?'Reading local sessions…':'正在读取本地会话…';
+    try {
+      const data=await request('list_'+engine.value+'_sessions',{cwd:folder.value.trim(),offset,limit:30});
+      if(!dialog.open || ticket!==epoch || requested!==context())return;
+      for(const row of data.sessions as Native[]){
+        sessions.set(row.session_id,row);
+        const name = row.title || row.prompt;
+        const option = new Option(name || row.session_id, row.session_id);
+        if (name) option.dataset.detail = row.session_id;
+        select.add(option);
+      }
+      next=data.next_offset; more.hidden=next==null;
+      if(!sessions.size)status.textContent=en?'No sessions found in this folder. Try a different project folder.':'在这个目录下没有找到会话。请确认项目目录是否正确。';
+      else display();
+    }catch(e){if(ticket===epoch)status.textContent=String(e)}
+    finally{if(ticket===epoch)load.disabled=more.disabled=false}
+  };
+  load.onclick=()=>void find(0);
+  more.onclick=()=>void find(next||0);
+  const close=()=>{
+    if(!dialog.isConnected)return;
+    const selected=sessions.get(select.value);
+    if(selected)ownerPicks.delete(ownershipKey(selected));
+    epoch++;dialog.close();dialog.remove();
+  };
+  form.querySelector<HTMLButtonElement>('[data-close]')!.onclick=close;
+  dialog.onclose=close;
+  form.onsubmit=async e=>{
+    e.preventDefault();
+    const row=sessions.get(select.value);
+    if(!row || busy || !input.value.trim())return;
+    if(requested!==context()){clear();status.textContent=en?'Your selection changed. Select “Find sessions” again.':'选择已更改，请重新点击「查找会话」。';return}
+    const key=draftKey(),draft=nativeDrafts.get(key) || {text:input.value,id:''};
+    draft.id ||= crypto.randomUUID(); nativeDrafts.set(key,draft);
+    const sender=senderChat();
+    try{
+      const args=ownershipArgs(row,form);
+      busy=true;send.disabled=true;
+      const data=await request('open_codex_monitor',{...args,resume_session_id:row.session_id,dispatch_id:draft.id,prompt:input.value});
+      if(data.dispatch_receipt?.dispatch_id!==draft.id)throw Error(tr("未收到匹配的派单回执，请重试"));
+      nativeDrafts.delete(key); ownerPicks.delete(ownershipKey(row));
+      close();
+      if(sender!==senderChat())return;
+      pinnedTarget={dispatchId:draft.id};pinResolved=false;stateEpoch++;lastFingerprint='';void pollNow();
+    }catch(err){status.textContent=String(err)}
+    finally{busy=false;send.disabled=false}
+  };
+  dialog.showModal();
+  if(senderChat() && path)void find(0);
+}
+
 const receiptDrafts = new Map<string,string>();
 const steerNotices = new Map<string, string>();
 
@@ -3971,6 +4322,7 @@ function syncReply(form: HTMLFormElement): void {
   const draft = replyDrafts.get(parent);
   const input = form.querySelector('textarea')!;
   const text = draft?.text || '';
+  wireOwnerFields(form,render);
   const choice=form.querySelector<HTMLSelectElement>('[data-receipt]');
   if(choice){
     choice.disabled=!!draft?.sending;
@@ -3990,11 +4342,15 @@ function syncReply(form: HTMLFormElement): void {
   form.dataset.mode = steering ? 'steer' : canContinue(turn) ? 'continue' : 'idle';
   form.dataset.steerSent = sentSteer ? '1' : '0';
   input.placeholder = steering ? tr("输入插队补充指令，将在下一步介入…") : tr("写下给执行器的回复…");
-  const button = form.querySelector('button')!;
-  button.disabled = (!canContinue(turn) && !steering) || input.readOnly;
+  const button = form.querySelector<HTMLButtonElement>('button[type=submit]')!;
+  const pendingOwner=form.querySelector<HTMLSelectElement>('[data-ownership]');
+  if(pendingOwner)pendingOwner.disabled=input.readOnly;
+  syncSelects(form);
+  button.disabled = (!canContinue(turn) && !steering) || input.readOnly ||
+    !!(pendingOwner && !pendingOwner.value) || (turn?.session_owner!==undefined && !senderChat());
   button.textContent = input.readOnly ? tr("发送中…") : steering ? tr("插队发送") : tr("回复并继续");
   form.querySelector('small')!.textContent = canContinue(turn)
-    ? tr("发送后，将在原会话开始下一轮。")
+    ? turn?.latest_parent ? (language==='en'?'Continues the latest turn in this session.':'将在这条会话的最新一轮之后继续。') : tr("发送后，将在原会话开始下一轮。")
     : steering
       ? (steerNotices.get(parent) || tr("本轮正在执行，发送后将在下一步插队介入。"))
       : turn?.worker_running || turn?.status === 'running'
@@ -4052,7 +4408,8 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
       void pollNow();
       return;
     }
-    const args = {parent_dispatch_id:parent, dispatch_id:draft.dispatchId, conversation_id:turn.conversation_id,
+    const scope=turn.session_owner!==undefined ? ownershipArgs(turn,form) : {conversation_id:turn.conversation_id};
+    const args = {parent_dispatch_id:turn.latest_parent||parent, dispatch_id:draft.dispatchId, ...scope,
       expected_parent_revision:turn.continue_revision || '', reply:draft.text, origin:'panel'};
     type ReplyResult = DashboardState & {dispatch_receipt?: {dispatch_id:string}; error?:string};
     let result: ReplyResult | undefined;
@@ -4067,7 +4424,7 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
       if(policy){
         const {conversation_id,origin,...fields}=args;
         const grant=await app.callServerTool({name:'control_dsh_watch',arguments:{
-          conversation_id,watch_id:'',watch_revision:0,action:'override',data:{...fields,receipt_policy:policy}
+          conversation_id,revision:0,action:'override',data:{...fields,receipt_policy:policy}
         }},{timeout:260000});
         if(grant.isError || !(grant.structuredContent as any)?.confirmed || conversation_id!==state.conversation_id) {
           throw Error(language==='en'?'Receipt confirmation cancelled.':'本次回执设置未确认。');
@@ -4080,6 +4437,7 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
     if (result?.dispatch_receipt?.dispatch_id !== args.dispatch_id) throw Error(result?.error || tr("未收到匹配的派单回执，请重试"));
     replyDrafts.delete(parent);
     receiptDrafts.delete(parent);
+    ownerPicks.delete(ownershipKey(turn));
     if (hostConversation && hostConversation !== args.conversation_id) return;
     turn.can_continue = false;
     pinnedTarget = {dispatchId:args.dispatch_id};
@@ -4137,7 +4495,7 @@ function wireFollowupHint() {
   button.addEventListener('blur', e => {if(e.relatedTarget!==shortcut)show(false)});
   shortcut.addEventListener('pointerdown',e=>e.preventDefault());
   shortcut.addEventListener('blur',()=>show(false));
-  shortcut.onclick=()=>{show(false);openInspection(state.dsh_inspection?.watch?1:0,'',button)};
+  shortcut.onclick=()=>{show(false);openInspection(0,'',button)};
   button.addEventListener('click', () => { pinned = !pinned; show(pinned); });
   bar.addEventListener('pointerleave', () => {
     if (!pinned && !button.matches(':focus-visible')) show(false);
@@ -4347,6 +4705,8 @@ function wireControls(): void {
       });
       return;
     }
+    const native = (event.target as Element).closest<HTMLButtonElement>('button[data-native-seq]');
+    if (native) { void readNativePage(native); return; }
     const text = (event.target as Element).closest<HTMLButtonElement>('button[data-text-field]');
     if (text) { void loadTurnText(text); return; }
     const older = (event.target as Element).closest<HTMLButtonElement>('.older-events[data-before]');
@@ -4571,6 +4931,10 @@ function bindHost(host: App): void {
     }
     // An initial tool result may be restored from host history. Resolve a new
     // pending ID against the live ledger before offering either executor.
+    if(hostConversation!==result.structuredContent.conversation_id){
+      ownerPicks.clear();
+      document.querySelector<HTMLDialogElement>?.('dialog.native-resume')?.close();
+    }
     hostConversation = result.structuredContent.conversation_id || '';
     if (oldPending && hostConversation && state.pending_choice?.dispatch_id !== oldPending && !choiceChecks.has(oldPending)) {
       choiceChecks.set(oldPending, {conversation:hostConversation, focusOnStart:true});

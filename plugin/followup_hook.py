@@ -44,7 +44,10 @@ def save_text(path, text):
     fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, mode="w", encoding="utf-8", newline="") as f:
-            f.write(text)
+            if isinstance(text,str):
+                f.write(text)
+            else:
+                f.writelines(text)
         if path.is_symlink():
             return False
         retry_sharing(os.replace, tmp, path)
@@ -140,11 +143,6 @@ def remove_receipts(db, group):
         if IDENTITY.fullmatch(entry.owner) and IDENTITY.fullmatch(dispatch):
             by_owner.setdefault(entry.owner, []).append(dispatch)
     indexed = has_directory_index(db)
-    alert_ids = {}
-    if routing.dsh_alerts.exists(db):
-        for did in group:
-            alert_ids[did] = [r[0] for r in db.execute("SELECT id FROM monitor_alert WHERE dispatch=?",(did,))
-                              if IDENTITY.fullmatch(r[0])]
     for owner, dispatches in by_owner.items():
         directories = {root.resolve() / owner for root in roots}
         if indexed:
@@ -153,9 +151,6 @@ def remove_receipts(db, group):
         for directory in directories:
             if not directory.is_absolute() or directory.name != owner or directory.resolve() != directory:
                 continue
-            for did in dispatches:
-                for nid in alert_ids.get(did,()):
-                    remove_owned_json(directory / f"monitor-alert-{nid}.json","notify_id",nid)
             watches = directory / ".monitor-followup"
             if not watches.exists() and not watches.is_symlink():
                 for dispatch in dispatches:

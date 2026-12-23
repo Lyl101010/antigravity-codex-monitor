@@ -1143,7 +1143,11 @@ class DispatchTests(unittest.TestCase):
                             args = self.spawn.call_args.args[0]
                             self.assertEqual(args[args.index("--permission-mode") + 1],
                                              "danger-full-access" if expected == "full-access" else expected)
-                            self.assertEqual(args[args.index("--approval-policy") + 1], "never")
+                            if mode=="read-only":
+                                self.assertEqual(args[args.index("--approval-policy") + 1], "never")
+                            else:
+                                # The native preset supplies ask/never, including a user's existing override.
+                                self.assertNotIn("--approval-policy", args)
 
     def test_dsh_stored_auth_only_applies_when_enabled_for_monitor(self):
         job = dict(id="job", prompt="task", cwd=self.cwd, mode="read-only", resume="", effort="medium")
@@ -1169,11 +1173,10 @@ class DispatchTests(unittest.TestCase):
                 routing.normalize_model(invalid)
         def submit():
             return routing.prepare("A", "model", "inspect", self.cwd, codex_model="Vendor/A")
-        with self.assertRaises(routing.ModelPolicyError) as error:
-            submit()
-        self.assertEqual(error.exception.code, "model_override_locked")
+        submit()
+        self.assertEqual(routing.context_state("A")["codex_model_policy"], "allow_override")
+        self.assertIsNone(routing.context_state("A")["default_codex_model"])
         self.assertFalse(self.spawn.called)
-        routing.save_model_settings("A", policy="allow_override")
         self.assertEqual(routing.context_state("B")["codex_model_policy"], "inherit_only")
         with patch.dict(os.environ, {routing.POLICY_ENV: "inherit_only"}):
             self.assertTrue(routing.context_state("A")["model_policy_managed"])

@@ -16,8 +16,23 @@ HELPERS = {"plugin/install_recovery.py", "plugin/mcp_handoff.py", "plugin/monito
 
 WATCH_FILES = {"plugin/dsh_watch.py", "plugin/dsh_alerts.py", "plugin/dsh-watch.yml",
                "plugin/scripts/dsh-alerts.mjs"}
-SESSION_FILES = {"plugin/dsh_automation.py","plugin/dsh-resident.yml","plugin/scripts/dsh-automation.mjs",
+SESSION_FILES = {"plugin/session_routes.py", "plugin/dsh_automation.py","plugin/dsh-resident.yml","plugin/scripts/dsh-automation.mjs",
                  "plugin/scripts/dsh-storage.mjs","plugin/scripts/dsh-resident.mjs"}
+
+
+RETIRED = {"plugin/dsh_watch.py", "plugin/dsh-watch.yml"}
+CURRENT_FILES = (WATCH_FILES - RETIRED) | SESSION_FILES | {
+    "plugin/dsh_approvals.py", "plugin/report_writer.py", "plugin/scripts/dsh-approval.mjs",
+    "plugin/dsh_notices.py", "plugin/dsh_receipts.py", "plugin/dsh_upgrade.py",
+    "plugin/scripts/dsh-upgrade.mjs", "plugin/scripts/dsh-schedules.mjs",
+}
+
+
+def runtime(version):
+    if version >= (2, 8, 11):
+        return CURRENT_FILES
+    return ((WATCH_FILES if version >= (2, 8, 9) else set()) |
+            (SESSION_FILES if version >= (2, 8, 10) else set()))
 
 
 def package_tree(root, archive, prefix):
@@ -25,10 +40,10 @@ def package_tree(root, archive, prefix):
     # modules, never arbitrary untracked files or local MCP configuration.
     raw = subprocess.check_output(["git", "ls-files", "-z", "--", *INPUTS], cwd=root)
     names = set(raw.decode().strip("\0").split("\0")) | HELPERS
-    if tuple(map(int, json.loads((root / "plugin/plugin.json").read_bytes())["version"].split("."))) >= (2, 8, 10):
-        names |= SESSION_FILES
-    if tuple(map(int, json.loads((root / "plugin/plugin.json").read_bytes())["version"].split("."))) >= (2, 8, 9):
-        names |= WATCH_FILES
+    version = tuple(map(int, json.loads((root / "plugin/plugin.json").read_bytes())["version"].split(".")))
+    names |= runtime(version)
+    if version >= (2, 8, 11):
+        names -= RETIRED
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
         for name in sorted(names):
             path = root / name
@@ -76,10 +91,10 @@ def main():
                 raise ValueError("Inconsistent release archive")
             if tuple(map(int, manifest["version"].split("."))) >= (2, 8, 8):
                 required = HELPERS | {"plugin/dispatch_worker.py", "plugin/ui/app.html", "plugin/messages.en.json"}
-                if tuple(map(int, manifest["version"].split("."))) >= (2, 8, 9):
-                    required |= WATCH_FILES
-                if tuple(map(int, manifest["version"].split("."))) >= (2, 8, 10):
-                    required |= SESSION_FILES
+                version = tuple(map(int, manifest["version"].split(".")))
+                required |= runtime(version)
+                if version >= (2, 8, 11) and any(prefix + name in bundle.namelist() for name in RETIRED):
+                    raise ValueError("Retired DSH watch component in archive")
                 for rel in required:
                     if not bundle.getinfo(prefix + rel).file_size:
                         raise ValueError(f"Missing release file: {rel}")

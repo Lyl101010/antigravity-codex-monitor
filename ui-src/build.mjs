@@ -848,6 +848,7 @@ ${fs.readFileSync(path.join(here, 'sidebar.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'conversation-menu.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'quota.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'inspection.css'), 'utf8')}
+${fs.readFileSync(path.join(here, 'approvals.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'trail.css'), 'utf8')}
 </style>
 </head>
@@ -994,8 +995,9 @@ ${dshLicense}
         </button>
           <span id="more-wrap"><button type="button" id="more-btn" class="icon-btn" aria-label="更多操作" aria-haspopup="menu" aria-controls="more-menu" aria-expanded="false">⋯</button>
             <span id="more-menu" role="menu" aria-label="更多操作" hidden>
-              <button role="menuitem" type="button" id="inspection-entry" hidden aria-haspopup="dialog" aria-controls="inspection-dialog">${toolbarIcon('M4.5 8a5.5 5.5 0 0 1 11 0c0 3.5.8 4.6 1.8 5.9H2.7C3.7 12.6 4.5 11.5 4.5 8ZM8 16a2.2 2.2 0 0 0 4 0')}<span></span><small></small></button>
-              <button role="menuitem" id="menu-check-update" title="检查插件更新" hidden>${toolbarIcon('M10 2.5v10m-4-4 4 4 4-4M3 13v3.5h14V13')}检查更新</button>
+              <button role="menuitem" type="button" id="menu-check-update" title="检查插件更新" hidden>${toolbarIcon('M2 10a8 8 0 1 0 16 0 8 8 0 1 0-16 0M10 14V6m-3.5 3.5L10 6l3.5 3.5')}检查更新</button>
+              <button role="menuitem" type="button" id="native-entry" hidden aria-haspopup="dialog">${toolbarIcon('M4 5h9a5 5 0 0 1 0 10H8M8 1 4 5l4 4')}<span></span></button>
+              <button role="menuitem" type="button" id="inspection-entry" hidden aria-haspopup="dialog" aria-controls="inspection-dialog"><svg viewBox="100 140 900 790" aria-hidden="true"><path fill="currentColor" d="${dshSilhouette}"/></svg><span></span><small></small></button>
               <button role="menuitem" type="button" id="menu-export-all" data-export-all aria-haspopup="dialog" hidden>${toolbarIcon('M10 2.5v10m-4-4 4 4 4-4M3 13v3.5h14V13')}导出整个 Antigravity 对话</button>
               <button role="menuitem" data-target="workspace-btn" aria-haspopup="dialog" aria-controls="workspace-dialog" hidden>${workspaceIcon}当前工作区<span id="menu-workspace-value"></span></button>
               <button role="menuitem" data-target="defaults-btn" aria-haspopup="dialog" aria-controls="defaults-dialog">${slidersIcon}新对话默认配置</button>
@@ -1012,8 +1014,9 @@ ${dshLicense}
         <svg class="iw-brand" viewBox="0 0 24 24" aria-hidden="true"><use href="#dsh-official"/></svg>
         <div><h2 id="inspection-title"></h2><small id="iw-owner"></small></div>
         <button type="button" id="iw-close" data-operation="close" autofocus>×</button></div>
-        <nav><button type="button"></button><button type="button" data-operation="schedules"></button><button type="button"></button></nav>
+        <nav><button type="button"></button><button type="button" data-operation="schedules"></button><button type="button"></button><button type="button" data-operation="approvals"></button></nav>
       </div>
+      <div id="iw-approvals" hidden></div>
       <div id="iw-content"></div>
       <div id="iw-foot"><div id="iw-status" role="status"></div><div id="iw-actions"></div></div>
     </dialog>
@@ -1047,8 +1050,9 @@ ${dshLicense}
       </details>
     </div>
 
+    <div id="single-owner" hidden><strong></strong><span class="session-owner"></span></div>
     <section id="multi-task-deck" aria-labelledby="mt-heading" hidden>
-      <div class="mt-deck-head"><button type="button" id="mt-heading" aria-controls="multi-deck-list" aria-expanded="true">本对话任务</button><span id="multi-deck-summary"></span>
+      <div class="mt-deck-head"><button type="button" id="mt-heading" aria-controls="multi-deck-list" aria-expanded="true">本对话任务</button><span id="multi-deck-summary"></span><span id="session-owner" class="session-owner" hidden></span>
         <button id="mt-expand-btn" type="button" aria-controls="multi-deck-list" aria-expanded="false" hidden>展开全部</button>
         <button id="mt-history-btn" type="button" aria-controls="task-picker" aria-expanded="false">历史${pickerChevron}</button>
       </div>
@@ -1088,7 +1092,7 @@ ${dshLicense}
     </dialog>
     <div id="service-update" class="route-notice" role="status" hidden>监控服务仍在使用旧版。重新加载 Monitor MCP 或重启 Antigravity 即可启用对话隔离和历史搜索。</div>
     <div id="mixed-route" class="mixed-route" hidden></div>
-    <button type="button" id="reopen-choice" class="reopen-choice" hidden>待派任务 · 选择执行器</button>
+    <button type="button" id="reopen-choice" class="reopen-choice" hidden>为待派任务选择执行器</button>
     <span id="session-feedback" role="status" aria-atomic="true"></span>
     <div id="conversation-menu" role="menu" aria-label="对话操作" hidden>
       <button type="button" role="menuitem" data-copy-session hidden>${toolbarIcon('M8.5 7h7A1.5 1.5 0 0 1 17 8.5v7a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 7 15.5v-7A1.5 1.5 0 0 1 8.5 7ZM4 13a1.5 1.5 0 0 1-1-1.5v-7A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4')}复制 Session ID</button>
@@ -1245,11 +1249,11 @@ ${dshLicense}
           <div class="model-field-heading"><span id="defaults-models-label">默认模型与思考强度</span></div>
           <div class="defaults-model-links">
             <button type="button" class="defaults-model-btn" data-open-global-model="codex" aria-haspopup="dialog" aria-controls="model-settings">
-              <span>Codex 默认模型 / 强度</span><small id="defaults-codex-summary">跟随配置 · 智能分档</small>
+              <span>Codex 默认模型 / 强度</span><small id="defaults-codex-summary">跟随配置，思考强度：智能分档</small>
             </button>
             <button type="button" class="defaults-model-btn" data-dsh-options="global">DSH 工作区与长期目标</button>
             <button type="button" class="defaults-model-btn" data-open-global-model="dsh" aria-haspopup="dialog" aria-controls="model-settings">
-              <span>DSH 默认模型 / 强度</span><small id="defaults-dsh-summary">跟随配置 · 智能分档</small>
+              <span>DSH 默认模型 / 强度</span><small id="defaults-dsh-summary">跟随配置，思考强度：智能分档</small>
             </button>
           </div>
         </section>

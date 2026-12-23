@@ -64,6 +64,7 @@ def plan(owner="", cwd="", stats=None, *, include_manual=True, roots=None):
                     CASE WHEN j.status IN ('pending','running') THEN nullif(j.resume,'') END) AS sid,
                 coalesce(nullif(json_extract(j.trace,'$.workdir'),''),j.workspace_checkout,j.cwd) AS workdir,
                 json_extract(t.config,'$.group') AS placement, json_extract(j.trace,'$.dsh_origin') AS origin,
+                json_extract(j.trace,'$.session_route.recipient') AS recipient,
                 coalesce(json_extract(t.config,'$.imported'),json_extract(t.request,'$.imported'),0) AS imported
             FROM jobs j LEFT JOIN dsh_tasks t ON j.id=t.id
             WHERE j.executor='dsh' OR (j.conversation=? AND j.executor='codex')
@@ -133,7 +134,7 @@ def plan(owner="", cwd="", stats=None, *, include_manual=True, roots=None):
         # Multiple continuations of one session must agree on ownership and project.
         if sid in candidates:
             first = candidates[sid]
-            if first["conversation"] != chat or first["sources"] != paths:
+            if (first["conversation"] != chat and row["recipient"] != chat) or first["sources"] != paths:
                 protected.add(sid)
         previous = candidates.get(sid, {})
         candidates[sid] = dict(
