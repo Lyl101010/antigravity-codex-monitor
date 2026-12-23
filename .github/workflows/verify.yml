@@ -102,6 +102,9 @@ jobs:
       - run: npm ci --prefix .github/native-ci --ignore-scripts --no-audit --no-fund
       - name: Check DSH scheduler ownership and crash recovery
         run: python -u tests/native_schedulers.py .github/native-ci/node_modules/@deepseek-ai/dsh/lib/bin.js
+      - name: Check a returning desktop during slow history recovery
+        if: success() || failure()
+        run: python -u tests/native_schedule_return.py .github/native-ci/node_modules/@deepseek-ai/dsh/lib/bin.js
       - name: Verify private approvals and explicit denial
         if: success() || failure()
         run: |

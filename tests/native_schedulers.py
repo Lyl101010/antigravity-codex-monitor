@@ -60,7 +60,7 @@ def main(scenario=None):
 
         logs = {}
 
-        def launch(role, override=None):
+        def launch(role, override=None, *, preload=None):
             def respond(server, request):
                 if not request.get('tools'):
                     return 'ok'
@@ -80,6 +80,8 @@ def main(scenario=None):
                        NO_PROXY='localhost,127.0.0.1', HTTP_PROXY='http://127.0.0.1:1', HTTPS_PROXY='http://127.0.0.1:1',
                        DO_NOT_TRACK='1', DSH_TELEMETRY='0')
             args = ['node', str(Path(sys.argv[1]).resolve())]
+            if preload:
+                args.insert(1, '--import=' + preload.resolve().as_uri())
             if role == 'sdk':
                 args += ['sdk-preset', '--patch', str(config)]
             else:
@@ -93,8 +95,8 @@ def main(scenario=None):
             stack.callback(stop, proc)
             return proc, log
 
-        def ready(role, previous=None):
-            proc, log = launch(role)
+        def ready(role, previous=None, *, preload=None):
+            proc, log = launch(role, preload=preload)
             for _ in range(600):
                 if proc.poll() is not None:
                     break

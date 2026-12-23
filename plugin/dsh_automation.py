@@ -60,6 +60,38 @@ def profile():
     return hashlib.sha256(os.path.normcase(str(routing.database().resolve())).encode()).hexdigest()
 
 
+class LegacyWriterActive(ValueError):
+    """A v1 writer still needs the previous positional schema."""
+
+
+def _check_cutover(folder):
+    # Do not rely on the descriptor freshness window. Probe both legacy
+    # endpoints before acquiring SQLite's writer lock, including on re-enable.
+    for name in ('bridge.json','sdk-bridge.json'):
+        path=folder/name
+        if not path.exists() or path.is_symlink() or path.resolve()!=path:
+            continue
+        try:
+            prior=json.loads(path.read_bytes())
+            if prior.get('automation')!=1:
+                continue
+            dsh_native.connect(prior)[0].close()
+        except TimeoutError as exc:
+            # A busy host may resume using the old positional columns.
+            raise LegacyWriterActive('Verify the original Monitor DSH host after a timeout before upgrading notifications.') from exc
+        except (ValueError,KeyError,TypeError,AttributeError,OSError):
+            continue
+        raise LegacyWriterActive('Reload the original Monitor DSH host before upgrading notifications.')
+    record=routing.database().parent/'.monitor-listener.json'
+    if record.is_file():
+        import event_followup
+        with routing.connection(timeout=.15) as primary:
+            if event_followup.listener_ready(primary):
+                status=json.loads(record.read_bytes())
+                if status.get('dsh_alerts')!=2:
+                    raise LegacyWriterActive('Reload the Monitor sidecar before upgrading notifications.')
+
+
 @contextmanager
 def ledger(write=False):
     folder = root()
@@ -80,8 +112,12 @@ def ledger(write=False):
     db.row_factory = sqlite3.Row
     try:
         if write:
-            db.executescript(SCHEMA)
-            db.execute('BEGIN IMMEDIATE')
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='metadata'").fetchone() or not db.execute(
+                    "SELECT 1 FROM metadata WHERE key='notice_version' AND value='2'").fetchone():
+                _check_cutover(folder)
+            # scheduler_hosts also signals readiness to the native bridge.
+            # Publish it atomically with the new inbox, even after a crash.
+            db.executescript('BEGIN IMMEDIATE;\n'+SCHEMA)
             db.execute("INSERT OR IGNORE INTO metadata VALUES('instance',?)", (profile(),))
             db.execute("INSERT OR IGNORE INTO metadata VALUES('home',?)", (str(folder.parent),))
         elif not db.execute("SELECT 1 FROM sqlite_master WHERE name='metadata'").fetchone():
@@ -553,29 +589,20 @@ def tick():
         return
     _restart_after=time.monotonic()+15
     import dsh_upgrade
-    dsh_upgrade.tick()
-    if not (root()/'automation.sqlite').is_file():
-        return
     with ledger() as db:
         if db and db.execute("SELECT 1 FROM metadata WHERE key='rollback'").fetchone():
             return
         migrate=db and not db.execute("SELECT 1 FROM metadata WHERE key='notice_version' AND value='2'").fetchone()
-    if migrate:
-        # Do not switch v1 tables while an authenticated v1 scheduler can
-        # still write to them. An expired mtime by itself is not a stop.
-        for name in ('bridge.json','sdk-bridge.json'):
-            path=root()/name
-            if not path.exists() or path.is_symlink() or path.resolve()!=path:
-                continue
-            try:
-                prior=json.loads(path.read_bytes())
-                if prior.get('automation')!=2:
-                    dsh_native.connect(prior)[0].close()
-                    return
-            except (ValueError,KeyError,AttributeError,OSError):
+    try:
+        if migrate:
+            with ledger(True):
                 pass
-        with ledger(True):
-            pass
+        # Importing a legacy turn can itself be the first ledger write.
+        dsh_upgrade.tick()
+    except LegacyWriterActive:
+        return
+    if not (root()/'automation.sqlite').is_file():
+        return
     dsh_notices.recover_staging()
     reconcile_chats()
     with ledger() as db:

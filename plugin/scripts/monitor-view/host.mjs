@@ -10,7 +10,14 @@ import { apply as groupSessions } from '../dsh-workspaces.mjs';
 
 export const inject = ['workspaceRegistry', 'sessionController'];
 export async function apply(ctx) {
-  if (ctx.on && ctx.get?.('loader')) await watchSessions(ctx,'desktop');
+  if (ctx.on && ctx.get?.('loader')) {
+    // The native scheduler starts driving overdue tasks as soon as it opens
+    // its domain. Install both admission hooks before the first filesystem
+    // await, or a retired desktop replica can run during history recovery.
+    if (ctx.get('schedule') && ctx.get('agents')) installAutomation(ctx,'desktop');
+    else ctx.inject(['schedule','agents'], () => { installAutomation(ctx,'desktop'); });
+    await watchSessions(ctx,'desktop');
+  }
   const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'antigravity-monitor', 'origins');
   let cache;
   const revision = async () => (await stat(dir, { bigint: true }).catch(() => null))?.mtimeNs || 0n;
@@ -57,7 +64,6 @@ export async function apply(ctx) {
     if (changed) cache = undefined;
   });
   // Preset discovery must run after the Cordis loader settles.
-  if (ctx.get?.('loader') && ctx.get('schedule') && ctx.get('agents'))installAutomation(ctx,'desktop');
   if (ctx.get?.('loader'))
     void ctx
       .get('loader')
