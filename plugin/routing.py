@@ -340,7 +340,6 @@ def _ensure_schema(db):
 
 
 def _session_indexes(db):
-    db.execute("CREATE INDEX IF NOT EXISTS job_native ON jobs(native_session_id,executor)")
     db.execute("CREATE INDEX IF NOT EXISTS job_trace_session ON jobs(json_extract(trace,'$.session_id'),executor)")
 
 
