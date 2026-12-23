@@ -1,42 +1,29 @@
+import { syncSelects } from './picker';
 type ApprovalCall=(data:Record<string,unknown>)=>Promise<any>;
 let epoch=0, owner='', english=false, call:ApprovalCall;
 const id=(name:string)=>document.getElementById('approval-'+name)!;
-const dialog=()=>id('dialog') as HTMLDialogElement;
 const text=(zh:string,en:string)=>english?en:zh;
 const escapeText=(v:unknown)=>String(v??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]!));
 const time=(v:number)=>new Date(v).toLocaleString(english?'en':'zh-CN');
 const option=(v:string,label:string)=>'<option value="'+escapeText(v)+'">'+escapeText(label)+'</option>';
-const title=()=>text('DSH 审批','DSH approvals');
 const control=(a:string,v:string,i='')=>'<button type="button" data-approval="'+a+'" data-index="'+i+'">'+v+'</button>';
 const field=(n:string)=>id(n) as HTMLInputElement;
 const scopeName=(v:string)=>({session:text('此会话','Session'),chat:text('此聊天','Chat'),global:text('全部已绑定聊天','All bound chats')}[v]||'');
 
 export function bindApprovals(address:string,en:boolean,request:ApprovalCall){
-  if(!id('entry'))return;
-  if(address!==owner||english!==en){
-    ++epoch;
-    if(dialog().open)dialog().close();
-    owner=address;english=en;
-  }
-  call=request;
-  id('entry').hidden=!owner;
-  id('entry').querySelector('span')!.textContent=title();
+  if(address!==owner||english!==en)++epoch;
+  owner=address;english=en;call=request;
 }
 
-export function openApprovals(){
-  if(!owner)return;
-  const sheet=dialog();
+// Mount only on the first visit. Keep edits when switching sections, but
+// discard the view and ignore old responses when the drawer or chat changes.
+export function mountApprovals(panel:HTMLElement){
+  if(!owner||panel.childElementCount)return;
   const session=++epoch;
   let filter_sid='', filter_grant='';
-  const active=()=>sheet.open&&epoch===session;
-  sheet.innerHTML='<header><strong id="approval-title">'+title()+'</strong>'+control('close',text('关闭','Close'))+'</header>'+
-    '<main id="approval-content"></main><div id="approval-msg" role="status"></div>';
-  sheet.querySelector('header button')!.addEventListener('click',()=>sheet.close());
-  sheet.onclose=()=>{
-    if(!sheet.open&&epoch===session){++epoch;sheet.innerHTML='';document.getElementById('more-btn')?.focus()}
-  };
-  sheet.showModal();
+  panel.innerHTML='<div id="approval-content"></div><div id="approval-msg" role="status"></div>';
   const content=id('content'),msg=id('msg');
+  const active=()=>content.isConnected&&!!content.closest('dialog[open]')&&epoch===session;
   let busy=false;
   async function update(action='inspect',data:Record<string,unknown>={}){
     if(!active()||busy)return;
@@ -87,6 +74,7 @@ export function openApprovals(){
       '<div class="approval-row">'+(filter_grant?control('reset',text('清除授权筛选','All grants')):'')+
       control('inspect',text('刷新','Refresh'))+'</div>'+events;
     field('filter').value=filter_sid;
+    syncSelects(content);
     field('filter').onchange=()=>{filter_sid=field('filter').value;void update()};
     const validate=()=>{
       const sessionScope=field('scope').value==='session';
@@ -98,7 +86,7 @@ export function openApprovals(){
     id('form').onchange=validate;validate();
     id('form').onsubmit=e=>e.preventDefault();
     content.onclick=e=>{
-      const b=(e.target as Element).closest('button');
+      const b=(e.target as Element).closest<HTMLButtonElement>('button[data-approval]');
       if(!b||!active()||b.disabled)return;
       const key=b.dataset.approval, i=Number(b.dataset.index);
       if(key==='grant'||key==='block'){

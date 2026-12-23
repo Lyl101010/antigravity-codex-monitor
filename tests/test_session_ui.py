@@ -113,7 +113,8 @@ async function run(){
     await write('review-creation','review');
     check(writes.at(-1).key==='attempt'&&writes.at(-1).sid==='session-a','review ownership');
     for(const value of ['allow','deny','inherit']){
-      const picker=q('select[data-scope=session]');picker.value=value;picker.dispatchEvent(new Event('change'));
+      const trigger=q('select[data-scope=session]').closest('label').querySelector('.field-picker');
+      await hit('#'+trigger.id);await hit('#'+trigger.id+'-options [data-value='+value+']');
       await write('policy-session','policy');
       check(writes.at(-1).choice===value&&writes.at(-1).sid==='session-a','session');
     }
@@ -122,7 +123,8 @@ async function run(){
     await hit('details[data-key=schedule-1] summary');
     const picker=q('details[data-key=schedule-1] select');
     check(picker.value==='new_once'&&picker.options.length===3,'target');
-    picker.value='new';
+    const target=picker.closest('label').querySelector('.field-picker');
+    await hit('#'+target.id);await hit('#'+target.id+'-options [data-value=new]');
     q('details[data-key=schedule-1] textarea').value='new instructions';
     await write('schedule-update','update');
     check(writes.at(-1).target==='new'&&writes.at(-1).prompt==='new instructions'&&writes.at(-1).modified==='version1','version');

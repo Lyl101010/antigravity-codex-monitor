@@ -1,3 +1,6 @@
+import { mountApprovals } from './approvals';
+import { syncSelects } from './picker';
+
 type Pref = {policy:'normal'|'silent'; choice?:string; next_policy?:'normal'|'silent'|null;
   global_policy?:'normal'|'silent'; revision:number};
 type Policy = {stamp:string;allowed:boolean;source:string;choices:string[]};
@@ -17,7 +20,7 @@ const content=()=>byId('iw-content');
 const actions=()=>byId('iw-actions');
 const status=()=>byId('iw-status');
 const tr=(cn:string,en:string)=>english?en:cn;
-const title=()=>tr('DSH 回执与定时','DSH receipts & schedules');
+const title=()=>tr('DSH 管理','DSH controls');
 const names:Record<string,string>={active:'运行中',pending:'准备中',paused:'已暂停',changing:'变更中',offline:'离线',
   stopped:'已停止',expired:'已到期',failed:'失败',queued:'排队中',delivered:'宿主已接收',uncertain:'待核实',
   recorded:'仅记录',sending:'发送中',revoked:'已撤销',cancelled:'已取消',limited:'已限流',merged:'已合并',completed:'已完成',
@@ -82,6 +85,9 @@ function invalidate(){
   busy=false;loading=false;
   content().replaceChildren();actions().replaceChildren();status().textContent='';
   byId('iw-owner').textContent='';
+  byId('iw-approvals').replaceChildren();
+  byId('iw-approvals').hidden=true;
+  content().hidden=byId('iw-foot').hidden=false;
 }
 function close(){
   const d=sheet(); if(!d.open) return;
@@ -92,6 +98,7 @@ function entry(){
   const el=byId('inspection-entry');
   el.hidden=!owner && !overview;
   el.querySelector('span')!.textContent=title();
+  el.title=tr('回执、通知与定时、提醒记录和审批','Receipts, notifications, schedules, alerts and approvals');
   const silent=info?.preferences?.policy==='silent';
   el.querySelector('small')!.textContent=silent?tr('静默','Silent'):'';
   byId('inspection-shortcut').textContent=title()+' →';
@@ -112,15 +119,15 @@ export function openInspection(i=0,id='',from?:HTMLElement,next=false){
   byId('iw-owner').textContent=tr('当前对话 · ','Current chat · ')+owner.slice(0,8);
   const x=byId('iw-close'); x.setAttribute('aria-label',tr('关闭','Close'));x.onclick=close;
   d.oncancel=e=>{e.preventDefault();close()};
-  d.onclose=()=>{if(!d.open && content().childNodes.length)invalidate()};
+  d.onclose=()=>{if(!d.open && (content().childNodes.length || byId('iw-approvals').childNodes.length))invalidate()};
   d.onclick=e=>{if(e.target===d && e.clientX<d.getBoundingClientRect().left)close()};
   d.querySelector('nav')!.hidden=!!overview;
   if(overview){
     const {target,select}=overview;
     byId('iw-owner').textContent=tr('全部历史','All history');
-    node(content(),'h3',tr('回执和计划按对话设置','Receipts and schedules apply to one chat'));
+    node(content(),'h3',tr('请先选择要管理的对话','Choose a chat to manage'));
     if(target){
-      node(content(),'p',tr('切换到「当前对话」后即可查看和设置静默回执与定时计划。','Switch to Current chat to manage receipts and schedules.'));
+      node(content(),'p',tr('切换到「当前对话」即可管理回执、通知、定时与审批。','Switch to Current chat to manage receipts, notifications, schedules and approvals.'));
       node(content(),'small',tr('目标对话 · ','Target chat · ')+target.slice(0,8));
       button(actions(),tr('切换并打开','Switch and open'),()=>{close();select(target)},'iw-primary','switch-chat');
     }else{
@@ -129,8 +136,8 @@ export function openInspection(i=0,id='',from?:HTMLElement,next=false){
     d.showModal(); x.focus({preventScroll:true});return;
   }
   d.querySelectorAll('nav button').forEach((b,k)=>{
-    b.textContent=[tr('回执','Receipts'),tr('通知与定时','Schedules'),tr('提醒记录','Alerts')][k];
-    (b as HTMLButtonElement).onclick=()=>{tab=k;draw()};
+    b.textContent=[tr('回执','Receipts'),tr('通知与定时','Schedules'),tr('提醒记录','Alerts'),tr('审批','Approvals')][k];
+    (b as HTMLButtonElement).onclick=()=>{if(tab!==k){tab=k;draw()}};
   });
   d.showModal(); x.focus({preventScroll:true});void inspect();
 }
@@ -171,6 +178,13 @@ function draw(keep=false){
   const expanded=[...c.querySelectorAll('details[open]')].map(d=>d.dataset.key);
   c.replaceChildren();foot.replaceChildren();
   sheet().querySelectorAll('nav button').forEach((b,i)=>b.setAttribute('aria-pressed',String(tab===i)));
+  const approvals=byId('iw-approvals');
+  content().hidden=byId('iw-foot').hidden=tab===3;
+  approvals.hidden=tab!==3;
+  if(tab===3){
+    mountApprovals(approvals);
+    return;
+  }
   if(tab===2){
     alerts(c,expanded);
   }else if(loading){node(c,'p',tr('正在核对当前对话…','Checking this chat…'))}
@@ -179,6 +193,7 @@ function draw(keep=false){
   else if(tab===0)receipts(caps);
   else unavailable(tr('请重载 Monitor。','Reload Monitor.'));
   if(keep)c.querySelectorAll('details').forEach(d=>{if(expanded.includes(d.dataset.key))d.open=true});
+  syncSelects(c);
   c.scrollTop=scroll;
   if(busy)sheet().querySelectorAll('#iw-content :is(input,select,button,textarea),#iw-actions button').forEach(b=>b.setAttribute('disabled',''));
 }

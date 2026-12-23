@@ -37,7 +37,7 @@ async function run(){
     state.history_version++;push();
   };
   const open=async owner=>{
-    q('#more-btn').click();q('#approval-entry').click();
+    q('#more-btn').click();q('#inspection-entry').click();q('[data-operation=approvals]').click();
     await until(()=>q('#approval-sid')?.textContent.includes('session-'+owner),'approval settings '+owner);
   };
   decision('chat');await until(()=>q(form),'first request');
@@ -47,12 +47,12 @@ async function run(){
   await open('chat');
   const take=q('[data-approval=take]');take.click();await until(()=>delayed!=null,'pending takeover');
   decision('other');
-  await until(()=>!q('#approval-dialog').open&&q(form)?.textContent.includes('write other'),'switched');
+  await until(()=>!q('#inspection-dialog').open&&q(form)?.textContent.includes('write other'),'switched');
   await open('other');
   reply(delayed,view('chat'));reply(held,{reply_receipt:{...decisions[0],delivery_state:'accepted'}});
   await wait(100);
   check(q('#approval-sid').textContent.includes('session-other')&&!q('[data-approval=take]'),'old view returned');
-  take.click();q('[data-approval=close]').click();await wait(60);
+  take.click();q('#iw-close').click();await wait(60);
   check(actions.length===1&&actions[0].conversation_id==='chat'&&decisions.length===1,'old action repeated');
   check(q(form+' [type=submit]').disabled,'old decision selected');
   q(form+' [data-choice="1"]').click();q(form+' [type=submit]').click();
@@ -145,16 +145,27 @@ async function run(){
   for(const language of ['zh-CN','en'])for(const width of [320,330,331,360,480,481,780,781,1080]){
     frame.style.width=width+'px';frame.style.height=width===320?'365px':'590px';
     state.language=language; push(); await wait(90);
-    await until(()=>doc().documentElement.lang===language&&q('#approval-entry span')?.textContent===(language==='en'?'DSH approvals':'DSH 审批'),'language');
+    await until(()=>doc().documentElement.lang===language&&q('#inspection-entry span')?.textContent===(language==='en'?'DSH controls':'DSH 管理'),'language');
     pending=[{qid:'q',attempt:'try',sid:'session-x',deadline:Date.now()+60000,action:'report'}];
-    await hit('#more-btn');await hit('#approval-entry');
-    await wait(80);check(q('#approval-form'),'opening '+language+' '+width+' '+writes.length+' '+q('#approval-dialog').outerHTML.slice(0,350));
+    await hit('#more-btn');
+    check(!q('#approval-entry') && q('#more-menu button:first-child').id==='menu-check-update','menu structure');
+    await hit('#inspection-entry');
+    const tabs=[...doc().querySelectorAll('#inspection-dialog nav button')];
+    check(tabs.length===4&&tabs.every(b=>b.clientWidth>=b.scrollWidth-1),'tabs '+width+' '+language);
+    await hit('[data-operation=approvals]');
+    await wait(80);check(q('#approval-form'),'opening '+language+' '+width+' '+writes.length+' '+q('#inspection-dialog').outerHTML.slice(0,350));
     check(q(button('grant')).disabled,'opt in required');
     await hit(button('take'));
     await until(()=>!q(button('take')),'take over');
     check(writes.at(-1).qid==='q'&&writes.at(-1).attempt==='try','identity');
-    await wait(50);check(q('#approval-dialog').open&&q('#approval-operation')?.getClientRects().length,'closed '+language+' '+width+' '+q('#approval-dialog').outerHTML.slice(0,330));
-    q('#approval-sid').value='session-x';
+    await wait(50);check(q('#inspection-dialog').open&&q('#approval-operation')?.getClientRects().length,'closed '+language+' '+width+' '+q('#inspection-dialog').outerHTML.slice(0,330));
+    await hit('#approval-scope-picker');
+    await hit('#approval-scope-picker-options [data-value=chat]');
+    check(q('#approval-session-label').hidden,'chat scope');
+    await hit('#approval-scope-picker');
+    await hit('#approval-scope-picker-options [data-value=session]');
+    await hit('#approval-sid-picker');
+    await hit('#approval-sid-picker-options [data-value=session-x]');
     await hit('#approval-operation');
     q('#approval-count').value='3';
     await hit(button('grant'));
@@ -166,8 +177,8 @@ async function run(){
     await hit(button('revoke'));
     await until(()=>!q(button('revoke')),'revoked');
     check(writes.at(-1).id==='g1'&&writes.at(-1).revision===1,'revision');
-    await hit(button('close'));await wait(35);
-    check(!q('#approval-dialog').open,'dialog closed');
+    await hit('#iw-close');await wait(35);
+    check(!q('#inspection-dialog').open,'dialog closed');
   }
 }
 run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));

@@ -79,9 +79,11 @@ async function run(){
       state.pending_choice={dispatch_id:'task-'+writes.length,prompt:'receipt test',followup_mode:timer?'timer':'event'};push();
       await until(()=>q('#first-choice').open,'pending');
       const picker=q('#pending-receipt-value');
-      check(!picker.disabled&&!picker.value&&picker.getClientRects().length,'pending scope '+width);
+      check(!picker.disabled&&!picker.value&&q('#pending-receipt-value-picker').getClientRects().length,'pending scope '+width);
       check(q('[data-pick=dsh]').disabled===timer && picker.options[2].disabled===timer,'timer silent');
-      picker.value='normal';picker.dispatchEvent(new frame.contentWindow.Event('change',{bubbles:true}));
+      await hit('#pending-receipt-value-picker');
+      check(q('#pending-receipt-value-picker-options [data-value=silent]').disabled===timer,'disabled row');
+      await hit('#pending-receipt-value-picker-options [data-value=normal]');
       await hit('[data-pick='+ex+']');
       await until(()=>!state.pending_choice,'launch '+ex);
       check(writes.at(-1).dsh_receipt===(ex==='dsh'?'normal':undefined),'wrong executor');
@@ -95,3 +97,37 @@ run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.re
             with self.subTest(theme=theme):
                 self.assertEqual(audit.exercise_panel(Path(__file__).resolve().parents[1]/'plugin/ui/app.html',
                     page.replace("theme:'light'", "theme:'"+theme+"'")), 'passed')
+
+    def test_reply_picker_keeps_confirmation_before_continuing(self):
+        prefix = audit.PAGE.split('async function run(){',1)[0].replace('  const name=data.params?.name;', r"""
+  const name=data.params?.name, a=data.params?.arguments;
+  if(name==='control_dsh_watch'||name==='continue_monitor_dispatch'){
+    calls.push([name,a]);
+    return reply(data.id,name==='control_dsh_watch'?{confirmed:true}:{...state,dispatch_receipt:{dispatch_id:a.dispatch_id}});
+  }
+""")
+        page = prefix + r"""
+const calls=[];
+async function run(){
+  first.executor=t.executor=state.route_executor='dsh';
+  first.status=t.status='completed';t.can_continue=true;t.continue_revision='rev';
+  frame.src='panel.html';
+  await until(()=>q('.reply-compose .receipt-choice .field-picker'),'receipt');
+  const form=q('.reply-compose');form.closest('details').open=true;
+  const trigger=form.querySelector('.receipt-choice .field-picker');
+  trigger.click();
+  const menu=trigger.nextElementSibling;
+  check(menu.offsetHeight&&parseFloat(frame.contentWindow.getComputedStyle(menu).borderRadius)>=12,'rounded receipt');
+  menu.querySelector('[data-value=silent]').click();
+  check(!calls.length&&form.querySelector('[data-receipt]').value==='silent','pick without sending');
+  const input=form.querySelector('textarea');input.value='continue';
+  input.dispatchEvent(new frame.contentWindow.Event('input',{bubbles:true}));
+  form.querySelector('[type=submit]').click();
+  await until(()=>calls.length===2,'continue');
+  check(calls[0][0]==='control_dsh_watch'&&calls[0][1].action==='override'&&
+    calls[0][1].data.receipt_policy==='silent'&&calls[1][0]==='continue_monitor_dispatch'&&
+    calls[0][1].data.dispatch_id===calls[1][1].dispatch_id,'unchanged receipt confirmation');
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>"""
+        self.assertEqual(audit.exercise_panel(Path(__file__).resolve().parents[1]/'plugin/ui/app.html', page), 'passed')

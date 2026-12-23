@@ -2,9 +2,9 @@ import {
   App,
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
-import { bindApprovals, openApprovals } from './approvals';
+import { bindApprovals } from './approvals';
 import { openInspection, renderInspection, type Inspection } from './inspection';
-import { bindPicker, positionPicker, togglePicker } from './picker';
+import { bindPicker, positionPicker, togglePicker, syncSelects } from './picker';
 import { wireDeckSize } from './deck-size';
 import { wireTaskTools, goalTools, type DshOptions, type Goal } from './task-tools';
 import { bindShell, language, tr, type Language } from './language';
@@ -1462,6 +1462,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
       if (owner && pending) pendingReceipt = {owner,id:pending.dispatch_id,value:picker.value};
       render();
     };
+    syncSelects(picker.parentElement!);
     const hint = document.getElementById('pending-receipt-hint')!;
     hint.hidden = !visible || !(pref?.next_policy && picker.value || pending?.receipt_policy || timer && silent);
     hint.textContent = timer && silent && !picker.value ? (needsEvents ?
@@ -3316,7 +3317,6 @@ function wireOverflowMenu(): void {
     // A check can disable its own button before this click bubbles up.
     if (button.disabled) return;
     if (button.id === 'native-entry') { openNativeSessions(); return; }
-    if (button.id === 'approval-entry') { openApprovals(); return; }
     if (button.id === 'inspection-entry') { openInspection(); return; }
     if (button.id === 'menu-detect') {
       refreshExecutors = true; lastFingerprint = ''; void pollNow();
@@ -4171,14 +4171,14 @@ function openNativeSessions() {
   dialog.setAttribute('aria-label',en?'Resume a native session':'续接原生会话');
   const selected=state.sessions?.find(s=>rowKey(s)===selectedKey);
   const path=hostCatalogCwd || state.catalog_cwd || selected?.project_root || selected?.cwd || '';
-  dialog.innerHTML='<form><strong>'+(en?'Resume a native session':'续接原生会话')+'</strong>'+chatSelect()+
-    '<label>'+(en?'Executor':'执行器')+'<select data-engine><option value="dsh">DSH</option><option value="codex">Codex</option></select></label>'+
+  dialog.innerHTML='<form><strong>'+(en?'Resume a native session':'续接原生会话')+'</strong><div class="native-fields"><div class="native-origin">'+chatSelect()+
+    '<label>'+(en?'Executor':'执行器')+'<select data-engine><option value="dsh">DSH</option><option value="codex">Codex</option></select></label></div><div class="native-folder">'+
     '<label>'+(en?'Project directory':'项目目录')+'<input required data-cwd value="'+esc(path)+'"></label>'+
-    '<button type="button" data-load>'+(en?'Find sessions':'查找会话')+'</button>'+
+    '<button type="button" data-load>'+(en?'Find sessions':'查找会话')+'</button></div>'+
     '<label>'+(en?'Session':'会话')+'<select required data-sessions></select></label>'+
     '<button type="button" data-more hidden>'+(en?'Load more':'加载更多')+'</button>'+
     '<div role="status"></div><div data-recipient></div><label>'+(en?'Message':'消息')+
-    '<textarea required maxlength="1000000"></textarea></label><footer><button type="button" data-close>'+
+    '<textarea required maxlength="1000000"></textarea></label></div><footer><button type="button" data-close>'+
     (en?'Cancel':'取消')+'</button><button type="submit" disabled>'+(en?'Send':'发送')+'</button></footer></form>';
   document.body.append(dialog);
   const form=dialog.querySelector('form')!;
@@ -4202,6 +4202,7 @@ function openNativeSessions() {
     epoch++; requested=''; select.replaceChildren(); sessions.clear();
     more.hidden=true; status.textContent=''; recipient.innerHTML='';
     input.value=''; send.disabled=true; load.disabled=false;
+    syncSelects(form);
   };
   const display=()=>{
     const row=sessions.get(select.value);
@@ -4211,12 +4212,14 @@ function openNativeSessions() {
     status.textContent=[ownerLabel(row),row.cwd,row.warning && (en?row.warning:'近期有活动。请先退出持有此会话的其他 CLI，包括停在提示符的终端。')].filter(Boolean).join(' · ');
     recipient.innerHTML=ownershipField(row);
     wireOwnerFields(form,clear);
+    syncSelects(form);
     const choice=recipient.querySelector<HTMLSelectElement>('[data-ownership]');
     const sync=()=>send.disabled=busy || !!(choice && !choice.value);
     choice?.addEventListener('change',sync);
     sync();
   };
   wireOwnerFields(form,clear);
+  syncSelects(form);
   engine.onchange=folder.oninput=clear;
   select.onchange=display;
   input.oninput=()=>nativeDrafts.set(draftKey(),{text:input.value,id:''});
@@ -4248,7 +4251,10 @@ function openNativeSessions() {
       if(!dialog.open || ticket!==epoch || requested!==context())return;
       for(const row of data.sessions as Native[]){
         sessions.set(row.session_id,row);
-        select.add(new Option([row.title || row.prompt,row.session_id].filter(Boolean).join(' · '),row.session_id));
+        const name = row.title || row.prompt;
+        const option = new Option(name || row.session_id, row.session_id);
+        if (name) option.dataset.detail = row.session_id;
+        select.add(option);
       }
       next=data.next_offset; more.hidden=next==null;
       if(!sessions.size)status.textContent=en?'No sessions in this project.':'此项目暂无原生会话。';
@@ -4325,9 +4331,10 @@ function syncReply(form: HTMLFormElement): void {
   form.dataset.mode = steering ? 'steer' : canContinue(turn) ? 'continue' : 'idle';
   form.dataset.steerSent = sentSteer ? '1' : '0';
   input.placeholder = steering ? tr("输入插队补充指令，将在下一步介入…") : tr("写下给执行器的回复…");
-  const button = form.querySelector('button')!;
+  const button = form.querySelector<HTMLButtonElement>('button[type=submit]')!;
   const pendingOwner=form.querySelector<HTMLSelectElement>('[data-ownership]');
   if(pendingOwner)pendingOwner.disabled=input.readOnly;
+  syncSelects(form);
   button.disabled = (!canContinue(turn) && !steering) || input.readOnly ||
     !!(pendingOwner && !pendingOwner.value) || (turn?.session_owner!==undefined && !senderChat());
   button.textContent = input.readOnly ? tr("发送中…") : steering ? tr("插队发送") : tr("回复并继续");

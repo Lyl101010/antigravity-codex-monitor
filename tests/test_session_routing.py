@@ -227,9 +227,16 @@ async function run(){
     check(title?.textContent.includes(holder)&&title.offsetWidth>0,'single title '+width);
     const form=q('.reply-compose');form.closest('details').open=true;
     const field=form.querySelector('[data-ownership]');
-    field.focus();
-    check(field===doc().activeElement&&field.getBoundingClientRect().right<=width+1,'choice '+width);
-    check(!field.value&&form.querySelector('button').disabled,'no implicit choice');
+    const trigger=field.closest('label').querySelector('.field-picker');
+    trigger.focus();
+    check(field.hidden&&trigger===doc().activeElement&&trigger.getBoundingClientRect().right<=width+1,'choice '+width);
+    check(!field.value&&form.querySelector('[type=submit]').disabled,'no implicit choice');
+    trigger.click();
+    const list=trigger.nextElementSibling;
+    const radius=el=>parseFloat(frame.contentWindow.getComputedStyle(el).borderTopLeftRadius);
+    check(radius(trigger)>=9 && radius(list)>=12 && radius(list.firstChild)>=8 && list.offsetWidth && list.scrollWidth<=list.clientWidth+1,'rounded choices '+width);
+    list.dispatchEvent(new frame.contentWindow.KeyboardEvent('keydown',{bubbles:true,key:'Escape'}));
+    check(list.hidden&&trigger===doc().activeElement,'cancel picker');
     check(!q('#native-entry').hidden,'menu');
   }
   set(q('.reply-compose textarea'),'draft','input');
@@ -237,7 +244,7 @@ async function run(){
   t.owner_revision++;push();await wait(100);
   check(!q('.reply-compose [data-ownership]').value && q('.reply-compose textarea').value==='draft','stale '+JSON.stringify([q('.reply-compose [data-ownership]').value,q('.reply-compose [data-ownership]').dataset.choice,q('.reply-compose textarea').value]));
   set(q('.reply-compose [data-ownership]'),'keep');
-  q('.reply-compose button').click();
+  q('.reply-compose [type=submit]').click();
   await until(()=>sent.length===1,'submit keep');
   check(sent[0].ownership==='keep' && sent[0].conversation_id==='chat' && sent[0].parent_dispatch_id==='latest'
     && sent[0].expected_owner_revision===3,'sender, owner and revision');
@@ -248,7 +255,8 @@ async function run(){
     check(btn.disabled,'cross-chat default');
     if(!send)set(text,'hello','input');
     else check(text.value==='hello','restore cancelled draft');
-    set(q('.native-resume [data-ownership]'),'switch');
+    const trigger=q('.native-resume [data-recipient] .field-picker');
+    trigger.click();trigger.nextElementSibling.querySelector('[data-value=switch]').click();
     if(!send)q('.native-resume [data-close]').click();else btn.click();
     await until(()=>!q('.native-resume'),'close '+send+' '+q('.native-resume [role=status]')?.textContent+' '+sent.length);
   }
