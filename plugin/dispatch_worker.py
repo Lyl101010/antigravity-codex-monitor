@@ -218,6 +218,10 @@ def project_event(trace, record, stamp, *, detect_final=True):
             trace["events"].pop()
     elif kind == "error":
         trace["events"].append(dict(kind="commentary", ts="", text=record.get("message") or localize("DSH 执行失败")))
+    elif (kind == "status" and record.get("status") == "waiting_for_idle"
+          and record.get("request") == trace.get("dsh_request") and trace.get("dsh_request")):
+        trace["events"].append(dict(kind="commentary", ts="",
+            text=localize("DSH 会话正在执行其他回合，最多等待 30 秒，空闲后继续本单。")))
     elif kind != "status":
         return False
     # Opening a Session alone is not an execution step.

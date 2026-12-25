@@ -284,7 +284,8 @@ def open_codex_monitor(
         "Send a normal reply to a finished dispatch in the same native session and executor. Use "
         "steer_monitor_dispatch for an active turn or reply_to_monitor_question for a pending question. "
         "Use a fresh child dispatch_id for each new reply, including additional replies to the same parent. Reuse "
-        "the child ID to recover the original receipt without launching another run."
+        "the child ID to recover the original receipt without launching another run. "
+        "A DSH continuation can wait up to 30 seconds for a scheduled turn to finish. Do not resubmit while waiting."
     ),
     meta={"ui": {"visibility": ["model", "app"]}},
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},

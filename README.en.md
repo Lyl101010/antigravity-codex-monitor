@@ -99,9 +99,11 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
 
 - **Parallel Dispatches & Isolated Git Worktrees**<br>
   - **Worktree** remains the default after installing or upgrading. A new worktree carries over uncommitted changes, deletions, new files and initialized submodules in the selected scope. Repositories without a first commit require Git 2.42 or later.
-  - **In-place** edits the open project directly, so your IDE, local dependencies and dev server see changes immediately. Monitor asks you to wait if another task has a conflicting reservation.
-  - **Auto** can edit in place when idle and uses a worktree for concurrent writes or when the model requests isolation. Antigravity can select Auto, In-place or Worktree for one new DSH write. Omitting the mode inherits the chat setting. A single task leaves that setting unchanged. Resumed sessions keep their directory and fixed Codex modes take precedence. During an in-place write, a new worktree starts from committed files only. Wait for that task to finish if you need uncommitted files or submodules.
-  - Look for **In-place / Worktree** in the task header and history. Expand the workspace details to check the path. Continuing an existing task keeps its directory.
+  - **In-place** writes directly in your project. To run several writers in the same chat, explicitly select In-place on each new task and assign separate files. Check the active writers and physical paths in workspace details. Monitor does not merge concurrent changes to one file.
+  - **Auto** writes in place when idle and uses a separate worktree when busy. Both executors can override the chat setting for a new write. Switching a fixed worktree choice to in-place requires confirmation. During an in-place write, new worktrees start from committed files. Wait if you need local edits.
+  - Under **New worktrees**, select **Use external location** to copy an eligible checkout for future jobs. Existing sessions and schedules retain their original paths and local edits. Continuations reuse the original workspace.
+
+Open **Subagents** under a task to read verified child histories. Interactive DSH children accept steering or next-turn input. Codex app-server can steer a matching active turn. Codex exec supports reading only. An inbox receipt confirms acceptance. Check history before retrying an uncertain result. From the plugin folder run `python dispatch_children.py <chat-id> <dispatch-id>` to inspect a task locally.
   - **Sparse checkouts** carry over newly included files when you dispatch to a newly selected directory in the same chat. Existing worktree edits, staged changes and deletions stay in place.
   - **Plain-folder concurrency**: Run concurrent tasks on distinct subdirectories/files in non-Git folders (e.g., `frontend/` vs `backend/`); no-workspace chats share one clean scratch directory across both executors.
 - **Instant Stop, Safe Cleanup & Opt-In In-Panel Updates**<br>
@@ -126,6 +128,19 @@ When a session resumes in Monitor or DSH Desktop, the plugin repairs missing or 
 Choose **Resume a native session** in the panel menu, or use `list_dsh_sessions` or `list_codex_sessions` to find root sessions in this project. Use `read_dsh_session` to page through DSH messages. `get_dispatch_status` reports the latest desktop turn separately. Pass `resume_session_id` to `open_codex_monitor` with the original `cwd` or omit the directory. Initial binding needs no confirmation. Directory checks and action approvals still apply. Check native history before retrying an unconfirmed delivery.
 
 Sessions can move between chats in the same project. In projects without a linked folder, a new chat can resume a session after Monitor verifies both chats’ project IDs and the native session’s working directory. The standalone browser panel also lets you select a chat in the same project that has never dispatched a task. The header shows the current owner. When replying across chats, choose whether to switch or keep ownership in the panel. On both `open_codex_monitor` and `continue_monitor_dispatch`, `ownership` defaults to `switch` for delivery of this receipt and future notifications to the sending chat. Use `keep` to continue on behalf of the current owner. Earlier receipts and queued notices retain their recipients. Granting access in the new chat leaves queued notices intact. Revoking the original permission stops their delivery.
+
+The panel shows chat titles with short IDs. Hover for full IDs. If a scheduled turn is active, a normal DSH continuation waits up to 30 seconds in the same session. A timeout reports that no input was submitted. Check history before retrying an uncertain submission.
+
+### Personal dispatch rules
+
+Create `rules/AGENTS.local.md` in the installed plugin. Personal preferences take priority over default dispatch advice. Upgrades and reinstalls preserve the file. Reload the plugin and check a new chat.
+
+```markdown
+---
+trigger: always_on
+---
+Handle routine tasks directly. Only delegate through Monitor when I explicitly name Codex or DSH.
+```
 
 Before resuming Codex, exit any other CLI holding the session, even one waiting at a prompt. Recent rollout activity triggers an advisory warning. Monitor cannot lock external Codex processes. DSH retains its host busy check. Both use Monitor session and workspace leases.
 
@@ -331,13 +346,17 @@ Stop unwanted schedules before deleting the original chat. When the sidecar conf
 
 Ask an ordinary DSH session to check a training log every five minutes, report two consecutive failures and stop when training finishes. Use native `schedule_create` with `this_session`, then `schedule_list`, `schedule_view` and `schedule_edit` for that session. Verify the ID and next occurrence. Edit with the latest version. Keep credentials out of prompts and use only approved directories.
 
-Request `notify_mode="session"` and choose this turn, session, chat or all bound chats in the local dialog. Omit to inherit or use `off` to silence this dispatch. An independently authorized scheduled occurrence can still notify in a mixed turn. For the former turn mode choose This turn. Call `notify_commander` with `{"message":"Training finished","delivery":"wake"}`. Only message is required. Optional delivery defaults to wake. Use record for a local note and dedupe_key to group repeated events. Reports over 4,000 characters have a paged body and a full attachment. The original chat follows existing user instructions. Alert contents cannot grant permission.
+Request `notify_mode="session"` and choose this turn, session, chat or all bound chats in the local dialog. Omit to inherit or use `off` to silence this dispatch. In Notifications and schedules, allow individual `this_session` plans to report on verified occurrences. Check the grant again after pausing or changing the plan. Independent targets and children never inherit it.
+
+Goal checkpoints are silent. Set `report_minutes` to 0 to disable them. Open **Goal checkpoints** to inspect changes by interval. Questions, approvals and final results are handled separately. Specify reporting conditions and approve proactive notices if needed. A single Goal grant covers automatic rounds of that execution. Additional timer polling consumes model turns.
+
+Use `notify_commander({"message":"Training finished"})` to wake the owner. Use `delivery="record"` for local notes and `dedupe_key` to group repeats. Messages over 4,000 characters include a full attachment. To address one message to another chat, enable project messaging and pass the full chat ID as `target`. Recipients may mute delivery. On an explicit user request, App chats can call `notify_conversation(target, message)` directly. Messages leave ownership, schedules and approvals unchanged. Never reply automatically. Queued notices wait for idle and are checked again before delivery.
 
 Describe schedules in natural language with the timezone and stop conditions. Correct definite input errors using the returned reason. Check uncertain results under Sessions and schedules before retrying. Desktop and the resident SDK use separate stores. The surviving host can resume `this_session` after the owner exits. Independent targets stay on the creating host. Use `new_once` to reuse one new session and `new` for a fresh session each time. Silent scheduled turns remain visible in the original dispatch. Reload Monitor, the event sidecar and the desktop bridge after upgrading. Confirm conversion of legacy checks only after the old host stops them. The SDK requires DSH authentication, native schedules and Node SQLite.
 
-Normal and Goal write tasks use human approval by default. Resume a read-only task with explicit `mode="write"` after authorization. In **⋯ → DSH controls → Approvals**, choose session, chat or global scope. Select new reports, file creation, literal edits or whole-file replacement separately. Confirm a local folder, allowed extensions, byte limit (up to 64 KiB), duration and uses. Existing report grants still cover only new .txt and .md files via `create_text_report`.
+Ordinary and Goal write tasks default to human review. Resume a read-only task with explicit `mode="write"` after authorization. In **⋯ → DSH controls → Approvals**, choose scope and grant reports, creation, edits, replacement or single-file deletion individually. Edit or renew grants with a duration or local end time. The earlier limit applies. Uses and bytes may each be unlimited. Zero remaining uses means exhausted.
 
-For a single local UTF-8 file directly in the selected folder outside the workspace, use `write` or `edit` with an absolute path under `workspace-write`. Changes to the original file invalidate the decision. File deletion, commands, network, remote hosts and full access cannot be delegated. The receiving chat has 60 seconds to decide. Timeouts, handback and lapsed grants return to human review. Use the panel to take over, pause, revoke or inspect the audit trail.
+Use `write` or `edit` with an absolute path directly inside the selected external folder. Report grants cover only new .txt or .md files via `create_text_report`. The separate `delete_dispatch_file(file_path)` request requires an exclusive registered external worktree or temporary dispatch workspace. Recovery copies cannot overwrite new files. Main checkouts, host data and linked files are excluded. A higher ceiling only affects controlled requests on already authorized jobs. Native commands still follow host policy. Keep commands, network access, remote work and escalation under human control. Timeout after 60 seconds, handback or revocation returns control to the user.
 
 Before downgrading, use the same DSH_HOME and CODEX_HOME and run `python plugin/dsh_automation.py status` from the package root. Pause legacy watches. To pause all managed plans and revoke notifications, explicitly run `python plugin/dsh_automation.py pause-and-revoke`. Resolve any unconfirmed state before downgrading. After reinstalling, use `enable-host` and separately restore desired plans and access.
 

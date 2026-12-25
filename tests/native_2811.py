@@ -25,7 +25,7 @@ def scenario(ready, queues, requests, cwd):
         tree=cwd.parent/'worktrees'/uuid.uuid4().hex[:24]
         tree.parent.mkdir()
         subprocess.run(['git','-C',str(cwd),'worktree','add','--detach',str(tree),'HEAD'],check=True)
-    if mode=='inflight':
+    if mode in ('inflight','busy'):
         import native_schedulers as n, threading
         handle=n.MockDshMessagesHandler.do_POST
         released=threading.Event()
@@ -33,8 +33,11 @@ def scenario(ready, queues, requests, cwd):
             def do_POST(self):
                 if self.path.endswith('messages') and len(requests[first])==2 and not released.is_set():
                     released.set()
-                    time.sleep(7)
-                    return
+                    if mode=='busy':
+                        time.sleep(4)
+                    else:
+                        time.sleep(7)
+                        return
                 return handle(self)
         n.MockDshMessagesHandler=Slow
     proc, host = ready(first)
@@ -56,7 +59,10 @@ def scenario(ready, queues, requests, cwd):
                     (descriptor['instance'],req['automationToken']))
             chosen=descriptor
         assert chosen['instance'] == descriptor['instance']
-        turns = list(native.desktop_rows(dict(req, host=chosen), timeout=30))
+        turns = list(native.desktop_rows(dict(req, host=chosen), timeout=45))
+        if mode=='busy' and sid:
+            assert sum(row.get('status')=='waiting_for_idle' for row in turns)==1, turns[-4:]
+            assert sum(row['type']=='accepted' and row.get('request')==req['request'] for row in turns)==1, turns[-4:]
         assert turns[-1].get('ok'), turns[-4:]
         return [x['result'] for x in turns if x['type'] == 'tool_result']
 
@@ -262,6 +268,41 @@ def scenario(ready, queues, requests, cwd):
         assert initial=={p['id'] for p in plans()} and len(requests[first])==before+1
         assert next(p for p in plans() if p['id']==keep['id'])['status']=='paused'
         print('PASS native project move with one active and one paused, interrupted after COMMIT, original slot once')
+    elif mode=='busy':
+        # A write-mode schedule, no standing permission. Ask the host to resume
+        # mid-occurrence and verify exactly one admission after the scheduled turn.
+        from unittest.mock import patch
+        from pathlib import Path
+        import dsh_receipts
+        import native_project
+        target=native_project.permit_peer(Path(cwd).parent,owner)
+        level='workspace-write'
+        with auto.ledger(True) as db:
+            auto.change(db,owner,'','chat','inherit',auto.policy(db,owner)['stamp'])
+        queues[first].append(call('schedule_create',schedule('this_session',int(time.time())+14),preset))
+        run(host,sandbox=level)
+        sid=state()['sid']
+        plan=plans()[0]
+        with patch.object(dsh_receipts,'confirm'):
+            auto.control(owner,dict(operation='report',id=plan['id'],sid=sid,enabled=True,
+                modified=plan['modified'],revision=0,stamp=state()['policy']['stamp']))
+        marker=Path(cwd)/'scheduled.txt'
+        queues[first].extend([call('write',dict(file_path='scheduled.txt',content='scheduled result'),preset),
+            call('notify_commander',dict(message='file exported',target=target),preset),'schedule complete','resume complete'])
+        assert released.wait(28)
+        assert plans()[0]['execution']=='running'
+        run(host,sid,sandbox=level,prompt='busy-resume-marker')
+        assert marker.read_text().strip()=='scheduled result'
+        assert len(requests[first])==6, len(requests[first])
+        assert all('busy-resume-marker' not in json.dumps(x['messages']) for x in requests[first][:-1])
+        assert 'busy-resume-marker' in json.dumps(requests[first][-1]['messages'])
+        with auto.ledger() as db:
+            assert [r[0] for r in db.execute('SELECT state FROM runs')]==['completed']
+            notice,=db.execute('SELECT * FROM notices')
+            assert notice['state']=='addressed' and notice['permit'].startswith('schedule/')
+            assert not auto.policy(db,owner,sid)['allowed']
+        native_project.receive(Path(cwd).parent,owner,target,'file exported')
+        print('PASS',first,preset,'one scheduled write and plan-only report, then one confirmed continuation after idle')
     elif mode=='inflight':
         args=schedule('this_session',int(time.time())+12)
         queues[first].append(call('schedule_create',args,preset))

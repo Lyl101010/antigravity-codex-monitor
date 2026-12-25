@@ -1,4 +1,5 @@
 import { attachAutomation } from './dsh-automation.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdir, readFile, realpath, stat, writeFile, rename, unlink } from 'node:fs/promises';
@@ -426,6 +427,22 @@ function usage(ctx, session, send) {
   if (p) send({ type: 'context', sessionId: session.id, ...p, seq: session.seq });
 }
 
+const occupied = agent => agent.status !== 'idle' || agent.inbox?.nextTurn?.length || agent.inbox?.nextStep?.length;
+
+// Wait before changing the working directory, tools, permission or model. This
+// never retries a native submit, switches transport or cancels the active turn.
+export async function awaitResumeSlot(agent, signal, timeoutMs = 30000) {
+  const deadline = performance.now() + timeoutMs;
+  for (let backoff = 80; ; backoff = Math.min(500, backoff * 2)) {
+    signal.throwIfAborted();
+    if (busy.has(agent.session.id) || releasing.has(agent)) throw Error('Session busy');
+    const left = deadline - performance.now();
+    if (left <= 0) throw Error('Session busy: timed out waiting for idle. No prompt submitted.');
+    if (!occupied(agent)) return;
+    await delay(Math.min(left, backoff), undefined, {signal});
+  }
+}
+
 export async function runNative(ctx, r, send, signal) {
   if (!isAbsolute(r.cwd) || !r.request) throw Error('Invalid dispatch');
   const expected = await identity(r.cwd);
@@ -442,7 +459,18 @@ export async function runNative(ctx, r, send, signal) {
     id = session.id;
   if (!valid.test(id) || (r.session && r.session !== id) || session.header.origin === 'subagent')
     throw Error('DSH session identity mismatch');
-  if (busy.has(id) || agent.status !== 'idle' || agent.inbox?.nextTurn?.length) throw Error('Session busy');
+  if (r.session && r.monitorResume && r.action === 'run' && !r.goal && occupied(agent)) {
+    send({ type: 'status', status: 'waiting_for_idle', sessionId: id, request: r.request });
+    await awaitResumeSlot(agent, signal);
+    await assertSettled(id);
+    const saved = await binding(id);
+    if (saved) await validate(saved, r.checkoutSwitch && saved.dir !== expected.dir ?
+      r.checkoutSwitch.source : r.cwd);
+    if (ctx.get('agents')?.get?.(id) !== agent || agent.session !== session)
+      throw Error('DSH session changed while waiting. Refresh before continuing.');
+  }
+  signal.throwIfAborted();
+  if (busy.has(id) || releasing.has(agent) || occupied(agent)) throw Error('Session busy');
   busy.add(id);
   const stops = [];
   const wd = ctx.get('workingDirectory');
@@ -574,7 +602,7 @@ export async function runNative(ctx, r, send, signal) {
     await validate(expected, wd.get(session));
     if (checkAccess() !== permission) throw Error('DSH permission changed before dispatch');
     signal.throwIfAborted();
-    if (agent.status !== 'idle' || agent.inbox?.nextTurn?.length) throw Error('Session busy');
+    if (occupied(agent)) throw Error('Session busy');
     send({
       type: 'session',
       sessionId: id,
@@ -673,6 +701,8 @@ export async function runNative(ctx, r, send, signal) {
     }
     const releaseAutomation=await attachAutomation(ctx,agent,r,expected,agentName);
     if(releaseAutomation)stops.push(releaseAutomation);
+    signal.throwIfAborted();
+    if (occupied(agent)) throw Error('Session busy');
     const content = [{ type: 'text', text: r.prompt }];
     own = true;
     const controller = ctx.get('sessionController')?.monitorSdk ? null : ctx.get('sessionController');

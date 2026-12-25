@@ -1,4 +1,5 @@
 {
+  "DSH 会话正在执行其他回合，最多等待 30 秒，空闲后继续本单。": "DSH is running another turn. Waiting up to 30 seconds to continue when idle.",
   "更新尚未完成，已暂停派单。请在面板中查看恢复状态。": "Dispatch is paused during the update. Check recovery in the panel.",
   "工作区“{0}”已创建，但绑定失败。请重新预览后确认。": "Workspace “{0}” was created but not linked. Preview again to confirm.",
   "工作区已创建，但绑定失败。请从已有工作区选择“{0}”重试。": "Workspace created, but linking failed. Select “{0}” under existing workspaces to retry.",
