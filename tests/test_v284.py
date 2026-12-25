@@ -444,6 +444,65 @@ console.log(JSON.stringify(groups.map(g=>g.sessionIds)));
         event_followup.acknowledge(final[0])
         self.assertEqual(stage(), [])
 
+    def test_checkpoint_retry_preserves_intervals_across_archive_and_history_pages(self):
+        folder, tick = self.progress_fixture("cold", event=True)
+        for number in range(34):
+            tick(f"{number}.py")
+
+        def poll():
+            with patch.object(event_followup, "host_state", return_value=("busy", folder)):
+                event_followup.process_owner("room", {}, "unused", self.home)
+
+        with patch.object(followup_hook, "save", side_effect=OSError("disk unavailable")):
+            poll()
+        self.assertFalse(list(folder.glob("monitor-goal-*.json")))
+        for _ in range(3):
+            poll()
+        items = list(folder.glob("monitor-goal-*.json"))
+        self.assertEqual(sorted(json.loads(p.read_bytes())["seq"] for p in items), list(range(1, 35)))
+        first = event_followup.checkpoint_page("room", "cold")
+        second = event_followup.checkpoint_page("room", "cold", first["before"])
+        self.assertEqual((len(first["items"]), len(second["items"])), (20, 14))
+        self.assertEqual(
+            [v["goal"]["changed_files"] for v in first["items"] + second["items"]],
+            [[f"{i}.py"] for i in reversed(range(34))],
+        )
+
+    def check_legacy_progress(self, attempted, matched, expected):
+        folder, _ = self.progress_fixture("legacy", event=True)
+        journal = self.home / "events"
+        journal.mkdir()
+        prompt = "Monitor event old. DSH goal progress for dispatch legacy"
+        if matched:
+            message = dict(recipientId="room", content=prompt)
+            (journal / "delivered.json").write_text(json.dumps(dict(payload=dict(sendMessage=message))))
+        receipt = folder / followup_hook.receipt_filename("legacy")
+        receipt.write_text(json.dumps(dict(legacy=True)))
+        with routing.connection(True) as db:
+            db.execute("INSERT INTO event_outbox VALUES(?,?,?,?)", ("old", "legacy", prompt, int(attempted)))
+        with (
+            patch.object(event_followup, "host_state", return_value=("CASCADE_RUN_STATUS_IDLE", folder)),
+            patch.object(event_followup, "send_agentapi") as sender,
+            patch.object(event_followup, "accepted", wraps=event_followup.accepted) as lookup,
+        ):
+            for _ in range(2):
+                event_followup.process_owner("room", {"room": time.monotonic()-3}, None, journal)
+            sender.assert_not_called()
+            self.assertEqual(lookup.call_count, int(attempted))
+        with routing.connection() as db:
+            self.assertFalse(list(db.execute("SELECT * FROM event_outbox")))
+            self.assertEqual([r[0] for r in db.execute("SELECT outcome FROM archived_progress")], [expected])
+        self.assertEqual(len(list(folder.glob("monitor-goal-*.json"))), 1)
+
+    def test_legacy_progress_unsent(self):
+        self.check_legacy_progress(False, False, "archived")
+
+    def test_legacy_progress_confirmed(self):
+        self.check_legacy_progress(True, True, "confirmed")
+
+    def test_legacy_progress_uncertain(self):
+        self.check_legacy_progress(True, False, "uncertain")
+
     def test_slow_timer_acknowledges_only_after_successful_output(self):
         directory, tick = self.progress_fixture("slow", event=False)
         watches = directory / ".monitor-followup"

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -111,6 +112,30 @@ class FileDelegation(unittest.TestCase):
         self.assertIn('unconfirmed',result)
         self.assertFalse(list(self.root.iterdir()))
         self.assertNotIn("Created",a.consume(self.qid,self.report,self.request))
+
+    def test_audit_failure_before_and_after_publication(self):
+        for at in ("consume", "committed"):
+            self.grant()
+            self.ask(name=at+".md", text="audit test")
+            self.propose()
+            a.native_decision(self.qid, "allowed-once")
+            with routing.connection(True) as db:
+                db.execute(f"CREATE TRIGGER block_audit BEFORE INSERT ON dsh_audit WHEN NEW.event='{at}' "
+                           "BEGIN SELECT RAISE(ABORT,'audit unavailable'); END")
+            with self.assertRaises(sqlite3.DatabaseError):
+                a.consume(self.qid, self.report, self.request)
+            with routing.connection(True) as db:
+                db.execute("DROP TRIGGER block_audit")
+            path = self.root / (at+".md")
+            if at == "consume":
+                self.assertFalse(path.exists())
+                self.assertFalse(self.row()["consumed"])
+            else:
+                self.assertEqual(path.read_text(encoding="utf8"), "audit test")
+                self.assertTrue(self.row()["consumed"])
+                self.assertEqual(self.row()["result"], "unknown")
+                self.assertIn("No write authorized", a.consume(self.qid, self.report, self.request))
+                self.assertEqual(self.row()["result"], "unknown")
 
     def test_101st_vote_and_large_text(self):
         self.grant()
