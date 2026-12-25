@@ -62,14 +62,16 @@ class ChildRecords(unittest.TestCase):
             task = dict(id="task", type="userMessage", content=[dict(text="child-task")])
             other = dict(id="previous", rootTurnId="other", status="completed",
                          items=[dict(type="agentMessage", id="old", text="foreign")])
-            active = dict(id="turn-"+sid, rootTurnId="current", status=status, items=[task])
+            active = dict(id="turn-"+sid, rootTurnId="current", status=status, startedAt=100, items=[task,
+                dict(id="file", type="fileChange", status="completed", durationMs=10,
+                     changes=[dict(path="notes.md", diff="private diff")])])
             thread = dict(id=sid, parentThreadId=parent, cwd=str(self.root), threadSource="subagent",
                           canAcceptDirectInput=True, turns=[other, active])
             tracker.observe(dict(id=len(requests), result=dict(thread=thread)))
 
         for early in (True, False):
             sid = str(uuid4())
-            active = dict(id="turn-"+sid, rootTurnId="current", status="inProgress")
+            active = dict(id="turn-"+sid, rootTurnId="current", status="inProgress", startedAt=100)
             if early:
                 event("turn/started", sid, turn=active)
             spawn(sid)
@@ -80,17 +82,162 @@ class ChildRecords(unittest.TestCase):
             self.assertTrue(child["token"])
             event("item/completed", sid, turnId=active["id"],
                   item=dict(id="task", type="userMessage", content=[dict(text="child-task")]))
-            event("turn/completed", sid, turn=dict(active, status="completed"))
+            command = dict(type="commandExecution", id="cmd", command="npm test")
+            event("item/started", sid, turnId=active["id"], item=command)
+            running = children.read("chat", "first", sid=sid, attempt="one")["events"]
+            self.assertEqual([m["state"] for m in running], ["running", "completed", "running"])
+            event("item/completed", sid, turnId=active["id"],
+                  item=dict(command, status="completed", durationMs=900, exitCode=1, aggregatedOutput="private output"))
+            event("turn/completed", sid, turn=dict(active, status="completed", completedAt=102))
             event("turn/started", sid, turn=active)
             page = children.read("chat", "first", sid=sid, attempt="one", panel=True)
             self.assertEqual(page["children"][-1]["state"], "completed")
             self.assertNotIn("token", page["children"][-1])
             self.assertEqual([m["body"] for m in page["messages"]], ["child-task"])
+            marker, file, tool = page["events"]
+            self.assertEqual((marker["number"], marker["duration_ms"]), (1, 2000))
+            self.assertLess(marker["seq"], page["messages"][0]["seq"])
+            self.assertEqual((file["detail"], file["duration_ms"]), ("notes.md", 10))
+            self.assertEqual((tool["seq"], tool["state"], tool["duration_ms"], tool["exit_code"]),
+                             (running[-1]["seq"], "failed", 900, 1))
+            self.assertNotIn("private", str(page))
 
         alien = str(uuid4())
         spawn(alien)
         snapshot(alien, parent="foreign")
         self.assertEqual(len(children.read("chat", "first")["children"]), 2)
+
+    def test_exec_child_activity_from_verified_rollout(self):
+        from uuid import uuid4
+        sid = str(uuid4())
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET executor='codex'")
+        tracker = codex_children.ExecChildren(dict(self.job, cwd=str(self.root)))
+        tracker.capture("root", dict(type="collab_tool_call", id="spawn", tool="spawn_agent",
+                        sender_thread_id="root", status="completed", receiver_thread_ids=[sid]), "current")
+        meta = dict(id=sid, parent_thread_id="root", cwd=str(self.root),
+                    source=dict(subagent=dict(thread_spawn=dict(parent_thread_id="root"))))
+        rows = [dict(type="session_meta", payload=meta)]
+        def event(kind, turn="t", **values):
+            rows.append(dict(type="event_msg", timestamp="2026-01-01T00:00:00Z",
+                             payload=dict(type=kind, turn_id=turn, thread_id=sid, **values)))
+        event("task_started", root_turn_id="current")
+        cmd = dict(type="CommandExecution", id="a", command=["python","check.py"])
+        event("item_started", item=cmd)
+        event("item_completed", item=dict(cmd, exit_code=0, duration=dict(secs=1, nanos=20000000)))
+        event("item_completed", item=dict(cmd,id="b",command=["pwsh.exe","-Command","npm test"], exit_code=1),
+              started_at_ms=1000,completed_at_ms=1315)
+        event("task_complete")
+        rows[-1]["timestamp"]="2026-01-01T00:00:03Z"
+        event("task_started", "next", root_turn_id="current", started_at_ms=5000)
+        event("item_started", "next", item=dict(cmd, command=["run","--api-key","private"]))
+        event("turn_aborted", "next", completed_at_ms=5400)
+        event("task_started", "other", root_turn_id="foreign")
+        event("item_completed", "other", item=dict(cmd, command=["foreign"]))
+        path = self.root/"child.jsonl"
+        path.write_text("\n".join(map(json.dumps, rows)), encoding="utf8")
+        with patch.object(codex_children.session_routes, "_files", return_value=[("", path)]):
+            tracker.finish()
+        page = children.read("chat", "first", sid=sid, attempt="one", panel=True)
+        first, tool, retry, second, aborted = page["events"]
+        self.assertEqual((first["duration_ms"],tool["duration_ms"],tool["detail"]), (3000,1020,"python check.py"))
+        self.assertEqual((retry["duration_ms"],retry["detail"],retry["state"]), (315,"npm test","failed"))
+        self.assertEqual((second["number"],second["state"],second["duration_ms"]), (2,"interrupted",400))
+        self.assertEqual((aborted["state"],aborted["detail"]), ("interrupted","[redacted]"))
+        self.assertNotIn("token",page["children"][0])
+        self.assertNotIn("private",str(page))
+
+    def test_long_turn_paging(self):
+        marker = dict(role="turn", number=1, mid="turn/1", state="running", stamp=1)
+        tools = [dict(role="tool", name="read", mid=f"tool/{i}", state="completed", stamp=i+2) for i in range(45)]
+        children.record(self.job, "root", dict(self.branch, messages=[marker, *tools]))
+        page = children.read("chat", "first", sid="a", attempt="one")
+        first = page["events"][0]
+        self.assertEqual(first["number"], 1)
+        self.assertEqual(len(page["events"]), 41)
+        older = children.read("chat", "first", sid="a", attempt="one", before=page["before"])
+        self.assertEqual(older["events"][0], first)
+        self.assertEqual(len(older["events"]), 6)
+        children.record(self.job, "root", dict(self.branch, state="completed", token="",
+                        messages=[dict(marker,state="completed",duration_ms=5000)]))
+        head = children.read("chat", "first", sid="a", attempt="one")["events"][0]
+        self.assertEqual((head["seq"], head["duration_ms"]), (first["seq"],5000))
+
+    def test_watch_tool_result_older_than_newest_page(self):
+        tool=dict(role="tool",name="bash",mid="old",state="running",stamp=1,detail='x'*511+'\ud83d')
+        children.record(self.job,"root",dict(self.branch,messages=[tool]))
+        read=lambda **opts:children.read("chat","first",sid="a",attempt="one",**opts)
+        first=read()['events'][0]
+        self.assertEqual(first['detail'][-1],'?')
+        later=[dict(role='assistant',mid=str(i),body='text',stamp=i+2) for i in range(48)]
+        children.record(self.job,"root",dict(self.branch,messages=later))
+        latest=read()
+        self.assertNotIn('events',latest)
+        children.record(self.job,"root",dict(self.branch,messages=[dict(tool,state='completed',duration_ms=55)]))
+        other=dict(self.branch,sid='b',messages=[dict(tool,mid='other')])
+        children.record(self.job,"root",other)
+        seq=children.read('chat','first',sid='b',attempt='one')['events'][0]['seq']
+        page=read(watch=[first['seq'],seq])
+        self.assertEqual(page['before'],latest['before'])
+        self.assertEqual([(r['mid'],r['state']) for r in page['events']],[('old','completed')])
+        with self.assertRaises(ValueError):
+            read(watch=[True])
+
+    def test_requested_receipt_outlives_latest_ten(self):
+        children.record(self.job,'root',self.branch)
+        with patch.object(dsh_receipts,'confirm'):
+            for i in range(12):
+                children.send('chat','first',**dict(self.args,request='r'+str(i)))
+        children.ack(children.claim(self.job),'failed',reason='closed')
+        page=children.read('chat','first',sid='a',attempt='one',receipt_id='r0')
+        self.assertEqual([(r['id'],r['state']) for r in page['receipts'] if r['id']=='r0'],[('r0','failed')])
+
+    def test_child_history_catches_up_after_tab_was_hidden(self):
+        # Use real cursor pages, including repeated turn headers and non-contiguous row IDs.
+        def page(before=None):
+            return children.read("chat", "first", sid="a", attempt="one", before=before)
+        marker = dict(role="turn", number=1, mid="turn/1", state="running", stamp=1)
+        start = dict(role="tool", name="shell", mid="tool/0", state="running", stamp=2)
+        children.record(self.job, "root", dict(self.branch, messages=[marker, start]))
+        initial = page()
+        children.record(self.job, "root", dict(self.branch, sid="b"))
+        rows = [dict(start,state="completed",duration_ms=80)]
+        for i in range(1, 96):
+            rows.append(dict(role="assistant", mid=str(i), body="step", stamp=i+2) if i%10==0 else
+                        dict(role="tool", name="read", mid=str(i), state="completed", stamp=i+2))
+        children.record(self.job, "root", dict(self.branch, messages=[dict(marker,state="completed"),*rows],
+                                              state="completed",token=""))
+        latest = page()
+        older = {}
+        cursor = latest["before"]
+        while cursor:
+            older[cursor] = prior = page(cursor)
+            cursor = prior.get("before")
+        script = r"""
+const assert=require('node:assert/strict'), fs=require('node:fs');
+const {initial,latest,older}=JSON.parse(fs.readFileSync(0,'utf8'));
+const contents=fs.readFileSync('children.ts','utf8')+'\nexport {mergeHistory,catchUpHistory};';
+const js=require('esbuild').buildSync({stdin:{contents,loader:'ts',resolveDir:process.cwd()},
+  bundle:true,format:'cjs',write:false}).outputFiles[0].text;
+const lib={exports:{}};
+new Function('module',js)(lib);
+const {mergeHistory,catchUpHistory}=lib.exports;
+(async()=>{
+  const cached=mergeHistory([],initial,false);
+  const reads=[];
+  const page=await catchUpHistory(cached,latest,async cursor=>{reads.push(cursor);return older[cursor]});
+  const rows=mergeHistory(cached,page,false);
+  assert.equal(reads.length,2);
+  assert.deepEqual(rows.map(r=>r.mid),['turn/1','tool/0',...Array.from({length:95},(_,i)=>String(i+1))]);
+  assert.equal(rows[0].state,'completed');
+  assert.equal(rows[1].duration_ms,80);
+  assert.equal(await catchUpHistory(rows,latest,()=>assert.fail('already up to date')),latest);
+  assert.equal(await catchUpHistory(cached,latest,async()=>undefined),undefined);
+  await assert.rejects(catchUpHistory(cached,latest,async()=>latest));
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+        subprocess.run(["node","-e",script], cwd=PLUGIN.parent/"ui-src", timeout=15, check=True,
+                       input=json.dumps(dict(initial=initial, latest=latest, older=older)), encoding="utf8")
 
     def test_history_retention_and_cleanup(self):
         add = lambda **kw:children.record(self.job,"root",dict(self.branch,**kw))
@@ -188,6 +335,28 @@ const rows = [msg('wrong','agent-message','sibling'),msg('ignore','subagent-sett
 assert.deepEqual(childMessages(rows,'root').map(x=>[x.role,x.body]),
   [['task','task'],['agent','relay'],['user','human'],['assistant','reply']]);
 assert.equal(childMessages([msg('old','user')],'root')[0].role,'task');
+const start={type:'turn/start',time:100,seq:1};
+const call=(callId,command)=>({type:'tool/call',time:120,data:{callId,name:'bash',arguments:JSON.stringify({command})}});
+const result=(toolCallId,code)=>({type:'tool/result',time:175,data:{message:{toolCallId,
+  content:[{type:'text',text:'private output\n[exit code: '+code+']'}]}}});
+const first=[start,call('a','npm test')];
+const unicode=call('emoji','x'.repeat(511)+'🚲tail');
+unicode.data.name='y'.repeat(95)+'🚲tail';
+const tool=childMessages([start,unicode],'root')[1];
+assert.equal(tool.detail,'x'.repeat(511)+'🚲…');
+assert.equal(tool.name,'y'.repeat(95)+'🚲');
+const active=childMessages(first,'root');
+assert.deepEqual(active.map(x=>x.state),['running','running']);
+const events=childMessages([...first,result('a',1),call('b','npm test'),result('b',0),
+  {type:'turn/end',time:300,data:{reason:{kind:'completed'}}},{...start,seq:8,time:310},
+  call('a','run --password private'),{type:'turn/end',time:330,data:{reason:{kind:'aborted'}}}],'root');
+assert.deepEqual(events.map(x=>x.state),['completed','failed','completed','interrupted','interrupted']);
+assert.equal(events[0].duration_ms,200);
+assert.equal(events[1].mid,active[1].mid);
+assert.deepEqual([events[1].detail,events[1].exit_code,events[1].duration_ms],['npm test',1,55]);
+assert.equal(events[3].number,2);
+assert.equal(events[4].detail,'[redacted]');
+assert.ok(!JSON.stringify(events).includes('private'));
 """
         subprocess.run(["node","--input-type=module","-e",script,(PLUGIN/"scripts/dsh-children.mjs").as_uri()],
                        timeout=15,check=True)
@@ -255,6 +424,37 @@ await assert.rejects(readChildren(ctx,root,'monitor-'+'2'.repeat(32),5));
 
 @unittest.skipUnless(chromium(),"requires Chromium")
 class ChildUi(unittest.TestCase):
+    def test_latest_tool_result_below_sticky_turn(self):
+        prefix = PAGE.split("async function run(){",1)[0].replace("  const name=data.params?.name;",r"""
+  const name=data.params?.name;
+  if(name==='monitor_subagents')return reply(data.id,{
+    dispatch:'first',selected:data.params.arguments.data.sid,
+    children:[{sid:'a',name:'Review',attempt:'one',mode:'continuable',state:'running',activity:baseline,
+      task:'Verify changes',token:'token-a',delivery:['steer','followup']}],
+    messages:[{mid:'task',role:'task',stamp:baseline,seq:2,body:'Verify changes'}],
+    events:[{mid:'turn',role:'turn',number:1,seq:1,state:'completed',stamp:baseline,duration_ms:63700},
+      {mid:'cmd',role:'tool',name:'shell',seq:3,state:'completed',stamp:baseline+38000,
+       detail:'python -m pytest tests/test_project_messages.py -q',exit_code:0,duration_ms:25700}]});
+""")
+        page = prefix+r"""
+async function run(){
+  t.child_count=1;
+  for(const lang of ['zh-CN','en'])for(const width of [320,360,1080]){
+    state.language=lang;frame.style.width=width+'px';frame.style.height='540px';
+    await new Promise(resolve=>{frame.onload=resolve;frame.src='panel.html?'+lang+width});
+    await until(()=>q('[data-children]')&&doc().documentElement.lang===lang,'children tab');
+    q('.branch-tabs button:last-child').click();
+    await until(()=>q('.branch-tool code'),'tool detail');
+    const history=q('.branch-history'),tool=q('.branch-tool'),head=q('.branch-turn').getBoundingClientRect();
+    const box=tool.getBoundingClientRect(),bounds=history.getBoundingClientRect();
+    check(tool.textContent.includes(lang==='en'?'Exit code 0':'退出码 0'),'exit code');
+    check(box.top>=head.bottom-1&&box.bottom<=bounds.bottom+1,'tool clipped '+lang+width);
+  }
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>"""
+        self.assertEqual(exercise_panel(PLUGIN/"ui/app.html",page),"passed")
+
     def test_child_tabs_target_and_drafts(self):
         prefix = PAGE.split("async function run(){",1)[0].replace("  const name=data.params?.name;",r"""
   const name=data.params?.name,a=data.params?.arguments;
@@ -270,7 +470,7 @@ class ChildUi(unittest.TestCase):
         };
         return;
       }
-      writes.push(b); receipts=[{id:b.request,sid:b.sid,attempt:b.attempt,mode:b.mode,state:'accepted'}];
+      writes.push(b); receipts=[{id:b.request,sid:b.sid,attempt:b.attempt,mode:b.mode,state:queued?'pending':'accepted'}];
       return reply(data.id,{receipt:receipts[0]});
     }
     return reply(data.id,{dispatch:'first',selected:b.sid,children:branches,
@@ -280,7 +480,7 @@ class ChildUi(unittest.TestCase):
 """)
         page = prefix+r"""
 const writes=[];
-let receipts=[],delayed=false,finish;
+let receipts=[],delayed=false,finish,queued=false;
 const branches=['a','b'].map(sid=>({sid,name:'<img> same '+sid,attempt:'one',root:'root',parent:'root',
     mode:'continuable',token:'token-'+sid,state:'running',activity:1,delivery:['steer','followup'],task:'long '.repeat(60)}));
 async function run(){
@@ -347,6 +547,39 @@ async function run(){
       await choose(0,'a');
     }
     delayed=false;
+    if(width===320){
+      queued=true;fill('preserve me');
+      q('.branch-compose button').click();
+      await until(()=>receipts[0]?.state==='pending','enqueued');
+      const original=receipts[0].id;
+      await choose(1,'b');await choose(0,'a');
+      check(editor().readOnly&&editor().value==='preserve me','lost pending draft');
+      receipts[0].state='claimed';
+      await choose(1,'b');await choose(0,'a');
+      check(editor().readOnly&&editor().value==='preserve me','lost claimed draft');
+      receipts[0].state='failed';
+      await choose(1,'b');await choose(0,'a');
+      check(!editor().readOnly&&editor().value==='preserve me','lost failed draft');
+      q('.branch-compose button').click();
+      await until(()=>receipts[0].state==='pending'&&receipts[0].id!==original,'new retry identity');
+      receipts[0].state='accepted';
+      await choose(1,'b');await choose(0,'a');
+      check(editor().value==='','stale accepted draft');
+      fill('check first');
+      q('.branch-compose button').click();
+      await until(()=>receipts[0].state==='pending','unknown enqueued');
+      receipts[0].state='unknown';
+      await choose(1,'b');await choose(0,'a');
+      check(editor().value==='check first'&&q('.branch-compose button').disabled,'accidental resend');
+      const token=branches[0].token;
+      delete branches[0].token;
+      await choose(1,'b');await choose(0,'a');
+      check(editor().readOnly&&editor().value==='check first'&&!q('.branch-compose button'),'offline draft');
+      branches[0].token=token;
+      await choose(1,'b');await choose(0,'a');
+      fill('');
+      queued=false;
+    }
     q('.branch-tabs button').click();
     check(q('.branch-pane').hidden,'parent restored');
   }

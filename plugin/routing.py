@@ -515,6 +515,7 @@ def claim_job_resources(db, job, plan=None, *, handing_off="", parallel_write=Fa
     if initial:
         plan = workspace.plan_working_directory(job, busy_worktrees=busy, parallel_write=parallel_write,
                                                 busy_sources=sources, db=db)
+    plan = workspace.skip_interrupted_checkout(db, job, plan, leases)
     path = plan.resource_path
     workspace.check_external(db, plan.directory)
     if job["executor"] == "codex" and job["mode"] == "write" and plan.plain_folder:
@@ -532,9 +533,23 @@ def claim_job_resources(db, job, plan=None, *, handing_off="", parallel_write=Fa
         if previous:
             source = pathlib.Path(previous[0])
     original = bool(plan.repo and not plan.target and path == source and not workspace.checkout_parent(path))
+    # The resolved mode includes the chat's saved In-place choice. Auto can
+    # select this same directory but must not opt into concurrent writes.
     explicit = plan.explicit_in_place if not initial else bool(
         original and access == "exclusive" and not job["resume"] and not job["parent_dispatch_id"]
-        and job.get("workspace_mode") == "in-place" and job.get("requested_workspace_mode") == "in-place")
+        and job.get("workspace_mode") == "in-place")
+    if initial and original and access == "exclusive" and job["resume"]:
+        # Carry forward only an actual in-place writer's choice. A prior
+        # read, an imported session or another chat cannot opt into sharing.
+        previous = db.execute("""SELECT json_extract(r.details,'$.explicit_in_place')
+            FROM jobs j JOIN workspace_runs r ON r.dispatch=j.id AND r.attempt IS j.attempt_id
+            WHERE j.id<>? AND j.conversation=? AND j.executor=? AND j.mode='write'
+              AND j.workspace_source=j.workspace_checkout AND j.workspace_checkout=?
+              AND coalesce(nullif(j.native_session_id,''),json_extract(j.trace,'$.session_id'))=?
+              AND json_extract(r.details,'$.actual')='in-place'
+            ORDER BY j.started DESC,j.rowid DESC LIMIT 1""",
+            (job["id"],job["conversation"],job["executor"],str(path),job["resume"])).fetchone()
+        explicit = bool(previous and (previous[0] or job.get("workspace_mode") == "in-place"))
     conflicts, shared, waits, related = [], [], [], []
     for row in leases:
         modes = (access, row["access_mode"])
@@ -1177,8 +1192,14 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
     cwd = _resolve_lineage_workdir(db, parent, trace)
     if not cwd:
         raise ValueError(localize("找不到父派单的工作目录"))
-    if expected_parent_revision and expected_parent_revision != dispatch_status.summary(selected["conversation"], parent_dispatch_id, db=db)["revision"]:
-        raise ParentRevisionError(localize("会话已更新，请刷新后重试"))
+    if expected_parent_revision:
+        current = dispatch_status.summary(selected["conversation"], parent_dispatch_id, db=db)
+        # The schedule visible at submit time may have finished before this
+        # transaction. Keep the exact parent and occurrence checks in either case.
+        if expected_parent_revision != current["revision"] and not (
+                origin == "panel" and reply.strip() != "/goal resume"
+                and expected_parent_revision == dispatch_status.schedule_revision(current)):
+            raise ParentRevisionError(localize("会话已更新，请刷新后重试"))
     head = native_session_head(db, executor, session)
     actual_parent_id = parent_dispatch_id
     if head and head["id"] != parent_dispatch_id and head["status"] != "running":
@@ -1584,6 +1605,10 @@ def finish_question_attempt(db, dispatch_id, attempt_id):
     job = db.execute("SELECT * FROM jobs WHERE id=? AND attempt_id IS ?", (dispatch_id, attempt_id)).fetchone()
     if not job:
         return
+    if job["executor"]=="dsh" and db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='dsh_request_context'").fetchone():
+        import dsh_approvals
+        dsh_approvals.reconcile(db,job['conversation'])
     _close_open_questions(db, job, True)
     update_forwarded_answer(db, job, delivered=job["status"] == "completed")
     for queued in db.execute("SELECT reply_id FROM queued_answers WHERE wait_for=? ORDER BY rowid", (dispatch_id,)).fetchall():
@@ -2687,7 +2712,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                 heads[key] = native_session_head(db, *key)
             if heads[key] and heads[key]["id"] == did:
                 fields["can_continue"] = fields.get("compact_action", {}).get("state") != "running"
-                fields["continue_revision"] = dispatch_status.summary(row["conversation"], did, db=db)["revision"]
+                fields["continue_revision"] = dispatch_status.panel_revision(row["conversation"], did, db)
             elif (version >= 21 and heads[key] and heads[key]["conversation"] != row["conversation"]
                   and heads[key]["status"] in ("completed", "aborted", "failed")):
                 # Old chats can select their own last visible turn. Pin the
@@ -2697,7 +2722,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                 if (trace.get("session_route") and (head["native_session_id"] or trace.get("session_id")) == sid
                         and trace.get("handoff_from") != sid and _resolve_lineage_workdir(db, head, trace)):
                     fields.update(can_continue=True, latest_parent=head["id"], continue_revision=
-                                  dispatch_status.summary(head["conversation"], head["id"], db=db)["revision"])
+                                  dispatch_status.panel_revision(head["conversation"], head["id"], db))
     for s in sessions:
         for t in s["turns"]:
             row = rows.get(t.get("dispatch_id"))

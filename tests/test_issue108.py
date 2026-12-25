@@ -75,6 +75,59 @@ class ParallelWrites(unittest.TestCase):
                     for did in [chat,*[chat+"-prior-"+str(i) for i in range(len(prior))]]:
                         self.stop(did)
 
+    def test_saved_in_place_shares_same_chat_without_per_job_override(self):
+        child = self.repo / "sub"
+        child.mkdir()
+        routing.save_workspace_mode("room", "in-place")
+        self.send("first", "dsh", None)
+        second = self.send("second", "codex", None, cwd=child)["workspace"]
+        self.assertIsNone(second["requested"])
+        self.assertEqual(second["actual"], "in-place")
+        self.assertEqual(second["shared_with"], ["first"])
+        self.assertEqual(self.plan("second").directory, child)
+        with routing.connection(True) as db:
+            for did in ("first", "second"):
+                job = db.execute("SELECT * FROM jobs WHERE id=?", (did,)).fetchone()
+                plan = ws.WorkspacePlan.from_record(json.loads(job["trace"])["workspace_plan"])
+                self.assertEqual(routing.claim_job_resources(db, job, plan), plan)
+        self.assertEqual(self.send("auto", "dsh", "auto")["workspace"]["actual"], "worktree")
+        routing.save_workspace_mode("other", "in-place")
+        with self.assertRaises(routing.ResourceConflictError):
+            self.send("foreign", "dsh", None, chat="other")
+
+    def test_parallel_continuation_keeps_the_writer_and_checks_its_session(self):
+        routing.save_workspace_mode('room','in-place')
+        for first,second in [('codex','dsh'),('dsh','codex')]:
+            self.send(first,first,None)
+            self.send(second+'-busy',second,None)
+            fixtures.DefaultsAndInPlaceTests.finish(self,first)
+            did = first+'-reply'
+            result = routing.continue_dispatch('room',first,did,'continue')
+            self.assertEqual(result['workspace']['shared_with'],[second+'-busy'])
+            self.assertEqual(self.plan(did).directory,self.repo)
+            with routing.connection(True) as db:
+                self.assertEqual(routing.claim_job_resources(db,self.job(did),self.plan(did)),self.plan(did))
+            with self.assertRaises(routing.ResourceConflictError):
+                routing.continue_dispatch('room',first,first+'-duplicate','same session')
+            self.stop(did)
+            self.stop(second+'-busy')
+
+    def test_auto_writer_does_not_gain_permission_to_share_on_resume(self):
+        self.send('auto-first','codex','auto')
+        self.send('explicit','dsh','in-place')
+        fixtures.DefaultsAndInPlaceTests.finish(self,'auto-first')
+        with self.assertRaises(routing.ResourceConflictError):
+            routing.continue_dispatch('room','auto-first','resume','continue')
+
+    def test_one_off_in_place_uses_same_session_on_direct_resume(self):
+        self.send('original','codex','in-place')
+        self.send('writer','dsh','in-place')
+        fixtures.DefaultsAndInPlaceTests.finish(self,'original')
+        routing.choose('room','codex')
+        reply = routing.prepare('room','reply','edit',str(self.repo),resume='native-original')
+        self.assertEqual(reply['workspace']['shared_with'],['writer'])
+        self.assertTrue(self.plan('reply').explicit_in_place)
+
     def test_three_writers_and_auto_snapshot_is_pinned(self):
         child = self.repo / "sub"
         child.mkdir()
@@ -209,6 +262,30 @@ class ParallelWrites(unittest.TestCase):
         with patch("dsh_receipts.confirm") as confirm:
             routing.save_workspace_mode("room", "auto", external=True, migrate="old")
         return confirm.call_args.args[0]
+
+    def test_interrupted_first_external_checkout_uses_a_new_slot(self):
+        with patch("dsh_receipts.confirm"):
+            routing.save_workspace_mode("room","auto",external=True)
+        self.send("lost","codex","worktree")
+        plan=self.plan("lost")
+        orphan=ws.working_directory(self.job("lost"),plan=plan,created=[])
+        (orphan/"keep").write_text("user edits")
+        dispatch_worker.save(self.job("lost"),dict(workspace_plan=plan.record()),"aborted")
+        with self.assertRaises(ValueError):
+            self.send("direct","codex","worktree",cwd=orphan)
+        self.send("next","dsh","worktree")
+        fresh=self.activate("next")
+        self.assertNotEqual(orphan,fresh)
+        self.assertFalse((fresh/"keep").exists())
+        self.stop("next")
+        with routing.connection(True) as db:
+            routing.start_job(db,"lost","codex",retry=True)
+        retry=self.activate("lost")
+        self.assertNotIn(retry,[orphan,fresh])
+        self.stop("lost")
+        self.send("again","codex","worktree")
+        self.assertEqual(self.activate("again"),fresh)
+        self.assertEqual((orphan/"keep").read_text(),"user edits")
 
     def test_sqlite_failure_does_not_publish_a_checkout(self):
         old, orphan = self.copy_source()

@@ -2,7 +2,7 @@
  * question, steer, permission and file-change bridges as ordinary dispatches. */
 import { listenApprovals, approvalPolicy, withdrawApprovals } from './dsh-approval.mjs';
 import { notifier } from './dsh-alerts.mjs';
-import { access, transaction, storeNotice, isolateGoal } from './dsh-automation.mjs';
+import { access, transaction, storeNotice, isolateGoal, preserveQueue } from './dsh-automation.mjs';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { readFile, realpath, unlink } from 'node:fs/promises';
@@ -107,12 +107,10 @@ function goalRecipient(proof,session,goal) {
         write("INSERT INTO settings VALUES(?,'allow',1) ON CONFLICT(scope) DO UPDATE SET choice='allow',rev=rev+1 WHERE choice!='allow'",key);
         p=access(db,{sid,owner});
       }
+      preserveQueue(db,sid,before,owner,p.stamp);
       write('INSERT OR REPLACE INTO goal_bindings VALUES(?,?,?,?,?)',sid,owner,t.request,proof.attempt,goal);
       if(before && t.owner!==before.owner){
-        write("INSERT OR IGNORE INTO metadata SELECT 'notice-route/'||id,owner FROM notices "+
-          "WHERE sid=? AND owner=? AND state IN ('queued','sending','addressed','routing')",sid,before.owner);
         write('UPDATE sessions SET owner=?,updated=? WHERE sid=?',t.owner,Date.now(),sid);
-        write('UPDATE converted_checks SET owner=? WHERE sid=? AND owner=?',t.owner,sid,before.owner);
       }
       write('INSERT OR REPLACE INTO metadata VALUES(?,?)','owner-version/'+sid,String(route.owner_revision));
       write('INSERT INTO metadata VALUES(?,?)','owner-event/'+sid+'/'+t.request,
@@ -123,6 +121,21 @@ function goalRecipient(proof,session,goal) {
     db.exec('COMMIT');
     return {owner,stamp:p.stamp,once:t.grant_scope==='turn'?'goal/'+t.request:''};
   }finally{db.close()}
+}
+
+// Mirror dsh_notices._still_allowed. Compare with the original execution,
+// never with the previous round: a revoke followed by allow must stay revoked.
+function goalAllowed(run, policy) {
+  if (policy.denied || (!policy.allowed && !run.once)) return false;
+  const old = run.stamp.split('.');
+  const now = policy.stamp.split('.');
+  let covered = !!run.once;
+  for (const [i, choice] of policy.choices.entries()) {
+    if (old[i] === now[i]) {
+      if (choice === 'allow') covered = true;
+    } else if (choice !== 'allow' || Number(now[i]) !== Number(old[i]) + 1) return false;
+  }
+  return covered;
 }
 
 export async function driveGoal(ctx, agent, cfg, objective, emit) {
@@ -146,7 +159,7 @@ export async function driveGoal(ctx, agent, cfg, objective, emit) {
         if(!accepted || !r?.valid || run!==r || finalPhase || goals.get(agent)?.id!==currentId ||
            goals.get(agent)?.phase!=='active')return 'turn_ended';
         const p=access(db,{sid:sessionId,owner:r.owner});
-        if(p.stamp!==r.stamp || p.denied || (!p.allowed&&!r.once) ||
+        if(!goalAllowed(r,p) ||
           !db.prepare("SELECT 1 FROM goal_bindings g WHERE g.sid=? AND g.owner=? AND g.goal=? AND g.request=? AND g.attempt=? "+
             "AND NOT EXISTS(SELECT 1 FROM metadata WHERE key IN ('rollback',?)) "+
             "AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.sid=g.sid AND s.owner<>g.owner)")

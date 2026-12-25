@@ -250,7 +250,8 @@ def plan_file(tool, args, grant, rules):
                     digest,file_id = snapshot(handle,limit,digest_only=True,blobs=blobs)
                     return dict(operation=operation,directory=grant['directory'],root_id=grant['root_id'],
                                 filename=path.name,bytes=handle.tell(),digest=digest,file_id=file_id,
-                                before_digest=digest,blobs=blobs)
+                                before_digest=digest,blobs=blobs,
+                                permissions=os.fstat(handle.fileno()).st_mode & 0o777 if os.name!='nt' else None)
                 before,file_id = snapshot(handle,limit)
     if tool=='edit':
         old,new,all_matches = args['old_string'],args['new_string'],args.get('replace_all',False)
@@ -271,12 +272,12 @@ def plan_file(tool, args, grant, rules):
     return dict(operation=operation, directory=grant['directory'], root_id=grant['root_id'], filename=path.name,
                 bytes=len(raw), digest=hashlib.sha256(raw).hexdigest(),file_id=file_id,
                 before_digest=hashlib.sha256(before.encode()).hexdigest() if existing else None,
-                text=text,before=before)
+                text=text,before=before,**({'swap':uuid.uuid4().hex} if existing else {}))
 
 
 def describe_file(plan):
     return {k:plan[k] for k in ('operation','directory','root_id','filename','bytes','digest','file_id','before_digest',
-                               'workspace','changes','recovery') if k in plan}
+                               'workspace','changes','recovery','permissions','swap') if k in plan}
 
 
 def move_handle(opener, folder, handle, old, new):
@@ -345,9 +346,16 @@ def chunks(source):
             yield part
 
 
+def temporary_name(expected, suffix):
+    token = expected.get('swap') or uuid.uuid4().hex
+    if not re.fullmatch('[a-f0-9]{32}',token):
+        raise ValueError("Invalid staging identifier.")
+    return '.monitor-'+token+suffix
+
+
 @contextmanager
 def staged(opener, raw, expected):
-    name = '.monitor-'+uuid.uuid4().hex+'.part'
+    name = temporary_name(expected,'.part')
     with os.fdopen(opener(name,movable=True),'w+b',buffering=0) as handle:
         published = False
         try:
@@ -364,37 +372,57 @@ def staged(opener, raw, expected):
                 discard(opener,handle,name)
 
 
-def publish_new(opener, folder, expected, raw, *, private=False, authorize=None):
+def publish_new(opener, folder, expected, raw, *, private=False, authorize=None, permissions=None):
     with staged(opener,raw,expected) as (handle,name):
         if identity(str(folder),private=private)!=expected['root_id']:
             raise ValueError("Directory replaced.")
+        if permissions is not None and os.name!='nt':
+            if type(permissions)!=int or not 0<=permissions<=0o777:
+                raise ValueError("Invalid file mode.")
+            os.fchmod(handle.fileno(),permissions)
         if authorize:
             authorize()
         move_handle(opener,folder,handle,name,expected['filename'])
 
 
-def recovery_dir(ref):
+def recovery_dir(ref, *, create=False):
     if not re.fullmatch('[a-f0-9]{32}',ref):
         raise ValueError("Unknown recovery object.")
     folder = codex_home()/'monitor-file-recovery'
-    folder.mkdir(mode=0o700,exist_ok=True)
+    if create:
+        folder.mkdir(mode=0o700,exist_ok=True)
     return folder,identity(str(folder),private=True)
 
 
 def preserve(expected, raw):
-    folder, stamp = recovery_dir(expected['recovery'])
+    folder, stamp = recovery_dir(expected['recovery'], create=True)
     with anchored(folder,stamp,private=True) as opener:
         publish_new(opener,folder,dict(expected,root_id=stamp,filename=expected['recovery']),raw,private=True)
 
 
 @contextmanager
-def backup(expected):
+def _verified_backup(expected, *, movable):
     folder, stamp = recovery_dir(expected['recovery'])
     with anchored(folder,stamp,private=True) as opener:
-        with os.fdopen(opener(expected['recovery'],True,False),'rb') as handle:
+        with os.fdopen(opener(expected['recovery'],True,False,movable=movable),'rb') as handle:
             if snapshot(handle,expected['bytes'],digest_only=True)[0]!=expected['before_digest']:
                 raise ValueError("Recovery copy changed.")
-            yield handle
+            yield opener, handle
+
+
+@contextmanager
+def backup(expected):
+    with _verified_backup(expected, movable=False) as (_, handle):
+        yield handle
+
+
+def prepare_backup_removal(stack, expected):
+    """Keep the checked copy open until native deletion succeeds or aborts."""
+    try:
+        opener, handle = stack.enter_context(_verified_backup(expected, movable=True))
+    except FileNotFoundError:
+        return None  # Unpublished copy, or retry after interrupted cleanup.
+    return lambda: discard(opener, handle, expected['recovery'])
 
 
 def restore(expected):
@@ -404,7 +432,7 @@ def restore(expected):
         safe_target(path)
         if os.path.lexists(path):
             raise FileExistsError("Cannot restore over an existing file.")
-        publish_new(opener,folder,expected,original)
+        publish_new(opener,folder,expected,original,permissions=expected.get('permissions'))
 
 
 def verify(expected):
@@ -416,6 +444,40 @@ def verify(expected):
                 return not os.path.lexists(path)
         with os.fdopen(opener(path.name,True,False),'rb') as handle:
             return snapshot(handle,expected['bytes'],digest_only=True)[0]==expected['digest']
+
+
+def recover_swap(expected):
+    """Use the durable approval's unique names. Never replace a later file."""
+    folder = Path(expected['directory'])
+    path = folder/expected['filename']
+    if (expected.get('operation') not in ('edit','replace') or not expected.get('swap')
+            or file_target('write',{'file_path':str(path)}).parent!=folder):
+        raise ValueError("Invalid recovery target.")
+    hold = temporary_name(expected,'.original')
+    part = temporary_name(expected,'.part')
+    with anchored(folder,expected['root_id']) as opener:
+        if not os.path.lexists(folder/hold):
+            return
+        safe_target(path)
+        with os.fdopen(opener(hold,True,False,movable=True),'rb') as original:
+            if snapshot(original,UNLIMITED,digest_only=True)!=(expected['before_digest'],expected['file_id']):
+                raise ValueError("Interrupted file changed.")
+            if os.path.lexists(path):
+                if os.path.lexists(folder/part):
+                    return
+                with os.fdopen(opener(path.name,True,False),'rb') as current:
+                    if snapshot(current,expected['bytes'],digest_only=True)[0]!=expected['digest']:
+                        return
+                    discard(opener,original,hold)
+                return 'published'
+            move_handle(opener,folder,original,hold,path.name)
+        try:
+            with os.fdopen(opener(part,True,False,movable=True),'rb') as pending:
+                if snapshot(pending,expected['bytes'],digest_only=True)[0]==expected['digest']:
+                    discard(opener,pending,part)
+        except (OSError,ValueError):
+            pass  # A missing or modified staging file cannot undo the rollback.
+        return 'restored'
 
 
 def apply_file(plan, expected, *, authorize=None):
@@ -441,11 +503,13 @@ def apply_file(plan, expected, *, authorize=None):
             def check():
                 original,file_id = snapshot(handle,UNLIMITED,digest_only=True)
                 if (file_id!=expected['file_id'] or original!=expected['before_digest']
+                        or expected.get('permissions') is not None and
+                           os.fstat(handle.fileno()).st_mode & 0o777 != expected['permissions']
                         or identity(str(path.parent))!=expected['root_id']):
                     raise ValueError("File changed during approval.")
 
             check()
-            hold = '.monitor-'+uuid.uuid4().hex+'.original'
+            hold = temporary_name(expected,'.original')
             if expected['operation']=='delete':
                 if expected['digest']!=expected['before_digest'] or os.fstat(handle.fileno()).st_size!=expected['bytes']:
                     raise ValueError("Deletion content changed.")

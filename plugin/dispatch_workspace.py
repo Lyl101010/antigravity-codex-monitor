@@ -175,6 +175,41 @@ def _has_copies(db):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_copies'").fetchone()
 
 
+def _copy_slots(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS workspace_copies(
+        slot TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, pending TEXT NOT NULL)""")
+
+
+def skip_interrupted_checkout(db, job, plan, leases):
+    """A cancelled first preparation may leave a directory before registration.
+    Abandon that location, never infer its ownership or remove its contents."""
+    root = plan.target
+    if (not root or job['mode']!='write' or job['resume'] or plan.managed or plan.root_identity
+            or root.parent!=external_root()/'worktrees' or not os.path.lexists(root)
+            or _known_checkout(db,root) or any(paths_overlap(root,r['path']) for r in leases)):
+        return plan
+    if not db.execute("""SELECT 1 FROM workspace_runs r JOIN jobs j ON r.dispatch=j.id
+        WHERE r.root=? AND j.workspace_checkout=r.root AND j.workspace_source=? AND j.conversation=?
+        AND r.ready=0 AND r.generation IS NULL AND j.mode='write'
+        AND json_extract(r.details,'$.snapshot') IN ('working-copy','commit')
+        AND (j.status IN ('aborted','failed') OR (j.id=? AND r.attempt IS NOT ?))""",
+        (str(root),str(plan.repo),job['conversation'],job['id'],job['attempt_id'])).fetchone():
+        return plan
+    if _has_copies(db) and db.execute("SELECT 1 FROM workspace_copies WHERE name=? AND pending<>''",
+                                      (root.name,)).fetchone():
+        return plan
+    target = root.with_name(uuid.uuid4().hex[:24])
+    if os.path.lexists(target) or _known_checkout(db,target):
+        raise ValueError(localize("会话的 Git 工作树不可用：{0}", target))
+    # A late retry must not redirect a slot already recovered by a newer job.
+    if not plan.parallel_source and checkout_path(external_root(),job['conversation'],plan.repo,db=db)==root:
+        slot = checkout_path(external_root(),job['conversation'],plan.repo)
+        _copy_slots(db)
+        db.execute("""INSERT INTO workspace_copies VALUES(?,?,'') ON CONFLICT(slot)
+                      DO UPDATE SET name=excluded.name""",(str(slot),target.name))
+    return replace(plan,target=target,directory=target/plan.relative)
+
+
 def _known_checkout(db, root):
     return bool(db and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_registry'").fetchone()
                 and db.execute("SELECT 1 FROM workspace_registry WHERE root=?", (str(root),)).fetchone())
@@ -334,8 +369,7 @@ def configure_external(owner, mode, external, migrate):
                         or os.path.lexists(target) or _known_checkout(db, target)
                         or any(paths_overlap(item["path"], target) for item in routing.active_leases(db,"workspace",""))):
                     raise ValueError(localize("请刷新面板，重新确认这笔任务的工作目录。"))
-                db.execute("""CREATE TABLE IF NOT EXISTS workspace_copies(
-                    slot TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, pending TEXT NOT NULL)""")
+                _copy_slots(db)
                 db.execute("""INSERT INTO workspace_copies VALUES(?,?,?) ON CONFLICT(slot)
                     DO UPDATE SET name=excluded.name,pending=excluded.pending""", (str(slot),target.name,token))
         with routing.connection(True) as db:

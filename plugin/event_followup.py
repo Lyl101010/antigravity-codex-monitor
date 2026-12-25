@@ -326,7 +326,7 @@ def archive_checkpoints(db, owner, folder):
         WHERE j.conversation=? AND saved=0 ORDER BY c.rowid LIMIT 30""",(owner,)).fetchall()
     for row, payload, _ in rows:
         item = json.loads(payload)
-        name = 'monitor-goal-' + hashlib.sha256(payload.encode()).hexdigest() + '.json'
+        name = followup_hook.checkpoint_filename(payload)
         followup_hook.save(folder / name, item)
         db.execute('UPDATE goal_checkpoints SET saved=1 WHERE rowid=?',(row,))
     if rows:

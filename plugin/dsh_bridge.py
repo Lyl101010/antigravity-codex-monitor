@@ -36,6 +36,7 @@ class QuestionBridge:
         self.approvals = {}
         self.reports = {}
         self.prepared = {}
+        self.file_changes = []
 
     def file_checks(self, attempt, session):
         """Use the private attempt directory shared with the native tool hook."""
@@ -85,6 +86,9 @@ class QuestionBridge:
                            if report else "Target unavailable.")
                 tmp = self.dir / f"report-{qid}.tmp"
                 value=None
+                if report and message==dsh_approvals.completed(report) and report.get('operation') in (None,'delete'):
+                    self.file_changes.append(dict(path=str(Path(report['directory'])/report['filename']),
+                                                  kind='delete' if report.get('operation') else 'add',diff=''))
                 if report and message.startswith("Verified file operation: ") and report.get('operation')!='delete':
                     value=dict(path=str(Path(report['directory'])/report['filename']),
                                before=report['before'],after=report['text'])

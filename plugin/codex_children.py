@@ -1,4 +1,5 @@
 """Codex child threads. Creation is always anchored by a native spawn receipt."""
+from datetime import datetime
 from pathlib import Path
 import json
 import sqlite3
@@ -37,6 +38,95 @@ def _node(parent, sid, mode, item):
                 activity=routing.now_ms(), messages=[], turn="", token="", prompt=item.get("prompt") or "", inputs=[])
 
 
+def _stamp(data, key, fallback=0):
+    value = data.get(key + "Ms")
+    if type(value) is int:
+        return value
+    seconds = data.get(key)
+    return int(seconds * 1000) if type(seconds) in (float, int) else fallback
+
+
+def _duration(row, end, data):
+    ms = data.get("durationMs", data.get("duration_ms"))
+    native = data.get("duration")
+    if isinstance(native, dict) and "secs" in native:
+        ms = native["secs"] * 1000 + native.get("nanos", 0) // 1000000
+    if type(ms) is int and ms >= 0:
+        row["duration_ms"] = ms
+    elif row["stamp"] and end >= row["stamp"]:
+        row["duration_ms"] = end - row["stamp"]
+
+
+def _begin(node, turn, stamp):
+    if node["state"] == "running":
+        _end(node, "interrupted", 0, {})
+    number = node.get("marker", {}).get("number", 0) + 1
+    marker = dict(mid="turn/"+turn, role="turn", number=number, stamp=stamp, state="running")
+    node.update(turn=turn, state="running", tools={}, marker=marker)
+    node["messages"].append(marker)
+
+
+def _end(node, state, stamp, data):
+    node.update(state=state, token="")
+    marker = node["marker"]
+    marker["state"] = state
+    _duration(marker, stamp, data)
+    node["messages"].append(marker)
+    for tool in node["tools"].values():
+        if tool["state"] == "running":
+            tool["state"] = "interrupted"
+            node["messages"].append(tool)
+
+
+def _tool(node, item, done, stamp, started=0):
+    """Share the app-server and rollout projection. Never copy raw inputs, diffs or output."""
+    kind = item.get("type", "").lower()
+    detail = ""
+    if kind == "commandexecution":
+        name = "shell"
+        command = item.get("command")
+        if isinstance(command, list):
+            detail = command[2] if len(command) == 3 and command[1] in ("-Command", "-c", "-lc") else " ".join(command)
+        else:
+            detail = command
+    elif kind == "filechange":
+        name = "apply_patch"
+        changes = item.get("changes") or []
+        paths = list(changes) if isinstance(changes, dict) else [c.get("path") for c in changes]
+        detail = ", ".join(path for path in paths if isinstance(path, str))
+    elif kind in ("mcptoolcall", "dynamictoolcall", "collabagenttoolcall"):
+        name = ".".join(s for s in (item.get("server"), item.get("tool")) if isinstance(s, str)) or "tool"
+    elif kind in ("websearch", "imageview", "imagegeneration"):
+        name = item["type"]
+    else:
+        return False
+    mid = "tool/" + node["turn"] + "/" + item["id"]
+    tool = node["tools"].get(mid)
+    if tool is None:
+        tool = dict(mid=mid, role="tool", name=store.tool_preview(name)[:96], state="running",
+                    stamp=_stamp(item, "startedAt", started if done else stamp))
+        node["tools"][mid] = tool
+    elif tool["state"] != "running":
+        return False
+    if detail:
+        tool["detail"] = store.tool_preview(detail)
+    if done:
+        code = item.get("exitCode", item.get("exit_code"))
+        if type(code) is int:
+            tool["exit_code"] = code
+        status = str(item.get("status", "")).lower()
+        if status in ("cancelled", "interrupted", "aborted"):
+            tool["state"] = "interrupted"
+        elif (status in ("failed", "declined", "error") or code not in (None, 0)
+              or item.get("success") is False or item.get("error")):
+            tool["state"] = "failed"
+        else:
+            tool["state"] = "completed"
+        _duration(tool, _stamp(item, "completedAt", stamp), item)
+    node["messages"].append(tool)
+    return True
+
+
 class CodexChildren:
     """The app-server's parent event, child thread and active turn must all agree."""
 
@@ -56,10 +146,10 @@ class CodexChildren:
                 continue
             node = self.nodes[sid] = _node(parent, sid, "app-server", item)
             # A fast child can start before its parent's spawn receipt. Keep
-            # only validated turn IDs until the parent identifies the child.
+            # only the turn ID and start time until the parent identifies the child.
             early = self.early_turns.pop(sid, None)
             if early:
-                node.update(turn=early, state="running")
+                _begin(node, *early)
             self.lookups[self.owner.call("thread/read", dict(threadId=sid, includeTurns=True))] = node
 
     def _save(self, node):
@@ -77,22 +167,31 @@ class CodexChildren:
             status = turn.get("status")
             if status not in ("inProgress", "completed", "interrupted", "failed"):
                 continue
-            node["turn"] = routing.identity(turn["id"])
-            if node["state"] in ("idle", "running"):
-                node["state"] = "running" if status == "inProgress" else status
+            if not node["turn"]:
+                _begin(node, routing.identity(turn["id"]), _stamp(turn, "startedAt"))
             # Prefer live messages for overlapping IDs (including user
             # steers). A recovered task still has to match the spawn prompt.
-            live = node["messages"]
-            known = {m["mid"] for m in live}
-            node["messages"] = []
+            live = {m["mid"]:m for m in node["messages"]}
+            node["messages"] = [live.pop(node["marker"]["mid"])]
             for item in turn.get("items") or []:
-                if not isinstance(item, dict) or not item.get("id") or item["id"] in known:
+                if not isinstance(item, dict) or not item.get("id"):
                     continue
-                if item.get("type") == "userMessage" and not node.get("task"):
+                if item["id"] in live:
+                    node["messages"].append(live.pop(item["id"]))
+                elif item.get("type") == "userMessage" and not node.get("task"):
                     _input(node, item, rollout_compat.message_text(item), node["activity"])
                 elif item.get("type") == "agentMessage" and item.get("text"):
                     node["messages"].append(dict(mid=item["id"], role="assistant", body=item["text"], stamp=node["activity"]))
-            node["messages"].extend(live)
+                else:
+                    tool = live.pop("tool/"+node["turn"]+"/"+item["id"], None)
+                    if tool:
+                        node["messages"].append(tool)
+                    done = item.get("status") not in ("inProgress", "pending") and (
+                        status != "inProgress" or item.get("status") is not None or item.get("success") is not None)
+                    _tool(node, item, done, 0)
+            node["messages"].extend(live.values())
+            if node["state"] == "running" and status != "inProgress":
+                _end(node, status, _stamp(turn, "completedAt"), turn)
             break
 
     def _response(self, msg):
@@ -140,26 +239,31 @@ class CodexChildren:
                        and turn.get("status") == "inProgress")
             if not node:
                 if started and session_routes.UUID.fullmatch(sid) and len(self.early_turns) < 64:
-                    self.early_turns[sid] = routing.identity(turn["id"])
-                elif method == "turn/completed" and self.early_turns.get(sid) == turn.get("id"):
+                    self.early_turns[sid] = (routing.identity(turn["id"]), _stamp(turn, "startedAt", routing.now_ms()))
+                elif method == "turn/completed" and sid in self.early_turns and self.early_turns[sid][0] == turn.get("id"):
                     self.early_turns.pop(sid, None)
                 return
             now = routing.now_ms()
             if started:
                 if node["turn"] == turn.get("id"):
                     return
-                node.update(turn=routing.identity(turn["id"]), state="running",
-                            token=uuid.uuid4().hex if node.get("interactive") else "")
+                _begin(node, routing.identity(turn["id"]), _stamp(turn, "startedAt", now))
+                node["token"] = uuid.uuid4().hex if node.get("interactive") else ""
             elif method == "turn/completed" and node["turn"] == turn.get("id"):
-                node.update(state=turn["status"] if turn["status"] in ("completed","interrupted") else "failed",
-                            token="")
-            elif method == "item/completed" and node["turn"] and p.get("turnId") == node["turn"]:
+                state = turn["status"] if turn["status"] in ("completed","interrupted") else "failed"
+                _end(node, state, _stamp(turn, "completedAt", now), turn)
+            elif (method in ("item/started", "item/updated", "item/completed")
+                  and node["turn"] and p.get("turnId") == node["turn"]):
                 item = p["item"]
-                if item["type"] == "agentMessage":
+                done = method == "item/completed"
+                recorded = _tool(node, item, done, now)
+                if not done and not recorded:
+                    return
+                if done and item["type"] == "agentMessage":
                     node["messages"].append(dict(mid=item["id"], role="assistant",body=item["text"],stamp=now))
-                elif item["type"] == "userMessage":
+                elif done and item["type"] == "userMessage":
                     _input(node,item,rollout_compat.message_text(item),now)
-                elif node.get("verified"):
+                elif done and node.get("verified"):
                     self._spawn(sid,item)
             else:
                 return
@@ -188,6 +292,18 @@ class CodexChildren:
         rid = self.owner.call("turn/steer",dict(threadId=node["sid"], expectedTurnId=node["turn"],
                     input=[dict(type="text",text=prompt["message"],text_elements=[])]))
         self.sent[rid] = (prompt, time.monotonic()+20)
+
+
+def _log_stamp(row):
+    payload = row["payload"]
+    stamp = (payload.get("started_at_ms") if payload["type"] in ("task_started", "item_started")
+             else payload.get("completed_at_ms"))
+    if type(stamp) is int:
+        return stamp
+    try:
+        return int(datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp() * 1000)
+    except (KeyError, ValueError, AttributeError):
+        return 0
 
 
 class ExecChildren:
@@ -232,18 +348,26 @@ class ExecChildren:
                         p = row["payload"]
                         if p["type"] == "task_started":
                             if root_turn and root_turn != p.get("root_turn_id"):
+                                if node["state"] == "running":
+                                    _end(node, "interrupted", 0, {})
                                 node["turn"] = ""
                                 continue
                             root_turn = p.get("root_turn_id")
-                            node.update(turn=p["turn_id"],state="interrupted")
+                            _begin(node, p["turn_id"], _log_stamp(row))
                         elif not node["turn"] or p.get("turn_id") != node["turn"]:
                             continue
-                        elif p["type"] == "task_complete":
-                            node["state"] = "completed"
-                        elif p["type"] == "item_completed" and p["thread_id"] == sid:
+                        elif p["type"] in ("task_complete", "turn_aborted"):
+                            state = ("interrupted" if p["type"] == "turn_aborted" or p.get("status") == "aborted"
+                                     else "failed" if p.get("status") == "failed" else "completed")
+                            _end(node, state, _log_stamp(row), p)
+                        elif p["type"] in ("item_started", "item_completed") and p.get("thread_id") == sid:
                             item = p["item"]
-                            now = p.get("completed_at_ms") or routing.now_ms()
-                            node["activity"] = now
+                            stamp = _log_stamp(row)
+                            done = p["type"] == "item_completed"
+                            _tool(node, item, done, stamp, p.get("started_at_ms") or 0)
+                            if not done:
+                                continue
+                            now = node["activity"] = stamp or routing.now_ms()
                             if item["type"] == "UserMessage":
                                 _input(node,item,rollout_compat.message_text(item),now)
                             elif item["type"] == "AgentMessage":
@@ -251,6 +375,8 @@ class ExecChildren:
                                     body=rollout_compat.message_text(item),stamp=now))
                             elif item["type"] == "CollabAgentToolCall":
                                 self.capture(sid,item,root_turn)
+                if node["state"] == "running":
+                    _end(node, "interrupted", 0, {})
                 store.record(self.job, self.root, node)
             except _ERRORS:
                 continue

@@ -175,7 +175,8 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
       revision = plan.confirmation;
       const records = (plan.count ?? 1) > 1 ? plan.count + tr(" 条派发记录") : tr("对应的派发记录");
       description.textContent = tr("将删除") + (plan.native ? tr("本机聊天文件及") : '') + records + tr('。')
-        + (plan.native && plan.executor === 'codex' ? tr("如有派生的子对话，也会一并删除。") : '');
+        + (plan.native && plan.executor === 'codex' ? tr("如有派生的子对话，也会一并删除。") : '')
+        + (plan.executor === 'dsh' ? tr("关联的 Goal 进度记录和代删文件的恢复副本也会永久删除。") : '');
       if (plan.owners?.length) description.textContent += tr("涉及以下对话：{0}", plan.owners.join(", "));
       confirm.disabled = false;
     } catch (e) {

@@ -114,11 +114,14 @@ def additive_change(row, policy):
     """Keep a queued message's original authority. No grant may revive a
     withdrawn one. Each changed scope must have advanced by a single allow
     and an unchanged grant or the original one-shot must still cover it."""
-    old = (row['stamp'] or '').split('.')
+    return _still_allowed(row['stamp'], policy, bool(row['permit']))
+
+
+def _still_allowed(stamp, policy, covered):
+    old = (stamp or '').split('.')
     now = policy['stamp'].split('.')
     if len(old)!=3 or not all(re.fullmatch('[0-9]{1,19}', v) for v in old):
         return False
-    covered = bool(row['permit'])
     for previous,current,choice in zip(old,now,policy['choices']):
         if previous==current:
             covered |= choice=='allow'
@@ -334,17 +337,36 @@ def valid(db, row):
         if not route:
             return False
         try:
-            if destination(db,route['sender'],route['target'])!=(route['project'],route['version']):
+            project, version = destination(db,route['sender'],route['target'])
+            # Project and inbox permissions must be unchanged. A newly added
+            # DSH allow does not invalidate independent project authorization.
+            previous = route['version'].split('.', 2)
+            if (project != route['project'] or len(previous)!=3 or previous[:2]!=version.split('.',2)[:2]
+                    or not _still_allowed(previous[2], policy(db,route['target']), True)):
                 return False
         except ValueError:
             return False
         if route['kind']=='chat':
             p=policy(db,row['owner'])
-            return row['sid'] is None and p['stamp']==row['stamp'] and 'deny' not in p['choices']
+            return row['sid'] is None and 'deny' not in p['choices'] and _still_allowed(row['stamp'],p,True)
         if route['kind']!='dsh' or not row['sid']:
             return False
     p = policy(db,row['owner'],row['sid'])
     if 'deny' in p['choices'] or (p['stamp']!=row['stamp'] and not additive_change(row,p)):
+        return False
+    if row['permit']=='legacy/'+row['source']:
+        return True  # converted in-flight item, no reusable session grant
+    if not (p['allowed'] or row['permit']):
+        return False
+    current = db.execute('SELECT owner FROM sessions WHERE sid=? AND profile=?',
+                         (row['sid'],profile())).fetchone()
+    if not current and db.execute("SELECT 1 FROM sqlite_master WHERE name='goal_bindings'").fetchone():
+        current = db.execute('SELECT owner FROM goal_bindings WHERE sid=?',(row['sid'],)).fetchone()
+    if not current:
+        return False
+    transferred = current[0] != row['owner']
+    if transferred and not db.execute("SELECT 1 FROM metadata WHERE key=? AND value=?",
+            ('notice-route/'+row['id'],row['owner'])).fetchone():
         return False
     if (row['permit'] or '').startswith(('converted/','schedule/')):
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='notice_runs'").fetchone():
@@ -357,27 +379,23 @@ def valid(db, row):
         if not proof:
             return False
         if proof['expires']:
+            # The conversion now belongs to the new session owner. The original
+            # sender's policy was rechecked above, including any real revocation.
             if not db.execute("""SELECT 1 FROM converted_checks WHERE task=? AND sid=? AND owner=?
-                    AND stamp=? AND expires=? AND expires>?""",(proof['plan'],row['sid'],row['owner'],
-                    row['stamp'],proof['expires'],routing.now_ms())).fetchone():
+                    AND (stamp=? OR ?) AND expires=? AND expires>?""",(proof['plan'],row['sid'],current[0],
+                    row['stamp'],transferred,proof['expires'],routing.now_ms())).fetchone():
                 return False
         elif not db.execute("""SELECT 1 FROM plan_reports WHERE plan=? AND sid=? AND owner=? AND stamp=?
                 AND revision=? AND enabled=1""",(proof['plan'],row['sid'],row['owner'],row['stamp'],proof['revision'])).fetchone():
-            return False
-    if row['permit']=='legacy/'+row['source']:
-        return True  # converted in-flight item, no reusable session grant
-    if not (p['allowed'] or row['permit']):
-        return False
-    current = db.execute('SELECT owner FROM sessions WHERE sid=? AND profile=?',
-                         (row['sid'],profile())).fetchone()
-    if not current:
-        return bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='goal_bindings'").fetchone() and
-                    db.execute("SELECT 1 FROM goal_bindings WHERE sid=? AND owner=?",(row['sid'],row['owner'])).fetchone())
-    if current[0] == row['owner']:
-        return True
-    # Only the individual messages present at handover remain deliverable.
-    return bool(db.execute("SELECT 1 FROM metadata WHERE key=? AND value=?",
-                           ('notice-route/'+row['id'],row['owner'])).fetchone())
+            # The active plan grant can have been replaced at handover. This
+            # proof cannot authorize another occurrence or a new recipient.
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='queued_plan_reports'").fetchone() or not db.execute(
+                    """SELECT 1 FROM queued_plan_reports q JOIN plan_reports g ON g.plan=q.plan
+                       JOIN metadata m ON m.key='notice-route/'||q.id AND m.value=?
+                       WHERE q.id=? AND q.plan=? AND q.revision=? AND g.sid=? AND g.enabled=1""",
+                    (row['owner'],row['id'],proof['plan'],proof['revision'],row['sid'])).fetchone():
+                return False
+    return True
 
 
 def prompt(nid, *, legacy=False):

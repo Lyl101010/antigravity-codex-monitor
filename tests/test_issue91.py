@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import test_event_followup as fixture
+import dispatch_status
 import routing
 import dsh_alerts as alerts
 import dsh_receipts as watch
@@ -55,6 +56,7 @@ class Notifications(unittest.TestCase):
                     self.assertFalse(alerts.policy(db,'first'))
                     alerts.check_start(db,job,'dsh')
                     self.assertEqual(alerts.policy(db,'first')['policy'],'silent')
+                    self.assertEqual(alerts.public(db,'first')['notify_mode'],'inherit')
                     alerts.replay(db,'first',None)
                     with self.assertRaises(ValueError):
                         alerts.replay(db,'first',alerts.options('normal'))
@@ -104,12 +106,29 @@ class Notifications(unittest.TestCase):
             alerts.replay(db,'second',None)
             with self.assertRaises(ValueError):
                 alerts.replay(db,'first',alerts.options('silent'))
-            self.assertEqual(alerts.public(db,'second'),dict(receipt_policy='silent',notify_mode='off'))
+            self.assertEqual(alerts.public(db,'second'),dict(receipt_policy='silent',notify_mode='inherit'))
             self.assertEqual(alerts.public(db,'third')['receipt_policy'],'normal')
             with self.assertRaises(ValueError):
                 alerts.check_start(db,dict(id='first'),'codex')
         with self.assertRaises(ValueError):
             events.switch(self.owner,'first','timer')
+
+    def test_receipt_and_status_report_notification_mode(self):
+        for did, spec, expected in [
+            ('silent', alerts.options('silent'), 'inherit'),
+            ('normal', alerts.options('normal'), 'inherit'),
+            ('off', alerts.options(notify_mode='off'), 'off'),
+            ('both', alerts.options('silent','off'), 'off'),
+            ('session', dict(alerts.options('silent','session'), _grant=('turn','0.0.0')), 'session'),
+        ]:
+            with self.subTest(dispatch=did):
+                self.add_job(did)
+                self.bind(spec, did)
+                with routing.connection() as db:
+                    receipt = routing._dispatch_receipt(db, self.owner, did, replayed=False)
+                    status = dispatch_status.summary(self.owner, did, db=db)
+                self.assertEqual(receipt['notify_mode'], expected)
+                self.assertEqual(status['notify_mode'], expected)
 
     def test_silent_exceptions(self):
         self.bind(alerts.options('silent'))

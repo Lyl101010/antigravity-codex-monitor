@@ -2,7 +2,7 @@
 """Private dispatch child transcripts and target-bound user prompts.
 
 No row in these tables can be consumed as a parent steer by a downgraded worker.
-Only public text events are projected. The dispatch FK owns all retention.
+Only public text and bounded activity summaries are projected. The dispatch FK owns all retention.
 """
 import argparse
 import hashlib
@@ -19,6 +19,42 @@ _STATES = {"running", "idle", "completed", "failed", "interrupted", "unavailable
 
 def _safe(text):
     return "[redacted]" if _SECRET.search(text) else text
+
+
+_TOOL_SECRET = re.compile(
+    r"(?i)\b(?:password|passwd|secret|(?:access[_-]?)?token|api[_-]?key|authorization|cookie|密钥|密码)\b"
+    r"|-----BEGIN |\b(?:gh[pousr]_|github_pat_|AIza)[\w-]{8}|https?://[^\s]*[?@]")
+
+
+def tool_preview(value):
+    if not isinstance(value, str):
+        return ""
+    if _SECRET.search(value) or _TOOL_SECRET.search(value):
+        return "[redacted]"
+    # Older snapshots could truncate between the halves of a UTF-16 pair.
+    text = " ".join(value.split()).encode("utf8","replace").decode("utf8")
+    return text[:512] + ("…" if len(text) > 512 else "")
+
+
+def _activity(item):
+    """Store only the display fields, never native tool payloads or prompt tokens."""
+    state = item.get("state")
+    if state not in ("running", "completed", "failed", "interrupted", "unknown"):
+        return None
+    data = dict(state=state)
+    duration = item.get("duration_ms")
+    if type(duration) is int and duration >= 0:
+        data["duration_ms"] = duration
+    if item["role"] == "turn":
+        if type(item.get("number")) is not int or item["number"] < 1:
+            return None
+        data["number"] = item["number"]
+    else:
+        data["name"] = tool_preview(item.get("name"))[:96] or "tool"
+        data["detail"] = tool_preview(item.get("detail"))
+        if type(item.get("exit_code")) is int:
+            data["exit_code"] = item["exit_code"]
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
 def _exists(db):
@@ -113,7 +149,19 @@ def record(job, root, branch):
         if fresh:
             routing._touch_interaction(db, did)
         for item in branch.get("messages", ()):
-            if item["role"] not in ("task", "user", "agent", "assistant") or not item["body"] or mode == "external":
+            if mode == "external":
+                continue
+            if item["role"] in ("turn", "tool"):
+                body = _activity(item)
+                if body:
+                    # Keep the start row in place when its result arrives, including
+                    # repeated DSH snapshots. The rowid is also the pagination cursor.
+                    db.execute("""INSERT INTO child_messages VALUES(?,?,?,?,?,?,?)
+                        ON CONFLICT(dispatch,attempt,sid,mid) DO UPDATE SET body=excluded.body,stamp=excluded.stamp
+                        WHERE role=excluded.role AND (body<>excluded.body OR stamp<>excluded.stamp)""",
+                        (*key, str(item["mid"]), item["role"], body, int(item["stamp"])))
+                continue
+            if item["role"] not in ("task", "user", "agent", "assistant") or not item["body"]:
                 continue
             db.execute("INSERT OR IGNORE INTO child_messages VALUES(?,?,?,?,?,?,?)",
                        (*key, str(item["mid"]), item["role"], _safe(item["body"]), int(item["stamp"])))
@@ -150,9 +198,14 @@ def native_history(conversation, dispatch):
     return {"dispatch":dispatch, "attempt":attempt, "root":root, "children":result["branches"]}
 
 
-def read(conversation, dispatch, *, sid="", attempt="", before=None, panel=False):
+def read(conversation, dispatch, *, sid="", attempt="", before=None, panel=False, watch=None, receipt_id=None):
     if before is not None and (type(before) is not int or before <= 0 or before >= 2**63):
         raise ValueError("Invalid history position.")
+    if watch is not None and (not isinstance(watch,list) or len(watch)>128
+                              or any(type(seq) is not int or not 0<seq<2**63 for seq in watch)):
+        raise ValueError("Invalid activity positions.")
+    if receipt_id is not None:
+        routing.identity(receipt_id)
     result = dict(dispatch=dispatch, children=[], messages=[])
     with routing.connection() as db:
         job = _owner(db, conversation, dispatch)
@@ -175,17 +228,47 @@ def read(conversation, dispatch, *, sid="", attempt="", before=None, panel=False
             receipts = db.execute("""SELECT * FROM child_prompts WHERE dispatch=? AND attempt=? AND sid=?
                     ORDER BY rowid DESC LIMIT 10""", key)
             result["receipts"] = [_receipt(r) for r in receipts]
+            if receipt_id and not any(r['id']==receipt_id for r in result['receipts']):
+                outstanding = db.execute("""SELECT * FROM child_prompts
+                    WHERE dispatch=? AND attempt=? AND sid=? AND id=?""",(*key,receipt_id)).fetchone()
+                if outstanding:
+                    result["receipts"].insert(0,_receipt(outstanding))
             items = db.execute("""SELECT rowid AS seq, mid,role,body,stamp FROM child_messages
                 WHERE dispatch=? AND attempt=? AND sid=? AND rowid<? ORDER BY rowid DESC LIMIT 41""",
                 (*key, before or 2**63-1))
-            size = 0
+            size, page = 0, []
             for item in items:
-                if len(result["messages"]) >= 40 or size >= 96000:
-                    result["before"] = result["messages"][-1]["seq"]
+                if len(page) >= 40 or size >= 96000:
+                    result["before"] = page[-1]["seq"]
                     break
                 size += len(item["body"])
-                result["messages"].append(dict(item))
-            result["messages"].reverse()
+                page.append(item)
+            # Include the enclosing turn even when a long turn spans several pages.
+            if page and page[-1]["role"] != "turn" and result.get("before"):
+                head = db.execute("""SELECT rowid AS seq, mid,role,body,stamp FROM child_messages
+                    WHERE dispatch=? AND attempt=? AND sid=? AND role='turn' AND rowid<?
+                    ORDER BY rowid DESC LIMIT 1""", (*key, page[-1]["seq"])).fetchone()
+                if head:
+                    page.append(head)
+            # Completion updates the original row in place. Refresh only the
+            # visible running rows without altering the history cursor.
+            if watch and before is None:
+                missing = set(watch).difference(item['seq'] for item in page)
+                if missing:
+                    slots = ','.join('?' for _ in missing)
+                    page.extend(db.execute(f"""SELECT rowid AS seq,mid,role,body,stamp FROM child_messages
+                        WHERE dispatch=? AND attempt=? AND sid=? AND role IN ('turn','tool')
+                        AND rowid IN ({slots})""",(*key,*missing)))
+                    page.sort(key=lambda item:item['seq'],reverse=True)
+            for item in reversed(page):
+                entry = dict(item)
+                if item["role"] in ("turn", "tool"):
+                    entry.update(json.loads(entry.pop("body")))
+                    if entry["state"] == "running" and row["state"] != "running":
+                        entry["state"] = "interrupted"
+                    result.setdefault("events", []).append(entry)
+                else:
+                    result["messages"].append(entry)
         if sid and "selected" not in result:
             raise ValueError("Unknown child or attempt.")
     return result

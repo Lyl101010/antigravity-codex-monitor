@@ -3,10 +3,14 @@ import { language } from './language';
 type Branch = {sid:string; attempt:string; root:string; parent:string; name:string; task:string; state:string;
   activity:number; mode:string; token?:string; delivery?:string[]};
 type Receipt = {id:string; sid:string; attempt:string; state:string; mode:string; reason?:string};
-type Message = {mid:string;role:string;body:string;stamp:number};
-type Page = {dispatch:string;children:Branch[];messages:Message[];before?:number;receipts?:Receipt[];selected?:string};
+type Row = {mid:string;stamp:number;seq?:number};
+type Message = Row & {role:string;body:string};
+type Activity = Row & {state:string;duration_ms?:number} & (
+  {role:'turn';number:number}|{role:'tool';name:string;detail?:string;exit_code?:number});
+type Entry = Message | Activity;
+type Page = {dispatch:string;children:Branch[];messages:Message[];events?:Activity[];before?:number;receipts?:Receipt[];selected?:string};
 type Request = (owner:string,dispatch:string,action:string,data:Record<string,unknown>)=>Promise<any>;
-type Draft = {text:string;mode:string;request?:string;error?:string;busy?:boolean;top?:number};
+type Draft = {text:string;mode:string;request?:string;error?:string;busy?:boolean;uncertain?:boolean;top?:number};
 const mounted = new WeakSet<HTMLElement>();
 const drafts = new Map<string,Draft>();
 const heights = new Map<string,number>();
@@ -25,7 +29,75 @@ const labels:Record<string,[string,string]> = {
   'subagent/not-resumable':['无法续接','Not resumable'],turn:['该回合不可用','Turn unavailable']
 };
 function label(key:string) {return labels[key]?text(...labels[key]):key;}
+function elapsed(ms:number) {
+  if(ms<1000)return ms+text(' 毫秒',' ms');
+  if(ms<60000)return (Math.floor(ms/100)/10)+text(' 秒',' s');
+  return Math.floor(ms/60000)+text(' 分 ',' min ')+Math.floor(ms/1000)%60+text(' 秒',' s');
+}
+
+function mergeHistory(entries:Entry[], page:Page, older:boolean):Entry[] {
+  const incoming:Entry[]=[...page.messages,...(page.events||[])];
+  const combined=older?[...incoming,...entries]:[...entries,...incoming];
+  const rows=new Map(combined.map(row=>[row.mid,row]));
+  // A result replaces its start row. A turn header can also span two pages.
+  for(const row of incoming)rows.set(row.mid,row);
+  return [...rows.values()].sort((a,b)=>(a.seq??0)-(b.seq??0));
+}
+
+async function catchUpHistory(entries:Entry[], page:Page, read:(before:number)=>Promise<Page|undefined>) {
+  const last=entries[entries.length-1]?.seq;
+  let before=page.before;
+  if(last==null||before==null||before<=last)return page;
+  // Row IDs are shared by all children. Only the pagination cursor, not a
+  // repeated turn header or the distance between IDs, proves page overlap.
+  const messages=[...page.messages], events=[...(page.events||[])];
+  while(before!=null&&before>last){
+    const part=await read(before);
+    if(!part)return;
+    if(part.before!=null&&part.before>=before)throw Error(text('历史记录未更新，请重试','History did not advance. Retry.'));
+    messages.push(...part.messages);
+    events.push(...(part.events||[]));
+    before=part.before;
+  }
+  return {...page,messages,events};
+}
+
+function renderHistory(entries:Entry[], esc:(value:unknown)=>string, compactCommand:(raw:string)=>string, now:number) {
+  let grouped=false;
+  const html=entries.map(row=>{
+    const time=row.stamp?new Date(row.stamp).toLocaleTimeString(language):'';
+    if('body' in row)return `<div><small>${esc(label(row.role))}${time?' · '+time:''}</small><p>${esc(row.body)}</p></div>`;
+    const live=row.state==='running'&&row.stamp>0;
+    const duration=live?Math.max(0,now-row.stamp):row.duration_ms;
+    const timer=duration==null?'':`<span class="branch-elapsed"${live?` data-start="${esc(row.stamp)}"`:''}>${elapsed(duration)}</span>`;
+    const status=`<span class="branch-status" data-state="${esc(row.state)}">${esc(label(row.state))}</span>`;
+    if(row.role==='turn'){
+      const title=text(`第 ${row.number} 回合`,`Turn ${row.number}`);
+      const prefix=grouped?'</section>':'';
+      grouped=true;
+      return `${prefix}<section class="branch-group"><div class="branch-turn">
+        <strong>${esc(title)}</strong>${time?`<time>${time}</time>`:''}${status}${timer}</div>`;
+    }
+    const code=row.exit_code==null?'':`<span>${text('退出码','Exit code')} ${esc(row.exit_code)}</span>`;
+    const detail=row.name==='shell'&&row.detail?compactCommand(row.detail):row.detail;
+    // A long command can scroll under the sticky turn heading. Keep its result at the visible end.
+    return `<div class="branch-tool">${detail?`<code>${esc(detail)}</code>`:''}
+      <div><strong>${esc(row.name)}</strong>${status}${code}${timer}</div></div>`;
+  }).join('');
+  return html+(grouped?'</section>':'');
+}
+
 function keyOf(b:{sid:string;attempt:string}) {return JSON.stringify([b.attempt,b.sid]);}
+function reconcileReceipt(draft:Draft, child:Branch, receipt?:Receipt) {
+  if(!receipt||!draft.request||receipt.id!==draft.request||keyOf(receipt)!==keyOf(child)||receipt.mode!==draft.mode)return false;
+  draft.busy=receipt.state==='pending'||receipt.state==='claimed';
+  draft.uncertain=!draft.busy&&!['accepted','failed'].includes(receipt.state);
+  draft.error=draft.uncertain?label('unknown'):'';
+  if(receipt.state==='accepted')draft.text='';
+  if(!draft.busy&&!draft.uncertain)draft.request=undefined;
+  return true;
+}
+
 function remember(key:string, value?:string) {
   // Persist only the selected identity, never private message text or prompt grants.
   try {
@@ -34,7 +106,7 @@ function remember(key:string, value?:string) {
   } catch {return null;}
 }
 
-export function bindChildren(feed:HTMLElement, esc:(value:unknown)=>string, request:Request) {
+export function bindChildren(feed:HTMLElement, esc:(value:unknown)=>string, compactCommand:(raw:string)=>string, request:Request) {
   feed.querySelectorAll<HTMLElement>('section[data-children]').forEach(section=>{
     if (mounted.has(section)) return;
     mounted.add(section);
@@ -63,8 +135,9 @@ export function bindChildren(feed:HTMLElement, esc:(value:unknown)=>string, requ
     const get = (cls:string) => section.querySelector<HTMLElement>('.branch-'+cls)!;
     const [main, children] = section.querySelectorAll<HTMLButtonElement>('nav button');
     const pane=get('pane'), list=get('list'), history=get('history'), compose=get('compose'), split=get('split');
-    let generation=0, timer:number|undefined, previous='', target:Branch|undefined, entries:Message[] = [];
+    let generation=0, timer:number|undefined, previous='', target:Branch|undefined, entries:Entry[] = [];
     let cursor:number|undefined;
+    let watchOffset=0;
     const alive=()=>section.isConnected&&!pane.hidden;
     const size=(px:number)=>{
       const height=Math.round(Math.min(360,Math.max(74,px)));
@@ -90,25 +163,31 @@ export function bindChildren(feed:HTMLElement, esc:(value:unknown)=>string, requ
     function editor(child:Branch) {
       const draft=draftFor(child);
       const modes=child.delivery||[];
-      const key=JSON.stringify([keyOf(child),child.token,modes]);
+      const writable=!!child.token&&!!modes.length;
+      const key=JSON.stringify([keyOf(child),child.token,modes,!writable&&!!draft.text]);
       if (compose.dataset.key!==key) {
         compose.dataset.key=key;
-        if(!child.token||!modes.length) {
+        if(!writable) {
           compose.textContent=child.mode==='exec'?text('Codex exec 仅支持查看','Codex exec is read-only'):
             text('只读 · 目标当前不接受输入','Read-only · Input unavailable');
+          if(draft.text){
+            const copy=document.createElement('textarea');
+            copy.readOnly=true;copy.value=draft.text;copy.setAttribute('aria-label',text('保留的草稿','Retained draft'));
+            compose.append(copy);
+          }
           return;
         }
-        if(!modes.includes(draft.mode))draft.mode=modes[0];
+        if(!draft.request&&!modes.includes(draft.mode))draft.mode=modes[0];
         compose.innerHTML=`<textarea rows="2" maxlength="4000" placeholder="${text('给子代理的消息','Message to subagent')}" aria-label="${text('给子代理的消息','Message to subagent')}"></textarea>
           <div><select aria-label="${text('投递方式','Delivery')}">${modes.map(mode=>
             `<option value="${esc(mode)}">${esc(label(mode))}</option>`).join('')}</select>
           <button type="button">${text('发送给子代理','Send to subagent')}</button></div>`;
         const input=compose.querySelector('textarea')!, select=compose.querySelector('select')!, button=compose.querySelector('button')!;
         input.value=draft.text;select.value=draft.mode;
-        input.oninput=()=>{draft.text=input.value;draft.request=undefined;draft.error='';button.disabled=!draft.text.trim();};
+        input.oninput=()=>{draft.text=input.value;draft.request=undefined;draft.uncertain=false;draft.error='';button.disabled=!draft.text.trim();};
         select.onchange=()=>{draft.mode=select.value;draft.request=undefined;};
         button.onclick=async()=>{
-          if(!alive()||!button.isConnected||draft.busy||!draft.text.trim()||child.token!==target?.token||
+          if(!alive()||!button.isConnected||draft.busy||draft.uncertain||!draft.text.trim()||child.token!==target?.token||
               keyOf(child)!==keyOf(target)||!modes.includes(draft.mode))return;
           draft.busy=true;draft.error='';
           draft.request ||= crypto.randomUUID();
@@ -119,25 +198,24 @@ export function bindChildren(feed:HTMLElement, esc:(value:unknown)=>string, requ
             const result=await request(owner,dispatch,'send',args);
             const r:Receipt=result?.receipt;
             if(result?.error)throw Error(result.error);
-            if(!r||r.id!==args.request||r.sid!==child.sid||r.attempt!==child.attempt||r.mode!==args.mode)
-              throw Error(label('unknown'));
-            // The original textarea can already be detached after a tab switch.
-            if(draft.request===args.request){draft.text='';draft.request=undefined;}
-          } catch (e) {draft.error=String(e);}
+            if(draft.request===args.request&&!reconcileReceipt(draft,child,r))throw Error(label('unknown'));
+          } catch (e) {
+            if(draft.request===args.request){draft.busy=false;draft.error=String(e);}
+          }
           finally {
-            draft.busy=false;
             if(alive()&&target&&keyOf(target)===keyOf(child)) {
               editor(target);void refresh();
             }
           }
         };
       }
+      if(!writable)return;
       const input=compose.querySelector('textarea');
       if(!input)return;
       if(input.value!==draft.text)input.value=draft.text;
       input.readOnly=!!draft.busy;
-      compose.querySelector('button')!.disabled=!!draft.busy||!draft.text.trim();
-      compose.querySelector('select')!.disabled=!!draft.busy;
+      compose.querySelector('button')!.disabled=!!draft.busy||!!draft.uncertain||!draft.text.trim()||!modes.includes(draft.mode);
+      compose.querySelector('select')!.disabled=!!draft.busy||!!draft.uncertain;
     }
     function choose(b:Branch) {
       if(selected&&keyOf(selected)===keyOf(b))return;
@@ -147,7 +225,7 @@ export function bindChildren(feed:HTMLElement, esc:(value:unknown)=>string, requ
       history.onscroll=null;
       selected={sid:b.sid,attempt:b.attempt};
       targets.set(scope,selected);remember(scope,JSON.stringify(selected));
-      target=undefined;entries=[];cursor=undefined;
+      target=undefined;entries=[];cursor=undefined;watchOffset=0;
       history.replaceChildren();compose.replaceChildren();delete compose.dataset.key;
       get('target').textContent=b.name;get('receipt').textContent='';get('error').textContent='';
       void refresh();
@@ -178,7 +256,12 @@ export function bindChildren(feed:HTMLElement, esc:(value:unknown)=>string, requ
       if(!alive())return;
       const id=++generation;
       window.clearTimeout(timer);
-      const args={...selected,...(older&&cursor?{before:cursor}:{})};
+      const outstanding=selected&&drafts.get(scope+keyOf(selected))?.request;
+      const running=older?[]:entries.flatMap(row=>'state' in row&&row.state==='running'&&row.seq?[row.seq]:[]);
+      if(watchOffset>=running.length)watchOffset=0;
+      const watch=running.slice(watchOffset,watchOffset+128);
+      const args={...selected,...(older&&cursor?{before:cursor}:{}),...(watch.length?{watch}:{}),
+        ...(outstanding?{receipt_id:outstanding}:{})};
       try {
         const response=await request(owner,dispatch,'read',args);
         if(!alive()||id!==generation)return;
@@ -193,25 +276,40 @@ export function bindChildren(feed:HTMLElement, esc:(value:unknown)=>string, requ
           throw Error(text('原目标已失效，请重新选择','Target expired. Select a subagent.'));
         }
         if(page.selected!==current.sid)throw Error(label('unknown'));
+        const historyPage=older?page:await catchUpHistory(entries,page,async before=>{
+          const part=await request(owner,dispatch,'read',{...args,before});
+          if(!alive()||id!==generation)return;
+          if(part?.error)throw Error(part.error);
+          if(part?.dispatch!==dispatch||part.selected!==current.sid||
+              !part.children?.some((b:Branch)=>keyOf(b)===keyOf(current)))throw Error(label('unknown'));
+          return part;
+        });
+        if(!historyPage||!alive()||id!==generation)return;
         target=current;
         const draft=draftFor(current);
+        watchOffset+=watch.length;
+        if(outstanding)reconcileReceipt(draft,current,page.receipts?.find(r=>r.id===outstanding));
         showList(page.children);
         const title=get('target');
         title.textContent=`${current.name} · ${current.sid} · ${text('最近活动','Last active')} ${new Date(current.activity).toLocaleString(language)}`;
-        const added=older?[...page.messages,...entries]:[...entries,...page.messages];
         if(!entries.length||older)cursor=page.before;
-        const merged=[...new Map(added.map(m=>[m.mid,m])).values()];
-        if(older||!entries.length||merged.length!==entries.length) {
+        const merged=mergeHistory(entries,historyPage,older);
+        if(older||!entries.length||merged.length!==entries.length||
+            merged.some((row,i)=>!('body' in row)&&row!==entries[i]&&JSON.stringify(row)!==JSON.stringify(entries[i]))) {
           const top=history.scrollTop, height=history.scrollHeight;
           const atEnd=height-history.clientHeight-top<18;
           const first=!entries.length;
           entries=merged;
           history.innerHTML=(cursor?`<button type="button" data-older>${text('查看更早消息','Earlier messages')}</button>`:'')+
-            entries.map(m=>`<div><small>${esc(label(m.role))} · ${new Date(m.stamp).toLocaleTimeString(language)}</small><p>${esc(m.body)}</p></div>`).join('');
-          const earlier=history.querySelector('button');
+            renderHistory(entries,esc,compactCommand,Date.now());
+          const earlier=history.querySelector<HTMLButtonElement>('[data-older]');
           if(earlier)earlier.onclick=()=>{earlier.disabled=true;void refresh(true);};
           history.scrollTop=older?top+history.scrollHeight-height:first?draft.top??history.scrollHeight:atEnd?history.scrollHeight:top;
           history.onscroll=()=>{if(alive()&&history.clientHeight)draft.top=history.scrollTop;};
+        } else {
+          history.querySelectorAll<HTMLElement>('.branch-elapsed[data-start]').forEach(timer=>{
+            timer.textContent=elapsed(Math.max(0,Date.now()-Number(timer.dataset.start)));
+          });
         }
         editor(current);
         const receipt=get('receipt');

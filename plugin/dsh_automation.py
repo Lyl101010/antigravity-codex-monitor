@@ -53,6 +53,9 @@ CREATE TABLE IF NOT EXISTS plan_reports(plan TEXT PRIMARY KEY, sid TEXT, owner T
   enabled INTEGER, revision INTEGER);
 CREATE TABLE IF NOT EXISTS notice_runs(id TEXT PRIMARY KEY, plan TEXT, slot INTEGER, message TEXT,
   instance TEXT, revision INTEGER, expires INTEGER);
+CREATE TABLE IF NOT EXISTS queued_plan_reports(id TEXT PRIMARY KEY, plan TEXT, revision INTEGER);
+CREATE TRIGGER IF NOT EXISTS invalidate_queued_reports AFTER UPDATE OF enabled ON plan_reports
+    WHEN NEW.enabled=0 BEGIN DELETE FROM queued_plan_reports WHERE plan=NEW.plan; END;
 CREATE TABLE IF NOT EXISTS message_policy(scope TEXT PRIMARY KEY, enabled INTEGER, revision INTEGER);
 CREATE TABLE IF NOT EXISTS message_routes(id TEXT PRIMARY KEY, kind TEXT, sender TEXT, target TEXT,
     project TEXT, version TEXT, related TEXT);
@@ -237,8 +240,20 @@ tk.Button(root,text='允许 / Allow',command=finish).pack(side='right',padx=12)
 root.bind('<Escape>',lambda e:root.destroy())
 root.mainloop()
 """
-    if args.get("dsh_mode")=="goal" or (args.get("prompt") or args.get("reply") or "").lstrip().startswith("/goal "):
+    # Match routing.prepare and dsh_options.freeze, including saved defaults.
+    # A plain reply to a Goal runs one turn unless it explicitly resumes it.
+    if parent:
+        goal = (args.get("reply") or "").strip() == "/goal resume"
+    elif args.get("dsh_mode") is not None:
+        goal = args["dsh_mode"] == "goal"
+    elif (args.get("prompt") or "").lstrip().startswith("/goal "):
+        goal = True
+    else:
+        with routing.connection() as db:
+            goal = routing.dsh_options.preferences(db, owner)["mode"] == "goal"
+    if goal:
         helper = helper.replace('仅本次 / This turn','仅本次 Goal 执行 / This Goal run')
+        label += "\n本次 Goal 执行包含全部自动轮次。This Goal run includes all automatic rounds."
     try:
         result = subprocess.run([sys.executable,'-I','-c',helper],input=label.encode(),capture_output=True,
                                 timeout=240,creationflags=dsh_native.FLAGS)
@@ -295,9 +310,13 @@ def resident():
     raise ValueError('Could not verify the isolated DSH scheduler. Check DSH version, storage and credentials.')
 
 
+def _notification_mode(db, dispatch):
+    import dsh_alerts
+    return dsh_alerts.notification_mode(dsh_alerts.policy(db, dispatch))
+
+
 def goal_route(job,trace):
     """Bind a single Goal attempt at its native creation or resume event."""
-    import dsh_alerts
     import event_followup
     route=trace.get('session_route')
     sid=job.get('resume') or (route or {}).get('route_session','')
@@ -305,8 +324,7 @@ def goal_route(job,trace):
     if not owner or not job.get('id'):
         return None
     with routing.connection() as db:
-        p=dsh_alerts.policy(db,job['id'])
-        mode=p['notify'] if p else 'inherit'
+        mode=_notification_mode(db,job['id'])
         approved=db.execute("SELECT * FROM monitor_session_requests WHERE dispatch=?",(job['id'],)).fetchone() if mode=='session' else None
         active=bool(db and event_followup.watched(db,job['id']) and event_followup.available(db,owner))
     if mode=='session' and (not approved or not active):
@@ -342,18 +360,13 @@ def goal_route(job,trace):
 
 def prepare(job, body, desktop):
     """One-use capability, only over authenticated native RPC. Prefer the verified current owner, then resume through the surviving host."""
-    import dsh_alerts
     import event_followup
     owner=job.get('conversation')
     if not owner or not job.get('id') or body.get('goal'):
         return desktop
     sid=body['session']
     with routing.connection() as db:
-        p=dsh_alerts.policy(db,job['id'])
-        mode=(p['notify'] if p else None)
-        if mode=='off' and p['request'] not in (dsh_alerts.digest(dsh_alerts.options(notify_mode='off')),
-                dsh_alerts.digest(dsh_alerts.options(p['policy'],'off'))):
-            mode=None
+        mode=_notification_mode(db,job['id'])
         explicit=mode=='session'
         known=db and db.execute("SELECT 1 FROM sqlite_master WHERE name='monitor_session_requests'").fetchone()
         approved=db.execute("SELECT * FROM monitor_session_requests WHERE dispatch=?",(job['id'],)).fetchone() if known else None
@@ -429,7 +442,7 @@ def prepare(job, body, desktop):
                 # A retry or replacement attempt cannot inherit a one-turn grant.
                 mode,scope='off','inherit'
         db.execute('INSERT INTO tickets VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                   (token,body['request'],sid,owner,role,routing.now_ms()+120000,mode or 'inherit',
+                   (token,body['request'],sid,owner,role,routing.now_ms()+120000,mode,
                     scope,approved['stamp'] if approved else '',profile(),host['instance']))
     body['automationToken']=token
     return host
@@ -540,7 +553,19 @@ def control(owner,data):
             if (not row or row[0]!=data.get('modified') or row[1]!=data.get('revision')
                     or data.get('stamp')!=p['stamp'] or enabled and 'deny' in p['choices']):
                 raise ValueError('Refresh the plan and its notification policy.')
-            db.execute('INSERT OR REPLACE INTO plan_reports VALUES(?,?,?,?,?,?)',
+            # A new owner may enable reports without withdrawing the old owner's
+            # already queued alerts. Preserve only verified, pre-handover IDs.
+            if enabled:
+                db.execute("""INSERT OR IGNORE INTO queued_plan_reports
+                    SELECT n.id,g.plan,g.revision FROM plan_reports g
+                    JOIN notice_runs r ON r.plan=g.plan AND r.revision=g.revision AND r.expires=0
+                    JOIN notices n ON n.id=r.id AND n.owner=g.owner AND n.sid=g.sid AND n.stamp=g.stamp
+                    JOIN metadata m ON m.key='notice-route/'||n.id AND m.value=n.owner
+                    WHERE g.plan=? AND g.sid=? AND g.owner<>? AND g.enabled=1
+                    AND n.state IN ('queued','addressed','sending','routing')""", (task,sid,owner))
+            db.execute("""INSERT INTO plan_reports VALUES(?,?,?,?,?,?)
+                       ON CONFLICT(plan) DO UPDATE SET sid=excluded.sid,owner=excluded.owner,
+                       stamp=excluded.stamp,enabled=excluded.enabled,revision=excluded.revision""",
                        (task,sid,owner,p['stamp'],int(enabled),row[1]+1))
         return panel(owner)
     if action=='notice_page':
@@ -721,7 +746,12 @@ def tick():
     with ledger() as db:
         if db and db.execute("SELECT 1 FROM metadata WHERE key='rollback'").fetchone():
             return
-        migrate=db and not db.execute("SELECT 1 FROM metadata WHERE key='notice_version' AND value='2'").fetchone()
+        # v2.8.11 already has notice_version=2. An idle upgraded scheduler may
+        # run indefinitely without another dispatch to open a writer.
+        migrate=db and (not db.execute("SELECT 1 FROM metadata WHERE key='notice_version' AND value='2'").fetchone()
+                        or db.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
+                            AND name IN ('notice_runs','goal_bindings','plan_reports','message_routes',
+                                         'message_proofs','message_policy','queued_plan_reports')""").fetchone()[0] != 7)
     try:
         if migrate:
             with ledger(True):

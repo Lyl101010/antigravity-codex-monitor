@@ -461,7 +461,8 @@ export async function runNative(ctx, r, send, signal) {
     id = session.id;
   if (!valid.test(id) || (r.session && r.session !== id) || session.header.origin === 'subagent')
     throw Error('DSH session identity mismatch');
-  if (r.session && r.monitorResume && r.action === 'run' && !r.goal && occupied(agent)) {
+  // Imported sessions wait too. Keep monitorResume reserved for workspace and preset permissions.
+  if (r.session && r.action === 'run' && !r.goal && occupied(agent)) {
     send({ type: 'status', status: 'waiting_for_idle', sessionId: id, request: r.request });
     await awaitResumeSlot(agent, signal);
     await assertSettled(id);

@@ -7,7 +7,7 @@ import { bindChildren } from './children';
 import { openInspection, renderInspection, type Inspection } from './inspection';
 import { bindPicker, positionPicker, togglePicker, syncSelects } from './picker';
 import { wireDeckSize } from './deck-size';
-import { wireTaskTools, goalTools, type DshOptions, type Goal } from './task-tools';
+import { wireTaskTools, goalTools, goalPhaseLabel, type DshOptions, type Goal } from './task-tools';
 import { bindShell, language, tr, type Language } from './language';
 import { wireConversationMenu, type DeleteReply, type StopTarget } from './conversation-menu';
 import { wireUpdates, type UpdateAction, type UpdateState } from './updates';
@@ -104,6 +104,7 @@ type Turn = {
   dsh_context?: {used?:number; window?:number; updated_ms?:number; compactions?:number; compacting?:boolean; estimated?:boolean};
   omitted_dsh_external?:number;
   dsh_external?: DshEntry[];
+  dsh_external_running?: boolean;
   dsh_history?:string;
   dsh_earlier?:boolean;
   dsh_sync_issue?:string;
@@ -1713,6 +1714,10 @@ function canContinue(turn?: Turn): boolean {
   return turn?.can_continue === true && ['completed', 'aborted', 'failed'].includes(turn.status) && !turn.pending_questions?.length;
 }
 
+function goalResumeBusy(turn: Turn | undefined, text: string): boolean {
+  return !!turn?.dsh_external_running && text.trim() === '/goal resume';
+}
+
 function questionDraft(address: QuestionAddress): QuestionDraft {
   const key = questionKey(address);
   let draft = questionDrafts.get(key);
@@ -2681,7 +2686,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     if (position != null && position !== el.scrollTop) el.scrollTop = position;
   });
   lastRoundMarkup = blocks;
-  bindChildren(feedEl, esc, async (owner, dispatch, action, data) => {
+  bindChildren(feedEl, esc, compactCommandText, async (owner, dispatch, action, data) => {
     if (hostConversation && hostConversation!==owner || !state.sessions?.some(s=>s.turns.some(t=>
         t.conversation_id===owner && t.dispatch_id===dispatch && t.child_count))) throw Error(language==='en'?'Refresh the panel':'请刷新面板');
     const args = {conversation_id:owner, dispatch_id:dispatch, action, data};
@@ -4247,8 +4252,8 @@ if (typeof document !== 'undefined') document.addEventListener?.('click', async 
       if(!Array.isArray(data?.items))throw Error();
       for(const item of data.items){
         const line=document.createElement('p'), g=item.goal;
-        line.textContent=[new Date(g.report_ms).toLocaleString(),(en?'Round ':'第 ')+g.rounds+(en?'':' 轮'),
-          g.phase,(g.changed_count||0)+(en?' files':' 个文件')].join(' · ')+'\n'+g.changed_files.join('\n')+
+        line.textContent=[new Date(g.report_ms).toLocaleString(language),(en?'Round ':'第 ')+g.rounds+(en?'':' 轮'),
+          goalPhaseLabel(g.phase),tr('{0} 个文件',g.changed_count||0)].join(' · ')+'\n'+g.changed_files.join('\n')+
           (g.changed_count>g.changed_files.length?'\n…':'');
         list.append(line);
       }
@@ -4513,10 +4518,16 @@ function syncReply(form: HTMLFormElement): void {
   const pendingOwner=form.querySelector<HTMLSelectElement>('[data-ownership]');
   if(pendingOwner)pendingOwner.disabled=input.readOnly;
   syncSelects(form);
-  button.disabled = (!canContinue(turn) && !steering) || input.readOnly ||
+  const busyGoal = goalResumeBusy(turn, text);
+  button.disabled = (!canContinue(turn) && !steering) || busyGoal || input.readOnly ||
     !!(pendingOwner && !pendingOwner.value) || (turn?.session_owner!==undefined && !senderChat());
   button.textContent = input.readOnly ? tr("发送中…") : steering ? tr("插队发送") : tr("回复并继续");
-  form.querySelector('small')!.textContent = canContinue(turn)
+  const hint = form.querySelector('.reply-actions small')!;
+  if (turn?.dsh_external_running) {
+    hint.textContent = busyGoal ? tr("请等当前回合结束后再恢复目标。")
+      : canContinue(turn) ? tr("定时任务执行中。发送后最多等 30 秒，空闲后继续。")
+      : tr("DSH 会话正在使用中，请等当前回合结束。");
+  } else hint.textContent = canContinue(turn)
     ? turn?.latest_parent ? (language==='en'?'Continues the latest turn in this session.':'将在这条会话的最新一轮之后继续。') : tr("发送后，将在原会话开始下一轮。")
     : steering
       ? (steerNotices.get(parent) || tr("本轮正在执行，发送后将在下一步插队介入。"))
@@ -4535,6 +4546,7 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
   const continuing = canContinue(turn);
   const steering = !continuing && canSteer(turn);
   if ((!continuing && !steering) || !turn?.conversation_id || !draft?.text.trim() || draft.sending) return;
+  if (goalResumeBusy(turn, draft.text)) return;
   draft.dispatchId ||= crypto.randomUUID();
   draft.sending = true;
   draft.error = '';

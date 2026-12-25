@@ -148,6 +148,22 @@ def capture_final_question(trace, record, item=None):
         trace["_text_question"] = question
 
 
+def record_files(trace, changes):
+    if not changes:
+        return False
+    trace["events"].append({"kind":"file_change","ts":"","changes":changes})
+    trace.setdefault("files", []).extend({"path":row["path"],"kind":row["kind"]} for row in changes)
+    return True
+
+
+def bridge_files(trace, bridge):
+    # Only the approving worker has verified the report or deletion on disk.
+    changes, bridge.file_changes = bridge.file_changes, []
+    for item in changes:
+        item['path'] = dsh_file_changes.display_path(item['path'],trace.get('workdir'))
+    return record_files(trace,changes)
+
+
 def project_event(trace, record, stamp, *, detect_final=True):
     if (record.get("parent_agent_id") or record.get("source") == "subagent"
             or record.get("sessionId") and trace.get("session_id") and record["sessionId"] != trace["session_id"]):
@@ -197,9 +213,7 @@ def project_event(trace, record, stamp, *, detect_final=True):
         pending = trace.get("pending_files", {}).pop(event["call_id"], None)
         if pending and not failed and code in (None, 0):
             changes = dsh_file_changes.confirmed(pending, event["tool"], output, trace.get("workdir"), record.get("truncated"))
-            if changes:
-                trace["events"].append({"kind": "file_change", "ts": "", "changes": changes})
-                trace.setdefault("files", []).extend({"path": row["path"], "kind": row["kind"]} for row in changes)
+            record_files(trace,changes)
     elif kind == "monitor_policy" and record.get("sessionId") == trace.get("session_id"):
         trace.update(dsh_approval_policy=record.get("approvalPolicy","unknown"),dsh_permission=record.get("permission"))
     elif kind == "monitor_goal" and record.get("sessionId") == trace.get("session_id"):
@@ -373,7 +387,8 @@ def run_dsh(job, trace, diagnostics, control=None):
                                     json.dumps(dict(id=goal["id"],action=request[0])).encode())
                                 control_sent = True
                         bridge.poll(session)
-                        if steer_bridge.poll(session, trace):
+                        changed = bridge_files(trace,bridge)
+                        if steer_bridge.poll(session, trace) or changed:
                             save(job, trace)
                 try:
                     line = lines.get(timeout=.12)
@@ -429,7 +444,8 @@ def run_dsh(job, trace, diagnostics, control=None):
                     save(job, trace)
             code = child.wait()
             bridge.poll(trace.get("session_id"), exiting=True)
-            if steer_bridge.poll(trace.get("session_id"), trace, exiting=True):
+            changed = bridge_files(trace,bridge)
+            if steer_bridge.poll(trace.get("session_id"), trace, exiting=True) or changed:
                 save(job, trace)
             if (trace.get("_text_question") or {}).get("question", "").strip() in bridge.question_texts:
                 trace.pop("_text_question", None)

@@ -163,7 +163,7 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
                     plan_count=latest.get("plan_count"),
                     truncated=bool(latest.get("truncated") or latest.get("has_earlier") or
                                    len(latest.get("prompt", "")) > 2000 or len(latest.get("reply", "")) > 4000))
-                if latest.get("status") == "running":
+                if latest.get("status") == "running" and not (terminal and dsh_context.schedule_only(latest)):
                     result.update(can_resume=False, resume_unavailable_reason="DSH session busy")
     if job["executor"] == "dsh":
         if job["dsh_read_only_hint"]:
@@ -193,3 +193,20 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
         if result["has_more"]:
             result["truncated"] = True
     return result
+
+
+def schedule_revision(status):
+    """Pin a panel reply to one scheduled turn, independent of its streaming output."""
+    latest = status.get("dsh_latest_turn")
+    if not latest or latest["source"] != "schedule" or not status["can_resume"]:
+        return None
+    lock = {k: v for k, v in status.items() if k != "revision"}
+    lock["dsh_latest_turn"] = {k: latest[k] for k in ("source", "seq", "time")}
+    return hashlib.sha256(json.dumps(lock, sort_keys=True).encode()).hexdigest()
+
+
+def panel_revision(conversation, dispatch_id, db):
+    status = summary(conversation, dispatch_id, db=db)
+    if status.get("dsh_latest_turn", {}).get("status") == "running":
+        return schedule_revision(status) or status["revision"]
+    return status["revision"]

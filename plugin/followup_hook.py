@@ -86,6 +86,10 @@ def receipt_filename(dispatch):
     return "monitor-result-" + key(dispatch) + ".json"
 
 
+def checkpoint_filename(payload):
+    return "monitor-goal-" + hashlib.sha256(payload.encode()).hexdigest() + ".json"
+
+
 def full_message_filename(dispatch):
     return "monitor-result-" + key(dispatch) + "-full.md"
 
@@ -143,6 +147,7 @@ def remove_receipts(db, group):
         if IDENTITY.fullmatch(entry.owner) and IDENTITY.fullmatch(dispatch):
             by_owner.setdefault(entry.owner, []).append(dispatch)
     indexed = has_directory_index(db)
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     for owner, dispatches in by_owner.items():
         directories = {root.resolve() / owner for root in roots}
         if indexed:
@@ -151,6 +156,17 @@ def remove_receipts(db, group):
         for directory in directories:
             if not directory.is_absolute() or directory.name != owner or directory.resolve() != directory:
                 continue
+            for dispatch in dispatches:
+                if 'goal_checkpoints' in tables:
+                    for payload, in db.execute("SELECT payload FROM goal_checkpoints WHERE dispatch=?", (dispatch,)):
+                        path = directory / checkpoint_filename(payload)
+                        if path.is_file() and not path.is_symlink() and path.resolve() == path:
+                            raw = payload.encode()
+                            if path.stat().st_size == len(raw) and path.read_bytes() == raw:
+                                path.unlink(missing_ok=True)
+                if 'archived_progress' in tables:
+                    for event, in db.execute("SELECT id FROM archived_progress WHERE dispatch=?", (dispatch,)):
+                        remove_owned_json(directory / ("monitor-goal-" + key(event) + ".json"), "dispatch_id", dispatch)
             watches = directory / ".monitor-followup"
             if not watches.exists() and not watches.is_symlink():
                 for dispatch in dispatches:

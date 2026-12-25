@@ -9,11 +9,64 @@ const scrub = s => /sk-[\w-]{8,}|(?:password|api[_-]?key|token|密码|密钥|aut
 const parts = m => (Array.isArray(m?.content) ? m.content : [])
   .filter(b => b.type === 'text' && typeof b.text === 'string').map(b => b.text);
 
+function preview(value, limit=512) {
+  if (typeof value !== 'string') return '';
+  if (/(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|密钥|密码|-----BEGIN |\b(?:gh[pousr]_|github_pat_|AIza)[\w-]{8}|https?:\/\/[^\s]*[?@])/i.test(value)) return '[redacted]';
+  const text = scrub(value).trim().replace(/\s+/g,' ');
+  const chars = Array.from(text.slice(0,limit*2+2).toWellFormed());
+  return chars.slice(0,limit).join('')+(chars.length>limit && limit===512?'…':'');
+}
+
+function toolDetail(data) {
+  let args = data.arguments;
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args); } catch { return ''; }
+  }
+  if (data.name === 'notify_commander') return '';
+  return preview(args?.command ?? args?.cmd ?? args?.file_path);
+}
+
 export function childMessages(events, parent) {
-  const rows = new Map();
-  let first = true;
-  for (const {type,data,time,surfaceOp} of events) {
+  const rows = new Map(), pending = new Map();
+  let first = true, turn, number = 0;
+  function finish(row,state,time) {
+    row.state = state;
+    if (Number.isSafeInteger(time) && row.stamp && time >= row.stamp) row.duration_ms = time-row.stamp;
+  }
+  function interrupt() {
+    for (const tool of pending.values()) tool.state = 'interrupted';
+    pending.clear();
+    if (turn) turn.state = 'interrupted';
+  }
+  for (const {type,data,time,surfaceOp,seq} of events) {
     if (surfaceOp?.op === 'replace') continue;
+    if (type === 'turn/start') {
+      interrupt();
+      number++;
+      turn = {mid:'turn/'+(seq??number),role:'turn',number,state:'running',stamp:time||0};
+      rows.set(turn.mid,turn);
+    } else if (type === 'turn/end' && turn) {
+      interrupt();
+      const reason = data?.reason?.kind;
+      finish(turn,reason==='completed'?'completed':reason==='aborted'?'interrupted':'failed',time);
+      turn = undefined;
+    } else if (type === 'tool/call' && turn && data?.callId) {
+      const mid = 'tool/'+turn.mid+'/'+data.callId;
+      if (rows.has(mid)) continue;
+      const tool = {mid,role:'tool',name:preview(data.name,96)||'tool',
+        detail:toolDetail(data),state:'running',stamp:time||0};
+      rows.set(mid,tool);
+      pending.set(data.callId,tool);
+    } else if (type === 'tool/result') {
+      const result = data?.message, id = result?.toolCallId ?? data?.callId;
+      const tool = pending.get(id);
+      if (!tool) continue;
+      const marker = parts(result).at(-1)?.match(/(?:^|\n)\[exit code: (-?\d+)\]\s*$/);
+      const code = result?.exitCode ?? data.exitCode ?? (marker ? Number(marker[1]) : undefined);
+      if (Number.isSafeInteger(code)) tool.exit_code = code;
+      finish(tool,result?.isError || tool.exit_code ? 'failed' : 'completed',time);
+      pending.delete(id);
+    }
     const m = type === 'assistant/message' ? data?.message : type === 'user/message' ? data : null;
     if (!m?.id || rows.has(m.id)) continue;
     const source = m.source || {};
@@ -70,7 +123,10 @@ export async function readChildren(ctx, root, anchor, until, signal) {
             h.createdAt !== entry.created || h.cwd !== root.header.cwd) continue;
         const events = obs.events.slice(obs.inheritedEventCount || 0,
           obs.source === 'prepared' ? obs.persistedEventCount : undefined).filter(e=>e.time<=until);
-        entry.messages = childMessages(events,parent);
+        const rows = childMessages(events,parent).map((row,seq)=>({...row,seq}));
+        entry.messages = rows.filter(row=>row.body);
+        entry.events = rows.filter(row=>!row.body);
+        for (const row of entry.events) if (row.state === 'running') row.state = 'interrupted';
         entry.activity = events.at(-1)?.time || time;
         const last = events.findLast(e=>e.type==='turn/end'||e.type==='turn/start');
         const reason = last?.data?.reason?.kind;
@@ -128,7 +184,7 @@ export function watchChildren(ctx,dir,attempt,root) {
           const reason = e.data?.reason?.kind;
           node.state = reason === 'completed' ? 'completed' : reason === 'aborted' ? 'interrupted' : 'failed';
           node.token = '';
-        } else if (!['assistant/message','user/message','subagent/catalog'].includes(e.type)) return;
+        } else if (!['assistant/message','user/message','tool/call','tool/result','subagent/catalog'].includes(e.type)) return;
         node.activity = e.time;
         publish(node);
       }

@@ -27,6 +27,7 @@ type RecordTurn = {
   goal?: Goal;
   goal_attempt?: string;
   can_continue?: boolean;
+  dsh_external_running?: boolean;
   continue_revision?: string;
 };
 type Props = {
@@ -49,24 +50,28 @@ export type SessionTarget = {
   native_session_id: string;
 };
 
+export function goalPhaseLabel(phase: string): string {
+  switch (phase) {
+    case 'active': return tr('执行中');
+    case 'complete': return tr('已完成');
+    case 'blocked': return tr('阻塞');
+    case 'paused': return tr('已暂停');
+    case 'cleared': return tr('已清除');
+    case 'interrupted': return tr('已中断');
+    default: return phase;
+  }
+}
+
 export function goalTools(t: RecordTurn, esc: Props['escape']) {
   if (!t.goal) return '';
   const g = t.goal;
-  const phase: Record<string, string> = {
-    active: tr('执行中'),
-    complete: tr('已完成'),
-    blocked: tr('阻塞'),
-    paused: tr('已暂停'),
-    cleared: tr('已清除'),
-    interrupted: tr('已中断'),
-  };
   const controls =
     g.phase === 'active' && t.status === 'running'
       ? `<button data-goal-action="pause">${tr('暂停目标')}</button><button data-goal-action="clear">${tr('清除目标')}</button>`
-      : ['paused', 'blocked', 'interrupted'].includes(g.phase) && t.can_continue
+      : ['paused', 'blocked', 'interrupted'].includes(g.phase) && t.can_continue && !t.dsh_external_running
         ? `<button data-goal-action="resume">${tr('恢复目标')}</button>`
         : '';
-  return `<div class="goal-tools" data-tools-id="${esc(t.dispatch_id)}"><span class="goal-label">${tr('长期目标')}${tr('：')}${esc(phase[g.phase] || g.phase)}${tr('（{0}）',esc(g.rounds)+' / '+esc(g.limit)+' '+tr('轮'))}</span>${controls}</div>`;
+  return `<div class="goal-tools" data-tools-id="${esc(t.dispatch_id)}"><span class="goal-label">${tr('长期目标')}${tr('：')}${esc(goalPhaseLabel(g.phase))}${tr('（{0}）',esc(g.rounds)+' / '+esc(g.limit)+' '+tr('轮'))}</span>${controls}</div>`;
 }
 
 async function copy(value: string) {

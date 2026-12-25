@@ -60,8 +60,8 @@ run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.re
   if(name==='monitor_goal_history'){
     const a=data.params.arguments;
     if(a.conversation_id!=='chat'||a.dispatch_id!=='first')throw Error('wrong owner');
-    return reply(data.id,{items:[{goal:{rounds:a.before?1:2,phase:'active',report_ms:baseline,
-      changed_count:1,changed_files:[a.before?'OLD.txt':'<img src=invalid>']}}],before:a.before?0:2});
+    return reply(data.id,{items:[{goal:{rounds:a.before?1:2,phase:a.before?'paused':'active',report_ms:baseline,
+      changed_count:a.before?2:1,changed_files:a.before?['OLD.txt','src/main.ts']:['<img src=invalid>']}}],before:a.before?0:2});
   }
 """)
         page=prefix+r"""
@@ -84,6 +84,9 @@ async function run(){
     check(!view.querySelector('img')&&view.textContent.includes('<img src=invalid>'),'plain text');
     check(view.getBoundingClientRect().right<=width+1,'history width');
     more.click();await until(()=>more.hidden&&view.textContent.includes('OLD.txt'),'older checkpoint');
+    const [current,older]=view.querySelectorAll('div p');
+    check(current.textContent.split('\n')[0].endsWith(lang==='en'?'Running · 1 file':'执行中 · 1 个文件'),'checkpoint status and singular count');
+    check(older.textContent.split('\n')[0].endsWith(lang==='en'?'Paused · 2 files':'已暂停 · 2 个文件'),'older status and plural count');
     view.querySelector('button').click();await until(()=>!q('.goal-history'),'close');
   }
 }

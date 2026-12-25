@@ -263,6 +263,12 @@ def external_boundary(snapshot, row, request_id):
     return end + 1 if type(end) is int and end >= entry["seq"] else None
 
 
+def schedule_only(entry):
+    # A user turn can include a reminder too. Only an autonomous schedule
+    # can yield to the ordinary continuation's bounded idle wait.
+    return entry.get("source") == "schedule" and not entry.get("request")
+
+
 def merge(group, sid, traces):
     did, row, turn = group[-1]
     seen = {traces[did].get("dsh_request") for did, _, _ in group}
@@ -317,7 +323,8 @@ def merge(group, sid, traces):
             continue
         target.setdefault("dsh_external", []).append(entry)
     if events and events[-1].get("status") == "running" and turn.get("status") != "running":
-        turn["can_continue"] = False
+        if not schedule_only(events[-1]):
+            turn["can_continue"] = False
         turn.pop("compact_action", None)
         turn["dsh_external_running"] = True
     if (

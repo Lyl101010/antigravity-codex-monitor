@@ -28,11 +28,22 @@ def policy(db, dispatch):
         return db.execute("SELECT * FROM monitor_receipt_policy WHERE dispatch=?", (dispatch,)).fetchone()
 
 
+def notification_mode(p):
+    """Receipt-only rows also store 'off'. Only an explicit opt-out silences the dispatch."""
+    if not p:
+        return 'inherit'
+    if p['notify'] == 'off' and p['request'] not in (
+            digest(options(notify_mode='off')), digest(options(p['policy'], 'off'))):
+        return 'inherit'
+    return p['notify']
+
+
 def public(db, dispatch):
     p = policy(db, dispatch)
     if not p:
         return {}
-    return dict(receipt_policy=p["policy"], notify_mode=p["notify"] if p["notify"]=="session" else "off")
+    mode = notification_mode(p) if p["notify"] in ("off", "session") else "off"
+    return dict(receipt_policy=p["policy"], notify_mode=mode)
 
 
 def options(receipt_policy=None, notify_mode=None):

@@ -232,6 +232,11 @@ def run(host,goal,delegated,readonly=False,control='',operation='create_text_rep
         assert len(records)==2 and len(seen)==2
         assert [r[2] for r in records]==['allowed-once','rejected'],records
         assert [r[0] for r in records]==['agent' if delegated else 'user']*2,records
+        if delegated and operation in ('create_text_report','delete'):
+            expected = ('first.txt','delete') if operation=='delete' else (str(reports/'first.txt'),'add')
+            changes = [(item['path'],item['kind']) for event in trace['events'] if event['kind']=='file_change'
+                       for item in event['changes']]
+            assert changes==[expected],changes
         if operation=='delete':
             assert not (reports/'first.txt').exists()
             recovery=approvals.control('room',dict(action='inspect'))['recoveries']

@@ -79,6 +79,22 @@ active.inbox.nextStep.push({source:{kind:'working-directory'}});
 await awaitResumeSlot(active, new AbortController().signal,100);
 assert.equal(active.inbox.nextStep.length,1);
 assert.deepEqual((await capabilities(ctx)).permissions, ['read-only', 'workspace-write']);
+// An imported session waits for its scheduled turn, without gaining preset-switch access.
+agent.status = 'running';
+services.agents = new Map([[id, agent]]);
+services.agentPresets.recompose = () => assert.fail('Imported session changed preset');
+const imported = { ...request, cwd: source, checkoutSwitch: undefined, worktree: false,
+  monitorResume: false, agent: 'ptc', automationToken: 'fixture' };
+await assert.rejects(submit({ ...imported, goal: {} }), /Session busy/);
+await assert.rejects(submit({ ...imported, action: 'compact' }), /Session busy/);
+assert.deepEqual(sent, []);
+await assert.rejects(runNative(ctx, imported, row => {
+  sent.push(row);
+  assert.equal(mode, 'read-only');
+  assert.deepEqual(moves, []);
+  agent.status = 'idle';
+}, new AbortController().signal), /preset mismatch/);
+assert.deepEqual(sent.splice(0), [{type:'status',status:'waiting_for_idle',sessionId:id,request:'test'}]);
 await assert.rejects(submit(request), /injected after binding/);
 assert.deepEqual(moves, [target, source]);
 assert.equal(cwd, source);

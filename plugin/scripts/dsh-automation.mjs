@@ -21,7 +21,7 @@ export function access(db, s) {
   const rows=scopes.map(k=>db.prepare('SELECT * FROM settings WHERE scope=?').get(k));
   const chosen=rows.find(r=>r?.choice==='deny') || [...rows].reverse().find(r=>r?.choice==='allow');
   return {allowed:chosen?.choice==='allow',denied:chosen?.choice==='deny',
-    stamp:rows.map(r=>r?.rev||0).join('.')};
+    choices:rows.map(r=>r?.choice||'inherit'),stamp:rows.map(r=>r?.rev||0).join('.')};
 }
 export function transaction(db, fn) {
   db.exec('BEGIN IMMEDIATE');
@@ -37,6 +37,18 @@ export function attachAutomation(ctx, agent, req, expected, preset) {
   if (!handle && req.automationToken) throw Error('Reload the Monitor bridge before enabling session access.');
   return handle?.attach(agent,req,expected,preset);
 }
+// Freeze only messages already queued by this session's verified previous
+// owner. Goals created without an ordinary scheduler have no sessions row.
+export function preserveQueue(db,sid,before,owner,stamp) {
+  const previous=before?.owner ?? (db.prepare("SELECT 1 FROM sqlite_master WHERE name='goal_bindings'").get()
+    && db.prepare("SELECT owner FROM goal_bindings WHERE sid=?").get(sid)?.owner);
+  if(!previous || previous===owner)return;
+  db.prepare("INSERT OR IGNORE INTO metadata SELECT 'notice-route/'||id,owner FROM notices "+
+    "WHERE sid=? AND owner=? AND state IN ('queued','sending','addressed','routing')").run(sid,previous);
+  if(before)db.prepare('UPDATE converted_checks SET owner=?,stamp=? WHERE sid=? AND owner=?')
+    .run(owner,stamp,sid,previous);
+}
+
 export function installAutomation(ctx, role, instance=uid(), startupHooks) {
   if(services.has(ctx))return services.get(ctx);
   const admitWith = (name, handler) => {
@@ -194,12 +206,7 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
         ceiling=excluded.ceiling,generation=CASE WHEN sessions.host=excluded.host THEN excluded.generation ELSE sessions.generation END,updated=excluded.updated,issue=NULL`,
         sid,t.owner,role,preset,JSON.stringify(expected),ceiling,instance,Date.now(),database);
       if(route){
-        if(prev && prev.owner!==t.owner){
-          write("INSERT OR IGNORE INTO metadata SELECT 'notice-route/'||id,owner FROM notices "+
-            "WHERE sid=? AND owner=? AND state IN ('queued','sending','addressed','routing')",sid,prev.owner);
-          write('UPDATE converted_checks SET owner=?,stamp=? WHERE sid=? AND owner=?',
-            t.owner,p.stamp,sid,prev.owner);
-        }
+        preserveQueue(db,sid,prev,t.owner,p.stamp);
         write('INSERT OR REPLACE INTO metadata VALUES(?,?)','owner-version/'+sid,String(route.owner_revision));
         write('INSERT INTO metadata VALUES(?,?)','owner-event/'+sid+'/'+req.request,
           JSON.stringify({before:route.previous_owner,owner:t.owner,version:route.owner_revision,seq}));
@@ -740,6 +747,9 @@ export function storeNotice(db,sid,run,data,call){
   if(route)write("INSERT INTO message_routes VALUES(?,'dsh',?,?,?,?,NULL)",id,run.owner,route.target,route.project,route.version);
   if(run.occurrence){
     const {task,slot,message,instance}=run.occurrence;
+    // A converted schedule can fire before the first sidecar tick after upgrade.
+    db.exec('CREATE TABLE IF NOT EXISTS notice_runs(id TEXT PRIMARY KEY, plan TEXT, slot INTEGER, message TEXT, '+
+      'instance TEXT, revision INTEGER, expires INTEGER)');
     write('INSERT INTO notice_runs VALUES(?,?,?,?,?,?,?)',id,task,slot,message,instance,
          run.planReport?.revision||0,run.converted?.expires||0);
   }

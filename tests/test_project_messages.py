@@ -111,6 +111,21 @@ class ProjectMessages(unittest.TestCase):
         with self.assertRaises(ValueError):
             messages.send_direct('case-b','review',proof,server=SERVER)
 
+    def test_queued_message_survives_added_permissions_but_not_revocation(self):
+        self.setting()
+        self.send(text='queued')
+        with auto.ledger(True) as db:
+            for owner in [self.owner,'case-b']:
+                auto.change(db,owner,'','chat','allow',auto.policy(db,owner)['stamp'])
+        self.deliver('case-b')
+        self.assertEqual(len(self.journal_entries()),1)
+        self.send(text='revoked')
+        with auto.ledger(True) as db:
+            for choice in ['deny','allow']:
+                auto.change(db,'case-b','','chat',choice,auto.policy(db,'case-b')['stamp'])
+        self.deliver('case-b')
+        self.assertEqual(len(self.journal_entries()),1)
+
     def test_direct_dedup_reverse_thread_busy_mute_and_unknown(self):
         self.setting()
         text='雨'*4001
@@ -195,6 +210,52 @@ db.close();
                 auto.change(db,'case-c','session-g','session','deny',goal['policy']['stamp'])
             auto.change(db,self.owner,'session-g','session','deny',goal['policy']['stamp'])
             self.assertFalse(auto.policy(db,self.owner,'session-g')['allowed'])
+
+    def test_plan_regrant_keeps_only_queued_handover_notices(self):
+        self.setting()
+        args = dict(operation='report',sid=self.sid,modified='a',stamp='0.0.0',enabled=True)
+        plans = ['keep','pause','revoke','edit']
+        with auto.ledger(True) as db:
+            for plan in plans:
+                db.execute("INSERT INTO plans(id,sid,host,status,modified) VALUES(?,?,'desktop','active','a')",
+                           (plan,self.sid))
+                db.execute("INSERT INTO runs(plan,slot,sid,message,instance) VALUES(?,1,?,'msg','host')",
+                           (plan,self.sid))
+        for plan in plans:
+            auto.control(self.owner,dict(args,id=plan,revision=0))
+        subprocess.run(['node','--input-type=module','-e',"""
+import { DatabaseSync } from 'node:sqlite';
+import { storeNotice, preserveQueue, transaction } from './plugin/scripts/dsh-automation.mjs';
+import assert from 'node:assert/strict';
+const db=new DatabaseSync(process.argv[1]), sid='session-native';
+function queue(task,target) {
+  const run={owner:'case-a',stamp:'0.0.0',msg:task,once:'schedule/'+task,planReport:{revision:1},
+    occurrence:{task,slot:1,message:'msg',instance:'host'}};
+  assert.equal(storeNotice(db,sid,run,{message:task+target,target},target),'queued');
+}
+transaction(db,()=>{
+  for(const {id} of db.prepare('SELECT id FROM plans').all()) queue(id,'case-a');
+  queue('keep','case-c');
+  preserveQueue(db,sid,db.prepare('SELECT * FROM sessions WHERE sid=?').get(sid),'case-b','0.0.0');
+  db.prepare("UPDATE sessions SET owner='case-b' WHERE sid=?").run(sid);
+  queue('keep','case-b'); // no pre-handover proof
+});
+db.close();
+""",str(auto.root()/'automation.sqlite')],cwd=self.plugin.parent,check=True,timeout=15)
+        for plan in plans:
+            auto.control('case-b',dict(args,id=plan,revision=1))
+        auto.control('case-b',dict(args,id='revoke',enabled=False,revision=2))
+        auto.control('case-b',dict(args,id='revoke',revision=3))
+        with auto.ledger(True) as db:
+            db.execute("UPDATE plans SET status='paused' WHERE id='pause'")
+            db.execute("UPDATE plans SET status='active' WHERE id='pause'")
+            db.execute("UPDATE plans SET prompt='changed' WHERE id='edit'")
+        for owner in (self.owner,'case-b','case-c'):
+            self.deliver(owner)
+        self.assertCountEqual([e['recipientId'] for e in self.journal_entries()],['case-a','case-c'])
+        with auto.ledger() as db:
+            self.assertCountEqual([tuple(r) for r in db.execute("SELECT state,body FROM notices")],
+                [('delivered','keepcase-a'),('delivered','keepcase-c')]+[('revoked','')]*4)
 
     def test_converted_and_plan_only_in_three_sandboxes(self):
         for converted in (False,True):

@@ -294,17 +294,23 @@ def control(owner, data):
         return dict(grants=grants,sessions=sessions,audit=logs,pending=pending,recoveries=recoveries)
 
 
-def match(db, row, *, reserved=False, checking=False):
-    if not row["action"] or row["profile"] != profile():
-        return None
-    action = json.loads(row["action"])
+def selected_grant(db,row):
     grants = db.execute("""SELECT * FROM dsh_grants WHERE profile=? AND status!='revoked'
              AND (scope='global' OR owner=? AND (scope='chat' OR scope='session' AND sid=?))
              ORDER BY CASE scope WHEN 'session' THEN 0 WHEN 'chat' THEN 1 ELSE 2 END, created DESC""",
              (row['profile'],row['owner'],row['sid'])).fetchall()
     if not grants or any(g['status']!='active' for g in grants):
         return None
-    g = grants[0]
+    return grants[0]
+
+
+def match(db, row, *, reserved=False, checking=False):
+    if not row["action"] or row["profile"] != profile():
+        return None
+    action = json.loads(row["action"])
+    g = selected_grant(db,row)
+    if not g:
+        return None
     rules = grant_rules(db,g['id'])
     operation = action.get('operation','create_text_report')
     if operation not in rules['operations']:
@@ -407,10 +413,7 @@ def prepare_file(job, request):
     worker memory. The DSH process gets a description, never a wider mode."""
     import event_followup
     sid,tool,args = request['session_id'],request['tool'],request['args']
-    path = report_writer.file_target(tool,args)
-    # No protected target may silently fall through to the native file tool.
-    report_writer.identity(str(path.parent))
-    report_writer.safe_target(path)
+    path = Path(args['file_path'])
     deleting = tool=='delete_dispatch_file'
     with routing.connection(True) as db:
         schema(db)
@@ -421,6 +424,18 @@ def prepare_file(job, request):
             raise ValueError('Dispatch changed.')
         if not event_followup.watched(db,job['id']):
             return
+        if not deleting:
+            # DSH owns ordinary writes outside a live delegation. Do not apply
+            # the restricted writer's naming or directory rules to them.
+            selected = selected_grant(db,row)
+            if (not selected or not selected['directory'] or Path(selected['directory'])!=path.parent
+                    or selected['expires']<=routing.now_ms() or selected['remaining']==0
+                    or selected['cwd'] and selected['cwd']!=row['cwd']):
+                return
+            rules = grant_rules(db,selected['id'])
+            if not set(rules['operations']).intersection(['edit'] if tool=='edit' else ['create','replace']):
+                return
+        report_writer.safe_target(path)
         # Do not inspect an arbitrary external file before checking its directory.
         candidates = ['delete'] if deleting else ['edit'] if tool=='edit' else ['create','replace']
         for op in candidates:
@@ -431,6 +446,8 @@ def prepare_file(job, request):
                 break
         if not grant:
             return
+        path = report_writer.file_target(tool,args)
+        report_writer.identity(str(path.parent))
         rules=grant_rules(db,grant['id'])
         if deleting:
             registered = deletion_root(db,current,path)
@@ -740,14 +757,23 @@ def restore_file(owner, qid):
 
 
 def reconcile(db, owner):
-    """Check outcomes from interrupted attempts. No automatic writes or retries."""
+    """Resolve interrupted attempts without replaying a consumed approval."""
     for row in db.execute("""SELECT d.* FROM dsh_decisions d JOIN dsh_request_context c ON d.qid=c.qid
             JOIN jobs j ON d.dispatch=j.id WHERE d.owner=? AND d.profile=? AND d.result='unknown'
             AND (j.status!='running' OR d.attempt!=j.attempt_id)
-            AND (json_extract(d.action,'$.operation')='delete' OR
+            AND (json_extract(d.action,'$.operation')='delete' OR json_extract(d.action,'$.swap') IS NOT NULL OR
                  EXISTS(SELECT 1 FROM dsh_audit a WHERE a.qid=d.qid AND a.event='committed'))""",(owner,profile())):
         data = json.loads(row['action'])
         try:
+            if data.get('swap'):
+                state = report_writer.recover_swap(data)
+                if state=='restored':
+                    db.execute("UPDATE dsh_decisions SET result='Original file restored' WHERE qid=?",(row['qid'],))
+                    audit(db,row,"rollback","Restored the original after an interrupted replacement.")
+                    continue
+                if state!='published' and not db.execute(
+                        "SELECT 1 FROM dsh_audit WHERE qid=? AND event='committed'",(row['qid'],)).fetchone():
+                    continue
             if report_writer.verify(data):
                 db.execute("UPDATE dsh_decisions SET result=? WHERE qid=?",(completed(data),row['qid']))
                 audit(db,row,"verified","Matched the committed file after interruption.")

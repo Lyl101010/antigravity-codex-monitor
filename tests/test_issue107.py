@@ -6,11 +6,15 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 import uuid
 
 import test_issue99
+import dispatch_worker
+import dsh_bridge
+import followup_hook
 from native_approvals import registered_workspace, accept_event, answer_event
 import dsh_approvals as a
 import dsh_receipts
@@ -175,6 +179,15 @@ class FileDelegation(unittest.TestCase):
             report_writer.apply_file(plan,report_writer.describe_file(plan))
         self.assertEqual(path.read_bytes(),b'Z'*100000)
 
+    def test_unrelated_native_writes_do_not_inherit_grant_constraints(self):
+        for name in ['report (1).md','LICENSE','missing/path.txt']:
+            self.assertIsNone(self.file_call(filename=name,content='native'))
+        self.grant(operations=['edit','create'])
+        self.assertIsNone(self.file_call('edit','other/report (1).csv',old_string='a',new_string='b'))
+        self.assertIsNone(self.file_call(filename='LICENSE',content='native'))
+        with self.assertRaises(ValueError):
+            self.file_call(filename='secrets.csv',content='private')
+
     def test_protected_paths_and_hardlinks(self):
         for folder in [self.home,self.cwd,self.home/'.dsh'/'a',self.home/'.gemini'/'antigravity',
                        self.home/'codex'/'nested',self.root/'.git'/'objects',Path(a.__file__).resolve().parent]:
@@ -235,12 +248,15 @@ class FileDelegation(unittest.TestCase):
     def delete_offer(self):
         self.grant(operations=['delete'])
         plan=self.file_call('delete_dispatch_file')
+        return self.file_offer(plan)
+
+    def file_offer(self,plan):
         self.qid=str(uuid.uuid4())
         meta=report_writer.describe_file(plan)
         native=dict(native_id=self.qid,call_id=plan['call_id'],policy='ask',sandbox='workspace-write',
                     tool=plan['tool'],report=meta,expires=routing.now_ms()+300000)
         req=dict(question_id=self.qid,session_id='session-A',attempt_id='try',native=native,approval=True,
-                 questions=[dict(id='decision',question='Delete?',options=[dict(label=x) for x in a.LABELS.values()])])
+                 questions=[dict(id='decision',question='Approve?',options=[dict(label=x) for x in a.LABELS.values()])])
         a.register(self.job,req,plan)
         self.assertTrue(self.row()['nonce'])
         self.propose()
@@ -251,6 +267,8 @@ class FileDelegation(unittest.TestCase):
     def remove_restore(self, kind):
         target=self.root/'metrics.csv'
         target.write_bytes(b'original')
+        if os.name!='nt':
+            target.chmod(0o751)
         plan=self.delete_offer()
         self.assertEqual(plan['workspace']['kind'],kind)
         self.assertIn("Verified",a.consume(self.qid,plan,self.request))
@@ -266,12 +284,73 @@ class FileDelegation(unittest.TestCase):
                 a.control('other',dict(action='restore',qid=self.qid))
             a.control('room',dict(action='restore',qid=self.qid))
             self.assertEqual(target.read_bytes(),b'original')
+            if os.name!='nt':
+                self.assertEqual(target.stat().st_mode & 0o777,0o751)
             with self.assertRaises(ValueError):
                 a.control('room',dict(action='restore',qid=self.qid))
 
     def test_temporary_deletion_restore(self):
         self.root=registered_workspace('job')
         self.remove_restore('temporary')
+
+    def test_permanent_deletion_removes_only_owned_copies_and_goal_artifacts(self):
+        import conversation_delete as deletion
+        import event_followup
+        self.root=registered_workspace('job')
+        target=self.root/'metrics.csv'
+        target.write_bytes(b'original')
+        plan=self.delete_offer()
+        self.assertIn('Verified',a.consume(self.qid,plan,self.request))
+        target.write_bytes(b'new work')
+        copy=report_writer.codex_home()/'monitor-file-recovery'/plan['recovery']
+        other=copy.with_name(uuid.uuid4().hex)
+        other.write_bytes(copy.read_bytes())
+        folder=self.home/'artifacts'/'room'
+        folder.mkdir(parents=True)
+        with routing.connection(True) as db:
+            event_followup.checkpoint(db,self.job,dict(id='g',report_ms=1))
+            event_followup.checkpoint(db,self.job,dict(id='g',report_ms=2))
+            event_followup.archive_checkpoints(db,'room',folder)
+            db.execute("UPDATE jobs SET status='completed' WHERE id='job'")
+        first,modified=folder.glob('monitor-goal-*.json')
+        modified.write_text('user content')
+        args=dict(dispatch_id='job',session_id='session-A',conversation_id='room')
+        token=deletion.deletion(**args)['confirmation']
+        self.assertTrue(first.exists() and copy.exists())
+        with patch.object(deletion,'delete_dsh'):
+            self.assertTrue(deletion.deletion(**args,confirmation=token)['deleted'])
+        self.assertFalse(copy.exists() or first.exists())
+        self.assertEqual(other.read_bytes(),b'original')
+        self.assertEqual(target.read_bytes(),b'new work')
+        self.assertEqual(modified.read_text(),'user content')
+
+    def test_changed_backup_is_never_discarded(self):
+        import conversation_delete as deletion
+        self.root=registered_workspace('job')
+        (self.root/'metrics.csv').write_bytes(b'original')
+        plan=self.delete_offer()
+        self.assertIn('Verified',a.consume(self.qid,plan,self.request))
+        copy=report_writer.codex_home()/'monitor-file-recovery'/plan['recovery']
+        copy.write_bytes(b'modified')
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET status='completed' WHERE id='job'")
+        args=dict(dispatch_id='job',session_id='session-A',conversation_id='room')
+        token=deletion.deletion(**args)['confirmation']
+        with patch.object(deletion,'delete_dsh') as native:
+            with self.assertRaisesRegex(ValueError,'Recovery copy changed'):
+                deletion.deletion(**args,confirmation=token)
+            native.assert_not_called()
+        self.assertEqual(copy.read_bytes(),b'modified')
+        with routing.connection() as db:
+            self.assertTrue(db.execute("SELECT 1 FROM jobs WHERE id='job'").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM deleting_sessions").fetchone())
+        copy.write_bytes(b'original')
+        with patch.object(deletion,'delete_dsh',side_effect=OSError('busy')),self.assertRaises(OSError):
+            deletion.deletion(**args,confirmation=token)
+        self.assertEqual(copy.read_bytes(),b'original')
+        with patch.object(deletion,'delete_dsh'):
+            self.assertTrue(deletion.deletion(**args,confirmation=token)['deleted'])
+        self.assertFalse(copy.exists())
 
     def test_binary_deletion_uses_registration_for_mixed_grants(self):
         registered=registered_workspace('job')
@@ -327,6 +406,87 @@ class FileDelegation(unittest.TestCase):
         git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','--allow-empty','-m','initial')
         self.root=registered_workspace('job',self.cwd)
         self.remove_restore('worktree')
+
+    def interrupt_replacement(self,after_publish):
+        self.grant(operations=['replace'])
+        path=self.root/'metrics.csv'
+        path.write_bytes(b'original')
+        plan=self.file_offer(self.file_call(content='replacement'))
+        # No finally block runs. Both the staging file and SQLite connection
+        # are left exactly as they would be when the worker is killed.
+        code="""
+import json,os,sys,dsh_approvals,report_writer
+qid,plan,request,after_publish=json.load(sys.stdin)
+move=report_writer.move_handle
+def crash(*args):
+    move(*args)
+    if args[-2].endswith('.part')==after_publish:
+        os._exit(42)
+report_writer.move_handle=crash
+print(dsh_approvals.consume(qid,plan,request))
+"""
+        proc=subprocess.run([sys.executable,'-X','utf8','-c',code],cwd=Path(a.__file__).parent,
+                            input=json.dumps([self.qid,plan,self.request,after_publish]),encoding='utf8',
+                            timeout=20,capture_output=True)
+        self.assertEqual(proc.returncode,42,proc.stderr+proc.stdout)
+        self.assertEqual(self.row()['result'],'unknown')
+        return path,plan
+
+    def test_interrupted_replacement_recovered_when_attempt_ends(self):
+        path,plan=self.interrupt_replacement(False)
+        self.assertFalse(path.exists())
+        self.assertTrue((self.root/report_writer.temporary_name(plan,'.part')).exists())
+        dispatch_worker.save(self.job,{},'aborted')
+        self.assertEqual(path.read_bytes(),b'original')
+        self.assertEqual(list(self.root.iterdir()),[path])
+        self.assertEqual(self.row()['result'],'Original file restored')
+        self.assertNotIn('Verified',a.consume(self.qid,plan,self.request))
+
+    def test_interrupted_after_publication_matches_verified_content(self):
+        path,plan=self.interrupt_replacement(True)
+        self.assertEqual(path.read_bytes(),b'replacement')
+        dispatch_worker.save(self.job,{},'aborted')
+        self.assertEqual(self.row()['result'],a.completed(plan))
+        self.assertEqual(list(self.root.iterdir()),[path])
+        self.assertEqual(path.read_bytes(),b'replacement')
+
+    def test_interrupted_edit_leaves_new_user_file_untouched(self):
+        self.grant(operations=['edit'])
+        path=self.root/'metrics.csv'
+        path.write_bytes(b'original')
+        plan=self.file_call('edit',old_string='original',new_string='replacement')
+        hold=self.root/report_writer.temporary_name(plan,'.original')
+        path.rename(hold)
+        path.write_bytes(b'user edit')
+        self.assertIsNone(report_writer.recover_swap(report_writer.describe_file(plan)))
+        self.assertEqual(path.read_bytes(),b'user edit')
+        self.assertEqual(hold.read_bytes(),b'original')
+
+    def test_verified_bridge_writes_reach_goal_checkpoint_once(self):
+        bridge=dsh_bridge.QuestionBridge(self.root,self.job)
+        trace=dict(workdir=str(self.root),events=dispatch_worker.EventJournal())
+        for i,op in enumerate([None,'delete',None]):
+            qid=str(uuid.uuid4())
+            key=dict(question_id=qid,attempt_id='try',session_id='session-A',native_id=qid)
+            for name in ['native','execute']:
+                (self.root/f'{name}-{qid}.json').write_text(json.dumps(dict(key,outcome='allowed-once')))
+            bridge.approvals[qid]=dict(native_id=qid,tool='delete_dispatch_file' if op else 'create_text_report',file_token='t')
+            report=dict(directory=str(self.root),filename=f'{i}.csv')
+            if op:
+                report['operation']=op
+            bridge.reports[qid]=report
+            result=a.completed(report) if i<2 else 'Result unconfirmed.'
+            with patch.object(a,'native_decision'),patch.object(a,'consume',return_value=result):
+                bridge.poll('session-A')
+        self.assertTrue(dispatch_worker.bridge_files(trace,bridge))
+        self.assertFalse(dispatch_worker.bridge_files(trace,bridge))
+        dispatch_worker.save(self.job,trace)
+        receipt=dict(dispatch_id='job',conversation_id='room',attempt_id='try',goal={})
+        with routing.connection() as db:
+            cursor=followup_hook.goal_changes(db,receipt,0)
+            self.assertEqual(receipt['goal']['changed_files'],['0.csv','1.csv'])
+            followup_hook.goal_changes(db,receipt,cursor)
+            self.assertEqual(receipt['goal']['changed_count'],0)
 
     def test_interrupted_delete_reconciles_without_replaying(self):
         self.root=registered_workspace('job')
