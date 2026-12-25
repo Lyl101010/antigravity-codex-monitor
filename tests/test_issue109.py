@@ -14,6 +14,7 @@ from test_audit_panel import PAGE, chromium, exercise_panel
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
 sys.path.insert(0, str(PLUGIN))
+import codex_children
 import dispatch_children as children
 import dashboard_server
 import dsh_bridge
@@ -37,6 +38,59 @@ class ChildRecords(unittest.TestCase):
         self.branch = dict(sid="a",parent="root",created=5,name="same",state="running",activity=3,
             token="live-A",turn="2",mode="continuable",messages=[dict(mid="m",role="task",body="task-a",stamp=1)])
         self.args = dict(sid="a",attempt="one",token="live-A",request="r1",mode="steer",message="to A")
+
+    def test_codex_child_starts_before_spawn_receipt(self):
+        from types import SimpleNamespace
+        from uuid import uuid4
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET executor='codex'")
+        requests = []
+        def call(method, args):
+            requests.append((method, args))
+            return len(requests)
+        turn = SimpleNamespace(job=dict(self.job, cwd=str(self.root)), thread="root", turn="current",
+                               end=None, call=call)
+        tracker = codex_children.CodexChildren(turn)
+        def event(method, sid, **params):
+            tracker.observe(dict(method=method, params=dict(threadId=sid, **params)))
+        def spawn(sid):
+            event("item/completed", "root", turnId="current", item=dict(
+                id="create-"+sid, senderThreadId="root", type="collabAgentToolCall", tool="spawnAgent",
+                status="completed", receiverThreadIds=[sid], prompt="child-task"))
+            self.assertEqual(requests[-1], ("thread/read", dict(threadId=sid, includeTurns=True)))
+        def snapshot(sid, parent="root", status="inProgress"):
+            task = dict(id="task", type="userMessage", content=[dict(text="child-task")])
+            other = dict(id="previous", rootTurnId="other", status="completed",
+                         items=[dict(type="agentMessage", id="old", text="foreign")])
+            active = dict(id="turn-"+sid, rootTurnId="current", status=status, items=[task])
+            thread = dict(id=sid, parentThreadId=parent, cwd=str(self.root), threadSource="subagent",
+                          canAcceptDirectInput=True, turns=[other, active])
+            tracker.observe(dict(id=len(requests), result=dict(thread=thread)))
+
+        for early in (True, False):
+            sid = str(uuid4())
+            active = dict(id="turn-"+sid, rootTurnId="current", status="inProgress")
+            if early:
+                event("turn/started", sid, turn=active)
+            spawn(sid)
+            self.assertNotIn(sid, [c["sid"] for c in children.read("chat", "first")["children"]])
+            snapshot(sid)
+            child = children.read("chat", "first", panel=True)["children"][-1]
+            self.assertEqual((child["state"], child["task"]), ("running", "child-task"))
+            self.assertTrue(child["token"])
+            event("item/completed", sid, turnId=active["id"],
+                  item=dict(id="task", type="userMessage", content=[dict(text="child-task")]))
+            event("turn/completed", sid, turn=dict(active, status="completed"))
+            event("turn/started", sid, turn=active)
+            page = children.read("chat", "first", sid=sid, attempt="one", panel=True)
+            self.assertEqual(page["children"][-1]["state"], "completed")
+            self.assertNotIn("token", page["children"][-1])
+            self.assertEqual([m["body"] for m in page["messages"]], ["child-task"])
+
+        alien = str(uuid4())
+        spawn(alien)
+        snapshot(alien, parent="foreign")
+        self.assertEqual(len(children.read("chat", "first")["children"]), 2)
 
     def test_history_retention_and_cleanup(self):
         add = lambda **kw:children.record(self.job,"root",dict(self.branch,**kw))

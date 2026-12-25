@@ -478,7 +478,7 @@ class Turn:
         self.persist(native_turn_id=self.turn)
         if not job["resume"]:
             codex_sidebar.group_unassigned(thread, self.startup, self.path.with_name("antigravity-monitor-section.lock"))
-        while not self.end or self.steers or self.live_steers or self.children.sent:
+        while not self.end or self.steers or self.live_steers or self.children.sent or self.children.lookups:
             now = time.monotonic()
             self.flush()
             if now >= self.next_poll:

@@ -44,6 +44,7 @@ class CodexChildren:
         self.owner = owner
         self.nodes = {}
         self.lookups = {}
+        self.early_turns = {}
         self.sent = {}
 
     def _spawn(self, parent, item):
@@ -54,23 +55,62 @@ class CodexChildren:
             if sid == self.owner.thread or sid in self.nodes or not session_routes.UUID.fullmatch(sid):
                 continue
             node = self.nodes[sid] = _node(parent, sid, "app-server", item)
-            self.lookups[self.owner.call("thread/read", dict(threadId=sid,includeTurns=False))] = node
+            # A fast child can start before its parent's spawn receipt. Keep
+            # only validated turn IDs until the parent identifies the child.
+            early = self.early_turns.pop(sid, None)
+            if early:
+                node.update(turn=early, state="running")
+            self.lookups[self.owner.call("thread/read", dict(threadId=sid, includeTurns=True))] = node
 
     def _save(self, node):
         if node.get("verified"):
             store.record(self.owner.job, self.owner.thread, node)
             node["messages"].clear()
 
+    def _recover_turn(self, node, thread):
+        # Read only the turn belonging to this exact dispatch. The snapshot
+        # can overlap live notifications, so never reopen a completed turn.
+        for turn in reversed(thread.get("turns") or []):
+            if (turn.get("rootTurnId") != self.owner.turn or not self.owner.turn
+                    or (node["turn"] and turn.get("id") != node["turn"])):
+                continue
+            status = turn.get("status")
+            if status not in ("inProgress", "completed", "interrupted", "failed"):
+                continue
+            node["turn"] = routing.identity(turn["id"])
+            if node["state"] in ("idle", "running"):
+                node["state"] = "running" if status == "inProgress" else status
+            # Prefer live messages for overlapping IDs (including user
+            # steers). A recovered task still has to match the spawn prompt.
+            live = node["messages"]
+            known = {m["mid"] for m in live}
+            node["messages"] = []
+            for item in turn.get("items") or []:
+                if not isinstance(item, dict) or not item.get("id") or item["id"] in known:
+                    continue
+                if item.get("type") == "userMessage" and not node.get("task"):
+                    _input(node, item, rollout_compat.message_text(item), node["activity"])
+                elif item.get("type") == "agentMessage" and item.get("text"):
+                    node["messages"].append(dict(mid=item["id"], role="assistant", body=item["text"], stamp=node["activity"]))
+            node["messages"].extend(live)
+            break
+
     def _response(self, msg):
         node = self.lookups.pop(msg.get("id"), None)
         if node:
+            if "error" in msg and not node.get("retried"):
+                # A newly created thread may not have persisted its first turn.
+                node["retried"] = True
+                self.lookups[self.owner.call("thread/read", dict(threadId=node["sid"], includeTurns=False))] = node
+                return
             thread = msg.get("result", {}).get("thread") or {}
             if (thread.get("id") == node["sid"] and thread.get("parentThreadId") == node["parent"]
                     and thread.get("threadSource") == "subagent"
                     and Path(thread["cwd"]).samefile(self.owner.job["cwd"])):
                 node.update(verified=True, name=thread.get("agentNickname") or node["sid"],
                             interactive=thread.get("canAcceptDirectInput") is True)
-                if node["state"] == "running" and node["interactive"]:
+                self._recover_turn(node, thread)
+                if node["state"] == "running" and node["interactive"] and not self.owner.end:
                     node["token"] = uuid.uuid4().hex
                 self._save(node)
             return
@@ -95,11 +135,19 @@ class CodexChildren:
                     self._spawn(sid, p["item"])
                 return
             node = self.nodes.get(sid)
-            if not node:
-                return
             turn = p.get("turn") or {}
+            started = (method == "turn/started" and self.owner.turn and turn.get("rootTurnId") == self.owner.turn
+                       and turn.get("status") == "inProgress")
+            if not node:
+                if started and session_routes.UUID.fullmatch(sid) and len(self.early_turns) < 64:
+                    self.early_turns[sid] = routing.identity(turn["id"])
+                elif method == "turn/completed" and self.early_turns.get(sid) == turn.get("id"):
+                    self.early_turns.pop(sid, None)
+                return
             now = routing.now_ms()
-            if method == "turn/started" and turn["rootTurnId"] == self.owner.turn and turn["status"] == "inProgress":
+            if started:
+                if node["turn"] == turn.get("id"):
+                    return
                 node.update(turn=routing.identity(turn["id"]), state="running",
                             token=uuid.uuid4().hex if node.get("interactive") else "")
             elif method == "turn/completed" and node["turn"] == turn.get("id"):
