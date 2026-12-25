@@ -483,16 +483,17 @@ class ChildUi(unittest.TestCase):
         page = prefix+r"""
 async function run(){
   t.child_count=1;
-  for(const lang of ['zh-CN','en'])for(const width of [320,360,1080]){
-    state.language=lang;frame.style.width=width+'px';frame.style.height='540px';
-    await new Promise(resolve=>{frame.onload=resolve;frame.src='panel.html?'+lang+width});
+  for(const lang of ['zh-CN','en'])for(const [width,height] of [[320,540],[360,540],[480,600],[481,601],[1080,540]]){
+    state.language=lang;frame.style.width=width+'px';frame.style.height=height+'px';
+    await new Promise(resolve=>{frame.onload=resolve;frame.src='panel.html?'+lang+width+'x'+height});
     await until(()=>q('[data-children]')&&doc().documentElement.lang===lang,'children tab');
     q('.branch-tabs button:last-child').click();
     await until(()=>q('.branch-tool code'),'tool detail');
     const history=q('.branch-history'),tool=q('.branch-tool'),head=q('.branch-turn').getBoundingClientRect();
     const box=tool.getBoundingClientRect(),bounds=history.getBoundingClientRect();
     check(tool.textContent.includes(lang==='en'?'Exit code 0':'退出码 0'),'exit code');
-    check(box.top>=head.bottom-1&&box.bottom<=bounds.bottom+1,'tool clipped '+lang+width);
+    check(box.top>=head.bottom-1&&box.bottom<=bounds.bottom+1,
+      'tool clipped '+lang+width+'x'+height+' '+[head.bottom,box.top,box.bottom,bounds.bottom].join('/'));
   }
 }
 run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));

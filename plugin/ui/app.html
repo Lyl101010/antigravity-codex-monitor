@@ -2024,6 +2024,9 @@ html[lang="en"] #model-settings[data-executor="dsh"] {
 .branch-split:hover:before{background:var(--ink-3)}
 .branch-target{margin:0 0 8px;user-select:text}
 .branch-history{max-height:clamp(110px,calc(100vh - 516px),min(35vh,440px));border-block:1px solid var(--border);user-select:text}
+/* The pinned heading, command and exit status can each wrap on narrow panels.
+   Raise only the scroll limit for tool histories, leaving short chats compact. */
+.branch-history:has(.branch-tool){max-height:clamp(164px,calc(100vh - 516px),min(35vh,440px))}
 .branch-history>div,.branch-group>div{padding:8px 0}
 .branch-history p{white-space:pre-wrap;margin:3px 0 0}
 .branch-turn,.branch-tool>div{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 9px;color:var(--ink-2);font-size:12px}
@@ -2056,8 +2059,8 @@ html[lang="en"] #model-settings[data-executor="dsh"] {
   .branch-pane{margin-top:6px}
   .branch-split{height:16px}
   .branch-target{margin-bottom:4px}
-  /* Leave room for the pinned turn, two command lines and the result. */
   .branch-history{max-height:clamp(94px,calc(100vh - 450px),140px)}
+  .branch-history:has(.branch-tool){max-height:156px}
   .branch-group>.branch-turn{padding-block:2px}
   .branch-group>.branch-tool{padding-block:2px;margin-block:4px}
   .branch-compose textarea{height:46px;min-height:42px;margin-bottom:6px}
