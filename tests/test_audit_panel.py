@@ -355,6 +355,8 @@ async function run(){
       for (const el of [names,chip]) {
         check(el.getBoundingClientRect().right<=width && el.scrollWidth<=el.clientWidth+1, 'path overflows '+locale+' '+width);
       }
+      if(width===320)check(names.getBoundingClientRect().top>=step.querySelector('.file-kind').getBoundingClientRect().bottom &&
+        names.clientWidth>=step.clientWidth-24,'narrow rename needs a separate row');
       const diff=step.querySelector('.diff-view');
       step.querySelector('summary').click();
       check(step.open && diff.getBoundingClientRect().height>0 && diff.textContent.includes('-before') &&

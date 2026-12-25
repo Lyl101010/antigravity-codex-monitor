@@ -1909,7 +1909,7 @@ function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now
     return count ? [count + ' ' + tr(label)] : [];
   });
   if (cohort.length >= 3) counts.unshift(tr("共 {0} 笔", cohort.length));
-  if (summary) summary.textContent = counts.join(tr('，'));
+  if (summary) summary.title = summary.textContent = counts.join(tr('，'));
 
   const existing = new Map([...list.children].map(el => [(el as HTMLElement).dataset.row, el as HTMLButtonElement]));
   const featured = cohort.find(s=>s.status==='running' && rowKey(s)===selectedKey)
@@ -2251,7 +2251,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const singleOwner=document.getElementById('single-owner');
   if(singleOwner){
     singleOwner.hidden=!currentOwner || cohort.length>=2;
-    singleOwner.querySelector('strong')!.textContent=language==='en'?'Tasks in this chat':'本对话任务';
+    singleOwner.querySelector('strong')!.textContent=tr('本对话任务');
     singleOwner.querySelector('span')!.textContent=currentOwner;
     singleOwner.title=ownerDetail;
   }
