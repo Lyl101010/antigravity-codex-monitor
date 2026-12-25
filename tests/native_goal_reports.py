@@ -79,13 +79,16 @@ def exercise(host):
             db.execute("INSERT INTO monitor_receipt_policy(dispatch,policy,notify,request) VALUES('approvaltest','normal','session','test')")
             db.execute("CREATE TABLE monitor_session_requests(dispatch,scope,stamp)")
             db.execute("INSERT INTO monitor_session_requests VALUES('approvaltest','turn','0.0.0')")
+        import native_project
+        target=native_project.permit_peer(root,'room')
+        recipients=iter(['room',target])
         def respond(_,r):
             if not r.get('tools'):
                 return 'ok'
             msgs=r['messages']
             if msgs[-1]['role']=='user' and 'tool_result' not in str(msgs[-1]):
                 names=[t['name'] for t in r['tools']]
-                args=dict(message='Goal update '+str(len(peer.requests)))
+                args=dict(message='Goal update',target=next(recipients),dedupe_key='same')
                 tool='notify_commander'
                 if tool not in names and 'run_code' in names:
                     tool='run_code'
@@ -97,14 +100,15 @@ def exercise(host):
         with patch.object(event_followup,'available',return_value=True), patch.object(dsh_native,'available',return_value=host!='headless'):
             state=dispatch_worker.run_dsh(job,trace,diag)
         with auto.ledger(True) as ledger:
-            rows=ledger.execute("SELECT * FROM notices WHERE state='queued'").fetchall()
+            rows=ledger.execute("SELECT * FROM notices WHERE state IN ('queued','addressed')").fetchall()
             assert not ledger.execute('SELECT * FROM settings').fetchone()
             if len(rows)!=2:
                 diag.seek(0)
                 print(state,trace,diag.read()[-2000:],flush=True)
                 print([(len(r.get('tools',[])),str(r.get('messages',[''])[-1])[-160:]) for r in peer.requests])
             assert len(rows)==2,len(rows)
-            assert all(auto.dsh_notices.valid(ledger,row) for row in rows)
+            assert sorted(row['state'] for row in rows)==['addressed','queued']
+        native_project.receive(root,'room',target,'Goal update')
         assert trace['transport_kind']==dict(desktop='dsh_desktop',sdk='dsh_sdk_preset',headless='dsh_headless_bridge')[host]
         print('PASS',host,'2 native Goal reports, one execution, no durable grant',flush=True)
 

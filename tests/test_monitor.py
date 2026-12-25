@@ -1380,6 +1380,16 @@ if sys.argv[1] != 'child':
         self.assertTrue(latest["answer_items"][0]["values"][0].endswith("…"))
         self.assertEqual(turn["question_replies"], replies[turn["omitted_question_replies"]:-1])
 
+    def test_oversize_titles_fall_back_to_full_ids(self):
+        server = self.load_server()
+        state = dict(chat_titles={"owner-123": "长标题"*1000}, sessions=[dict(session_id="s",turns=[
+            dict(session_owner="owner-123",dispatch_id="d",owner_revision=3,cancel_token="safe")])])
+        small = server._fit_state(state, 1200)
+        self.assertNotIn("chat_titles",small)
+        self.assertLessEqual(server._payload_size(small),1200)
+        self.assertEqual(small["sessions"][0]["turns"][0],dict(
+            session_owner="owner-123",dispatch_id="d",owner_revision=3,cancel_token="safe"))
+
     def test_compaction_preserves_target_turn_and_final_utf8_budget(self):
         start, resume = '2026-11-26T10:00:00Z', '2026-11-26T10:01:00Z'
         huge = '测🙂\ud800' * 140_000

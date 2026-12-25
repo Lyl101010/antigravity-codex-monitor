@@ -74,7 +74,7 @@ class ProjectMessages(unittest.TestCase):
         return messages.send_direct(target,text,proof,server=SERVER,**kwargs)
 
     def deliver(self, owner):
-        auto.deliver(owner,self.brain/owner,str(self.agentapi),self.journal)
+        auto.deliver(owner,events.host_state(owner)[1],str(self.agentapi),self.journal)
 
     def test_members_titles_and_same_folder_no_history(self):
         state=dict(sessions=[dict(conversation_id=self.owner,turns=[])])
