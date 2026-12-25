@@ -113,12 +113,31 @@ def latest(db, executor, sid):
         ORDER BY started DESC,rowid DESC LIMIT 1""", (executor,sid,sid)).fetchone()
 
 
+def bound_sessions(ledger):
+    """A Goal can own a session without ever starting the ordinary scheduler."""
+    source = """SELECT sid,owner FROM sessions
+                WHERE profile=(SELECT value FROM metadata WHERE key='instance')"""
+    if ledger.execute("SELECT 1 FROM sqlite_master WHERE name='goal_bindings'").fetchone():
+        source += """ UNION ALL SELECT sid,owner FROM goal_bindings g
+                       WHERE NOT EXISTS(SELECT 1 FROM sessions s WHERE s.sid=g.sid)"""
+    return source
+
+
+def bindings(ledger, sid=None):
+    if ledger is None:
+        return
+    sql = """SELECT sid,owner,coalesce((SELECT value FROM metadata WHERE key='owner-version/'||sid),1)
+             FROM (""" + bound_sessions(ledger) + ")"
+    if sid is not None:
+        sql += " WHERE sid=?"
+    for session, owner, version in ledger.execute(sql, () if sid is None else (sid,)):
+        yield session, owner, int(version)
+
+
 def binding(ledger, sid):
-    if ledger is not None:
-        row = ledger.execute("""SELECT owner,coalesce((SELECT value FROM metadata WHERE key='owner-version/'||sid),1)
-            FROM sessions WHERE sid=? AND profile=(SELECT value FROM metadata WHERE key='instance')""",(sid,)).fetchone()
-        if row:
-            return row[0], int(row[1])
+    if sid:
+        for _, owner, version in bindings(ledger, sid):
+            return owner, version
     return "", 0
 
 

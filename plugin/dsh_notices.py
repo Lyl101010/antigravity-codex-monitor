@@ -329,7 +329,7 @@ def send_direct(target, message, proof, delivery='wake', dedupe_key='', related=
 
 
 def valid(db, row):
-    from dsh_automation import policy, profile
+    from dsh_automation import policy
     if db.execute("SELECT 1 FROM metadata WHERE key IN ('rollback',?)", ('retired/'+row['owner'],)).fetchone():
         return False
     if row['state'] in ('addressed','routing'):
@@ -358,13 +358,10 @@ def valid(db, row):
         return True  # converted in-flight item, no reusable session grant
     if not (p['allowed'] or row['permit']):
         return False
-    current = db.execute('SELECT owner FROM sessions WHERE sid=? AND profile=?',
-                         (row['sid'],profile())).fetchone()
-    if not current and db.execute("SELECT 1 FROM sqlite_master WHERE name='goal_bindings'").fetchone():
-        current = db.execute('SELECT owner FROM goal_bindings WHERE sid=?',(row['sid'],)).fetchone()
+    current, _ = routing.session_routes.binding(db,row['sid'])
     if not current:
         return False
-    transferred = current[0] != row['owner']
+    transferred = current != row['owner']
     if transferred and not db.execute("SELECT 1 FROM metadata WHERE key=? AND value=?",
             ('notice-route/'+row['id'],row['owner'])).fetchone():
         return False
@@ -382,7 +379,7 @@ def valid(db, row):
             # The conversion now belongs to the new session owner. The original
             # sender's policy was rechecked above, including any real revocation.
             if not db.execute("""SELECT 1 FROM converted_checks WHERE task=? AND sid=? AND owner=?
-                    AND (stamp=? OR ?) AND expires=? AND expires>?""",(proof['plan'],row['sid'],current[0],
+                    AND (stamp=? OR ?) AND expires=? AND expires>?""",(proof['plan'],row['sid'],current,
                     row['stamp'],transferred,proof['expires'],routing.now_ms())).fetchone():
                 return False
         elif not db.execute("""SELECT 1 FROM plan_reports WHERE plan=? AND sid=? AND owner=? AND stamp=?
@@ -514,6 +511,26 @@ def _mark(db,owner,batch,ok):
                ('delivered' if ok else 'uncertain',routing.now_ms() if ok else None,batch,owner,owner))
 
 
+def reconcile_delivery(owner, events_dir):
+    """Resolve an interrupted send from the host journal, even if the chat is gone."""
+    import event_followup as events
+    from dsh_automation import ledger
+    with ledger() as db:
+        if not routes_enabled(db) or not db.execute("SELECT 1 FROM metadata WHERE key='notice_version' AND value='2'").fetchone():
+            return False
+        pending = db.execute("""SELECT n.batch FROM notices n LEFT JOIN message_routes r ON n.id=r.id
+            WHERE (n.state='sending' AND r.id IS NULL AND n.owner=?) OR (n.state='routing' AND r.target=?)
+            LIMIT 1""",(owner,owner)).fetchone()
+    if not pending:
+        return False
+    batch = pending[0]
+    ok = (events.accepted(events_dir,owner,prompt(batch)) or
+          events.accepted(events_dir,owner,prompt(batch,legacy=True)))
+    with ledger(True) as db:
+        _mark(db,owner,batch,ok)
+    return True
+
+
 def deliver(owner, artifacts, agentapi, events_dir):
     import event_followup as events
     import followup_hook as files
@@ -525,18 +542,9 @@ def deliver(owner, artifacts, agentapi, events_dir):
     dsh_upgrade.confirmations(owner,events_dir)
     now = routing.now_ms()
     idle = ('CASCADE_RUN_STATUS_IDLE',artifacts)
-    if events.host_state(owner)!=idle:
+    if reconcile_delivery(owner,events_dir) or events.host_state(owner)!=idle:
         return
     with ledger(True) as db:
-        pending = db.execute("""SELECT n.batch FROM notices n LEFT JOIN message_routes r ON n.id=r.id
-            WHERE (n.state='sending' AND r.id IS NULL AND n.owner=?) OR (n.state='routing' AND r.target=?)
-            LIMIT 1""",(owner,owner)).fetchone()
-        if pending:
-            ok = events.accepted(events_dir,owner,prompt(pending[0]))
-            if not ok:
-                ok = events.accepted(events_dir,owner,prompt(pending[0],legacy=True))
-            _mark(db,owner,pending[0],ok)
-            return
         rows = []
         for row in db.execute("""SELECT n.*,r.kind,r.sender,r.target,r.project,r.related FROM notices n
             LEFT JOIN message_routes r ON n.id=r.id

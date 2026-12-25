@@ -141,10 +141,20 @@ class CodexChildren:
         if (item.get("type") != "collabAgentToolCall" or item.get("tool") != "spawnAgent"
                 or item.get("senderThreadId") != parent or item.get("status") != "completed"):
             return
-        for sid in item["receiverThreadIds"]:
-            if sid == self.owner.thread or sid in self.nodes or not session_routes.UUID.fullmatch(sid):
+        for sid in item.get("receiverThreadIds") or []:
+            if (not isinstance(sid, str) or sid == self.owner.thread or sid in self.nodes
+                    or not session_routes.UUID.fullmatch(sid)):
                 continue
-            node = self.nodes[sid] = _node(parent, sid, "app-server", item)
+            receipt = dict(id=item["id"], prompt=item.get("prompt"))
+            if parent != self.owner.thread:
+                # Wait for the parent proof and deduplicate live and snapshot receipts.
+                self.nodes[parent].setdefault("spawns", {}).setdefault(sid, receipt)
+            else:
+                self._lookup(parent, sid, receipt)
+
+    def _lookup(self, parent, sid, receipt):
+        if sid not in self.nodes:
+            node = self.nodes[sid] = _node(parent, sid, "app-server", receipt)
             # A fast child can start before its parent's spawn receipt. Keep
             # only the turn ID and start time until the parent identifies the child.
             early = self.early_turns.pop(sid, None)
@@ -154,8 +164,11 @@ class CodexChildren:
 
     def _save(self, node):
         if node.get("verified"):
-            store.record(self.owner.job, self.owner.thread, node)
+            recorded = store.record(self.owner.job, self.owner.thread, node)
             node["messages"].clear()
+            if recorded:
+                for sid, receipt in node.pop("spawns", {}).items():
+                    self._lookup(node["sid"], sid, receipt)
 
     def _recover_turn(self, node, thread):
         # Read only the turn belonging to this exact dispatch. The snapshot
@@ -176,6 +189,7 @@ class CodexChildren:
             for item in turn.get("items") or []:
                 if not isinstance(item, dict) or not item.get("id"):
                     continue
+                self._spawn(node["sid"], item)
                 if item["id"] in live:
                     node["messages"].append(live.pop(item["id"]))
                 elif item.get("type") == "userMessage" and not node.get("task"):
@@ -263,7 +277,7 @@ class CodexChildren:
                     node["messages"].append(dict(mid=item["id"], role="assistant",body=item["text"],stamp=now))
                 elif done and item["type"] == "userMessage":
                     _input(node,item,rollout_compat.message_text(item),now)
-                elif done and node.get("verified"):
+                elif done:
                     self._spawn(sid,item)
             else:
                 return

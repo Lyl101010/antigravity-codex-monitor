@@ -76,6 +76,28 @@ class ProjectMessages(unittest.TestCase):
     def deliver(self, owner):
         auto.deliver(owner,events.host_state(owner)[1],str(self.agentapi),self.journal)
 
+    def test_interrupted_delivery_after_target_deleted(self):
+        self.setting()
+        for target, expected in [('case-b','uncertain'), ('case-c','delivered')]:
+            with self.subTest(target=target):
+                mid = self.send(target)['id']
+                # Stop just before the send, or after the host wrote its receipt.
+                interrupted = (patch.object(events,'send_agentapi',side_effect=RuntimeError('stop'))
+                               if expected == 'uncertain' else patch.object(messages,'_mark',side_effect=RuntimeError('stop')))
+                with interrupted, self.assertRaisesRegex(RuntimeError,'stop'):
+                    self.deliver(target)
+                self.assertTrue(auto.rollback_status()['pending'])
+                with closing(sqlite3.connect(self.host)) as db, db:
+                    db.execute('DELETE FROM conversation_summaries WHERE conversation_id=?',(target,))
+                with patch.object(events,'send_agentapi',side_effect=AssertionError('duplicate send')):
+                    messages.reconcile_routes()
+                    events.process_owner(target,{},str(self.agentapi),self.journal)
+                with auto.ledger() as db:
+                    self.assertEqual(db.execute('SELECT state FROM notices WHERE id=?',(mid,)).fetchone()[0],expected)
+                self.assertNotIn(target,auto.owners())
+                self.assertFalse(auto.rollback_status()['pending'])
+        self.assertEqual(len(self.journal_entries()),1)
+
     def test_members_titles_and_same_folder_no_history(self):
         state=dict(sessions=[dict(conversation_id=self.owner,turns=[])])
         state['chat_tokens']=routing.session_routes.web_chats(state)

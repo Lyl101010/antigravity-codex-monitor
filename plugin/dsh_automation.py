@@ -15,7 +15,7 @@ import time
 import dsh_groups
 import dsh_native
 import dsh_notices
-from dsh_notices import deliver
+from dsh_notices import deliver, reconcile_delivery
 import routing
 
 SCHEMA = """
@@ -182,9 +182,7 @@ def change(db, owner, sid, scope, choice, stamp):
         raise ValueError('Refresh notification settings.')
     if scope not in ('session','chat','global') or choice not in ('inherit','allow','deny'):
         raise ValueError('Unknown DSH policy.')
-    if sid and (not db or not db.execute("""SELECT 1 FROM sessions WHERE sid=? AND owner=?
-            UNION ALL SELECT 1 FROM goal_bindings WHERE sid=? AND owner=?
-            AND NOT EXISTS(SELECT 1 FROM sessions WHERE sid=?)""",(sid,owner,sid,owner,sid)).fetchone()):
+    if sid and routing.session_routes.binding(db,sid)[0] != owner:
         raise ValueError('Select the original conversation.')
     if scope=='session' and not sid:
         raise ValueError('Select a bound session.')
@@ -210,9 +208,9 @@ def request_scope(owner, args):
             sid = row[0] if row and row[0] else ''
     with ledger() as db:
         p = policy(db,owner,sid)
-        if sid and db:
-            row = db.execute('SELECT owner FROM sessions WHERE sid=?',(sid,)).fetchone()
-            if row and row[0] != owner and args.get('ownership')=='keep':
+        if sid and db and args.get('ownership')=='keep':
+            bound, _ = routing.session_routes.binding(db,sid)
+            if bound and bound != owner:
                 raise ValueError('Only the recipient may grant access. Omit notify_mode to inherit.')
         if 'deny' in p['choices']:
             raise ValueError('Notifications disabled. Review the local panel or continue with notify_mode="off".')
@@ -379,13 +377,13 @@ def prepare(job, body, desktop):
         prior=db.execute("SELECT * FROM sessions WHERE sid=?",(sid,)).fetchone() if db and sid else None
         blocked=db and db.execute("SELECT 1 FROM metadata WHERE key='rollback'").fetchone()
         bound,version = routing.session_routes.binding(db,sid) if sid else ('',0)
-    if blocked and (explicit or prior):
+    if blocked and (explicit or prior or bound):
         raise ValueError('Automation is paused for rollback.')
     if blocked:
         return desktop
     if route and (bound,version)!=(route['bound_owner'],route['bound_version']):
         raise ValueError('DSH session ownership changed. Refresh the session.')
-    if prior and prior['owner'] != owner and (not route or route['ownership']!='switch'):
+    if (prior and not bound) or (bound and bound != owner and (not route or route['ownership']!='switch')):
         raise ValueError('DSH session ownership changed. Refresh the session.')
     if desktop and desktop.get('automation')!=2:
         raise ValueError('Reload the Monitor v2.8.11 desktop bridge before continuing.')
@@ -412,7 +410,7 @@ def prepare(job, body, desktop):
     # Without a persistent host or an existing binding, a plain SDK
     # continuation is tracked by its accepted job. Do not start an idle
     # scheduler just to resume a CLI session.
-    if not (prior or active or explicit or (desktop and desktop.get('automation')==2) or event_followup.host_state(owner)[0]):
+    if not (bound or active or explicit or (desktop and desktop.get('automation')==2) or event_followup.host_state(owner)[0]):
         return desktop
     with ledger(True) as db:
         if role=='sdk':
@@ -691,8 +689,9 @@ def reconcile_chats():
     with ledger() as db:
         if not db:
             return
-        rows = db.execute("""SELECT DISTINCT s.owner,m.value FROM
-            (SELECT owner FROM sessions UNION SELECT owner FROM notices WHERE state IN ('queued','sending')) s
+        rows = db.execute("""WITH bound AS (""" + routing.session_routes.bound_sessions(db) + """)
+            SELECT DISTINCT s.owner,m.value FROM
+            (SELECT owner FROM bound UNION SELECT owner FROM notices WHERE state IN ('queued','sending')) s
             LEFT JOIN metadata m ON m.key='observed/'||s.owner
             WHERE s.owner>? AND NOT EXISTS(SELECT 1 FROM metadata WHERE key='retired/'||s.owner)
             ORDER BY s.owner LIMIT 16""",(_chat_cursor,)).fetchall()
@@ -720,8 +719,9 @@ def reconcile_chats():
                        "(SELECT id FROM message_routes WHERE target=?))",(owner,owner))
             db.execute("""INSERT INTO settings VALUES(?,'deny',1)
                 ON CONFLICT(scope) DO UPDATE SET choice='deny',rev=rev+1""",('chat/'+owner,))
-            db.execute("""UPDATE settings SET choice='inherit',rev=rev+1
-                WHERE scope IN (SELECT 'session/'||sid FROM sessions WHERE owner=?)""",(owner,))
+            db.execute("""WITH bound AS (""" + routing.session_routes.bound_sessions(db) + """)
+                UPDATE settings SET choice='inherit',rev=rev+1
+                WHERE scope IN (SELECT 'session/'||sid FROM bound WHERE owner=?)""",(owner,))
             db.execute("""UPDATE notices SET body='',state=CASE WHEN state='sending' THEN 'uncertain'
                 WHEN state IN ('queued','merged') THEN 'revoked' ELSE state END
                 WHERE owner=? AND state IN ('queued','sending','merged')""",(owner,))

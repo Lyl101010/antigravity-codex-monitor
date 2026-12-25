@@ -548,6 +548,19 @@ class RecoveryTests(unittest.TestCase):
               patch.object(install, 'ensure_log_reader')):
             return install.install(args)
 
+    def test_personal_rule_warning_survives_pending_bridge_reload(self):
+        rule = self.target / 'rules' / 'AGENTS.local.md'
+        rule.parent.mkdir(exist_ok=True)
+        original = b'Only dispatch on request.\r\n'
+        rule.write_bytes(original)
+        with (patch.object(dsh_groups, 'bridge_descriptor', return_value={'bridgeRevision': self.old}),
+              patch.object(dsh_groups, 'wait_for_revision', return_value=False) as waited):
+            warning = self.reinstall()['warning']
+        waited.assert_called_once()
+        self.assertEqual(rule.read_bytes(), original)
+        self.assertIn('trigger: always_on', warning)
+        self.assertIn('DSH', warning)
+
     def test_disabled_or_removed_bridge_stays_disabled_on_reinstall(self):
         disabled = self.before.replace(b'inject:', b'disabled: true\r\n      inject:')
         self.assertNotEqual(disabled, self.before)

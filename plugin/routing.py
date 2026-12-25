@@ -2670,11 +2670,8 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
         recipients = {}
         import dsh_automation
         with dsh_automation.ledger() as ledger:
-            if ledger:
-                for binding in ledger.execute("""SELECT sid,owner,coalesce((SELECT value FROM metadata
-                        WHERE key='owner-version/'||sid),1) FROM sessions
-                        WHERE profile=(SELECT value FROM metadata WHERE key='instance')"""):
-                    recipients[("dsh",binding[0])] = (binding[1],int(binding[2]))
+            for sid, owner, revision in session_routes.bindings(ledger):
+                recipients[("dsh", sid)] = (owner, revision)
         child_table = db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch_children'").fetchone()
         for did, row in rows.items():
             native = row["native_session_id"] if version >= 9 else None

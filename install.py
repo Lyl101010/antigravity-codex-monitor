@@ -411,15 +411,15 @@ def install_locked(args, target, config=None, *, protected=()):
     if args.python is None and isinstance(configured, str) and Path(configured).is_absolute():
         if not py or os.path.normcase(configured) != os.path.normcase(py['path']):
             py = discover_python(configured) or py
-    warning = None
+    warnings = []
     if not py:
         if args.python is not None:
             raise RuntimeError(localize('指定的 Python 解释器未通过 MCP 检查：{0}', args.python))
         if not args.force or target.exists():
             raise RuntimeError(localize('找不到已安装 MCP 的 Python。请运行 python -m pip install -r requirements.txt'))
         py = {'path':os.path.abspath(sys.executable), 'mcp_version':None}
-        warning = localize('已强制安装，请运行 python -m pip install -r requirements.txt 配置 MCP 依赖。')
-    if not warning:
+        warnings.append(localize('已强制安装，请运行 python -m pip install -r requirements.txt 配置 MCP 依赖。'))
+    else:
         ensure_log_reader(py['path'])
     server_script = '${PLUGIN_ROOT}/server.py'
     launch_args = monitor.get('args', [])
@@ -580,22 +580,24 @@ def install_locked(args, target, config=None, *, protected=()):
         lines = local.decode('utf-8-sig', 'replace').splitlines()
         end = lines.index('---', 1) if '---' in lines[1:] else 0
         if not end or lines[0] != '---' or not any(line.startswith('trigger:') and line[8:].strip() for line in lines[1:end]):
-            warning = ((warning + '\n') if warning else '') + str(target / install_recovery.PERSONAL) + (
+            warnings.append(str(target / install_recovery.PERSONAL) + (
                 ' — preserved. Add YAML front matter with trigger: always_on to enable this rule.'
-                if active_language() == 'en' else ' 已保留。请在文件开头的两行 --- 之间添加 trigger: always_on 以启用规则。')
+                if active_language() == 'en' else ' 已保留。请在文件开头的两行 --- 之间添加 trigger: always_on 以启用规则。'))
     grouped = bool(change)
     if grouped and previous_home != desktop_home:
-        warning = retire_desktop(target, previous_home, desktop_home) or warning
+        if warning := retire_desktop(target, previous_home, desktop_home):
+            warnings.append(warning)
     # Hold the existing dispatch gate through the desktop's configuration reload.
     # Disabled HMR is a supported setting. Keep the new registration for next boot.
     if grouped and live_desktop and not dsh_groups.wait_for_revision(desktop_home, revision):
-        warning = localize("Monitor 已安装，DSH 尚未加载新版桥接。请重启 DSH 桌面端。")
+        warnings.append(localize("Monitor 已安装，DSH 尚未加载新版桥接。请重启 DSH 桌面端。"))
     # Rotating a bridge entry must not rename historical workspaces.
     if first_registration:
         try:
             subprocess.run([py['path'], str(target / 'workspace_names.py')], check=True, env=service_env, cwd=target)
         except (OSError, subprocess.SubprocessError) as exc:
-            warning = localize("插件已安装，已有工作区名称同步失败：{0}", exc)
+            warnings.append(localize("插件已安装，已有工作区名称同步失败：{0}", exc))
+    warning = '\n'.join(warnings) or None
     return {'installed':str(target), 'version':version, 'major_upgrade':notice, 'python':py, 'warning':warning, 'standalone_skill_conflict':info['standalone_skill_conflict'], 'dsh_desktop_groups':grouped}
 
 

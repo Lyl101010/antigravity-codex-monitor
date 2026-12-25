@@ -37,11 +37,15 @@ export function attachAutomation(ctx, agent, req, expected, preset) {
   if (!handle && req.automationToken) throw Error('Reload the Monitor bridge before enabling session access.');
   return handle?.attach(agent,req,expected,preset);
 }
-// Freeze only messages already queued by this session's verified previous
-// owner. Goals created without an ordinary scheduler have no sessions row.
+// Match session_routes.binding, including Goals without a scheduler row.
+export function boundOwner(db,sid,before) {
+  return before?.owner ?? (db.prepare("SELECT 1 FROM sqlite_master WHERE name='goal_bindings'").get()
+    && db.prepare("SELECT owner FROM goal_bindings WHERE sid=?").get(sid)?.owner) ?? '';
+}
+
+// Freeze only messages already queued by this session's verified previous owner.
 export function preserveQueue(db,sid,before,owner,stamp) {
-  const previous=before?.owner ?? (db.prepare("SELECT 1 FROM sqlite_master WHERE name='goal_bindings'").get()
-    && db.prepare("SELECT owner FROM goal_bindings WHERE sid=?").get(sid)?.owner);
+  const previous=boundOwner(db,sid,before);
   if(!previous || previous===owner)return;
   db.prepare("INSERT OR IGNORE INTO metadata SELECT 'notice-route/'||id,owner FROM notices "+
     "WHERE sid=? AND owner=? AND state IN ('queued','sending','addressed','routing')").run(sid,previous);
@@ -177,13 +181,14 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
     const commit=seq=>transaction(db,()=>{
       const t=one('SELECT * FROM tickets WHERE token=?',req.automationToken);
       const prev=session(sid);
+      const previous=boundOwner(db,sid,prev);
       if(!t||t.request!==req.request||t.expires<Date.now()||t.resume!==(req.session||'')||t.host!==role||
           t.instance!==instance||t.profile!==database|| (t.resume && t.resume!==sid)||
-          (prev && prev.owner!==t.owner && route?.ownership!=='switch'))
+          (previous && previous!==t.owner && route?.ownership!=='switch'))
         throw Error('DSH session ownership changed');
-      const version=prev?Number(one('SELECT value FROM metadata WHERE key=?','owner-version/'+sid)?.value||1):0;
+      const version=previous?Number(one('SELECT value FROM metadata WHERE key=?','owner-version/'+sid)?.value||1):0;
       if(route && (route.recipient!==t.owner || route.route_session!==sid ||
-          route.bound_owner!==(prev?.owner||'') || route.bound_version!==version ||
+          route.bound_owner!==previous || route.bound_version!==version ||
           (route.ownership==='switch' && route.initiated_by!==t.owner) ||
           one('SELECT value FROM metadata WHERE key=?','route-ticket/'+req.automationToken)?.value!==proof.value))
         throw Error('DSH session ownership changed');

@@ -2,7 +2,7 @@
  * question, steer, permission and file-change bridges as ordinary dispatches. */
 import { listenApprovals, approvalPolicy, withdrawApprovals } from './dsh-approval.mjs';
 import { notifier } from './dsh-alerts.mjs';
-import { access, transaction, storeNotice, isolateGoal, preserveQueue } from './dsh-automation.mjs';
+import { access, transaction, storeNotice, isolateGoal, preserveQueue, boundOwner } from './dsh-automation.mjs';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { readFile, realpath, unlink } from 'node:fs/promises';
@@ -89,10 +89,11 @@ function goalRecipient(proof,session,goal) {
     const t=get("SELECT * FROM tickets WHERE token=? AND host='goal' AND instance=? AND request=? AND (resume=? OR resume='')",
       token,proof.attempt,proof.request,sid);
     const before=get('SELECT * FROM sessions WHERE sid=?',sid);
-    const version=before?Number(get('SELECT value FROM metadata WHERE key=?','owner-version/'+sid)?.value||1):0;
+    const previous=boundOwner(db,sid,before);
+    const version=previous?Number(get('SELECT value FROM metadata WHERE key=?','owner-version/'+sid)?.value||1):0;
     if(!t || !route || (before && before.profile!==t.profile) || t.expires<Date.now() ||
        t.profile!==get("SELECT value FROM metadata WHERE key='instance'")?.value ||
-       route.bound_owner!==(before?.owner||'') || version!==route.bound_version || route.recipient!==t.owner ||
+       route.bound_owner!==previous || version!==route.bound_version || route.recipient!==t.owner ||
        get("SELECT 1 FROM metadata WHERE key IN ('rollback',?)",'retired/'+t.owner))
       throw Error('Expired goal ownership request. Refresh the session.');
     const owner=t.owner;
@@ -114,7 +115,7 @@ function goalRecipient(proof,session,goal) {
       }
       write('INSERT OR REPLACE INTO metadata VALUES(?,?)','owner-version/'+sid,String(route.owner_revision));
       write('INSERT INTO metadata VALUES(?,?)','owner-event/'+sid+'/'+t.request,
-        JSON.stringify({before:before?.owner||'',owner:t.owner,version:route.owner_revision,seq:session.seq,goal:true}));
+        JSON.stringify({before:previous,owner:t.owner,version:route.owner_revision,seq:session.seq,goal:true}));
       write('DELETE FROM tickets WHERE token=?',token);
       write('DELETE FROM metadata WHERE key=?','route-ticket/'+token);
     }

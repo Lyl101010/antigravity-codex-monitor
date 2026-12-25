@@ -39,6 +39,50 @@ class ChildRecords(unittest.TestCase):
             token="live-A",turn="2",mode="continuable",messages=[dict(mid="m",role="task",body="task-a",stamp=1)])
         self.args = dict(sid="a",attempt="one",token="live-A",request="r1",mode="steer",message="to A")
 
+    def test_nested_spawn_waits_for_verified_parent_and_replays_snapshot(self):
+        from types import SimpleNamespace
+        from uuid import uuid4
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET executor='codex'")
+        requests = []
+        def call(method, args):
+            self.assertEqual(method, "thread/read")
+            requests.append(args["threadId"])
+            return len(requests)
+        owner = SimpleNamespace(job=dict(self.job, cwd=str(self.root)), thread="root", turn="current",
+                                end=None, call=call)
+        tracker = codex_children.CodexChildren(owner)
+        def spawn(parent, sid):
+            return dict(id="spawn-"+sid, senderThreadId=parent, type="collabAgentToolCall",
+                        tool="spawnAgent", status="completed", receiverThreadIds=[sid], prompt="task")
+        def event(method, sid, **params):
+            tracker.observe(dict(method=method, params=dict(threadId=sid, **params)))
+        def snapshot(sid, parent, items):
+            active = dict(id="t-"+sid, rootTurnId="current", status="inProgress", items=items)
+            foreign = dict(active, id="old", rootTurnId="other", items=[spawn(sid,str(uuid4()))])
+            thread = dict(id=sid, parentThreadId=parent, cwd=str(self.root), threadSource="subagent",
+                          canAcceptDirectInput=True, turns=[active,foreign])
+            tracker.observe(dict(id=len(requests), result=dict(thread=thread)))
+        for source in ("live", "snapshot", "both", "wrong-parent"):
+            with self.subTest(source=source):
+                a, b = str(uuid4()), str(uuid4())
+                start = len(requests)
+                event("item/completed", "root", turnId="current", item=spawn("root",a))
+                event("turn/started", a, turn=dict(id="t-"+a, rootTurnId="current", status="inProgress"))
+                if source != "snapshot":
+                    event("item/completed", a, turnId="t-"+a, item=spawn(a,b))
+                self.assertEqual(requests[start:], [a])
+                snapshot(a, "other" if source == "wrong-parent" else "root", [] if source == "live" else [spawn(a,b)])
+                if source == "wrong-parent":
+                    self.assertEqual(requests[start:], [a])
+                    continue
+                self.assertEqual(requests[start:], [a,b])
+                snapshot(b, a, [])
+                records = children.read("chat", "first", panel=True)["children"]
+                child, = [r for r in records if r["sid"] == b]
+                self.assertEqual(child["parent"], a)
+                self.assertTrue(child["token"])
+
     def test_codex_child_starts_before_spawn_receipt(self):
         from types import SimpleNamespace
         from uuid import uuid4

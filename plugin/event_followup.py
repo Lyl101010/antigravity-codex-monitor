@@ -540,6 +540,7 @@ def process_owner(owner, idle_since, agentapi, events_dir):
                 pass  # Retry separately, without delaying an approval.
     if status != "CASCADE_RUN_STATUS_IDLE":
         idle_since.pop(owner, None)
+        dsh_automation.reconcile_delivery(owner, events_dir)
         return
     now = time.monotonic()
     if now - idle_since.setdefault(owner, now) < .75:
