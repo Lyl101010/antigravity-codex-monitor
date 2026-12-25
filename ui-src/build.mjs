@@ -843,6 +843,7 @@ for (const {family, weight, style, data} of ${JSON.stringify(panelFonts)}) {
 </script>
 <style>${css}
 ${fs.readFileSync(path.join(here, 'dispatch.css'), 'utf8')}
+${fs.readFileSync(path.join(here, 'children.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'task-tools.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'sidebar.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'conversation-menu.css'), 'utf8')}
@@ -1197,6 +1198,7 @@ ${dshLicense}
         </button>
       </div>
       <button type="button" class="defaults-model-btn extra-link" data-dsh-options="chat">DSH 工作区与长期目标</button>
+      <details id="workspace-location" class="workspace-path" hidden></details>
       <p id="workspace-status" class="choice-notice" role="status" hidden></p>
     </dialog>
     <dialog id="defaults-dialog" class="choice" aria-labelledby="defaults-title">
@@ -1274,6 +1276,7 @@ ${dshLicense}
       <small class="model-note" id="pending-receipt-hint" hidden></small>
       <p id="choice-model" class="choice-note" hidden></p>
       <p id="choice-worktree" class="choice-note" hidden></p>
+      <label class="workspace-warning" hidden><input id="workspace-exception" type="checkbox"><span></span></label>
       <div class="choice-actions">
         <button type="button" data-pick="codex" class="choice-pick" aria-label="派给 Codex"><span class="pick-medal" id="choice-codex" aria-hidden="true"></span><span class="pick-name">派给 Codex<small>Codex CLI</small></span><span class="pick-arrow">${arrow}</span></button>
         <button type="button" data-pick="dsh" class="choice-pick" aria-label="派给 DSH"><span class="pick-medal" id="choice-dsh" aria-hidden="true"></span><span class="pick-name">派给 DSH<small>DeepSeek Harness</small></span><span class="pick-arrow">${arrow}</span></button>

@@ -718,10 +718,7 @@ onDispose();
                 text='session "s-1" is already owned by an active write handle'))
             diagnostics.write(b'dsh: session "s-1" is already owned by an active write handle\n')
             return "failed"
-        plan = SimpleNamespace(record=lambda: {}, resume_source=None, parallel_source=None, repo=self.cwd, relative=".", target=None)
         with patch.object(dispatch_worker, "run_dsh", side_effect=fake_run_dsh), \
-             patch.object(dispatch_worker.routing, "claim_job_resources", return_value=plan), \
-             patch.object(dispatch_worker.dispatch_workspace, "working_directory", return_value=self.cwd), \
              patch.object(dispatch_worker.dsh_control, "live_run") as mock_live:
             mock_live.return_value.__enter__.return_value = ({}, None)
             mock_live.return_value.__exit__.return_value = False

@@ -598,6 +598,7 @@ export async function runNative(ctx, r, send, signal) {
       reason,
       endSeq,
       accepted = false,
+      spawned = false,
       switchRejected = false,
       failure;
     stops.push(
@@ -621,6 +622,7 @@ export async function runNative(ctx, r, send, signal) {
           }
         }
         if (!accepted || ended) return;
+        if (type === 'subagent/catalog') spawned = true;
         if (type === 'assistant/message') {
           const value = text(data.message);
           if (value) {
@@ -638,7 +640,7 @@ export async function runNative(ctx, r, send, signal) {
             }
           if (data.name==='notify_commander'||(data.name==='run_code' && /notify_commander/.test(input?.code||'')))
             input = {redacted:true};
-          send({ type: 'tool_call', callId: data.callId, tool: data.name, input });
+          send({ type: 'tool_call', callId: data.callId, tool: data.name, input:data.name==='notify_commander'?{}:input });
         }
         if (type === 'tool/result')
           send({
@@ -679,6 +681,13 @@ export async function runNative(ctx, r, send, signal) {
     else
       agent.followup({ id: randomUUID(), role: 'user', content, source: { kind: 'user', rpcId: r.request } });
     await agent.whenIdle();
+    // A parent's first idle boundary can precede the child's queued input.
+    // Keep this attempt's private projection and prompt receipts alive until
+    // the host confirms all progressing work, without waking parked children.
+    if (spawned && !signal.aborted && !r.noSubagents) {
+      const subagents = ctx.get('subagents');
+      while (!signal.aborted && await subagents?.waitForTreeWork?.(agent)) await agent.whenIdle();
+    }
     const rejected =
       !accepted &&
       switchRejected &&

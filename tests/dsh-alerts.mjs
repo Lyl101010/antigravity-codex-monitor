@@ -16,7 +16,7 @@ for (const ptc of [false,true]) {
     enqueue:(_,arg)=>{writes++;return arg.delivery==='record'?'recorded':'queued'},
   });
   const call=(data,callId='first')=>tool.execute(data,{agent,callId});
-  assert.deepEqual(Object.keys(tool.parameters.properties).sort(),['dedupe_key','delivery','message']);
+  assert.deepEqual(Object.keys(tool.parameters.properties).sort(),['dedupe_key','delivery','message','target']);
   for(const [data,why] of [
     [{content:'x'.repeat(908),message:'x'.repeat(908)},'unknown_parameter'],
     ['abc','invalid_object'],[null,'invalid_object'],[[],'invalid_object'],

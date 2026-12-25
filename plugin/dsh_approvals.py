@@ -1,5 +1,5 @@
 """One-shot DSH approvals. Only the dispatch worker may consume a file permit."""
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -36,6 +36,9 @@ def schema(db):
         qid TEXT PRIMARY KEY REFERENCES dsh_decisions ON DELETE CASCADE, vote TEXT,stamp INTEGER)""")
     db.execute("""CREATE TABLE IF NOT EXISTS dsh_grant_actions (
         grant_id TEXT PRIMARY KEY REFERENCES dsh_grants ON DELETE CASCADE, rules TEXT NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS dsh_request_context (
+        qid TEXT PRIMARY KEY REFERENCES dsh_decisions ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+        owner_revision INTEGER,sandbox TEXT,policy TEXT,controlled INTEGER,restored INTEGER)""")
     db.execute("CREATE INDEX IF NOT EXISTS dsh_audit_by_owner ON dsh_audit(owner,profile,stamp)")
 
 
@@ -93,7 +96,8 @@ def positive(value, maximum):
 
 
 OPERATIONS = {'create_text_report':'新建报告 / New report', 'create':'新建 / Create',
-              'edit':'替换匹配文本 / Edit matching text', 'replace':'整份覆盖 / Replace entire file'}
+              'edit':'替换匹配文本 / Edit matching text', 'replace':'整份覆盖 / Replace entire file',
+              'delete':'移除已登记派单目录中的单个文件并保留恢复副本 / Remove one dispatch file with recovery'}
 
 
 def limits(data):
@@ -116,55 +120,123 @@ def grant_rules(db, gid):
     return json.loads(row[0]) if row else dict(operations=['create_text_report'],extensions=[])
 
 
+def quota(value):
+    if value == 'unlimited':
+        return report_writer.UNLIMITED
+    return positive(value,2**53-1)
+
+
+def expiry(data, stamp):
+    deadlines = []
+    for field,scale in (('hours',3600000),('minutes',60000)):
+        if data.get(field) is not None:
+            deadlines.append(stamp + positive(data[field],10**9)*scale)
+    if data.get('expires_at') is not None:
+        end = positive(data['expires_at'],253402300799999)
+        try:
+            local = datetime.fromtimestamp(end/1000)
+        except (OverflowError,OSError,ValueError) as e:
+            raise ValueError("Invalid local deadline.") from e
+        if data.get('local_time') is not None and data['local_time'] != local.isoformat(timespec='minutes'):
+            raise ValueError("Local deadline or time zone changed.")
+        deadlines.append(end)
+    if not deadlines or not stamp < min(deadlines) <= 253402300799999:
+        raise ValueError("Specify a duration or future local deadline.")
+    return min(deadlines)
+
+
+def current_grant(db, owner, scope, sid):
+    return db.execute("""SELECT * FROM dsh_grants WHERE profile=? AND scope=? AND sid=?
+                  AND (owner=? OR scope='global') AND status IN ('active','blocked','paused')
+                  ORDER BY created DESC,rowid DESC LIMIT 1""",(profile(),scope,sid,owner)).fetchone()
+
+
+def summary(grant, rules):
+    if grant['status']=='blocked':
+        return "仅人审 / Human only"
+    labels = ', '.join(OPERATIONS[k] for k in rules['operations'])
+    types = ', '.join(rules['extensions'])
+    if 'create_text_report' in rules['operations']:
+        labels += '  (报告 / report .txt .md)'
+    def show(value):
+        return '不限 / Unlimited' if value == report_writer.UNLIMITED else str(value)
+    return (f"{grant['directory']}\n{labels}\n{types}\n"
+            f"{show(grant['max_bytes'])} B  ·  {show(grant['remaining'])} 次 / uses\n"
+            f"截止 / Until {datetime.fromtimestamp(grant['expires']/1000,timezone.utc).astimezone().isoformat(timespec='seconds')}\n"
+            f"权限上限 / Ceiling {rules.get('ceiling','workspace-write')}")
+
+
+def change_grant(owner, data, command, scope, sid):
+    import dsh_receipts
+    if scope not in ("session","chat","global"):
+        raise ValueError("Unknown scope.")
+    with routing.connection(True) as db:
+        schema(db)
+        cwd = binding(db,owner,sid) if scope=="session" else ""
+        prior = current_grant(db,owner,scope,sid)
+        if command=='edit' and (not prior or prior['owner']!=owner or prior['status']=='blocked'
+                or prior['id']!=data.get('id') or prior['revision']!=data.get('revision')):
+            raise ValueError("Approval changed. Refresh the panel.")
+        old = (summary(prior,grant_rules(db,prior['id'])) if prior and prior['owner']==owner
+               else "其他对话的全局设置 / Global policy from another chat" if prior else "")
+    folder = root_id = ""
+    count = size = end = 0
+    if command!='block':
+        rules = limits(data)
+        ceiling = data.get('ceiling','workspace-write')
+        if ceiling not in ('workspace-write','danger-full-access'):
+            raise ValueError("Invalid delegation ceiling.")
+        count = quota(data.get("count"))
+        size = quota(data.get("max_bytes"))
+        rules.update(ceiling=ceiling,count=count)
+        if command=='edit' and not data.get('change_directory'):
+            folder = prior['directory']
+            if report_writer.identity(folder)!=prior['root_id']:
+                raise ValueError("Directory changed. Select the folder again.")
+        else:
+            folder = select_directory()
+        root_id = report_writer.identity(folder)
+        folder = str(Path(folder))
+        end = expiry(data,routing.now_ms())
+    else:
+        rules = {}
+    status = "blocked" if command=="block" else "active"
+    action = summary(dict(directory=folder,max_bytes=size,remaining=count,expires=end,status=status),rules)
+    before = f"原设置 / Before\n{old}\n\n新设置 / After\n" if old else ""
+    dsh_receipts.confirm("确认 DSH 审批设置 / Confirm DSH approvals\n"
+                         f"{scope} · {owner}\n{sid}\n{cwd}\n{before}{action}\n"
+                         "仅限受控文件请求，不提权，不代批命令或联网。\n"
+                         "Controlled files only. No elevation, command or network delegation.")
+    with routing.connection(True) as db:
+        if ((sid and binding(db,owner,sid)!=cwd) or (folder and report_writer.identity(folder)!=root_id)
+                or current_grant(db,owner,scope,sid)!=prior):
+            raise ValueError("Target or approval changed. Reopen the settings.")
+        stamp = routing.now_ms()
+        if end and end<=stamp:
+            raise ValueError("Deadline expired before confirmation.")
+        gid = uuid.uuid4().hex
+        if prior:
+            db.execute("UPDATE dsh_grants SET status='revoked',revision=revision+1 WHERE id=?",(prior['id'],))
+            audit(db,dict(owner=prior['owner'],profile=profile(),sid=sid,grant_id=prior['id'],qid=""),
+                  "revoke","superseded")
+        rev = prior['revision']+1 if command=='edit' else 1
+        db.execute("INSERT INTO dsh_grants VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (gid,profile(),owner,scope,sid,cwd,folder,root_id,size,count,end,status,rev,stamp))
+        if rules:
+            db.execute("INSERT INTO dsh_grant_actions VALUES(?,?)",(gid,json.dumps(rules)))
+        audit(db,dict(owner=owner,profile=profile(),sid=sid,grant_id=gid,qid=""),
+              'edit' if command=='edit' else status,f"{scope} {before}{action}")
+
+
 def control(owner, data):
     routing.identity(owner)
     command = data.get("action")
     scope = data.get("scope","session")
     sid = data.get("sid","") if scope=="session" else ""
-    if command in ("grant","block"):
-        if scope not in ("session","chat","global"):
-            raise ValueError("Unknown scope.")
-        with routing.connection(True) as db:
-            schema(db)
-            cwd = binding(db,owner,sid) if scope=="session" else ""
-        folder = root_id = ""
-        count = size = minutes = 0
-        if command == "grant":
-            rules = limits(data)
-            count = positive(data.get("count"),100)
-            size = positive(data.get("max_bytes"),65536)
-            minutes = positive(data.get("minutes"),1440)
-            folder = select_directory()
-            root_id = report_writer.identity(folder)
-            folder = str(Path(folder))  # Match report_writer.describe with the native Tk picker.
-        import dsh_receipts
-        if command=='grant':
-            labels = ', '.join(OPERATIONS[k] for k in rules['operations'])
-            types = ', '.join(rules['extensions'])
-            if 'create_text_report' in rules['operations']:
-                labels += '  (报告 / report .txt .md)'
-        action = (f"仅限本地 UTF-8 文件 / Local UTF-8 files only\n{folder}\n{labels}\n{types}\n"
-                  f"≤ {size} B  ·  {count} 次 / uses  ·  {minutes} 分钟 / min\n"
-                  "禁止删除文件、命令、联网及完全访问 / No file deletion, commands, network or full access."
-                  if command=="grant" else "仅人审 / Block delegated approval")
-        dsh_receipts.confirm("允许反重力代答？ / Delegate DSH approval?\n"
-                             f"{scope} · {owner}\n{sid}\n{cwd}\n{action}\n"
-                             "撤销 / Revoke in Monitor → DSH 审批 / Approvals.")
-        with routing.connection(True) as db:
-            if (sid and binding(db,owner,sid)!=cwd) or (folder and report_writer.identity(folder)!=root_id):
-                raise ValueError("Target changed. Reopen the approval settings.")
-            stamp = routing.now_ms()
-            gid = uuid.uuid4().hex
-            db.execute("""UPDATE dsh_grants SET status='revoked',revision=revision+1 WHERE profile=?
-                AND scope=? AND sid=? AND (owner=? OR scope='global') AND status IN ('active','blocked','paused')""",
-                       (profile(),scope,sid,owner))
-            status = "active" if command=="grant" else "blocked"
-            db.execute("INSERT INTO dsh_grants VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?)",
-                       (gid,profile(),owner,scope,sid,cwd,folder,root_id,size,count,stamp+minutes*60000,status,stamp))
-            if command=='grant':
-                db.execute("INSERT INTO dsh_grant_actions VALUES(?,?)",(gid,json.dumps(rules)))
-            audit(db,dict(owner=owner,profile=profile(),sid=sid,grant_id=gid,qid=""),status,
-                  f"{scope} {action}")
+    if command in ("grant","block","edit"):
+        change_grant(owner, data, command, scope, sid)
+    elif command=="restore":
+        restore_file(owner, data.get("qid"))
     elif command in ("pause","revoke"):
         with routing.connection(True) as db:
             schema(db)
@@ -190,6 +262,7 @@ def control(owner, data):
     with routing.connection(True) as db:
         schema(db)
         args = (owner,profile())
+        reconcile(db,owner)
         grants = [dict(r) for r in db.execute("""SELECT * FROM dsh_grants WHERE owner=? AND profile=?
                     AND status!='revoked' ORDER BY created DESC""",args)]
         for grant in grants:
@@ -205,7 +278,16 @@ def control(owner, data):
                     FROM dsh_decisions d JOIN questions q ON q.question_id=d.qid AND q.dispatch_id=d.dispatch
                     WHERE d.owner=? AND d.profile=? AND d.nonce IS NOT NULL AND d.choice IS NULL
                     AND q.state='open' AND d.deadline>?""",(*args,routing.now_ms()))]
-        return dict(grants=grants,sessions=sessions,audit=logs,pending=pending)
+        recoveries = []
+        for r in db.execute("""SELECT d.qid,d.action,d.result FROM dsh_decisions d JOIN dsh_request_context c
+                  ON c.qid=d.qid WHERE d.owner=? AND d.profile=? AND d.consumed=1 AND c.restored IS NULL
+                  AND (d.result='unknown' OR d.result='Verified file operation: delete')
+                  ORDER BY d.asked DESC LIMIT 100""",args):
+            info = json.loads(r["action"])
+            recoveries.append(dict(qid=r['qid'],path=str(Path(info['directory'])/info['filename']),
+                                   digest=info['digest'],unknown=r['result']=='unknown',
+                                   deletion=info.get('operation')=='delete'))
+        return dict(grants=grants,sessions=sessions,audit=logs,pending=pending,recoveries=recoveries)
 
 
 def match(db, row, *, reserved=False, checking=False):
@@ -240,19 +322,77 @@ def match(db, row, *, reserved=False, checking=False):
     if db.execute("""SELECT 1 FROM dsh_decisions WHERE sid=? AND grant_id=? AND cwd<>? LIMIT 1""",
                    (row['sid'],g['id'],row['cwd'])).fetchone():
         return None
-    if (g["expires"]<=routing.now_ms() or g["remaining"]<int(not reserved)
+    if (g["expires"]<=routing.now_ms() or (g["remaining"]!=report_writer.UNLIMITED and g["remaining"]<int(not reserved))
             or g["cwd"] and row["cwd"]!=g["cwd"] or action["directory"]!=str(Path(g["directory"]))
-            or (not checking and action["root_id"]!=g["root_id"]) or action["bytes"]>g["max_bytes"]):
+            or (not checking and action["root_id"]!=g["root_id"]) or (g["max_bytes"]!=report_writer.UNLIMITED and action["bytes"]>g["max_bytes"])):
         return None
+    if not checking:
+        try:
+            if report_writer.identity(g['directory'])!=g['root_id']:
+                return None
+            if operation=='delete':
+                current = routing._question_job(db,row['owner'],row['dispatch'],row['attempt'])
+                target = Path(action['directory'])/action['filename']
+                if deletion_root(db,current,target)!=action['workspace']:
+                    return None
+        except (ValueError,KeyError,OSError):
+            return None
     return g
 
 
 def active(db,row):
     job = routing._question_job(db,row["owner"],row["dispatch"],row["attempt"])
+    if "qid" in row.keys() and db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='dsh_request_context'").fetchone():
+        context = db.execute("SELECT * FROM dsh_request_context WHERE qid=?",(row["qid"],)).fetchone()
+        if context and not environment_ok(job,context):
+            return False
+    latest = routing.session_routes.latest(db,'dsh',row['sid'])
+    if latest and latest['id']!=row['dispatch'] and latest['started']>=(job['started'] or 0):
+        return False
     pending_control = db.execute("SELECT control FROM dsh_tasks WHERE id=?",(row["dispatch"],)).fetchone()
     return (job["status"]=="running" and not job["cancel_requested"] and not (pending_control and pending_control[0])
             and job["executor"]=="dsh" and job["mode"]=="write" and row["expires"]>routing.now_ms()
             and job["native_session_id"]==row["sid"] and row["profile"]==profile() and workspace(job)==row["cwd"])
+
+
+def environment_ok(job, metadata):
+    trace = json.loads(job['trace'])
+    if trace.get('owner_revision',1)!=metadata['owner_revision']:
+        return False
+    if metadata['sandbox']=='danger-full-access' and metadata['controlled']:
+        return (routing.dispatch_sandbox(job['mode'])=='full-access' and
+                trace.get("dsh_permission")=='danger-full-access' and
+                trace.get('dsh_approval_policy')==metadata['policy'] and metadata['policy'] in ('never','ask'))
+    return trace.get("dsh_permission")!='read-only'
+
+
+def deletion_root(db, job, path):
+    import dispatch_workspace
+    root = dispatch_workspace.deletion_workspace(db,job,path)
+    if (not root or root.get('kind') not in ('worktree','independent','temporary')
+            or not path.parent.is_relative_to(Path(root['root']))):
+        raise ValueError('Only a Monitor-managed, exclusively occupied dispatch directory qualifies.')
+    return root
+
+
+def change_status(workspace, path, original):
+    """Compare raw bytes with the committed blob. Don't use filters or shell commands."""
+    if workspace['kind']=='temporary':
+        return '无 Git 基线 / No Git baseline'
+    try:
+        row = subprocess.run(['git','--no-optional-locks','--no-pager','--literal-pathspecs','-C',workspace['root'],
+                              'ls-tree','-z','HEAD','--',path.relative_to(workspace['root']).as_posix()],
+                             capture_output=True,check=True,timeout=3,creationflags=dsh_native.FLAGS,
+                             env={k:v for k,v in os.environ.items() if not k.startswith("GIT_")}).stdout
+        if not row:
+            return '未跟踪 / Untracked'
+        oid = row.split(b'\t',1)[0].split()[-1].decode('ascii')
+        raw = original.encode()
+        digest = hashlib.new('sha256' if len(oid)==64 else 'sha1',b'blob %d\0'%len(raw)+raw).hexdigest()
+        return '与 HEAD 相同 / Matches HEAD' if digest==oid else '与 HEAD 不同 / Differs from HEAD'
+    except (OSError,ValueError,IndexError,subprocess.SubprocessError) as exc:
+        raise ValueError("Cannot verify the committed file.") from exc
 
 
 def prepare_file(job, request):
@@ -261,16 +401,21 @@ def prepare_file(job, request):
     import event_followup
     sid,tool,args = request['session_id'],request['tool'],request['args']
     path = report_writer.file_target(tool,args)
+    # No protected target may silently fall through to the native file tool.
+    report_writer.identity(str(path.parent))
+    report_writer.safe_target(path)
+    deleting = tool=='delete_dispatch_file'
     with routing.connection(True) as db:
         schema(db)
         current = routing._question_job(db,job['conversation'],job['id'],job['attempt_id'])
         row = dict(owner=job['conversation'],dispatch=job['id'],attempt=job['attempt_id'],sid=sid,
                    cwd=workspace(current),profile=profile(),expires=routing.now_ms()+60000)
-        if (not active(db,row) or not event_followup.watched(db,job['id'])
-                or not row['cwd'] or path.is_relative_to(Path(row['cwd']))):
+        if not active(db,row) or not row['cwd']:
+            raise ValueError('Dispatch changed.')
+        if not event_followup.watched(db,job['id']):
             return
         # Do not inspect an arbitrary external file before checking its directory.
-        candidates = ['edit'] if tool=='edit' else ['create','replace']
+        candidates = ['delete'] if deleting else ['edit'] if tool=='edit' else ['create','replace']
         for op in candidates:
             row['action']=json.dumps(dict(operation=op,directory=str(path.parent),filename=path.name,
                                           root_id='',bytes=0))
@@ -280,7 +425,12 @@ def prepare_file(job, request):
         if not grant:
             return
         rules=grant_rules(db,grant['id'])
+        if deleting:
+            registered = deletion_root(db,current,path)
     plan=report_writer.plan_file(tool,args,grant,rules)
+    if deleting:
+        plan.update(workspace=registered,changes=change_status(registered,path,plan['before']),
+                    recovery=uuid.uuid4().hex)
     plan.update(grant_id=grant['id'],grant_revision=grant['revision'],tool=tool,call_id=request['call_id'])
     return plan
 
@@ -297,6 +447,8 @@ def register(job, req, prepared=None):
         description,report = report,prepared
     elif report and native.get('tool')=='create_text_report':
         try:
+            if set(report)!={'directory','filename','bytes','digest','text'}:
+                raise ValueError("Unexpected report arguments.")
             description = report_writer.describe(report)
         except (OSError,ValueError,KeyError,TypeError):
             req['questions'][0]['question'] += '\n不可执行 / Report target unavailable.'
@@ -312,9 +464,15 @@ def register(job, req, prepared=None):
                    expires=min(native["expires"],now+300000),asked=now,deadline=now+60000,
                    grant_id=None,grant_revision=None,nonce=None)
         import event_followup
-        if (description and native.get('policy')=='ask' and native.get('sandbox')=='workspace-write'
+        full = native.get('sandbox')=='danger-full-access' and native.get('controlled') is True
+        db.execute("INSERT INTO dsh_request_context VALUES(?,?,?,?,?,NULL)",
+                   (qid,json.loads(current["trace"]).get("owner_revision",1),native.get('sandbox'),
+                    native.get('policy'),int(full)))
+        if (description and (full or native.get('policy')=='ask' and native.get('sandbox')=='workspace-write')
                 and active(db,row) and event_followup.watched(db,job['id'])):
             grant = match(db,row)
+            if grant and full and grant_rules(db,grant['id']).get('ceiling')!='danger-full-access':
+                grant=None
             if grant and (not prepared or (prepared['grant_id'],prepared['grant_revision'])==(grant['id'],grant['revision'])):
                 row.update(grant_id=grant["id"],grant_revision=grant["revision"],nonce=uuid.uuid4().hex)
                 native.update(delegated_until=row["deadline"],limit=grant["max_bytes"],
@@ -505,8 +663,8 @@ def consider(qid):
             fallback(db,live,"expired, changed or returned")
             return
         choice = answer['decision']
-        if not db.execute("""UPDATE dsh_grants SET remaining=remaining-1 WHERE id=? AND revision=?
-                       AND remaining>0 AND status='active'""",(live['grant_id'],live['grant_revision'])).rowcount:
+        if not db.execute("""UPDATE dsh_grants SET remaining=CASE WHEN remaining=-1 THEN -1 ELSE remaining-1 END
+                       WHERE id=? AND revision=? AND (remaining=-1 OR remaining>0) AND status='active'""",(live['grant_id'],live['grant_revision'])).rowcount:
             fallback(db,live,"quota")
             return
         db.execute("UPDATE dsh_decisions SET actor='agent',choice=? WHERE qid=?",(choice,qid))
@@ -543,7 +701,50 @@ def native_decision(qid,outcome,timeout=False):
             audit(db,row,"native", "timeout" if timeout else outcome)
 
 
-def consume(qid,report,request):
+def completed(metadata):
+    return ("Verified file operation: "+metadata['operation'] if 'operation' in metadata
+            else "Created and verified one new report.")
+
+
+def restore_file(owner, qid):
+    import dsh_receipts
+    def find(db):
+        return db.execute("""SELECT d.* FROM dsh_decisions d JOIN dsh_request_context c ON c.qid=d.qid
+                WHERE d.qid=? AND d.owner=? AND d.profile=? AND c.restored IS NULL
+                AND d.result='Verified file operation: delete'""",(qid,owner,profile())).fetchone()
+    with routing.connection(True) as db:
+        schema(db)
+        row = find(db)
+        if not row:
+            raise ValueError("No verified recovery copy.")
+        data = json.loads(row['action'])
+    dsh_receipts.confirm(f"恢复文件 / Restore file\n{Path(data['directory'])/data['filename']}\n"
+                         f"{data['bytes']} B\n{data['before_digest']}")
+    with routing.connection(True) as db:
+        if find(db)!=row:
+            raise ValueError("Recovery state changed.")
+        audit(db,row,"restore",data['before_digest'])
+        report_writer.restore(data)
+        db.execute("UPDATE dsh_request_context SET restored=? WHERE qid=?",(routing.now_ms(),qid))
+
+
+def reconcile(db, owner):
+    """Check outcomes from interrupted attempts. No automatic writes or retries."""
+    for row in db.execute("""SELECT d.* FROM dsh_decisions d JOIN dsh_request_context c ON d.qid=c.qid
+            JOIN jobs j ON d.dispatch=j.id WHERE d.owner=? AND d.profile=? AND d.result='unknown'
+            AND (j.status!='running' OR d.attempt!=j.attempt_id)
+            AND (json_extract(d.action,'$.operation')='delete' OR
+                 EXISTS(SELECT 1 FROM dsh_audit a WHERE a.qid=d.qid AND a.event='committed'))""",(owner,profile())):
+        data = json.loads(row['action'])
+        try:
+            if report_writer.verify(data):
+                db.execute("UPDATE dsh_decisions SET result=? WHERE qid=?",(completed(data),row['qid']))
+                audit(db,row,"verified","Matched the committed file after interruption.")
+        except (OSError,ValueError,KeyError):
+            continue
+
+
+def consume(qid,report,request, *, current_request=None):
     """Commit the one-use permit BEFORE touching the filesystem. A crash between
     these commits leaves an uncertain outcome, never a second write."""
     with routing.connection(True) as db:
@@ -559,15 +760,36 @@ def consume(qid,report,request):
         metadata = json.loads(row["action"])
         db.execute("UPDATE dsh_decisions SET consumed=1,result='unknown' WHERE qid=?",(qid,))
         audit(db,row,"consume","Outcome pending verification.")
+    # Serialize revocation, cancellation, lease changes and the final commit.
     try:
-        if 'operation' in metadata:
-            report_writer.apply_file(report,metadata)
-            result = "Verified file operation: "+metadata['operation']
-        else:
-            report_writer.create_report(report,metadata)
-            result = "Created and verified one new report."
-    except (OSError,ValueError):
-        result = ("File" if 'operation' in metadata else "Report")+" not confirmed. Verify the directory and file before retrying."
+        with routing.connection(True) as db:
+            current = db.execute("SELECT * FROM dsh_decisions WHERE qid=?",(qid,)).fetchone()
+            def authorize():
+                if (not current or not current['consumed'] or current['native']!='allowed-once'
+                        or current['choice']!='allow' or current['action']!=row['action'] or not active(db,current)
+                        or (current['actor']=='agent' and not authorized(db,current,True))):
+                    raise ValueError("Approval changed.")
+                if metadata.get('operation')=='delete':
+                    job = routing._question_job(db,row['owner'],row['dispatch'],row['attempt'])
+                    path = Path(metadata['directory'])/metadata['filename']
+                    if (deletion_root(db,job,path)!=metadata['workspace']
+                            or change_status(metadata['workspace'],path,report['before'])!=metadata['changes']):
+                        raise ValueError("Deletion workspace changed.")
+                if current_request and not current_request():
+                    raise ValueError("Native request withdrawn.")
+            authorize()
+            if 'operation' in metadata:
+                report_writer.apply_file(report,metadata,authorize=authorize)
+            else:
+                report_writer.create_report(report,metadata,authorize=authorize)
+            audit(db,row,'committed',metadata['digest'])
+        if not report_writer.verify(metadata):
+            raise ValueError("Verification failed.")
+        result = completed(metadata)
+    except (OSError,ValueError,MemoryError,OverflowError):
+        with routing.connection(True) as db:
+            audit(db,row,'unknown','Verify the target and recovery copy before retrying.')
+        return "Result unconfirmed. Check the file and recovery record before retrying."
     with routing.connection(True) as db:
         db.execute("UPDATE dsh_decisions SET result=? WHERE qid=?",(result,qid))
         audit(db,row,"file",result)
@@ -580,7 +802,7 @@ def approval_status():
         if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='dsh_grants'").fetchone():
             return dict(active=0,remaining=0,pending=0,unknown=0)
         now = routing.now_ms()
-        active,remaining=db.execute("""SELECT count(*),coalesce(sum(remaining),0) FROM dsh_grants
+        active,remaining=db.execute("""SELECT count(*),CASE WHEN min(remaining)=-1 THEN -1 ELSE coalesce(sum(remaining),0) END FROM dsh_grants
                  WHERE profile=? AND status='active' AND expires>?""",(profile(),now)).fetchone()
         pending=db.execute("""SELECT count(*) FROM dsh_decisions d JOIN questions q
                   ON q.question_id=d.qid AND q.dispatch_id=d.dispatch

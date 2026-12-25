@@ -180,7 +180,9 @@ class ResourceLeaseTests(unittest.TestCase):
         self.assertFalse(plan.target.parent.exists())
         with patch.object(routing, "executable", return_value=True):
             routing.choose("room", "dsh")
-            self.denied("dsh-writer", "writer")
+            self.assertEqual(self.submit("dsh-writer")["executor"], "dsh")
+            self.assertNotEqual(self.leases("dsh-writer")[0]["resource_path"], str(plan.target))
+            self.finish("dsh-writer")
             routing.choose("room", "codex")
         self.assertFalse(plan.target.parent.exists())
         self.assertEqual(self.submit("other-repo", repo2)["status"], "running")

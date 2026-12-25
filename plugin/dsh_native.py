@@ -166,9 +166,13 @@ def _checkout_switch(job, trace, cwd, saved):
     source = Path(old)
     repo = Path(job.get("workspace_source") or "")
     target = Path(job["workspace_checkout"])
+    with routing.connection() as db:
+        registered = bool(db and db.execute("SELECT 1 FROM sqlite_master WHERE name='workspace_registry'").fetchone()
+                          and ws._registered(db, target, job["conversation"], repo))
     if (not source.is_absolute() or not repo.is_absolute() or not target.is_absolute()
-            or not source.is_relative_to(repo) or repo.is_relative_to(ws.scratch_root() / "worktrees")
-            or target != ws.checkout_path(ws.scratch_root(), job["conversation"], repo)
+            or not source.is_relative_to(repo) or ws.checkout_parent(repo)
+            or (target != ws.checkout_path(ws.scratch_root(), job["conversation"], repo)
+                and not (registered and target == ws.checkout_path(ws.external_root(), job["conversation"], repo)))
             or cwd != target / source.relative_to(repo)
             or source.resolve(strict=True) != source or target.resolve(strict=True) != target
             or ws.git_root(source) != repo or ws.git_root(cwd) != target):
@@ -328,6 +332,8 @@ def prepare(job, trace, private, env, *, action="run"):
         body["checkoutSwitch"] = switch
     if opts.get("mode") == "goal" and action == "run":
         body["goal"] = dict(rounds=opts["rounds"], dir=str(private), resume_goal=opts.get("resume_goal"), ownerTicket=opts.get("owner_ticket"))
+        if host and (opts.get("owner_ticket") or {}).get("enabled") and host.get("goalReports")!=1:
+            raise ValueError("Reload the Monitor desktop bridge before using Goal reports.")
         if host and opts.get("owner_ticket") and host.get("sessionOwnership")!=1:
             raise ValueError("Reload the Monitor desktop bridge before transferring the goal.")
     if action=="run" and not body.get("goal"):

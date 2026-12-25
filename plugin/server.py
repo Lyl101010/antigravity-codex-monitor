@@ -119,7 +119,7 @@ def _fingerprint(limit, session_id, dispatch_id, context=None, conversation=""):
     args = (session_id, dispatch_id) if session_id or dispatch_id else ()
     files = (dashboard_server_loader.conversation_fingerprint(conversation, *args) if conversation
              else dashboard_server_loader.compute_fingerprint(*args))
-    return hashlib.sha256(json.dumps([limit, session_id, dispatch_id, files, context]).encode("ascii")).hexdigest()
+    return hashlib.sha256(json.dumps([limit, session_id, dispatch_id, files, context, routing.session_routes.title_stamp()]).encode("ascii")).hexdigest()
 
 
 def _state_limit(limit, conversation):
@@ -149,6 +149,7 @@ def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, se
     if preview_history and not dispatch_id:
         dashboard_server_loader.history_previews(state, session_id)
     state.update(context or {})
+    state["chat_titles"] = routing.session_routes.chat_titles(state)
     state["write_sandbox"] = routing.dispatch_sandbox("write")
     state.update(fingerprint=fingerprint or _fingerprint(limit, session_id, dispatch_id, context, conversation), changed=True)
     if opened_at_ms is not None:
@@ -185,8 +186,8 @@ def _state_error(exc):
         "concurrency. Use max or ultra only when supported by the Codex model. "
         "Use persistent only for explicitly requested long-running tasks on a supported Codex model. "
         "Name a model only when authorized. This turns on custom selection for the sending chat. For Git writes, suggest "
-        "workspace_mode='worktree' for parallel or risky edits. Auto accepts suggestions and isolates "
-        "concurrent writes. New DSH writes can override the Git mode for one task. Fixed Codex modes take precedence. Pass followup_mode with "
+        "workspace_mode='worktree' for parallel or risky edits. Both executors support one-off choices. "
+        "Confirm an in-place exception to a fixed worktree in the panel. Pass followup_mode with "
         "dispatch_id and no prompt to switch an existing dispatch. Follow the receipt and bundled monitor-dispatch skill: "
         "event uses the Monitor sidecar, timer uses a host one-shot schedule."
     ),
@@ -222,15 +223,15 @@ def open_codex_monitor(
         bool | None, Field(description="DSH subagent permission for this dispatch. Null uses the saved setting.")
     ] = None,
     workspace_mode: Annotated[
-        str | None, Field(description="Git writes: suggest 'worktree' in Auto. New DSH writes can select 'auto', 'in-place' or 'worktree' for one task. Omit to inherit. Resumes keep their directory. Fixed Codex modes take precedence.")
+        str | None, Field(description="New Git writes: auto, in-place or worktree. Omit to inherit. In-place can share files within this chat. Use distinct files. Fixed isolation requires local confirmation to write in place. Resumes keep the original directory.")
     ] = None,
     dsh_agent: Annotated[str | None, Field(description="Optional DSH Agent preset ID. On a bound idle Monitor session an explicit standard or ptc switches the preset. Omit to keep it.")] = None,
     dsh_permission: Annotated[str | None, Field(description="Explicitly authorized DSH permission preset for a new or resumed session, within mode limits.")] = None,
     dsh_mode: Annotated[Literal["normal", "goal"] | None, Field(description="DSH only. Use goal for an explicitly requested /goal objective, normal for one turn, null for chat settings.")] = None,
     goal_rounds: Annotated[int | None, Field(description="Maximum automatic DSH goal rounds (1-1000).")] = None,
     receipt_policy: Annotated[Literal["normal","silent"] | None, Field(description="DSH only. Silent suppresses ordinary success only and needs the App event sidecar. Omit to inherit.")] = None,
-    notify_mode: Annotated[Literal["off","session"] | None, Field(description="For normal DSH, omit to inherit, off to silence this dispatch only (separately authorized schedules may notify), or session to request local consent including a This turn choice. Use native schedules for recurring tasks.")] = None,
-    report_minutes: Annotated[int | None, Field(description="DSH goal progress interval in minutes, 0 disables progress events.")] = None,
+    notify_mode: Annotated[Literal["off","session"] | None, Field(description="For normal DSH or Goal, omit to inherit, off to silence this dispatch only (separately authorized schedules may notify), or session to request local consent including This turn (one execution for Goal). Use native schedules for recurring tasks.")] = None,
+    report_minutes: Annotated[int | None, Field(description="Silent Goal checkpoint interval in minutes (0–1440). Zero disables checkpoints. Ask for important updates separately.")] = None,
     ownership: Annotated[Literal["switch","keep"] | None, Field(description="On native resume switch receipts to this chat (default), or keep the current recipient.")] = None,
     expected_owner_revision: Annotated[int | None, Field(description="Ownership revision shown by the panel. Reject stale decisions.", ge=0)] = None,
 ) -> CallToolResult:
@@ -315,7 +316,7 @@ def continue_monitor_dispatch(
         bool | None, Field(description="DSH subagent permission for this dispatch. Null uses the saved setting.")
     ] = None,
     receipt_policy: Annotated[Literal["normal","silent"] | None, Field(description="DSH only. Silent suppresses ordinary success only and needs the App event sidecar. Omit to inherit.")] = None,
-    notify_mode: Annotated[Literal["off","session"] | None, Field(description="For normal DSH, omit to inherit, off to silence this dispatch only (separately authorized schedules may notify), or session to request local consent including a This turn choice. Use native schedules for recurring tasks.")] = None,
+    notify_mode: Annotated[Literal["off","session"] | None, Field(description="For normal DSH or Goal, omit to inherit, off to silence this dispatch only (separately authorized schedules may notify), or session to request local consent including This turn (one execution for Goal). Use native schedules for recurring tasks.")] = None,
     mode: Annotated[Literal["read-only", "write"] | None, Field(description="Only for an explicitly authorized DSH access change. Omit to inherit.")] = None,
     dsh_permission: Annotated[str | None, Field(description="Explicit DSH permission preset within mode limits.")] = None,
     ownership: Annotated[Literal["switch","keep"] | None, Field(description="On native resume switch receipts to this chat (default), or keep the current recipient.")] = None,
@@ -420,6 +421,38 @@ def reply_to_monitor_question(
         return CallToolResult(content=[TextContent(type="text", text=str(exc))],
                               structuredContent={"error": str(exc), "code": getattr(exc, "code", "question_reply_failed")},
                               isError=True)
+
+
+@mcp.tool(
+    name="monitor_subagents", title="子代理 / Subagents",
+    description="Panel only. Read child activity or request one locally confirmed prompt to a selected live child.",
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+)
+def monitor_subagents(conversation_id: str, dispatch_id: str, action: Literal["read", "send"],
+                      data: dict | None = None) -> CallToolResult:
+    import dispatch_children
+    try:
+        result = dispatch_children.panel(conversation_id, dispatch_id, action, data or {})
+        return CallToolResult(content=[], structuredContent=result)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))],
+                              structuredContent={"error": str(exc)}, isError=True)
+
+
+@mcp.tool(name="notify_conversation", title="发送项目消息 / Message a project chat",
+          description="Send one message to an explicit chat ID in this App project with local consent. "
+          "Use only on user request. Never auto-reply. Omit proof, which the host supplies.")
+def notify_conversation(target: str, message: str, delivery: Literal["wake","record"]="wake",
+                        dedupe_key: str="", related: str="", proof: str="") -> CallToolResult:
+    import dsh_notices
+    from codex_paths import monitor_connection
+    def send():
+        root=pathlib.Path(__file__).resolve().parent
+        config=root/'mcp_config.json'
+        key=monitor_connection(json.loads(config.read_bytes())) if config.is_file() else 'monitor'
+        return dsh_notices.send_direct(target,message,proof,delivery,dedupe_key,related,server=root.name+'_'+key)
+    return _dsh_result(send)
 
 
 @mcp.tool(
@@ -959,6 +992,11 @@ def copy_dsh_project_memory(
                                                        bundle=bundle, local_files=local_files))
 
 
+@mcp.tool(name="monitor_goal_history", title="Goal 进度 / Goal history", meta=APP_ONLY_META)
+def monitor_goal_history(conversation_id: str, dispatch_id: str, before: int = 0) -> CallToolResult:
+    return _dsh_result(lambda: event_followup.checkpoint_page(conversation_id, dispatch_id, before))
+
+
 @mcp.tool(
     name="control_dsh_goal", title="管理长期目标 / Control DSH goal",
     description="Panel only. Pause or clear the specified active DSH goal.",
@@ -1125,6 +1163,15 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", foll
         return CallToolResult(content=[TextContent(type="text", text=message)], structuredContent=error, isError=True)
     if receipt:
         message = _dispatch_message(receipt, state.get("route_executor"))
+        if receipt.get("workspace_confirmation"):
+            message += " " + localize("此对话默认使用工作副本。请在面板选择是否仅本单原地编辑。")
+        if directory := receipt.get("workspace"):
+            message += " " + localize("本单工作目录：{0}（{1}）。", directory["directory"], directory["actual"])
+            if directory["shared_with"]:
+                message += " " + localize("另有 {0} 笔原地写单。请分开编辑不同文件，同一文件的修改不会自动合并。",
+                                         len(directory["shared_with"]))
+            if directory["snapshot"] == "commit":
+                message += " " + localize("快照只包含提交 {0} 中的内容。", directory["revision"])
         if receipt.get("session_warning"):
             message += " " + receipt["session_warning"]
         if receipt.get("recipient",conversation_id) != conversation_id:
@@ -1353,9 +1400,12 @@ def save_global_defaults(
 def save_workspace_mode(
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
     workspace_mode: Annotated[str, Field(description="Workspace mode for this conversation: auto, worktree or in-place.")],
+    external: Annotated[bool | None, Field(description="Change the location for future new worktrees after local confirmation.")] = None,
+    migrate_dispatch_id: Annotated[str, Field(description="Copy this idle checkout into a new external worktree, preserving existing sessions.")] = "",
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:
-    return _route_result(lambda: routing.save_workspace_mode(conversation_id, workspace_mode),
+    return _route_result(lambda: routing.save_workspace_mode(conversation_id, workspace_mode, external=external,
+                                                             migrate=migrate_dispatch_id),
                          conversation_id, cwd=cwd)
 
 
@@ -1493,9 +1543,10 @@ def confirm_monitor_dispatch(
         str | None, Field(description="Optional Codex speed preference to save for this conversation when launching the dispatch.")
     ] = None,
     dsh_receipt: Annotated[Literal["normal","silent"] | None, Field(description="Optional completion receipt override for this pending DSH dispatch only.")] = None,
+    workspace_choice: Annotated[Literal["worktree","in-place"] | None, Field(description="One-off response to an isolation conflict, with local confirmation for in-place writes.")] = None,
 ) -> CallToolResult:
     return _route_result(lambda: routing.choose(conversation_id, executor, dispatch_id, codex_speed=codex_speed,
-                                               conversation_speed=conversation_speed, panel_receipt=dsh_receipt),
+                                               conversation_speed=conversation_speed, panel_receipt=dsh_receipt, panel_workspace=workspace_choice),
                          conversation_id, dispatch_id, cwd=cwd)
 
 

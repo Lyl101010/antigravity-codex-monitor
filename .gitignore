@@ -15,3 +15,5 @@ plugin/mcp_config.json
 *.jsonl.zstd
 
 .github/native-ci/node_modules/
+
+/plugin/rules/AGENTS.local.md

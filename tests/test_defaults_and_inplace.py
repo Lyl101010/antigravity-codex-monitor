@@ -59,15 +59,22 @@ class DefaultsAndInPlaceTests(unittest.TestCase):
 
     def test_new_dsh_write_can_override_git_mode_without_changing_defaults(self):
         routing.save_global_defaults(default_executor="dsh", workspace_mode="worktree")
-        routing.prepare("dsh", "fixed", "edit", str(self.repo), workspace_mode="in-place")
+        pending = routing.prepare("dsh", "fixed", "edit", str(self.repo), workspace_mode="in-place")
+        self.assertTrue(pending["workspace_confirmation"])
+        self.assertEqual(pending["status"], "pending")
+        with patch("dsh_receipts.confirm") as confirm:
+            routing.choose("dsh", "dsh", "fixed", panel_workspace="in-place")
+            confirm.assert_called_once()
         self.assertIsNone(self.plan("fixed").target)
         self.finish("fixed")
         # Old previews stored a disabled switch even for untouched chats.
         with routing.connection(True) as db:
             db.execute("""UPDATE dsh_preferences SET settings=json_set(
                 settings, '$.allow_workspace_override', json('false')) WHERE conversation='dsh'""")
-        for job, requested, checkout in [("here", "in-place", False), ("next", None, True), ("auto", "auto", False)]:
-            routing.prepare("dsh", job, "edit", str(self.repo), workspace_mode=requested)
+        for job, requested, checkout in [("here", "in-place", True), ("next", None, True), ("auto", "auto", True)]:
+            result = routing.prepare("dsh", job, "edit", str(self.repo), workspace_mode=requested)
+            if result["status"] == "pending":
+                routing.choose("dsh", "dsh", job, panel_workspace="worktree")
             self.assertEqual(self.plan(job).target is not None, checkout)
             self.finish(job)
         routing.save_global_defaults(conversation="dsh", chat_workspace_mode="in-place")
@@ -76,20 +83,24 @@ class DefaultsAndInPlaceTests(unittest.TestCase):
         self.finish("separate")
         routing.save_global_defaults(default_executor="codex", workspace_mode="worktree")
         routing.prepare("codex", "unchanged", "edit", str(self.repo), workspace_mode="in-place")
+        routing.choose("codex", "codex", "unchanged", panel_workspace="worktree")
         self.assertIsNotNone(self.plan("unchanged").target)
 
-    def test_fixed_settings_cannot_be_overridden_and_auto_is_advisory(self):
+    def test_one_off_choices_and_fixed_isolation_confirmation(self):
         routing.save_global_defaults(default_executor="codex")
         for mode, suggestion, isolated in [
                 ("worktree", "in-place", True), ("worktree", "auto", True),
-                ("in-place", "worktree", False), ("auto", "worktree", True),
+                ("in-place", "worktree", True), ("auto", "worktree", True),
                 ("auto", "in-place", False)]:
             did = mode + "-" + suggestion
             routing.save_workspace_mode(did, mode)
-            routing.prepare(did, did, "edit", str(self.repo), workspace_mode=suggestion)
+            result = routing.prepare(did, did, "edit", str(self.repo), workspace_mode=suggestion)
+            if result["status"] == "pending":
+                routing.choose(did, "codex", did, panel_workspace="worktree")
             self.assertEqual(self.plan(did).directory != self.repo, isolated)
             self.finish(did)
         routing.prepare("old", "upgrade", "edit", str(self.repo), workspace_mode="in-place")
+        routing.choose("old", "codex", "upgrade")
         self.assertIsNotNone(self.plan("upgrade").target)
 
     def test_active_checkout_reserves_source_and_native_resume_keeps_in_place(self):
@@ -156,9 +167,9 @@ class DefaultsAndInPlaceTests(unittest.TestCase):
         pending = routing.context_state("manual")["pending_choice"]
         self.assertEqual(workspace.existing_speed_directory("manual", self.repo, pending), checkout)
         routing.save_workspace_mode("manual", "in-place")
-        self.assertEqual(workspace.existing_speed_directory("manual", self.repo, pending), self.repo)
+        self.assertEqual(workspace.existing_speed_directory("manual", self.repo, pending), checkout)
         routing.choose("manual", "codex", "wait")
-        self.assertEqual(self.plan("wait").directory, self.repo)
+        self.assertEqual(self.plan("wait").directory, checkout)
 
     def test_transport_upgrades_and_freezes_for_each_launch(self):
         os.environ.pop(routing.TRANSPORT_ENV, None)

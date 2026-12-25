@@ -39,7 +39,7 @@ def options(receipt_policy=None, notify_mode=None):
     if receipt_policy is None and notify_mode is None:
         return None
     if receipt_policy not in (None, 'normal', 'silent') or notify_mode not in (None, 'off', 'session'):
-        raise ValueError('Use a normal DSH session with notify_mode="session" (choose This turn for one use) or "off".')
+        raise ValueError('Use normal DSH or Goal with notify_mode="session" (choose This turn for one use) or "off".')
     return dict(receipt=receipt_policy, notify=notify_mode)
 
 
@@ -204,15 +204,13 @@ def check_start(db, job, executor, options=None, *, retry=False, panel_receipt=N
     if executor != 'dsh':
         raise ValueError("Monitor receipt and notification options require DSH.")
     import event_followup
-    if p['notify'] != 'off' and (options or {}).get('mode')=='goal':
-        raise ValueError("Use a normal DSH turn for notifications.")
     if p['notify'] not in ('session','off'):
         raise ValueError('Replace the old notification request with notify_mode="session".')
     if p['notify']=='session':
         import dsh_native
         host = dsh_native.descriptor()
         if (host and (host.get('monitorAlerts') != 2 or dsh_native.needs_restart(host))) or (
-                not host and not dsh_native.available()):
+                not host and not dsh_native.available() and (options or {}).get('mode')!='goal'):
             raise ValueError("Start a compatible native DSH host first.")
     if requires_events(db, job['id']):
         if not event_followup.available(db, job['conversation']) or not event_followup.watched(db, job['id']):

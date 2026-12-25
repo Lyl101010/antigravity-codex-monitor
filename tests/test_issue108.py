@@ -1,0 +1,211 @@
+"""Exercise real repositories with both worker routes. No user workspaces or accounts."""
+import json
+import os
+from pathlib import Path
+from threading import Event
+from concurrent.futures import ThreadPoolExecutor
+import unittest
+from unittest.mock import patch
+
+import test_defaults_and_inplace as fixtures
+import dispatch_worker
+import dispatch_workspace as ws
+import routing
+
+
+class ParallelWrites(unittest.TestCase):
+    job = fixtures.DefaultsAndInPlaceTests.job
+    plan = fixtures.DefaultsAndInPlaceTests.plan
+
+    def setUp(self):
+        fixtures.DefaultsAndInPlaceTests.setUp(self)
+        profile = patch.dict(os.environ, HOME=str(self.root), USERPROFILE=str(self.root),
+                             DSH_HOME=str(self.root / "dsh"))
+        profile.start()
+        self.addCleanup(profile.stop)
+        routing.save_global_defaults(default_executor="codex", workspace_mode="auto")
+
+    def send(self, did, executor, request, *, chat="room", cwd=None):
+        routing.choose(chat, executor)
+        return routing.prepare(chat, did, "edit", str(self.repo if cwd is None else cwd), workspace_mode=request)
+
+    def stop(self, did):
+        dispatch_worker.save(self.job(did), {}, "aborted")
+
+    def test_matrix_both_executor_orders(self):
+        original, isolated = "in-place", "worktree"
+        cases = [
+            ((original,), original, "codex", isolated, isolated),
+            ((original,), "auto", "codex", isolated, isolated),
+            ((original,), isolated, "codex", isolated, isolated),
+            ((isolated,), isolated, "dsh", isolated, "independent"),
+            ((isolated,), isolated, "codex", isolated, "independent"),
+            ((original,), "auto", "dsh", original, original),
+            ((original,isolated), original, "codex", isolated, "independent"),
+            ((original,isolated), "auto", "codex", isolated, "independent"),
+            ((original,isolated), isolated, "dsh", isolated, "independent"),
+            ((original,isolated), "auto", "dsh", "auto", "independent"),
+            ((original,isolated), "auto", "codex", original, original),
+        ]
+        for flip in (False, True):
+            first, second = ("codex","dsh") if flip else ("dsh","codex")
+            for n, (prior, policy, executor, request, expected) in enumerate(cases):
+                chat = f"room-{int(flip)}-{n}"
+                with self.subTest(flip=flip, case=n):
+                    for i, mode in enumerate(prior):
+                        self.send(chat+"-prior-"+str(i), first if i == 0 else second, mode, chat=chat)
+                    routing.save_workspace_mode(chat, policy)
+                    selected = executor if not flip else ("codex" if executor == "dsh" else "dsh")
+                    receipt = self.send(chat, selected, request, chat=chat)
+                    plan = self.plan(chat)
+                    self.assertEqual(receipt["executor"], selected)
+                    self.assertEqual(receipt["workspace"]["requested"], request)
+                    self.assertEqual(receipt["workspace"]["actual"], original if expected == original else isolated)
+                    self.assertEqual(bool(plan.parallel_source), expected == "independent")
+                    self.assertEqual(len(receipt["workspace"]["shared_with"]), int(expected == original))
+                    self.assertEqual(plan.committed_only, original in prior and expected != original)
+                    with routing.connection(True) as db:
+                        for did in [chat,*[chat+"-prior-"+str(i) for i in range(len(prior))]]:
+                            row = db.execute("SELECT * FROM jobs WHERE id=?", (did,)).fetchone()
+                            frozen = ws.WorkspacePlan.from_record(json.loads(row["trace"])["workspace_plan"])
+                            self.assertEqual(routing.claim_job_resources(db, row, frozen), frozen)
+                    for did in [chat,*[chat+"-prior-"+str(i) for i in range(len(prior))]]:
+                        self.stop(did)
+
+    def test_three_writers_and_auto_snapshot_is_pinned(self):
+        child = self.repo / "sub"
+        child.mkdir()
+        self.send("a", "dsh", None)
+        self.send("b", "codex", "in-place", cwd=child)
+        self.assertEqual(len(self.send("c","dsh","in-place")["workspace"]["shared_with"]), 2)
+        self.stop("b")
+        isolated = [self.send(name, executor, "auto") for name,executor in
+                    (("tree","dsh"),("one","codex"),("two","dsh"))]
+        self.assertEqual(len({item["workspace"]["directory"] for item in isolated}),3)
+        before = ws.git(self.repo,"rev-parse","HEAD").stdout.decode().strip()
+        (self.repo / "hello.txt").write_text("later",encoding="utf8")
+        ws.git(self.repo,"commit","-am","later")
+        for item in isolated:
+            did = item["dispatch_id"]
+            self.assertEqual(item["workspace"]["revision"],before)
+            directory = ws.working_directory(self.job(did),plan=self.plan(did))
+            self.assertEqual((directory/"hello.txt").read_text(),"hi\n")
+            self.stop(did)
+        with routing.connection() as db:
+            self.assertEqual({r[0] for r in db.execute("SELECT dispatch_id FROM resource_leases")},{"a","c"})
+        self.stop("a")
+        self.stop("c")
+
+    def test_source_waits_for_live_snapshot_and_can_reuse_slot(self):
+        snapshot = self.send("worktree", "dsh", "worktree")
+        later = self.send("direct", "codex", "in-place")
+        self.assertEqual(later["workspace"]["waiting_for"], ["worktree"])
+        copying, proceed, editing = Event(), Event(), Event()
+        fn = ws.snapshot_patch
+        def copy(*args, **kwargs):
+            copying.set()
+            self.assertTrue(proceed.wait(15))
+            return fn(*args, **kwargs)
+
+        def write(job,*args):
+            if job["id"] == "direct":
+                editing.set()
+                (self.repo/"hello.txt").write_text("changed")
+            else:
+                self.assertEqual((Path(job["cwd"])/"hello.txt").read_text(),"hi\n")
+            return "completed"
+
+        with patch.object(dispatch_worker,"run_dsh",side_effect=write), \
+                patch.object(dispatch_worker,"run_codex",side_effect=write), \
+                patch.object(ws,"snapshot_patch",side_effect=copy), ThreadPoolExecutor(2) as pool:
+            first=pool.submit(dispatch_worker.main,"worktree")
+            self.assertTrue(copying.wait(15))
+            second=pool.submit(dispatch_worker.main,"direct")
+            self.assertFalse(editing.wait(.4))
+            proceed.set()
+            first.result()
+            second.result()
+        for did in ("worktree","direct"):
+            row = self.job(did)
+            self.assertEqual(row["status"],"completed",row["trace"])
+        self.assertTrue(editing.is_set())
+        reused = self.send("later","dsh","worktree")
+        self.assertEqual(reused["workspace"]["directory"],snapshot["workspace"]["directory"])
+
+    def activate(self, did):
+        plan, created, job = self.plan(did), [], self.job(did)
+        path = ws.working_directory(job, plan=plan, created=created)
+        with routing.connection(True) as db:
+            ws.finish_preparation(db, job, plan, created)
+        return path
+
+    def test_registered_workspaces_attempt_and_directory_identity(self):
+        with patch("dsh_receipts.confirm"):
+            routing.save_workspace_mode("room", "auto", external=True)
+            routing.save_workspace_mode("blank", "auto", external=True)
+        for did, mode, chat, cwd in (("main","in-place","room",self.repo), ("fixed","worktree","room",self.repo),
+                                    ("extra","worktree","room",self.repo), ("scratch","worktree","blank","")):
+            self.send(did,"dsh",mode,chat=chat,cwd=cwd)
+        for did,kind in (("main",None),("fixed","worktree"),("extra","independent"),("scratch","temporary")):
+            row = self.job(did)
+            root = self.activate(did)
+            path = root / "shared.txt"
+            path.write_text(did)
+            with routing.connection() as db:
+                check=ws.deletion_workspace(db,row,path)
+                self.assertEqual(check and check["kind"],kind)
+                self.assertIsNone(ws.deletion_workspace(db,row,self.repo/"shared.txt"))
+                self.assertIsNone(ws.deletion_workspace(db,dict(row,attempt_id="old"),path))
+                self.assertIsNone(ws.deletion_workspace(db,row,root/".git"/"secret"))
+                if kind:
+                    self.assertTrue(root.is_relative_to(ws.external_root()))
+                    self.assertIsNone(ws.deletion_workspace(db,self.job("main"),path))
+        temp = root.with_name("replaced")
+        root.rename(temp)
+        root.mkdir()
+        path.write_text("forged")
+        with routing.connection() as db:
+            self.assertIsNone(ws.deletion_workspace(db,self.job("scratch"),path))
+        fixed=self.job("fixed")
+        self.stop("fixed")
+        with routing.connection() as db:
+            self.assertIsNone(ws.deletion_workspace(db,fixed,Path(fixed["workspace_checkout"])/"shared.txt"))
+
+    def test_migration_keeps_old_session_and_dirty_original(self):
+        self.send("old", "dsh", "worktree")
+        old = self.activate("old")
+        (old/"hello.txt").write_text("staged and changed")
+        ws.git(old,"add","hello.txt")
+        (old/"hello.txt").write_text("current")
+        (old/"new").write_text("new")
+        dispatch_worker.save(self.job("old"),dict(workdir=str(old),session_id="old-native"),"completed")
+        with patch("dsh_receipts.confirm",side_effect=ValueError("declined")):
+            with self.assertRaisesRegex(ValueError,"declined"):
+                routing.save_workspace_mode("room","auto",external=True,migrate="old")
+        self.assertFalse(routing.context_state("room")["workspace_location"]["enabled"])
+        with patch("dsh_receipts.confirm"):
+            routing.save_workspace_mode("room", "auto", external=True, migrate="old")
+        self.send("fresh","codex","worktree")
+        new = self.activate("fresh")
+        self.assertNotEqual(new, old)
+        for directory in (new,old):
+            self.assertEqual((directory/"hello.txt").read_text(),"current")
+            self.assertEqual((directory/"new").read_text(),"new")
+        self.assertEqual(ws.git(old,"show",":hello.txt").stdout,b"staged and changed")
+        self.assertEqual(json.loads(self.job("old")["trace"])["workdir"],str(old))
+
+    def test_fixed_exception_requires_local_confirmation_once(self):
+        routing.save_workspace_mode("room","worktree")
+        pending = self.send("first","codex","in-place")
+        self.assertTrue(pending["workspace_confirmation"])
+        with patch("dsh_receipts.confirm",side_effect=ValueError("declined")):
+            with self.assertRaisesRegex(ValueError,"declined"):
+                routing.choose("room","codex","first",panel_workspace="in-place")
+        self.assertFalse(self.spawn.called)
+        with patch("dsh_receipts.confirm") as confirm:
+            for replay in (False,True):
+                info = routing.choose("room","codex","first",panel_workspace="in-place")
+                self.assertEqual(info["replayed"],replay)
+                self.assertEqual(info["workspace"]["actual"],"in-place")
+            confirm.assert_called_once()
+        self.assertEqual(routing.context_state("room")["workspace_mode"],"worktree")

@@ -1,5 +1,5 @@
 import { bindPicker, type PickerOption } from './picker';
-import { tr } from './language';
+import { tr, language } from './language';
 
 export type DshOptions = {
   agent?: string;
@@ -182,7 +182,7 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
           <button id="dsh-mode" name="mode" type="button"></button></div>
         <div class="goal-fields" hidden><label class="tool-field">${tr('最大轮数')}<input type="number" inputmode="numeric" required min="1" max="1000" name="rounds"></label>
         <label class="tool-field">${tr('回报间隔（分钟）')}<input type="number" inputmode="numeric" required min="0" max="1440" name="minutes"></label></div>
-        <p data-goal-hint hidden>${tr('长期目标会持续消耗额度。回报间隔填 0 可关闭定时回报。')}</p>
+        <p data-goal-hint hidden>${language==='en'?'Checkpoints are silent. Set 0 to disable them. Timer polling uses additional turns.':'进度仅记录，不唤醒聊天。填 0 关闭记录。另设的定时轮询仍消耗回合。'}</p>
         <div id="dsh-git" hidden>
           <div class="dsh-caption">${tr('Git 隔离')}${info('dsh-git-note',tr('任务在哪个目录执行？'))}<span id="dsh-execution"></span></div>
           <p id="dsh-git-note" class="dsh-explain" hidden>${tr('新任务沿用对话的 Git 设置，也可以单独指定。续派继续使用原目录。')}</p>

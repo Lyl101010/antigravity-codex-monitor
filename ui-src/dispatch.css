@@ -982,6 +982,11 @@ html[lang="en"] #model-settings[data-executor="dsh"] {
   content: ""; grid-area: 1 / 2; align-self: center; width: 5px; height: 10px; margin-right: 4px;
   border: solid currentColor; border-width: 0 2px 2px 0; transform: translateY(-1px) rotate(45deg);
 }
+#workspace-location { padding: 8px 0; }
+#workspace-location button { white-space: normal; height: auto; min-height: 32px; }
+#workspace-location code, .workspace-path > div, #choice-worktree { display: block; white-space: normal; overflow-wrap: anywhere; }
+.workspace-warning { margin-block: 6px; font-size: 12px; line-height: 1.5; color: var(--ink); overflow-wrap: anywhere; }
+#workspace-exception { vertical-align: middle; margin-inline-end: 6px; }
 #workspace-status { margin: 8px 0 0; overflow-wrap: anywhere; }
 #defaults-dialog {
   width: min(448px, calc(100% - 20px)); max-height: calc(100% - 20px);
@@ -1084,3 +1089,14 @@ html[lang="en"] #model-settings[data-executor="dsh"] {
 .native-resume :is(input,textarea):focus-visible, #approval-form input:not([type=checkbox]):focus-visible {
   outline:none; border-color:var(--clay); box-shadow:0 0 0 3px var(--clay-soft)
 }
+
+#single-owner .session-owner, #session-owner:not([hidden]) {
+  white-space:normal; overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical;
+}
+.recipient-choice select,.native-resume [role=status] { min-width:0; max-width:100%; overflow-wrap:anywhere }
+
+.goal-history { width:min(460px,88vw); max-height:75vh; padding:16px; background:var(--surface); color:var(--ink); border:1px solid var(--line); border-radius:16px }
+.goal-history::backdrop { background:#0005 }
+.goal-history p { font-size:12px; line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere }
+.goal-history button,.goal-history-btn { border-radius:9px; padding:6px 10px; background:var(--surface-subtle); color:inherit; font-size:12px; cursor:pointer }
+.goal-history button:first-child { float:right }

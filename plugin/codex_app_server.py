@@ -11,6 +11,7 @@ import time
 import uuid
 
 import codex_context
+import codex_children
 import codex_sidebar
 import dispatch_log
 import dsh_control
@@ -122,6 +123,7 @@ class Turn:
         self.pending = {}  # Monitor question id -> (typed RPC id, native method, questions)
         self.steers = {}   # outbound request id -> claimed reply
         self.live_steers = {}  # outbound request id -> claimed dispatch_steer
+        self.children = codex_children.CodexChildren(self)
         self.items = {}
         self.event_index = {}
         self.last_final_item = None
@@ -348,6 +350,7 @@ class Turn:
         self.live_steers[n] = steer
 
     def handle(self, msg):
+        self.children.observe(msg)
         if "method" not in msg:
             steer = self.live_steers.pop(msg.get("id"), None)
             if steer:
@@ -475,7 +478,7 @@ class Turn:
         self.persist(native_turn_id=self.turn)
         if not job["resume"]:
             codex_sidebar.group_unassigned(thread, self.startup, self.path.with_name("antigravity-monitor-section.lock"))
-        while not self.end or self.steers or self.live_steers:
+        while not self.end or self.steers or self.live_steers or self.children.sent:
             now = time.monotonic()
             self.flush()
             if now >= self.next_poll:
@@ -488,6 +491,7 @@ class Turn:
                 if not self.stop_deadline:
                     self.poll_reply()
                     self.poll_steer()
+                    self.children.poll()
             if self.stop_deadline and now >= self.stop_deadline:
                 return "aborted"
             if self.finish_deadline and now >= self.finish_deadline:

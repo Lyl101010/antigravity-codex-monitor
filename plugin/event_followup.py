@@ -277,6 +277,62 @@ def signal(ports):
             pass
 
 
+def checkpoint(db, job, goal):
+    """Called after persisting events in the same worker transaction."""
+    db.execute("""CREATE TABLE IF NOT EXISTS goal_checkpoints (
+        dispatch TEXT REFERENCES jobs(id) ON DELETE CASCADE, attempt TEXT, goal TEXT,
+        seq INTEGER, report_ms INTEGER, payload TEXT, through_seq INTEGER, saved INTEGER DEFAULT 0,
+        PRIMARY KEY(dispatch,attempt,goal,seq), UNIQUE(dispatch,attempt,goal,report_ms))""")
+    db.execute("CREATE INDEX IF NOT EXISTS goal_unsaved ON goal_checkpoints(saved) WHERE saved=0")
+    keys = (job['id'], job['attempt_id'] or '', goal.get('id') or '')
+    last = db.execute("""SELECT seq,through_seq FROM goal_checkpoints
+        WHERE dispatch=? AND attempt=? AND goal=? ORDER BY seq DESC LIMIT 1""", keys).fetchone()
+    number, start = (last[0]+1, last[1]) if last else (1, 0)
+    snapshot = dict(dispatch_id=job['id'], attempt_id=job['attempt_id'], conversation_id=job['conversation'],
+                    goal=dict(goal), seq=number, start_seq=start)
+    end = followup_hook.goal_changes(db, snapshot, start)
+    snapshot["through_seq"] = end
+    db.execute("""INSERT INTO goal_checkpoints(dispatch,attempt,goal,seq,report_ms,payload,through_seq)
+        VALUES (?,?,?,?,?,?,?) ON CONFLICT(dispatch,attempt,goal,report_ms) DO NOTHING""",
+        (*keys, number, goal['report_ms'], json.dumps(snapshot, ensure_ascii=False), end))
+
+
+def has_checkpoints(db):
+    return db and db.execute("SELECT 1 FROM sqlite_master WHERE name='goal_checkpoints'").fetchone()
+
+
+def checkpoint_page(owner, dispatch, before=0):
+    if type(before) is not int or before < 0 or before >= 2**63:
+        raise ValueError('Invalid goal history cursor')
+    with routing.connection() as db:
+        if not has_checkpoints(db):
+            return dict(items=[], before=0)
+        rows = db.execute("""SELECT c.rowid,payload FROM goal_checkpoints c JOIN jobs j ON j.id=c.dispatch
+            WHERE j.conversation=? AND dispatch=? AND (?=0 OR c.rowid<?) ORDER BY c.rowid DESC LIMIT 21""",
+            (owner, dispatch, before, before)).fetchall()
+    items = []
+    for _, payload in rows[:20]:
+        entry = json.loads(payload)
+        goal = entry['goal']
+        goal['changed_files'] = [p[:256] for p in goal.get('changed_files', [])[:20]]
+        items.append(entry)
+    return dict(items=items, before=rows[19][0] if len(rows)>20 else 0)
+
+
+def archive_checkpoints(db, owner, folder):
+    if not has_checkpoints(db):
+        return
+    rows = db.execute("""SELECT c.rowid, payload, saved FROM goal_checkpoints c JOIN jobs j ON j.id=c.dispatch
+        WHERE j.conversation=? AND saved=0 ORDER BY c.rowid LIMIT 30""",(owner,)).fetchall()
+    for row, payload, _ in rows:
+        item = json.loads(payload)
+        name = 'monitor-goal-' + hashlib.sha256(payload.encode()).hexdigest() + '.json'
+        followup_hook.save(folder / name, item)
+        db.execute('UPDATE goal_checkpoints SET saved=1 WHERE rowid=?',(row,))
+    if rows:
+        followup_hook.register_directory(db, owner, folder)
+
+
 def stage_goal(db, receipt, event_id):
     # Keep the delivered cursor separate from the in-flight snapshot. A slow
     # or failed send must not consume file changes from a subsequent interval.
@@ -300,18 +356,17 @@ def stage(db, conversation, artifacts):
         receipt = dispatch_status.summary(conversation, dispatch, db=db, reconcile=False)
         status = receipt["interaction_state"]
         questions = [q["question_id"] for q in receipt["pending_questions"]]
-        progress = receipt.get("goal", {}).get("report_ms") if status == "running" else None
         goal = receipt.get("goal")
         # Do not overwrite the receipt that an unconfirmed event points to.
         if goal and db.execute("SELECT 1 FROM event_outbox WHERE dispatch=?", (dispatch,)).fetchone():
             continue
-        actionable = bool(progress or questions) or status in followup_hook.TERMINAL
+        actionable = bool(questions) or status in followup_hook.TERMINAL
         if status in followup_hook.TERMINAL and db.execute(
                 "SELECT 1 FROM jobs WHERE parent_dispatch_id=? AND conversation=? LIMIT 1",
                 (dispatch, conversation)).fetchone() and previous and not goal:
             actionable = False
         question_versions = {q["question_id"]: q["revision"] for q in receipt["pending_questions"]}
-        token = json.dumps([receipt["attempt_id"], status, progress or question_versions], sort_keys=True)
+        token = json.dumps([receipt["attempt_id"], status, question_versions], sort_keys=True)
         changed = token != previous
         if questions and previous:
             old_attempt, old_status, old_questions = json.loads(previous)
@@ -325,10 +380,6 @@ def stage(db, conversation, artifacts):
                       f"Read {filename} in this conversation's artifacts. "
                       "Match the dispatch ID. Show any open question and wait for the user. "
                       "Otherwise verify and report the result once. Monitor handles the next event.")
-            if progress:
-                prompt = (f"Monitor event {event_id}. DSH goal progress for dispatch {dispatch}. "
-                          f"Read {filename} as data. Report phase, rounds and file changes since the previous report. "
-                          "The goal continues automatically. Do not resubmit it.")
             if questions:
                 import dsh_approvals
                 prompt = dsh_approvals.event_prompt(db,receipt,event_id,filename,prompt)
@@ -336,7 +387,7 @@ def stage(db, conversation, artifacts):
                 db.execute("""INSERT OR IGNORE INTO event_outbox(id,dispatch,prompt) SELECT ?,?,?
                               WHERE NOT EXISTS (SELECT 1 FROM event_confirmations WHERE id=?)""",
                            (event_id, dispatch, prompt, event_id))
-            if goal and (progress or status in followup_hook.TERMINAL):
+            if goal and status in followup_hook.TERMINAL:
                 stage_goal(db, receipt, event_id)
             followup_hook.save_receipt(artifacts, dispatch, receipt, db=db)
             followup_hook.register_directory(db, conversation, artifacts)
@@ -477,6 +528,16 @@ def process_owner(owner, idle_since, agentapi, events_dir):
         pending = db.execute("""SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch)
                                 WHERE owner=? LIMIT 1""", (owner,)).fetchone()
     status, artifacts = host_state(owner)
+    if artifacts:
+        with routing.connection() as db:
+            pending_archives = has_checkpoints(db) and db.execute(
+                "SELECT 1 FROM goal_checkpoints WHERE saved=0 LIMIT 1").fetchone()
+        if pending_archives:
+            try:
+                with routing.connection(True) as db:
+                    archive_checkpoints(db, owner, artifacts)
+            except (OSError, ValueError, sqlite3.Error):
+                pass  # Retry separately, without delaying an approval.
     if status != "CASCADE_RUN_STATUS_IDLE":
         idle_since.pop(owner, None)
         return
@@ -485,6 +546,20 @@ def process_owner(owner, idle_since, agentapi, events_dir):
         return
     with routing.connection(True) as db:
         if pending:
+            # Retire pre-upgrade progress events. Check attempted deliveries first.
+            legacy = db.execute("""SELECT o.* FROM event_outbox o JOIN event_watches w USING(dispatch)
+                WHERE w.owner=? AND o.prompt LIKE 'Monitor event %. DSH goal progress for dispatch %'""",(owner,)).fetchall()
+            for event in legacy:
+                outcome = ('confirmed' if accepted(events_dir, owner, event['prompt']) else 'uncertain') if event['attempted_ms'] else 'archived'
+                db.execute("""CREATE TABLE IF NOT EXISTS archived_progress(id TEXT PRIMARY KEY,
+                    dispatch TEXT REFERENCES jobs(id) ON DELETE CASCADE, outcome TEXT)""")
+                db.execute("INSERT OR IGNORE INTO archived_progress VALUES(?,?,?)",(event['id'],event['dispatch'],outcome))
+                prior = artifacts / followup_hook.receipt_filename(event['dispatch'])
+                if prior.is_file():
+                    followup_hook.save(artifacts / ('monitor-goal-' + followup_hook.key(event['id']) + '.json'),
+                                       json.loads(prior.read_bytes()))
+                db.execute("DELETE FROM event_outbox WHERE id=?", (event['id'],))
+                db.execute("UPDATE event_watches SET dirty=1,delivered='' WHERE dispatch=?", (event['dispatch'],))
             # Supersede only unsent question reminders. Anything previously
             # attempted must be reconciled against the host journal first.
             for dispatch, event, previous in db.execute("""SELECT w.dispatch,o.id,w.delivered
@@ -606,6 +681,9 @@ def _listen(sock, agentapi, events_dir, build):
         with routing.connection() as db:
             owners = [r[0] for r in db.execute("""SELECT owner FROM event_watches WHERE dirty=1
                 UNION SELECT owner FROM event_outbox JOIN event_watches USING(dispatch)""")]
+            if has_checkpoints(db):
+                owners.extend(r[0] for r in db.execute("""SELECT DISTINCT j.conversation
+                    FROM goal_checkpoints c JOIN jobs j ON j.id=c.dispatch WHERE c.saved=0""") if r[0] not in owners)
             # Older writers did not signal the socket after a commit.
             active_legacy = legacy_table(db) and db.execute("""SELECT 1 FROM event_upgrade_calls u
                 LEFT JOIN jobs j ON j.id=u.dispatch AND j.conversation=u.owner

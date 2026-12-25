@@ -7,6 +7,10 @@ import re
 from urllib.parse import quote
 
 import routing
+import dispatch_children
+import hashlib
+import sqlite3
+import time
 import dsh_approvals
 from interaction_io import answer_values
 
@@ -46,14 +50,16 @@ class QuestionBridge:
             if (request.get('attempt_id')!=attempt or request.get('session_id')!=session
                     or not request.get('call_id')):
                 continue
+            blocked=False
             try:
                 plan=dsh_approvals.prepare_file(self.job,request)
-            except (OSError,KeyError,ValueError,TypeError):
+            except (OSError,KeyError,ValueError,TypeError,MemoryError,OverflowError):
+                blocked=True
                 plan=None
             if plan:
                 self.prepared[token]=plan
             tmp=response.with_suffix('.tmp')
-            tmp.write_text(json.dumps(dict(attempt_id=attempt,session_id=session,call_id=request['call_id'],
+            tmp.write_text(json.dumps(dict(attempt_id=attempt,session_id=session,call_id=request['call_id'],blocked=blocked,
                 action=dsh_approvals.report_writer.describe_file(plan) if plan else None)),encoding='utf8')
             os.replace(tmp,response)
 
@@ -72,10 +78,14 @@ class QuestionBridge:
                 if not valid(request):
                     continue
                 report = self.reports.pop(qid,None)
-                message = dsh_approvals.consume(qid,report,request) if report else "Target unavailable."
+                def current_request():
+                    return (read_record(self.dir / f"native-{qid}.json")==result
+                            and read_record(self.dir / f"execute-{qid}.json")==request)
+                message = (dsh_approvals.consume(qid,report,request,current_request=current_request)
+                           if report else "Target unavailable.")
                 tmp = self.dir / f"report-{qid}.tmp"
                 value=None
-                if report and message.startswith("Verified file operation: "):
+                if report and message.startswith("Verified file operation: ") and report.get('operation')!='delete':
                     value=dict(path=str(Path(report['directory'])/report['filename']),
                                before=report['before'],after=report['text'])
                     if report['tool']=='write':
@@ -169,11 +179,61 @@ class SteerBridge:
         self.dir = Path(directory)
         self.job = job
         self.pending = {}
+        self.child_pending = {}
+        self.branch_stamps = {}
+
+    def children(self, session, attempt, exiting):
+        # Catalog events can arrive in either filesystem order. Insert parents
+        # first and retry unavailable branches independently on the next poll.
+        updates = {}
+        for path in self.dir.glob("branch-*.json"):
+            try:
+                stamp = path.stat().st_mtime_ns
+                if not exiting and self.branch_stamps.get(path) == stamp:
+                    continue
+                branch = read_record(path)
+                if branch.get("root") == session and branch.get("attempt") == attempt:
+                    updates[branch["sid"]] = (path, stamp, branch)
+            except (KeyError, TypeError, OSError):
+                continue
+        for _ in range(len(updates)):
+            ready = [sid for sid, (_, _, b) in updates.items() if b.get("parent") not in updates]
+            if not ready:
+                break
+            for sid in ready:
+                path, stamp, branch = updates.pop(sid)
+                try:
+                    if dispatch_children.record(self.job, session, branch):
+                        self.branch_stamps[path] = stamp
+                except (KeyError, TypeError, ValueError, OSError, sqlite3.Error):
+                    continue
+        for key, (prompt, deadline) in list(self.child_pending.items()):
+            ack = read_record(self.dir / f"child-out-{key}.json")
+            if (all(ack.get(k) == prompt[k] for k in ("id","attempt","root","sid","token","mode"))
+                    and ack.get("state") in ("accepted","failed","unknown")
+                    and (ack["state"] != "accepted" or routing.is_identity(ack.get("native")))):
+                dispatch_children.ack(prompt, ack["state"], native=ack.get("native",""), reason=ack.get("reason",""))
+            elif exiting or time.monotonic() >= deadline:
+                dispatch_children.ack(prompt, "unknown")
+            else:
+                continue
+            del self.child_pending[key]
+        if not exiting and self.branch_stamps:
+            while len(self.child_pending) < 4:
+                prompt = dispatch_children.claim(self.job)
+                if not prompt:
+                    break
+                key = hashlib.sha256(prompt["id"].encode()).hexdigest()
+                self.child_pending[key] = (prompt, time.monotonic() + 20)
+                tmp = self.dir / f"child-in-{key}.tmp"
+                tmp.write_text(json.dumps(prompt), encoding="utf-8")
+                os.replace(tmp, tmp.with_suffix(".json"))
 
     def poll(self, session, trace, *, exiting=False):
         attempt = self.job.get("attempt_id")
         if not attempt or not session:
             return False
+        self.children(session, attempt, exiting)
         changed = False
         for steer_id in list(self.pending):
             steer = self.pending[steer_id]

@@ -90,7 +90,7 @@ def plan(owner="", cwd="", stats=None, *, include_manual=True, roots=None):
                                                 keys=owner_keys if chat == owner else keys)
             resolved = frozenset(ws.physical_path(p) for p in paths)
             if any(not p.is_dir() or ws.scratch_session(p, scratch) or
-                   p.is_relative_to(scratch / "worktrees") for p in resolved):
+                   ws.checkout_parent(p) for p in resolved):
                 return frozenset()
             return resolved
         except (OSError, RuntimeError, ValueError):

@@ -1,0 +1,200 @@
+"""Child isolation, rejection, recovery, host projection and panel regressions."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from test_audit_panel import PAGE, chromium, exercise_panel
+
+PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
+sys.path.insert(0, str(PLUGIN))
+import dispatch_children as children
+import dsh_bridge
+import dsh_receipts
+import routing
+
+
+class ChildRecords(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        env = patch.dict(os.environ,CODEX_HOME=str(self.root), DSH_HOME=str(self.root/"dsh"))
+        env.start()
+        self.addCleanup(env.stop)
+        self.job = dict(id="first",attempt_id="one",conversation="chat")
+        with routing.connection(True) as db:
+            db.execute("""INSERT INTO jobs(id,conversation,executor,prompt,cwd,mode,effort,resume,status,
+                created,started,updated,attempt_id,native_session_id) VALUES('first','chat','dsh','test',?,
+                'read-only','low','','running',1,1,1,'one','root')""", (str(self.root),))
+        self.branch = dict(sid="a",parent="root",created=5,name="same",state="running",activity=3,
+            token="live-A",turn="2",mode="continuable",messages=[dict(mid="m",role="task",body="task-a",stamp=1)])
+        self.args = dict(sid="a",attempt="one",token="live-A",request="r1",mode="steer",message="to A")
+
+    def test_history_retention_and_cleanup(self):
+        add = lambda **kw:children.record(self.job,"root",dict(self.branch,**kw))
+        self.assertFalse(add(parent="ghost"))
+        self.assertTrue(add())
+        self.assertTrue(add())
+        self.assertFalse(add(created=8))
+        self.assertTrue(add(sid="b",parent="a",messages=[dict(mid=str(i),role="assistant",body=str(i),stamp=i)
+            for i in range(90)]+[dict(mid="redact",role="assistant",body="password=private",stamp=100)]))
+        with self.assertRaises(ValueError):
+            children.read("different","first")
+        with self.assertRaises(ValueError):
+            children.read("chat","first",sid="b",attempt="other")
+        data = children.read("chat","first",sid="a",attempt="one")
+        self.assertEqual(len(data["messages"]),1)
+        self.assertNotIn("token",json.dumps(data))
+        self.assertEqual(data["children"][1]["parent"],"a")
+        cursor = None
+        body = []
+        while True:
+            page = children.read("chat","first",sid="b",attempt="one",before=cursor)
+            body = [i["body"] for i in page["messages"]] + body
+            if not (cursor:=page.get("before")):
+                break
+        self.assertEqual(body,[str(i) for i in range(90)]+["[redacted]"])
+        local = subprocess.check_output([sys.executable,str(PLUGIN/"dispatch_children.py"),"chat","first",
+                                         "--attempt","one","--sid","a"],encoding="utf8")
+        self.assertEqual(json.loads(local),data)
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET attempt_id='two' WHERE id='first'")
+        self.assertFalse(add())
+        self.assertNotIn("token", children.read("chat","first",panel=True)["children"][0])
+        with routing.connection(True) as db:
+            db.execute("DELETE FROM jobs WHERE id='first'")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM child_messages").fetchone()[0],0)
+
+    def test_target_scope_and_failed_receipt(self):
+        children.record(self.job,"root",self.branch)
+        submit = lambda **kw:children.send("chat","first",**{**self.args,**kw})
+        with patch.object(dsh_receipts,"confirm",side_effect=ValueError("denied")):
+            for kw in (dict(token="invalid"),dict(attempt="two"),dict(message="token=hidden"),{}):
+                with self.assertRaises(ValueError):
+                    submit(**kw)
+        self.assertIsNone(children.claim(self.job))
+        with patch.object(dsh_receipts,"confirm") as confirm:
+            self.assertEqual(submit(),submit())
+            self.assertEqual(confirm.call_count,1)
+            with self.assertRaises(ValueError):
+                submit(sid="b")
+            with self.assertRaises(ValueError):
+                submit(message="different")
+        bridge = dsh_bridge.SteerBridge(self.root,self.job)
+        (self.root/"branch-1.json").write_text(json.dumps(dict(self.branch,attempt="one",root="root")))
+        trace = {"events":[]}
+        bridge.poll("root",trace)
+        key, = bridge.child_pending
+        record = json.loads((self.root/f"child-in-{key}.json").read_text())
+        path = self.root/f"child-out-{key}.json"
+        path.write_text(json.dumps(dict(record,sid="b",state="accepted",native="ignored")))
+        bridge.poll("root",trace)
+        self.assertTrue(bridge.child_pending)
+        path.write_text(json.dumps(dict(record,state="failed",reason="subagent/delivery-unavailable")))
+        bridge.poll("root",trace)
+        self.assertFalse(bridge.child_pending)
+        self.assertFalse(trace["events"])
+        self.assertEqual(submit()["state"],"failed")
+        self.assertFalse(list(self.root.glob("steer-*.json")))
+
+    def test_lost_ack_no_replay_and_no_continuation(self):
+        children.record(self.job,"root",self.branch)
+        with patch.object(dsh_receipts,"confirm"):
+            children.send("chat","first",**self.args)
+            children.send("chat","first",**dict(self.args,request="r2",mode="followup"))
+        prompt=children.claim(self.job)
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET status='completed' WHERE id='first'")
+        children.ack(prompt,"accepted",native="late")
+        data = children.read("chat","first",sid="a",attempt="one")
+        self.assertEqual([r["state"] for r in data["receipts"]],["failed","unknown"])
+        self.assertIsNone(children.claim(self.job))
+        with routing.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0],1)
+            self.assertFalse(db.execute("SELECT * FROM dispatch_steers").fetchone())
+
+    def test_dsh_sources_and_filters(self):
+        script = r"""
+import assert from 'node:assert/strict';
+const {childMessages} = await import(process.argv[1]);
+const msg = (id,kind,senderSessionId) => ({type:'user/message',time:1,data:{id,
+  source:{kind,senderSessionId},content:[{type:'text',text:id},{type:'image',url:'ignore'}]}});
+const rows = [msg('wrong','agent-message','sibling'),msg('ignore','subagent-settled','root'),
+  msg('task','agent-message','root'),msg('task','agent-message','root'),msg('relay','agent-message','root'),
+  msg('human','user'),msg('private','schedule'),
+  {type:'assistant/message',time:3,data:{message:{id:'a',content:[{type:'thinking',text:'ignore'},{type:'text',text:'reply'}]}}}];
+assert.deepEqual(childMessages(rows,'root').map(x=>[x.role,x.body]),
+  [['task','task'],['agent','relay'],['user','human'],['assistant','reply']]);
+assert.equal(childMessages([msg('old','user')],'root')[0].role,'task');
+"""
+        subprocess.run(["node","--input-type=module","-e",script,(PLUGIN/"scripts/dsh-children.mjs").as_uri()],
+                       timeout=15,check=True)
+
+
+@unittest.skipUnless(chromium(),"requires Chromium")
+class ChildUi(unittest.TestCase):
+    def test_child_tabs_target_and_drafts(self):
+        prefix = PAGE.split("async function run(){",1)[0].replace("  const name=data.params?.name;",r"""
+  const name=data.params?.name,a=data.params?.arguments;
+  if(name==='monitor_subagents'){
+    const b=a.data;
+    if(a.action==='send'){
+      writes.push(b); receipts=[{id:b.request,sid:b.sid,attempt:b.attempt,mode:b.mode,state:'accepted'}];
+      return reply(data.id,{receipt:receipts[0]});
+    }
+    return reply(data.id,{dispatch:'first',selected:b.sid,children:branches,
+      messages:b.sid?[{mid:b.before?'early':'latest',body:(b.before?'early ':'latest ')+b.sid,role:'task',stamp:1}]:[],
+      before:b.before?null:5,receipts:receipts.filter(r=>r.sid===b.sid)});
+  }
+""")
+        page = prefix+r"""
+const writes=[];
+let receipts=[];
+const branches=['a','b'].map(sid=>({sid,name:'<img> same '+sid,attempt:'one',root:'root',parent:'root',
+    mode:'continuable',token:'token-'+sid,state:'running',activity:1,delivery:['steer','followup'],task:'long '.repeat(60)}));
+async function run(){
+  t.child_count=2;
+  frame.src='panel.html';await until(()=>q('[data-children]'),'panel');
+  for(const lang of ['zh-CN','en'])for(const width of [320,360,480,481,780,781,1080]){
+    state.language=lang;frame.style.width=width+'px';push();
+    const btn='.branch-tabs button:last-child';
+    await until(()=>q(btn)?.textContent===(lang==='en'?'Subagents':'子代理'),'translated tab');
+    q(btn).click();
+    await until(()=>q('.branch-compose textarea'),'child editor');
+    q('[data-child="0"]').click();
+    await until(()=>q('.branch-target')?.textContent.includes('same a'),'first target');
+    const fill=(value)=>{const el=q('.branch-compose textarea');el.value=value;el.dispatchEvent(new Event('input'))};
+    fill('draft-A');
+    const split=q('.branch-split'), h=q('.branch-list').offsetHeight;
+    split.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown'}));
+    check(q('.branch-list').offsetHeight>=h,'resize');
+    q('[data-child="0"]').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown'}));
+    await until(()=>q('.branch-history')?.textContent.includes('latest b'),'keyboard child');
+    check(!q('.branch-list img')&&!q('.branch-compose textarea').value,'no markup or crossed draft');
+    q('[data-older]').click();
+    await until(()=>q('.branch-history')?.textContent.includes('early b'),'history page');
+    fill('send-B');
+    const select=q('.branch-compose select');select.value='followup';select.dispatchEvent(new Event('change'));
+    const send=q('.branch-compose button'), count=writes.length;
+    send.scrollIntoView({block:'center',behavior:'instant'});
+    const box=send.getBoundingClientRect();
+    check(box.width>0&&box.left>=0&&box.right<=width+.5&&send.contains(doc().elementFromPoint(
+        box.left+box.width/2,box.top+box.height/2)),'blocked at '+width);
+    send.click();send.click();
+    await until(()=>writes.length>count&&!q('.branch-compose textarea').value,'single send');
+    check(writes.length===count+1&&writes[count].sid==='b'&&writes[count].token==='token-b'&&
+      writes[count].mode==='followup'&&writes[count].message==='send-B','target mismatch');
+    q('[data-child="0"]').click();
+    await until(()=>q('.branch-compose textarea')?.value==='draft-A','draft restored');
+    q('.branch-tabs button').click();
+    check(q('.branch-pane').hidden,'parent restored');
+  }
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>"""
+        self.assertEqual(exercise_panel(PLUGIN/"ui/app.html",page),"passed")

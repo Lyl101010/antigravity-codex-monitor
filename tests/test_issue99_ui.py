@@ -120,6 +120,8 @@ run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.re
     writes.push(a);
     if(a.action==='grant') grants=[{id:'g1',revision:1,sid:a.sid,status:'active',scope:'session',operations:a.operations,extensions:a.extensions,
         expires:Date.now()+60000,directory:'/reports/'+'long-folder-'.repeat(60),remaining:3,max_bytes:a.max_bytes}];
+    if(a.action==='edit') grants=[{...grants[0],revision:2,id:'g2',remaining:-1,max_bytes:-1,
+        operations:a.operations,ceiling:a.ceiling}];
     if(a.action==='revoke')grants=[];
     if(a.action==='take')pending=[];
     return reply(data.id,{sessions:['session-x'],grants,pending,audit:[{stamp:Date.now(),event:'file',
@@ -178,11 +180,30 @@ async function run(){
     check(writes.at(-1).operations.join()==='create_text_report,create,edit,replace'&&
       writes.at(-1).extensions.join()==='.csv,.txt','file limits');
     check(q('#approval-content').scrollWidth<=q('#approval-content').clientWidth+1,'overflow '+width);
-    await hit(button('filter'));await until(()=>writes.at(-1).filter_grant==='g1','filter');
+    await hit(button('edit'));
+    check(q('#approval-sid').disabled&&q('#approval-scope').disabled&&q('#approval-create').checked,'edit scope');
+    await hit('#approval-unlimited-count');await hit('#approval-unlimited-size');
+    await hit('#approval-delete');
+    check(!q('#approval-deletion').hidden&&q('#approval-size').disabled&&q('#approval-count').disabled,'file permissions');
+    await hit('#approval-ceiling-picker');
+    await hit('#approval-ceiling-picker-options [data-value=danger-full-access]');
+    check(!q('#approval-full').hidden,'full access disclosure');
+    const hours=q('#approval-hours');
+    hours.value='';hours.dispatchEvent(new Event('input',{bubbles:true}));
+    check(q(button('grant')).disabled,'expiry required');
+    await hit('[data-approval=duration][data-index="48"]');
+    check(hours.value==='48','duration');
+    await hit(button('grant'));
+    await until(()=>writes.at(-1).action==='edit'&&!q('#approval-scope').disabled,'edit complete');
+    const edited=writes.at(-1);
+    check(edited.id==='g1'&&edited.revision===1&&edited.ceiling==='danger-full-access'&&edited.count==='unlimited'&&
+      edited.max_bytes==='unlimited'&&edited.hours===48&&edited.operations.includes('delete'),'revision and limits');
+    check(q('#approval-content').scrollWidth<=q('#approval-content').clientWidth+1,'edit overflow '+width);
+    await hit(button('filter'));await until(()=>writes.at(-1).filter_grant==='g2','filter');
     check(!q('#approval-content details b'),'escaped');
     await hit(button('revoke'));
     await until(()=>!q(button('revoke')),'revoked');
-    check(writes.at(-1).id==='g1'&&writes.at(-1).revision===1,'revision');
+    check(writes.at(-1).id==='g2'&&writes.at(-1).revision===2,'revision');
     await hit('#iw-close');await wait(35);
     check(!q('#inspection-dialog').open,'dialog closed');
   }

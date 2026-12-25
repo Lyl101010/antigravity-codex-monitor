@@ -144,6 +144,9 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
                   handoff_from=job["handoff_from"] if native and native != job["handoff_from"] else None,
                   model=model, model_source=source, workdir=job["workdir"] or job["cwd"] or None,
                   updated_ms=job["updated"])
+    with (nullcontext(db) if db is not None else routing.connection()) as workspace_db:
+        if workspace := routing.workspace_details(workspace_db, dispatch_id):
+            result.update(workspace=workspace, workdir=workspace["directory"])
     if native and job["executor"] == "dsh":
         import dsh_context
         turns = dsh_context.live(conversation, native, requests={job["dsh_request"]}).get("turns", [])

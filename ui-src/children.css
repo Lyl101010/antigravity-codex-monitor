@@ -1,0 +1,31 @@
+/* Child activity stays outside the parent's stream, questions and composer. */
+[data-children]{min-width:0;max-width:100%;font:13px/1.5 var(--sans);color:var(--ink)}
+[data-children]:has(.branch-pane:not([hidden])) ~ :is(.msg-row,.reply-drawer,.dsh-native){display:none}
+.branch-tabs,.branch-compose>div{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+[data-children] button,.branch-compose select{font:inherit;border:1px solid var(--border);border-radius:9px;padding:5px 11px;background:var(--surface);color:var(--ink);cursor:pointer}
+[data-children] button:disabled{opacity:.55;cursor:default}
+[data-children] :is(button,textarea,select):focus-visible,.branch-split:focus-visible{outline:2px solid var(--clay);outline-offset:-2px}
+[data-children] button[aria-pressed=true]{color:var(--clay);background:var(--clay-soft);border-color:transparent}
+.branch-pane{margin-top:10px;overflow-wrap:anywhere}
+.branch-list,.branch-history{overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.branch-list button{width:100%;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 8px;text-align:left;border:0}
+.branch-list span,.branch-list small,.branch-history small,.branch-target,.branch-receipt{color:var(--ink-2);font-size:12px}
+.branch-list small{grid-column:1/-1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.branch-split{display:grid;place-items:center;cursor:row-resize;touch-action:none;height:20px}
+.branch-split:before{content:"";width:42px;height:4px;border-radius:4px;background:var(--border)}
+.branch-split:hover:before{background:var(--ink-3)}
+.branch-target{margin:0 0 8px;user-select:text}
+.branch-history{max-height:clamp(165px,35vh,440px);border-block:1px solid var(--border);user-select:text}
+.branch-history>div{padding:8px 0}
+.branch-history p{white-space:pre-wrap;margin:3px 0 0}
+.branch-compose{padding:8px 0;color:var(--ink-2)}
+.branch-compose textarea{display:block;width:100%;box-sizing:border-box;background:var(--surface);color:var(--ink);font:inherit;padding:8px;border:1px solid var(--border);border-radius:9px;margin-bottom:8px;resize:vertical}
+.branch-compose>div{justify-content:space-between}
+.branch-compose button{background:var(--clay);border-color:transparent;color:white}
+.branch-receipt{white-space:pre-line}
+.branch-error{color:var(--crimson)}
+@media (max-width:480px){
+  .branch-tabs button,.branch-compose :is(button,select){padding:6px 8px;font-size:12px}
+  .branch-tabs button{flex:1}
+  .branch-split{height:26px}
+}

@@ -1,6 +1,8 @@
 /** Use the native /goal domain and round driver with the same CLI profile and
  * question, steer, permission and file-change bridges as ordinary dispatches. */
 import { listenApprovals, approvalPolicy, withdrawApprovals } from './dsh-approval.mjs';
+import { notifier } from './dsh-alerts.mjs';
+import { access, transaction, storeNotice } from './dsh-automation.mjs';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { readFile, realpath, unlink } from 'node:fs/promises';
@@ -73,9 +75,8 @@ async function run(ctx) {
   }
 }
 
-// A native goal/change event acknowledges this request. Goals never use
-// the ordinary automation grant or inherit its one-turn capabilities.
-function goalRecipient(proof,session,commit) {
+// Only a native goal/change event may consume this launch ticket.
+function goalRecipient(proof,session,goal) {
   if(!proof)return;
   const { DatabaseSync }=createRequire(import.meta.url)('node:sqlite');
   const db=new DatabaseSync(proof.file,{allowExtension:false});
@@ -85,16 +86,29 @@ function goalRecipient(proof,session,commit) {
   try{
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=3500; BEGIN IMMEDIATE');
     const route=JSON.parse(get('SELECT value FROM metadata WHERE key=?','route-ticket/'+token)?.value||'null');
-    const t=get("SELECT * FROM tickets WHERE token=? AND host='goal' AND instance=? AND request=? AND resume=?",
+    const t=get("SELECT * FROM tickets WHERE token=? AND host='goal' AND instance=? AND request=? AND (resume=? OR resume='')",
       token,proof.attempt,proof.request,sid);
     const before=get('SELECT * FROM sessions WHERE sid=?',sid);
-    const version=Number(get('SELECT value FROM metadata WHERE key=?','owner-version/'+sid)?.value||1);
-    if(!t || !route || !before || before.profile!==t.profile || t.expires<Date.now() ||
-       route.bound_owner!==before.owner || version!==route.bound_version || route.recipient!==t.owner ||
+    const version=before?Number(get('SELECT value FROM metadata WHERE key=?','owner-version/'+sid)?.value||1):0;
+    if(!t || !route || (before && before.profile!==t.profile) || t.expires<Date.now() ||
+       t.profile!==get("SELECT value FROM metadata WHERE key='instance'")?.value ||
+       route.bound_owner!==(before?.owner||'') || version!==route.bound_version || route.recipient!==t.owner ||
        get("SELECT 1 FROM metadata WHERE key IN ('rollback',?)",'retired/'+t.owner))
       throw Error('Expired goal ownership request. Refresh the session.');
-    if(commit){
-      if(t.owner!==before.owner){
+    const owner=t.owner;
+    let p=access(db,{sid,owner});
+    if(t.mode==='session' && (p.denied || p.stamp!==t.version || (t.grant_scope==='inherit'&&!p.allowed)))
+      throw Error('Goal notification policy changed.');
+    if(goal){
+      if(t.grant_scope==='turn' && !write('UPDATE notice_turns SET consumed=? WHERE token=? AND owner=? AND attempt=? AND request=? AND consumed IS NULL',
+          Date.now(),token,owner,proof.attempt,t.request).changes)throw Error('Expired Goal grant.');
+      if(t.mode==='session' && ['global','chat','session'].includes(t.grant_scope)){
+        const key={global:'global',chat:'chat/'+owner,session:'session/'+sid}[t.grant_scope];
+        write("INSERT INTO settings VALUES(?,'allow',1) ON CONFLICT(scope) DO UPDATE SET choice='allow',rev=rev+1 WHERE choice!='allow'",key);
+        p=access(db,{sid,owner});
+      }
+      write('INSERT OR REPLACE INTO goal_bindings VALUES(?,?,?,?,?)',sid,owner,t.request,proof.attempt,goal);
+      if(before && t.owner!==before.owner){
         write("INSERT OR IGNORE INTO metadata SELECT 'notice-route/'||id,owner FROM notices "+
           "WHERE sid=? AND owner=? AND state IN ('queued','sending')",sid,before.owner);
         write('UPDATE sessions SET owner=?,updated=? WHERE sid=?',t.owner,Date.now(),sid);
@@ -102,11 +116,12 @@ function goalRecipient(proof,session,commit) {
       }
       write('INSERT OR REPLACE INTO metadata VALUES(?,?)','owner-version/'+sid,String(route.owner_revision));
       write('INSERT INTO metadata VALUES(?,?)','owner-event/'+sid+'/'+t.request,
-        JSON.stringify({before:before.owner,owner:t.owner,version:route.owner_revision,seq:session.seq,goal:true}));
+        JSON.stringify({before:before?.owner||'',owner:t.owner,version:route.owner_revision,seq:session.seq,goal:true}));
       write('DELETE FROM tickets WHERE token=?',token);
       write('DELETE FROM metadata WHERE key=?','route-ticket/'+token);
     }
     db.exec('COMMIT');
+    return {owner,stamp:p.stamp,once:t.grant_scope==='turn'?'goal/'+t.request:''};
   }finally{db.close()}
 }
 
@@ -117,7 +132,28 @@ export async function driveGoal(ctx, agent, cfg, objective, emit) {
   const stops = [];
   try {
     goalRecipient(cfg.ownerTicket,session,false);
-    let accepted=false;
+    let accepted=false, authority, run;
+    if(cfg.ownerTicket?.enabled){
+      if(session.header.parentSession || session.header.origin==='subagent' || session.header.delegationDepth>0)
+        throw Error('Only a root Goal may notify.');
+      const proof=cfg.ownerTicket;
+      const {DatabaseSync}=createRequire(import.meta.url)('node:sqlite');
+      const db=new DatabaseSync(proof.file,{allowExtension:false});
+      stops.push(()=>db.close());
+      db.exec('PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=3500');
+      const authorize=r=>{
+        if(!accepted || !r?.valid || run!==r || finalPhase || goals.get(agent)?.id!==currentId ||
+           goals.get(agent)?.phase!=='active')return 'turn_ended';
+        const p=access(db,{sid:sessionId,owner:r.owner});
+        if(p.stamp!==r.stamp || p.denied || (!p.allowed&&!r.once) ||
+          !db.prepare("SELECT 1 FROM goal_bindings g WHERE g.sid=? AND g.owner=? AND g.goal=? AND g.request=? AND g.attempt=? "+
+            "AND NOT EXISTS(SELECT 1 FROM metadata WHERE key IN ('rollback',?)) "+
+            "AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.sid=g.sid AND s.owner<>g.owner)")
+            .get(sessionId,r.owner,currentId,proof.request,proof.attempt,'retired/'+r.owner))return 'permission_revoked';
+      };
+      stops.unshift(notifier(agent,{current:()=>run, authorize, diagnose:()=>{},
+        enqueue:(r,data,call)=>transaction(db,()=>authorize(r)||storeNotice(db,sessionId,r,data,call))}));
+    }
     let lastText = '',
       lastReason = '',
       currentId = '',
@@ -153,7 +189,8 @@ export async function driveGoal(ctx, agent, cfg, objective, emit) {
           // Only the subsequent resume starts the new dispatch.
           if (cfg.resume_goal && !currentId && data.operation === 'edit') return;
           if(!accepted && data.operation!=='clear'){
-            goalRecipient(cfg.ownerTicket,session,true);
+            if(!data.goal?.id || (cfg.resume_goal && data.goal.id!==cfg.resume_goal))throw Error('Wrong native Goal');
+            authority=goalRecipient(cfg.ownerTicket,session,data.goal.id);
             accepted=true;
           }
           if (data.operation === 'clear') report(undefined, 'cleared');
@@ -163,8 +200,14 @@ export async function driveGoal(ctx, agent, cfg, objective, emit) {
           data.source?.kind === 'goal' &&
           data.source.goalId === currentId
         ) {
+          if(authority && accepted && !finalPhase){
+            if(run)run.valid=false;
+            run={...authority,valid:true,msg:[cfg.ownerTicket.attempt,currentId,data.source.round,data.id]};
+          }
           rounds = data.source.round;
           report(goals.get(agent));
+        } else if (type === 'user/message' && ['user','goal','schedule','agent-message'].includes(data.source?.kind)) {
+          if(run)run.valid=false;
         } else if (type === 'assistant/message') {
           const message = textOf(data.message.content);
           if (message) {
@@ -179,7 +222,7 @@ export async function driveGoal(ctx, agent, cfg, objective, emit) {
             } catch {
               input = {};
             }
-          emit('tool_call', { callId: data.callId, tool: data.name, input });
+          emit('tool_call', { callId: data.callId, tool: data.name, input:data.name==='notify_commander'?{}:input });
         } else if (type === 'tool/result') {
           const m = data.message;
           emit('tool_result', {
@@ -188,6 +231,7 @@ export async function driveGoal(ctx, agent, cfg, objective, emit) {
             result: textOf(m.content).slice(0, 32768),
           });
         } else if (type === 'turn/end') {
+          if(run)run.valid=false;
           lastReason = data.reason.kind;
           if (lastReason === 'completed') failure = undefined;
           emit('status', { phase: 'turn_end', reason: data.reason });

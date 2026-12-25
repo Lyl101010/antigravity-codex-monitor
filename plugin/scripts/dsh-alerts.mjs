@@ -1,15 +1,17 @@
-// An agent-local capability. Neither the recipient nor the scope is model input.
+// The default recipient is fixed. Explicit destinations require a verified project and inbox.
 const output = {schema:{type:'string'}, render:(_,text)=>[{type:'text',text}]};
 const parameters = {
   type:'object', additionalProperties:false, required:['message'],
   properties:{
     message:{type:'string', minLength:1, description:'Plain text. First 4000 Unicode characters previewed. Longer reports kept in full.'},
+    target:{type:'string',description:'Optional full Antigravity chat ID in the same enabled project. Defaults to the owner.'},
     dedupe_key:{type:'string', maxLength:96, pattern:'^[a-zA-Z0-9_.:-]{1,96}$'},
     delivery:{type:'string', enum:['record','wake']},
   },
 };
 const explanations = {
   invalid_object:'Pass one object, e.g. {"message":"Report text"}.',
+  invalid_target:'Use the full ID of an eligible chat in this project. Check project access and inbox settings.',
   invalid_message:'message must be a string.',
   empty_message:'message is blank. Submit non-empty text.',
   sensitive_content:'Remove credentials, sensitive links and control characters. Report only the conclusion.',
@@ -28,9 +30,10 @@ function validate(data){
   if (!data || typeof data!=='object' || Array.isArray(data)) return ['invalid_object'];
   for (const key of Object.keys(data)) if (!Object.hasOwn(parameters.properties,key)) {
     const field=/^[a-zA-Z_][\w-]{0,31}$/.test(key)&&!sensitive.test(key) ? ' '+key : '';
-    return ['unknown_parameter','Remove unknown field'+field+'. Use only message, optional dedupe_key and delivery ("wake" or "record").'+
+    return ['unknown_parameter','Remove unknown field'+field+'. Use only message, optional target, dedupe_key and delivery ("wake" or "record").'+
       (key==='severity'?' Describe urgency in message.':'')];
   }
+  if (Object.hasOwn(data,'target') && (typeof data.target!=='string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(data.target))) return ['invalid_target'];
   if (typeof data.message!=='string') return ['invalid_message'];
   if (sensitive.test(data.message)) return ['sensitive_content'];
   if (!data.message.trim()) return ['empty_message'];
@@ -42,7 +45,7 @@ export function notifier(agent, {current, authorize, enqueue, diagnose}) {
   const tools=agent.ctx.get('tools');
   const definition={
     name:'notify_commander',host:'independent',parameters,output,
-    description:'Notify the original chat. Pass an object with message (required text), optional dedupe_key (1–96 ASCII letters, digits, _ . : -) and delivery (wake by default, record for a local note). Any extra field rejects the call. Preview 4000 Unicode characters, full text retained. No secrets. Fix input errors before retrying. A queued result means pending delivery.',
+    description:'Notify the original chat or explicitly target a permitted project chat by ID. Pass an object with message (required text), optional dedupe_key (1–96 ASCII letters, digits, _ . : -) and delivery (wake by default, record for a local note). Any extra field rejects the call. Preview 4000 Unicode characters, full text retained. No secrets. Fix input errors before retrying. A queued result means pending delivery.',
     async execute(data,exec){
       const run=current();
       const reject=(code,hint)=>{

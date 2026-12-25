@@ -4,13 +4,13 @@ import { syncSelects } from './picker';
 type Pref = {policy:'normal'|'silent'; choice?:string; next_policy?:'normal'|'silent'|null;
   global_policy?:'normal'|'silent'; revision:number};
 type Policy = {stamp:string;allowed:boolean;source:string;choices:string[]};
-type Plan = {host?:string;kind?:string;reserved?:string;history?:{host:string;native:string;state:string;modified:string}[];id:string;title:string;prompt:string;rule:string;status:string;due:string;modified:string;execution?:string};
-type Automation = {policy:Policy;sessions:{sid:string;host:string;online:boolean;preset:string;tools:string;
+type Plan = {report?:boolean;report_revision?:number;converted?:boolean;host?:string;kind?:string;reserved?:string;history?:{host:string;native:string;state:string;modified:string}[];id:string;title:string;prompt:string;rule:string;status:string;due:string;modified:string;execution?:string};
+type Automation = {messaging?:{project:string;enabled:boolean;receive:boolean;revision:number;inbox:number;peers:string[];titles:Record<string,string>};policy:Policy;sessions:{sid:string;host:string;online:boolean;preset:string;tools:string;
   handoff?:{source:string;destination:string;phase:string;started:number;finished:number};
   environment?:{revision:number;directory:string;ceiling:string;preset:string;changed:number}[];
   issue?:string;pending?:string[];plans:Plan[];policy:Policy}[];failures?:{sid:string;code:string;count:number;updated:number;recovered?:number}[];
   migrations?:{id:string;state:string;host:string;minutes:number;expires:number;review?:string;targets:string[];logs:string[];revision:number;issue?:string}[];
-  notices:{id:string;length?:number;problem?:string;sid:string;state:string;body:string;created:number;repeats:number}[]};
+  notices:{id:string;target?:string;sender?:string;length?:number;problem?:string;sid:string;state:string;body:string;created:number;repeats:number}[]};
 type Caps = Pref & {events:boolean;automation?:Automation};
 export type Inspection = {preferences?:Pref};
 type Call=(action:string, id:string, revision:number, data:Record<string,unknown>)=>Promise<any>;
@@ -236,6 +236,19 @@ function automation(data:Automation){
     tr('对话与全局设置','Chat & global'),'',mode(data.policy));
   settings.dataset.allowed=String(data.policy.allowed);
   access(settings,data.policy,1);access(settings,data.policy,0);
+  const project=data.messaging;
+  if(project?.project){
+    const group=disclosure(node(c,'div','','iw-group'),'project','settings',tr('项目内通信','Project messages'),
+      project.enabled?tr('已开启','On'):tr('已关闭','Off'));
+    node(group,'p',tr('只允许同一项目的对话互发消息。派单归属和审批权保持不变。','Only chats in this project may exchange messages. Ownership and approvals stay with the original chat.'));
+    button(group,project.enabled?tr('关闭项目互发','Disable project messages'):tr('开启项目互发','Enable project messages'),
+      ()=>automate({operation:'messaging',scope:'project',enabled:!project.enabled,revision:project.revision,project:project.project}),'','project-messages');
+    button(group,project.receive?tr('本对话拒收','Mute this inbox'):tr('本对话允许接收','Unmute this inbox'),
+      ()=>automate({operation:'messaging',scope:'inbox',enabled:!project.receive,revision:project.inbox,project:project.project}),'','mute-inbox');
+    const peers=node(group,'details');
+    node(peers,'summary',tr('查看对话 ID','Find a chat ID'));
+    for(const id of project.peers)node(peers,'p',[project.titles[id],id].filter(Boolean).join(' · '));
+  }
   const quota=node(c,'p',tr('关闭通知后，定时计划仍会运行并消耗额度。','Schedules still run and use quota when notifications are off.'),'iw-info');
   icon(quota,'info');
   if(data.migrations?.length){
@@ -323,6 +336,11 @@ function automation(data:Automation){
       node(group,'p',plan.prompt);
       const modify=(operation:string,fields:Record<string,string>={})=>automate({
         operation,sid:s.sid,id:plan.id,modified:plan.modified,...fields});
+      if(plan.status==='active' && !plan.converted && (plan.kind||'this_session')==='this_session' && plan.report_revision!==undefined){
+        button(group,plan.report?tr('撤销本计划报告许可','Revoke schedule reports'):tr('仅在本计划触发时允许报告','Allow reports when this schedule fires'),
+          ()=>automate({operation:'report',sid:s.sid,id:plan.id,modified:plan.modified,revision:plan.report_revision,
+            enabled:!plan.report,stamp:s.policy.stamp}),'','schedule-report');
+      }
       if(['active','paused','inactive'].includes(plan.status)){
         const active=plan.status==='active',op=active?'pause':'resume';
         button(group,active?tr('暂停','Pause'):tr('恢复','Resume'),()=>modify(op),'','schedule-'+op);
@@ -420,7 +438,7 @@ function alerts(c:HTMLElement,expanded:(string|undefined)[]){
     const symbol=a.state==='delivered'?'delivered':['queued','sending'].includes(a.state)?'clock':'info';
     const row=disclosure(list,a.id,symbol,label(a.state),stamp(a.created),a.repeats>0?'×'+(1+a.repeats):undefined);
     row.dataset.state=a.state;row.open=expanded.includes(a.id);
-    node(row,'small',a.sid);
+    node(row,'small',[a.sid,a.target && (a.sender+' → '+a.target)].filter(Boolean).join(' · '));
     if(a.problem)node(row,'p',reasons[a.problem]||a.problem);
     if(a.state==='queued')button(row,tr('取消待发','Cancel delivery'),()=>automate({operation:'cancel',id:a.id}),'','cancel-notice');
     if(!a.body)continue;

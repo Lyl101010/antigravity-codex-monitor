@@ -1924,7 +1924,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                   "/api/dispatch/continue": "continue", "/api/dispatch/native":"native", "/api/dispatch/steer": "steer",
                   "/api/dispatch/question/reply": "question_reply", "/api/dispatch/compact": "compact",
                   "/api/update/install": "update", "/api/update/cli": "update", "/api/update/dismiss": "update"}.get(self.path)
-        reply_action = action in ("continue", "question_reply", "steer", "native")
+        if self.path == "/api/dispatch/subagents":
+            action = "subagents"
+        reply_action = action in ("continue", "question_reply", "steer", "native", "subagents")
         if not action:
             self.send_error(404)
             return
@@ -1989,6 +1991,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         effort=data.get("effort"), codex_speed=data.get("codex_speed"), codex_model=data.get("codex_model"),
                         dsh_model=data.get("dsh_model"), dsh_allow_subagents=data.get("dsh_allow_subagents"))
                 result = {"dispatch_receipt": receipt, "requested": True}
+            elif action == "subagents":
+                import dispatch_children
+                owner = routing.session_routes.web_owner(data)
+                result = dispatch_children.panel(owner, data.get("dispatch_id"), data.get("action"), data.get("data", {}))
             elif action == "steer":
                 target = routing.identity(data.get("dispatch_id"))
                 with routing.connection() as db:
@@ -2024,6 +2030,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.update_json(dict(ok=not status.get("runtime_error"), pid=os.getpid(), **status,
                                   listener=event_followup.listener_status()))
             return
+        if url.path == "/api/goal":
+            import event_followup
+            params = parse_qs(url.query)
+            try:
+                self.update_json(event_followup.checkpoint_page(params['conversation_id'][0],
+                    params['dispatch_id'][0], int(params.get('before', ['0'])[0])))
+            except (KeyError, ValueError):
+                self.send_error(400)
+            return
         if url.path == "/api/update":
             query = parse_qs(url.query)
             self.update_json(updates.update_result(cli_updates.check, query.get('manual') == ['1'],
@@ -2053,7 +2068,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 selected = opts.get("conversation_id", [None])[0]
                 language = preferred_language()
                 preview = get("preview") == "1"
-                fp = hashlib.sha256(json.dumps([language, query, sid, did, selected, preview, compute_fingerprint(sid, did)]).encode()).hexdigest()
+                fp = hashlib.sha256(json.dumps([language, query, sid, did, selected, preview, routing.session_routes.title_stamp(), compute_fingerprint(sid, did)]).encode()).hexdigest()
                 if fp == get("last_fingerprint"):
                     data = {"language": language, "changed": False, "fingerprint": fp, "server_time_ms": routing.now_ms()}
                 else:
@@ -2070,6 +2085,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         add_conversation_tasks(data, selected, 25, sid, did, preview_history=preview)
                     data.update(language=language, changed=True, fingerprint=fp, history_query=query, conversation_id=selected)
                     data["chat_tokens"] = routing.session_routes.web_chats(data)
+                    data["chat_titles"] = routing.session_routes.chat_titles(data)
                     data["supports_history_previews"] = True
                     if preview and not did:
                         history_previews(data, sid)

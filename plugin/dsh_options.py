@@ -352,7 +352,7 @@ def source_projects(owner, cwd, source, *, folders=None, keys=None):
     _, root, _, git = _resolve_repo_identity(str(path))
     if git:
         return (Path(root),)
-    if path.is_relative_to(scratch / "worktrees") or not path.is_dir():
+    if ws.checkout_parent(path) or not path.is_dir():
         return (path,)
 
     # A nested host folder owns its children independently of any outer one.
