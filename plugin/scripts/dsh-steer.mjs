@@ -69,8 +69,11 @@ export function watchSteer(ctx,dir,attempt,rootAgent,rpcId) {
       const files = await readdir(dir);
       for (const name of files.filter(n=>/^child-in-[a-f0-9]{64}\.json$/.test(n))) {
         const input = join(dir,name);
-        const rec = JSON.parse(await readFile(input,'utf8'));
-        if (!rootAgent || rec.attempt !== attempt || rec.root !== rootAgent.id || !rec.id ||
+        let rec;
+        try { rec = JSON.parse(await readFile(input,'utf8')); }
+        catch { continue; }
+        if (!rootAgent || rec?.attempt !== attempt || rec.root !== rootAgent.id || typeof rec.id !== 'string' ||
+            typeof rec.message !== 'string' || !rec.message.trim() ||
             name !== 'child-in-'+createHash('sha256').update(rec.id).digest('hex')+'.json') continue;
         if (!receipts.has(rec.id)) receipts.set(rec.id,children.deliver(rec).catch(()=>({state:'unknown'})));
         const {id,attempt:batch,root,sid,token,mode} = rec;

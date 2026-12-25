@@ -167,7 +167,6 @@ class QuestionBridge:
 def steer_key(value):
     # Keep legacy lowercase filenames. Mixed case and very long IDs need a
     # disjoint namespace on case-insensitive volumes.
-    import hashlib
     escaped = quote(value, safe="")
     if value != value.lower() or len(escaped) > 145:
         return "_" + hashlib.sha256(value.encode()).hexdigest()
@@ -192,7 +191,8 @@ class SteerBridge:
                 if not exiting and self.branch_stamps.get(path) == stamp:
                     continue
                 branch = read_record(path)
-                if branch.get("root") == session and branch.get("attempt") == attempt:
+                if (branch.get("root") == session and branch.get("attempt") == attempt
+                        and routing.is_identity(branch.get("sid")) and routing.is_identity(branch.get("parent"))):
                     updates[branch["sid"]] = (path, stamp, branch)
             except (KeyError, TypeError, OSError):
                 continue
@@ -205,12 +205,13 @@ class SteerBridge:
                 try:
                     if dispatch_children.record(self.job, session, branch):
                         self.branch_stamps[path] = stamp
-                except (KeyError, TypeError, ValueError, OSError, sqlite3.Error):
+                except (KeyError, TypeError, ValueError, OverflowError, OSError, sqlite3.Error):
                     continue
         for key, (prompt, deadline) in list(self.child_pending.items()):
             ack = read_record(self.dir / f"child-out-{key}.json")
             if (all(ack.get(k) == prompt[k] for k in ("id","attempt","root","sid","token","mode"))
                     and ack.get("state") in ("accepted","failed","unknown")
+                    and isinstance(ack.get("reason",""),str) and isinstance(ack.get("native",""),str)
                     and (ack["state"] != "accepted" or routing.is_identity(ack.get("native")))):
                 dispatch_children.ack(prompt, ack["state"], native=ack.get("native",""), reason=ack.get("reason",""))
             elif exiting or time.monotonic() >= deadline:
@@ -224,6 +225,7 @@ class SteerBridge:
                 if not prompt:
                     break
                 key = hashlib.sha256(prompt["id"].encode()).hexdigest()
+                prompt["expires"] = routing.now_ms() + 20000
                 self.child_pending[key] = (prompt, time.monotonic() + 20)
                 tmp = self.dir / f"child-in-{key}.tmp"
                 tmp.write_text(json.dumps(prompt), encoding="utf-8")

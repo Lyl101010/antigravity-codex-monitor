@@ -67,12 +67,15 @@ def _bound(job, attempt, root):
 def _writable(db, job, row):
     if not row["token"] or row["mode"] not in ("continuable", "app-server") or not _bound(job, row["attempt"], row["root"]):
         return False
-    if job["executor"] == "dsh":
-        import dsh_automation
-        with dsh_automation.ledger() as ledger:
-            owner, version = routing.session_routes.current(db, "dsh", row["root"], ledger)
-    else:
-        owner, version = routing.session_routes.current(db, "codex", row["root"])
+    try:
+        if job["executor"] == "dsh":
+            import dsh_automation
+            with dsh_automation.ledger() as ledger:
+                owner, version = routing.session_routes.current(db, "dsh", row["root"], ledger)
+        else:
+            owner, version = routing.session_routes.current(db, "codex", row["root"])
+    except (ValueError, OSError, sqlite3.Error):
+        return False
     return ((not owner or owner == job["conversation"])
             and version == json.loads(job["trace"]).get("owner_revision", version))
 
@@ -121,6 +124,32 @@ def _receipt(row):
     return {k: row[k] for k in ("id", "attempt", "sid", "mode", "state", "native", "reason", "stamp")}
 
 
+def native_history(conversation, dispatch):
+    """Cold DSH verification for older dispatches or an interrupted projection."""
+    import dsh_native
+
+    def binding(db):
+        job = _owner(db, conversation, dispatch)
+        trace = json.loads(job["trace"])
+        root = job["native_session_id"]
+        anchor = trace.get("dsh_request", "")
+        if (job["executor"] != "dsh" or not root or not job["ended_ms"] or not job["attempt_id"]
+                or job["status"] not in ("completed", "failed", "aborted")
+                or not re.fullmatch(r"monitor-[a-f0-9]{32}", anchor) or not trace.get("prompt_received")):
+            raise ValueError("No verified DSH dispatch anchor. Use the local child history.")
+        return root, anchor, job["ended_ms"], job["attempt_id"]
+
+    with routing.connection() as db:
+        expected = binding(db)
+    root, anchor, end, attempt = expected
+    result = dsh_native.query("read", session=root, childRequest=anchor, until=end)
+    with routing.connection() as db:
+        if (binding(db) != expected or result.get("session_id") != root or result.get("childRequest") != anchor
+                or not isinstance(result.get("branches"), list)):
+            raise ValueError("Child history changed or unavailable.")
+    return {"dispatch":dispatch, "attempt":attempt, "root":root, "children":result["branches"]}
+
+
 def read(conversation, dispatch, *, sid="", attempt="", before=None, panel=False):
     if before is not None and (type(before) is not int or before <= 0 or before >= 2**63):
         raise ValueError("Invalid history position.")
@@ -167,6 +196,7 @@ def send(conversation, dispatch, *, sid, attempt, token, request, message, mode)
     for value in (sid, attempt, token, request):
         routing.identity(value)
     if (not isinstance(message, str) or not message.strip() or len(message) > 4000 or _SECRET.search(message)
+            or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]",message)
             or mode not in ("steer", "followup")):
         raise ValueError("Check delivery, message length (1–4,000) and sensitive content.")
 
@@ -194,10 +224,10 @@ def send(conversation, dispatch, *, sid, attempt, token, request, message, mode)
     # Panel visibility, a parent chat handle, or an LLM-supplied origin is not
     # proof that a local human authorized a user prompt for this child.
     if active_language() == "en":
-        prompt = f"Send to this subagent?\n{dispatch}\n{sid}\n{mode}\n\n{message}"
+        prompt = f"Send to this subagent?\nConversation {conversation}\nDispatch {dispatch}\nSubagent {sid}\n{mode}\n\n{message}"
     else:
         label = "当前回合" if mode == "steer" else "排队到下一回合"
-        prompt = f"向这个子代理发送消息？\n派单 {dispatch}\n子代理 {sid}\n{label}\n\n{message}"
+        prompt = f"向这个子代理发送消息？\n对话 {conversation}\n派单 {dispatch}\n子代理 {sid}\n{label}\n\n{message}"
     dsh_receipts.confirm(prompt)
     with routing.connection(True) as db:
         replay = verify(db)
@@ -256,4 +286,12 @@ if __name__ == "__main__":
     parser.add_argument("--sid", default="")
     parser.add_argument("--attempt", default="")
     parser.add_argument("--before", type=int)
-    print(json.dumps(read(**vars(parser.parse_args())), ensure_ascii=False))
+    parser.add_argument("--native", action="store_true", help="Read the original DSH creation tree without activating it.")
+    args = vars(parser.parse_args())
+    if args.pop("native"):
+        if args["sid"] or args["attempt"] or args["before"]:
+            parser.error("--native reads an entire verified DSH dispatch.")
+        result = native_history(args["conversation"], args["dispatch"])
+    else:
+        result = read(**args)
+    print(json.dumps(result, ensure_ascii=False))

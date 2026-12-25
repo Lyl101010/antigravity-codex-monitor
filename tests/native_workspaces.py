@@ -18,8 +18,8 @@ import routing
 
 
 def task(request):
-    match = re.search(r"marker-(codex|dsh)-[123]", json.dumps(request))
-    return match.group() if match else None
+    matches = re.findall(r"marker-(?:codex|dsh)-[12345678]", json.dumps(request))
+    return matches[-1] if matches else None
 
 
 class Responses(LocalResponses):
@@ -55,7 +55,8 @@ def stream_dsh(peer, request):
     if not name or name in peer.started or not request.get("tools"):
         return "complete"
     peer.started.add(name)
-    peer.barrier.wait(75)
+    if name[-1] not in "45":
+        peer.barrier.wait(75)
     args = dict(file_path=name+".txt",content=name)
     if any(tool["name"] == "write" for tool in request["tools"]):
         return dict(tool_use=dict(name="write",id=name,input=args))
@@ -140,6 +141,64 @@ def run():
                 raise AssertionError((name,target,list(target.iterdir())))
             assert (target/(name+".txt")).read_text().strip() == name
             print("PASS",name,target.relative_to(root),row["transport_kind"],"exclusive file verified")
+
+        # Exercise a real DSH session on both sides of the location change. The
+        # only simulated user decision here is the one local confirmation.
+        old = jobs["marker-dsh-1"]
+        old_session = next(r["native_session_id"] for r in rows if r["id"] == "marker-dsh-1")
+        assert old_session
+        with patch("dsh_receipts.confirm") as confirm:
+            routing.save_workspace_mode("room","worktree",external=True,migrate="marker-dsh-1")
+            confirm.assert_called_once()
+        routing.choose("room","dsh")
+        new_job = routing.prepare("room","marker-dsh-4","Write marker-dsh-4",str(cwd),
+                                  workspace_mode="worktree",dsh_agent="standard")
+        new = Path(new_job["workspace"]["directory"])
+        assert new.is_relative_to(ws.external_root()) and new != old
+        resumed = routing.continue_dispatch("room","marker-dsh-1","marker-dsh-5","Write marker-dsh-5")
+        assert Path(resumed["workspace"]["directory"]) == old
+        until = time.monotonic()+65
+        while time.monotonic() < until:
+            with routing.connection() as db:
+                latest = db.execute("SELECT * FROM jobs WHERE id IN ('marker-dsh-4','marker-dsh-5')").fetchall()
+                for row in latest:
+                    assert row["status"] in ("running","completed"), str(routing.job_trace(db,row))[-700:]
+                if len(latest) == 2 and all(row["status"] == "completed" for row in latest):
+                    assert next(r["native_session_id"] for r in latest if r["id"]=="marker-dsh-5") == old_session
+                    break
+            time.sleep(.25)
+        else:
+            raise TimeoutError("external worktree")
+        for path, final in ((old,"5"),(new,"4")):
+            assert {item.name for item in path.glob("marker-*")} == {"marker-dsh-1.txt",f"marker-dsh-{final}.txt"}
+        print("PASS verified dirty checkout copied, existing DSH session and new dispatch wrote to distinct trees")
+
+        routing.save_workspace_mode("room","auto")
+        dsh.barrier = codex.barrier = threading.Barrier(3)
+        shared = []
+        for n, executor in enumerate(("codex","dsh","dsh"),6):
+            name = f"marker-{executor}-{n}"
+            routing.choose("room",executor)
+            result = routing.prepare("room",name,"Write "+name,str(cwd),workspace_mode="in-place",
+                                     dsh_agent="standard" if executor=="dsh" else None)
+            info = result["workspace"]
+            assert Path(info["directory"]) == cwd and set(info["shared_with"]) == set(shared), info
+            shared.append(name)
+        until = time.monotonic()+100
+        while time.monotonic() < until:
+            with routing.connection() as db:
+                latest = db.execute("SELECT * FROM jobs WHERE id IN (?,?,?)",shared).fetchall()
+                for row in latest:
+                    assert row["status"] in ("running","completed"), str(routing.job_trace(db,row))[-700:]
+                if len(latest) == 3 and all(row["status"] == "completed" for row in latest):
+                    assert db.execute("SELECT count(*) FROM resource_leases").fetchone()[0] == 0
+                    break
+            time.sleep(.25)
+        else:
+            raise TimeoutError("shared worktree")
+        for name in shared:
+            assert (cwd/(name+".txt")).read_text().strip() == name
+        print("PASS three concurrent in-place workers, distinct files and lease release")
 
 
 if __name__ == "__main__":

@@ -28,6 +28,10 @@ export function transaction(db, fn) {
   try { const value=fn(); db.exec('COMMIT'); return value; }
   catch(e) { db.exec('ROLLBACK'); throw e; }
 }
+// While a Goal drives the agent only its bound native rounds can report.
+export function isolateGoal(ctx,agent){
+  return services.get(ctx)?.isolateGoal(agent) || (()=>{});
+}
 export function attachAutomation(ctx, agent, req, expected, preset) {
   const handle=services.get(ctx);
   if (!handle && req.automationToken) throw Error('Reload the Monitor bridge before enabling session access.');
@@ -104,7 +108,9 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
     }
     return next();
   },{prepend:true});
+  const goals=new WeakSet();
   function mount(agent){
+    if(goals.has(agent))return;
     const sid=agent.session.id;
     const current=attached.get(agent);
     const s=current?.preview || session(sid);
@@ -190,7 +196,7 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
       if(route){
         if(prev && prev.owner!==t.owner){
           write("INSERT OR IGNORE INTO metadata SELECT 'notice-route/'||id,owner FROM notices "+
-            "WHERE sid=? AND owner=? AND state IN ('queued','sending')",sid,prev.owner);
+            "WHERE sid=? AND owner=? AND state IN ('queued','sending','addressed','routing')",sid,prev.owner);
           write('UPDATE converted_checks SET owner=?,stamp=? WHERE sid=? AND owner=?',
             t.owner,p.stamp,sid,prev.owner);
         }
@@ -273,7 +279,13 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
       return committing?'outcome_unknown':'storage_unavailable';
     }
   }
-  const api={attach:bind,edit,sync,review,instance,peer,execute:manager.execute};
+  const api={isolateGoal(agent){
+    if(goals.has(agent) || attached.has(agent) || live.has(agent.session))throw Error('Session busy');
+    mounted.get(agent)?.();
+    mounted.delete(agent);
+    goals.add(agent);
+    return ()=>{goals.delete(agent);if(!closed)mount(agent)};
+  },attach:bind,edit,sync,review,instance,peer,execute:manager.execute};
   services.set(ctx,api);
   ctx.on('tools/execute',async(exec,next)=>{
     if(!exec.name?.startsWith('schedule_'))return next();
@@ -473,6 +485,10 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
   }
   admitWith('agent/pre-step',async(step,next)=>{
     const a=step.agent, sid=a.session.id;
+    if(goals.has(a)){
+      if(step.messages?.some(m=>m.source?.kind==='schedule' && m.id))return {kind:'reject'};
+      return next();
+    }
     const pending=attached.get(a);
     if(pending?.accept && !pending.committed){
       if(!step.messages?.some(m=>m.source?.kind==='user' && m.source.rpcId===pending.request))

@@ -185,7 +185,8 @@ class ParallelWrites(unittest.TestCase):
         self.assertFalse(routing.context_state("room")["workspace_location"]["enabled"])
         with patch("dsh_receipts.confirm"):
             routing.save_workspace_mode("room", "auto", external=True, migrate="old")
-        self.send("fresh","codex","worktree")
+        (self.repo/"hello.txt").write_text("other pending source edit")
+        self.send("fresh","codex","worktree",cwd="")
         new = self.activate("fresh")
         self.assertNotEqual(new, old)
         for directory in (new,old):
@@ -193,6 +194,33 @@ class ParallelWrites(unittest.TestCase):
             self.assertEqual((directory/"new").read_text(),"new")
         self.assertEqual(ws.git(old,"show",":hello.txt").stdout,b"staged and changed")
         self.assertEqual(json.loads(self.job("old")["trace"])["workdir"],str(old))
+
+    def test_snapshot_rejects_late_uncoordinated_writer(self):
+        self.send("snapshot","dsh","worktree")
+        frozen = self.plan("snapshot")
+        with routing.connection(True) as db:
+            db.execute("""INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,
+                     executor,status,created,updated,started,attempt_id,trace)
+                     VALUES('old','room','legacy',?,'write','low','','codex','running',1,1,1,'legacy',?)""",
+                     (str(self.repo), json.dumps(dict(workdir=str(self.repo)))))
+        with self.assertRaises(routing.ResourceConflictError) as blocked, routing.connection(True) as db:
+            routing.claim_job_resources(db,self.job("snapshot"),frozen)
+        self.assertEqual(blocked.exception.conflicts[0]["reason"],"unverified_snapshot")
+        self.assertFalse(frozen.target.exists())
+
+    def test_active_writer_rejects_empty_and_sparse_snapshots(self):
+        empty = self.root/"empty"
+        empty.mkdir()
+        ws.git(empty,"init","-q")
+        self.send("empty","codex","in-place",cwd=empty)
+        with self.assertRaises(ValueError):
+            self.send("new-empty","dsh","worktree",cwd=empty)
+        self.assertIsNone(self.job("new-empty"))
+        ws.git(self.repo,"sparse-checkout","init","--cone")
+        self.send("sparse","dsh","in-place")
+        with self.assertRaises(ValueError):
+            self.send("new-sparse","codex","worktree")
+        self.assertIsNone(self.job("new-sparse"))
 
     def test_fixed_exception_requires_local_confirmation_once(self):
         routing.save_workspace_mode("room","worktree")

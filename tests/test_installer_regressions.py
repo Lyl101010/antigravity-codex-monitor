@@ -31,6 +31,63 @@ class InstallerRegressions(unittest.TestCase):
         self.addCleanup(env.stop)
         self.args = argparse.Namespace(target_dir=self.target, python=None, force=True, update_from=None)
 
+    def test_personal_rules_last_change_and_deletion_win(self):
+        local = self.target / "rules/AGENTS.local.md"
+        local.parent.mkdir()
+        local.write_bytes(b"")
+        updated = "\ufeff---\r\ntrigger: always_on\r\n---\r\n只在点名时".encode()
+        verify = install.validate_runtime
+        def modify(staged):
+            verify(staged)
+            if staged == install.ROOT / "plugin":
+                return
+            self.assertFalse((staged / "rules/AGENTS.local.md").exists())
+            local.write_bytes(updated)
+        def remove(staged):
+            verify(staged)
+            if staged != install.ROOT / "plugin":
+                local.unlink()
+        info = {"python": {"path": sys.executable}, "standalone_skill_conflict": False}
+        with patch.object(install, "doctor", return_value=info):
+            with patch.object(install, "validate_runtime", side_effect=modify):
+                install.install(self.args)
+            self.assertEqual(local.read_bytes(), updated)
+            with patch.object(install, "validate_runtime", side_effect=remove):
+                install.install(self.args)
+            self.assertFalse(local.exists())
+
+    def test_locked_personal_rules_ignore_inventory_and_incoming_file(self):
+        local = self.target / "rules/AGENTS.local.md"
+        local.parent.mkdir()
+        local.write_bytes(b"")
+        (self.target / install.PACKAGE_FILES).write_text(json.dumps(["rules/AGENTS.local.md"]))
+        stage = self.base / "candidate"
+        (stage / "rules").mkdir(parents=True)
+        (stage / "rules/AGENTS.md").write_text("current")
+        (stage / "rules/AGENTS.local.md").write_text("foreign")
+        install.replace_locked_install(stage, self.target)
+        self.assertEqual(local.read_bytes(), b"")
+        self.assertEqual((local.parent / "AGENTS.md").read_text(), "current")
+        local.unlink()
+        local.mkdir()
+        with self.assertRaises(ValueError):
+            install.install_recovery.personal_rule(self.target)
+
+    def test_personal_rules_never_follow_links(self):
+        local = self.target / "rules/AGENTS.local.md"
+        local.parent.mkdir()
+        try:
+            local.symlink_to(self.manifest)
+        except OSError:
+            self.skipTest("symbolic links unavailable")
+        with self.assertRaises(ValueError):
+            install.install_recovery.personal_rule(self.target)
+        local.unlink()
+        local.parent.rmdir()
+        local.parent.symlink_to(self.history, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            install.install_recovery.personal_rule(self.target)
+
     def test_upgrade_configures_only_monitor_sidecar_and_preserves_explicit_choices(self):
         target = self.base / "config/plugins" / install.PLUGIN_NAME
         target.mkdir(parents=True)

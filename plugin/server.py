@@ -429,8 +429,12 @@ def reply_to_monitor_question(
     meta=APP_ONLY_META,
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
 )
-def monitor_subagents(conversation_id: str, dispatch_id: str, action: Literal["read", "send"],
-                      data: dict | None = None) -> CallToolResult:
+def monitor_subagents(
+    conversation_id: Annotated[str, Field(description="Owning chat ID.")],
+    dispatch_id: Annotated[str, Field(description="Parent dispatch ID.")],
+    action: Annotated[Literal["read", "send"], Field(description="Read a page or send a locally confirmed prompt.")],
+    data: Annotated[dict | None, Field(description="Child identity, attempt and page or prompt parameters.")] = None,
+) -> CallToolResult:
     import dispatch_children
     try:
         result = dispatch_children.panel(conversation_id, dispatch_id, action, data or {})
@@ -440,11 +444,18 @@ def monitor_subagents(conversation_id: str, dispatch_id: str, action: Literal["r
                               structuredContent={"error": str(exc)}, isError=True)
 
 
-@mcp.tool(name="notify_conversation", title="发送项目消息 / Message a project chat",
+@mcp.tool(meta={"ui":{"visibility":["model","app"]}}, name="notify_conversation", title="发送项目消息 / Message a project chat",
+          annotations={"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False,"openWorldHint":True},
           description="Send one message to an explicit chat ID in this App project with local consent. "
           "Use only on user request. Never auto-reply. Omit proof, which the host supplies.")
-def notify_conversation(target: str, message: str, delivery: Literal["wake","record"]="wake",
-                        dedupe_key: str="", related: str="", proof: str="") -> CallToolResult:
+def notify_conversation(
+    target: Annotated[str, Field(description="Full destination chat ID in this project.")],
+    message: Annotated[str, Field(description="Non-empty plain text without secrets.")],
+    delivery: Annotated[Literal["wake","record"], Field(description="Wake the target or record locally.")] = "wake",
+    dedupe_key: Annotated[str, Field(description="Optional ASCII grouping key.")] = "",
+    related: Annotated[str, Field(description="Optional ID of a message from the destination.")] = "",
+    proof: Annotated[str, Field(description="Reserved for the host hook. Omit this field.")] = "",
+) -> CallToolResult:
     import dsh_notices
     from codex_paths import monitor_connection
     def send():
@@ -992,8 +1003,14 @@ def copy_dsh_project_memory(
                                                        bundle=bundle, local_files=local_files))
 
 
-@mcp.tool(name="monitor_goal_history", title="Goal 进度 / Goal history", meta=APP_ONLY_META)
-def monitor_goal_history(conversation_id: str, dispatch_id: str, before: int = 0) -> CallToolResult:
+@mcp.tool(description="Read a page of silent Goal checkpoints for this dispatch.",
+          annotations={"readOnlyHint":True,"destructiveHint":False,"idempotentHint":True,"openWorldHint":False},
+          name="monitor_goal_history", title="Goal 进度 / Goal history", meta=APP_ONLY_META)
+def monitor_goal_history(
+    conversation_id: Annotated[str, Field(description="Owning chat ID.")],
+    dispatch_id: Annotated[str, Field(description="Goal dispatch ID.")],
+    before: Annotated[int, Field(description="Previous page cursor, zero for the latest.")] = 0,
+) -> CallToolResult:
     return _dsh_result(lambda: event_followup.checkpoint_page(conversation_id, dispatch_id, before))
 
 
@@ -1400,9 +1417,9 @@ def save_global_defaults(
 def save_workspace_mode(
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
     workspace_mode: Annotated[str, Field(description="Workspace mode for this conversation: auto, worktree or in-place.")],
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
     external: Annotated[bool | None, Field(description="Change the location for future new worktrees after local confirmation.")] = None,
     migrate_dispatch_id: Annotated[str, Field(description="Copy this idle checkout into a new external worktree, preserving existing sessions.")] = "",
-    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:
     return _route_result(lambda: routing.save_workspace_mode(conversation_id, workspace_mode, external=external,
                                                              migrate=migrate_dispatch_id),

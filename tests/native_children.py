@@ -122,6 +122,7 @@ def run(host):
         diag = stack.enter_context(tempfile.TemporaryFile())
         trace = dict(events=[],workdir=str(cwd))
         state = dispatch_worker.run_dsh(job, trace, diag)
+        dispatch_worker.save(job, trace, state)
         diag.seek(0)
         snapshot = children.read("room","dispatch")
         assert state == "completed" and len(receipts) == 4, (state, snapshot, receipts, seen, str(trace)[-1400:],diag.read()[-900:])
@@ -140,6 +141,19 @@ def run(host):
                 assert receipt["sid"] == target["sid"], receipt
         print(host,trace["transport_kind"],"2 child tasks, 4 inbox receipts matched native child messages",
               [(r["sid"],r["mode"],r["native"]) for r in receipts.values()])
+        if host != "headless":
+            if host == "desktop":
+                # Verify recovery via a different host after the original process exits.
+                proc.kill()
+                proc.wait(timeout=10)
+            with patch.object(dsh_native, "descriptor", return_value=None):
+                recovered = children.native_history("room","dispatch")
+            assert len(recovered["children"]) == 2, recovered
+            for node in recovered["children"]:
+                data = children.read("room","dispatch",sid=node["sid"],attempt="attempt")
+                assert [(m["mid"],m["body"]) for m in data["messages"]] == [
+                    (m["mid"],m["body"]) for m in node["messages"]], (data,node)
+            print(host,"cold SDK recovery matched local message IDs, order and content")
 
 
 if __name__ == "__main__":

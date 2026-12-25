@@ -45,7 +45,7 @@ export function notifier(agent, {current, authorize, enqueue, diagnose}) {
   const tools=agent.ctx.get('tools');
   const definition={
     name:'notify_commander',host:'independent',parameters,output,
-    description:'Notify the original chat or explicitly target a permitted project chat by ID. Pass an object with message (required text), optional dedupe_key (1–96 ASCII letters, digits, _ . : -) and delivery (wake by default, record for a local note). Any extra field rejects the call. Preview 4000 Unicode characters, full text retained. No secrets. Fix input errors before retrying. A queued result means pending delivery.',
+    description:'Notify the original chat or explicitly target a permitted project chat by ID. Pass an object with message (required text), optional target (full destination chat ID), optional dedupe_key (1–96 ASCII letters, digits, _ . : -) and delivery (wake by default, record for a local note). Any extra field rejects the call. Preview 4000 Unicode characters, full text retained. No secrets. Fix input errors before retrying. A queued result means pending delivery.',
     async execute(data,exec){
       const run=current();
       const reject=(code,hint)=>{

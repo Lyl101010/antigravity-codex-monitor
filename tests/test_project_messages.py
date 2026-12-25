@@ -1,0 +1,222 @@
+"""Host-attested direct messages, DSH destinations, schedule grants and scoped titles."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+import test_session_automation as base
+import dsh_automation as auto
+import dsh_notices as messages
+import event_followup as events
+import routing
+from scripts import conversation
+
+SERVER = 'antigravity-codex-monitor_monitor'
+
+
+class ProjectMessages(unittest.TestCase):
+    add_job = base.SessionDelivery.add_job
+    journal_entries = base.SessionDelivery.journal_entries
+    set_host = base.SessionDelivery.set_host
+    sid = 'session-native'
+
+    def setUp(self):
+        base.SessionDelivery.setUp(self)
+        self.target='case-b'
+        self.project=str(uuid4())
+        with closing(sqlite3.connect(self.host)) as db, db:
+            for field in ('title','workspace_uris','project_id','killed','parent_conversation_id'):
+                db.execute('ALTER TABLE conversation_summaries ADD COLUMN '+field)
+            db.execute('UPDATE conversation_summaries SET project_id=?,title=?',(self.project,'Neon'))
+            for peer in ('case-b','case-c','case-d'):
+                (self.brain/peer).mkdir()
+                db.execute("""INSERT INTO conversation_summaries(conversation_id,status,project_id,title)
+                    VALUES(?,'CASCADE_RUN_STATUS_IDLE',?,?)""",
+                    (peer,str(uuid4()) if peer=='case-d' else self.project,'Carbon\n<script>'))
+        self.enter_patch(patch.object(events,'available',return_value=True))
+        self.enter_patch(patch('dsh_receipts.confirm'))
+
+    def enter_patch(self, item):
+        item.start()
+        self.addCleanup(item.stop)
+
+    def setting(self, scope='project', enabled=True):
+        owner=self.target if scope=='inbox' else self.owner
+        info=auto.panel(owner)['messaging']
+        return auto.control(owner,dict(operation='messaging',scope=scope,project=self.project,enabled=enabled,
+            revision=info['revision' if scope=='project' else 'inbox']))
+
+    def bind(self, target='case-b', text='review', *, source=None, wrapped=False, encoded=False, request=None, server=SERVER, **kwargs):
+        cid=source or self.owner
+        args=dict(target=target,message=text,**kwargs)
+        call=dict(name='mcp_'+server+'_notify_conversation',id=request or str(uuid4()),args=args)
+        if wrapped:
+            call.update(name='call_mcp_tool',args=dict(ServerName=server,ToolName='notify_conversation',
+                Arguments=json.dumps(args) if encoded else args))
+        result=conversation.bind(dict(conversationId=cid,artifactDirectoryPath=str(self.brain/cid),toolCall=call),SERVER)
+        if 'overwrite' not in result:
+            return ''
+        data=result['overwrite']
+        if wrapped:
+            data=data['Arguments']
+            if encoded:
+                data=json.loads(data)
+        return data['proof']
+
+    def send(self, target='case-b', text='review',source=None,**kwargs):
+        proof=self.bind(target,text,source=source,**kwargs)
+        return messages.send_direct(target,text,proof,server=SERVER,**kwargs)
+
+    def deliver(self, owner):
+        auto.deliver(owner,self.brain/owner,str(self.agentapi),self.journal)
+
+    def test_members_titles_and_same_folder_no_history(self):
+        state=dict(sessions=[dict(conversation_id=self.owner,turns=[])])
+        state['chat_tokens']=routing.session_routes.web_chats(state)
+        self.assertEqual(set(state['chat_tokens']),{'case-a','case-b','case-c'})
+        self.assertEqual(routing.session_routes.chat_titles(state)[self.target],'Carbon <script>')
+        with closing(sqlite3.connect(self.host)) as db, db:
+            db.execute("UPDATE conversation_summaries SET title=' ' WHERE conversation_id='case-b'")
+        self.assertNotIn('case-b',routing.session_routes.chat_titles(state))
+        self.assertEqual(self.bind(),'')
+        self.setting()
+        self.assertEqual(self.bind('case-d'),'')
+        self.assertEqual(self.bind('Carbon'),'')
+        self.assertEqual(self.bind(server='other'),'')
+        self.assertEqual(self.bind(text='password=abc'),'')
+        self.assertEqual(self.bind(conversation_id='case-c'),'')
+
+    def test_attestation_replay_expiry_and_parameters(self):
+        self.setting()
+        for encoded,wrapped in [(False,False),(False,True),(True,True)]:
+            request=str(uuid4())
+            proof=self.bind(wrapped=wrapped,encoded=encoded,request=request)
+            self.assertTrue(proof)
+            self.assertEqual(self.bind(request=request),'')
+            for args in [('case-c','review',SERVER),('case-b','changed',SERVER),('case-b','review','other')]:
+                with self.assertRaises(ValueError):
+                    messages.send_direct(args[0],args[1],proof,server=args[2])
+            messages.send_direct('case-b','review',proof,server=SERVER)
+            with self.assertRaises(ValueError):
+                messages.send_direct('case-b','review',proof,server=SERVER)
+        proof=self.bind()
+        with auto.ledger(True) as db:
+            db.execute('UPDATE message_proofs SET issued=1')
+        with self.assertRaises(ValueError):
+            messages.send_direct('case-b','review',proof,server=SERVER)
+
+    def test_direct_dedup_reverse_thread_busy_mute_and_unknown(self):
+        self.setting()
+        text='雨'*4001
+        first=self.send(text=text,dedupe_key='issue')
+        self.assertEqual(self.send(text=text,dedupe_key='issue')['state'],'merged')
+        self.assertEqual(self.send('case-c',text,dedupe_key='issue')['state'],'queued')
+        self.assertEqual(self.send(text='note',delivery='record')['state'],'recorded')
+        self.assertEqual(set(auto.owners()),{'case-b','case-c'})
+        self.set_host('busy')
+        self.deliver('case-b')
+        self.assertFalse(self.journal_entries())
+        self.set_host('CASCADE_RUN_STATUS_IDLE')
+        self.deliver('case-b')
+        self.assertEqual(len(self.journal_entries()),1)
+        notice=first['id']
+        folder=self.brain/'case-b'
+        attachment=folder/f'monitor-alert-{notice}-full.txt'
+        self.assertEqual(attachment.read_text('utf8'),text)
+        self.assertFalse(list((self.brain/self.owner).glob('monitor-alert-*')))
+        self.assertEqual(messages.page(self.owner,notice,1)['message'],'雨')
+        with self.assertRaises(ValueError):
+            messages.page('case-c',notice,1)
+        self.send('case-a','reply',source='case-b',related=notice)
+        self.deliver('case-a')
+        self.assertEqual(len(self.journal_entries()),2)
+        cancelled=self.send(text='pending')
+        self.setting('inbox',False)
+        self.setting('inbox',True)
+        with auto.ledger() as db:
+            self.assertEqual(db.execute('SELECT state,body FROM notices WHERE id=?',(cancelled['id'],)).fetchone()[:],('revoked',''))
+            self.assertEqual(db.execute('SELECT count(*) FROM sessions').fetchone()[0],1)
+        with auto.ledger(True) as db:
+            db.execute("UPDATE notices SET state='routing',batch=id WHERE state='addressed'")
+        self.deliver('case-c')
+        self.assertEqual(len(self.journal_entries()),2)
+        self.assertNotIn('case-c',auto.owners())
+
+    def test_dsh_target_handover_and_revocation(self):
+        self.setting()
+        base.SessionDelivery.change(self,'session','allow')
+        with auto.ledger() as db:
+            path=db.execute('PRAGMA database_list').fetchone()[2]
+            stamp=auto.policy(db,self.owner,self.sid)['stamp']
+        subprocess.run(['node','--input-type=module','-e',"""
+import { DatabaseSync } from 'node:sqlite';
+import { storeNotice,transaction } from './plugin/scripts/dsh-automation.mjs';
+import assert from 'node:assert/strict';
+const db=new DatabaseSync(process.argv[1]);
+const run={owner:'case-a',msg:'id',stamp:process.argv[2]};
+for(const target of ['case-a','case-b','case-d']){
+  const result=transaction(db,()=>storeNotice(db,'session-native',run,{message:'same',target},target));
+  assert.equal(result,target==='case-d'?'invalid_target':'queued');
+}
+db.close();
+""",path,stamp],cwd=self.plugin.parent,check=True)
+        self.assertEqual(set(auto.owners()),{'case-a','case-b'})
+        with auto.ledger() as db:
+            self.assertEqual(db.execute("SELECT owner FROM sessions").fetchone()[0],self.owner)
+            self.assertEqual(db.execute("SELECT count(*) FROM notices WHERE state='queued'").fetchone()[0],1)
+        with closing(sqlite3.connect(self.host)) as db, db:
+            db.execute("UPDATE conversation_summaries SET killed=1 WHERE conversation_id='case-b'")
+        self.deliver('case-b')
+        self.deliver('case-a')
+        self.assertEqual(len(self.journal_entries()),1)
+        self.assertFalse(list((self.brain/'case-b').glob('monitor-alert-*')))
+        self.assertEqual(auto.owners(),[])
+
+    def test_pending_target_moved_without_idle_and_goal_policy(self):
+        self.setting()
+        self.send()
+        with closing(sqlite3.connect(self.host)) as db, db:
+            db.execute("UPDATE conversation_summaries SET project_id=? WHERE conversation_id='case-b'",(str(uuid4()),))
+        messages.reconcile_routes()
+        with auto.ledger(True) as db:
+            self.assertEqual(db.execute("SELECT state FROM notices").fetchone()[0],"revoked")
+            db.execute("INSERT INTO goal_bindings VALUES('session-g',?,'req','a','g')",(self.owner,))
+            auto.change(db,self.owner,'session-g','session','allow','0.0.0')
+        goal=next(s for s in auto.panel(self.owner)['sessions'] if s['sid']=='session-g')
+        self.assertTrue(goal['policy']['allowed'])
+        with auto.ledger(True) as db:
+            with self.assertRaises(ValueError):
+                auto.change(db,'case-c','session-g','session','deny',goal['policy']['stamp'])
+            auto.change(db,self.owner,'session-g','session','deny',goal['policy']['stamp'])
+            self.assertFalse(auto.policy(db,self.owner,'session-g')['allowed'])
+
+    def test_converted_and_plan_only_in_three_sandboxes(self):
+        for converted in (False,True):
+            for mode in ('read-only','workspace-write','danger-full-access'):
+                with self.subTest(converted=converted,mode=mode):
+                    with auto.ledger(True) as db:
+                        for table in ('notices','plans','plan_reports','runs','converted_checks','notice_runs'):
+                            db.execute('DELETE FROM '+table)
+                        if converted:
+                            db.execute("""INSERT INTO converted_checks(sid,owner,expires,stamp,task)
+                                VALUES(?,?,?,'0.0.0','once')""",(self.sid,self.owner,routing.now_ms()+120000))
+                        else:
+                            db.execute("INSERT INTO plans(id,sid,host,status,modified) VALUES('once',?,'desktop','active','a')",(self.sid,))
+                    if not converted:
+                        args=dict(operation='report',sid=self.sid,id='once',modified='a',revision=0,stamp='0.0.0',enabled=True)
+                        auto.control(self.owner,args)
+                        with self.assertRaises(ValueError):
+                            auto.control(self.owner,args)
+                    subprocess.run(['node',str(Path(__file__).with_name('dsh-notice-turns.mjs')),str(self.root),'scheduled',mode],
+                                   env={**os.environ,'DSH_HOME':str(self.root)},check=True,timeout=20)
+                    with auto.ledger(True) as db:
+                        row=db.execute("SELECT * FROM notices").fetchone()
+                        self.assertTrue(messages.valid(db,row))
+                        db.execute("UPDATE plans SET status='paused'")
+                        self.assertFalse(messages.valid(db,row))

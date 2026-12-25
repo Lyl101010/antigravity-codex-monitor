@@ -210,7 +210,7 @@ export function listenApprovals(ctx, agent, options) {
     const tools = agent.ctx?.get('tools');
     if (tools && !options.readonly) stops.push(tools.register({
       name: deleteName, host:'independent',
-      description:'Request a reversible deletion of one existing UTF-8 file in this dispatch’s registered workspace. Requires an explicit grant and a separate approval. Use an absolute path. Never retry a denial or substitute shell commands.',
+      description:'Request a reversible removal of one existing regular file in this registered dispatch workspace. Requires an explicit grant and a separate approval. Use an absolute path. Never retry a denial or substitute shell commands.',
       parameters:{type:'object',additionalProperties:false,required:['file_path'],properties:{file_path:{type:'string'}}},
       output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
       async execute(input,exec) {

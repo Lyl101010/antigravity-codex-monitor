@@ -289,6 +289,12 @@ function automation(data:Automation){
   const list=node(c,'div','','iw-group');
   if(!data.sessions.length)node(list,'p',tr('本对话暂无 DSH 会话。','No DSH sessions in this chat yet.'),'iw-empty');
   for(const s of data.sessions){
+    if(s.host==='goal'){
+      const entry=disclosure(list,s.sid,'clock','Goal',s.sid,mode(s.policy));
+      entry.dataset.allowed=String(s.policy.allowed);
+      access(entry,s.policy,2,s.sid);
+      continue;
+    }
     const host=s.host==='sdk'?'SDK':tr('桌面','Desktop');
     const count=s.plans.length;
     const row=disclosure(list,s.sid,s.host==='sdk'?'sdk':'desktop',host+tr('（',' (')+s.preset+tr('）',')'),

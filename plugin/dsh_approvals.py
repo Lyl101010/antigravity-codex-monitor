@@ -160,7 +160,10 @@ def summary(grant, rules):
         labels += '  (报告 / report .txt .md)'
     def show(value):
         return '不限 / Unlimited' if value == report_writer.UNLIMITED else str(value)
-    return (f"{grant['directory']}\n{labels}\n{types}\n"
+    location = grant['directory']
+    if 'delete' in rules['operations']:
+        location += "\n删除仅限当前已登记派单工作区 / Removal only in the current registered dispatch workspace"
+    return (f"{location}\n{labels}\n{types}\n"
             f"{show(grant['max_bytes'])} B  ·  {show(grant['remaining'])} 次 / uses\n"
             f"截止 / Until {datetime.fromtimestamp(grant['expires']/1000,timezone.utc).astimezone().isoformat(timespec='seconds')}\n"
             f"权限上限 / Ceiling {rules.get('ceiling','workspace-write')}")
@@ -189,14 +192,15 @@ def change_grant(owner, data, command, scope, sid):
         count = quota(data.get("count"))
         size = quota(data.get("max_bytes"))
         rules.update(ceiling=ceiling,count=count)
-        if command=='edit' and not data.get('change_directory'):
-            folder = prior['directory']
-            if report_writer.identity(folder)!=prior['root_id']:
-                raise ValueError("Directory changed. Select the folder again.")
-        else:
-            folder = select_directory()
-        root_id = report_writer.identity(folder)
-        folder = str(Path(folder))
+        if set(rules['operations'])-{'delete'}:
+            if command=='edit' and prior['directory'] and not data.get('change_directory'):
+                folder = prior['directory']
+                if report_writer.identity(folder)!=prior['root_id']:
+                    raise ValueError("Directory changed. Select the folder again.")
+            else:
+                folder = select_directory()
+            root_id = report_writer.identity(folder)
+            folder = str(Path(folder))
         end = expiry(data,routing.now_ms())
     else:
         rules = {}
@@ -243,7 +247,7 @@ def control(owner, data):
             grant = db.execute("""SELECT * FROM dsh_grants WHERE id=? AND owner=? AND profile=? AND revision=?
                          AND status IN ('active','paused','blocked')""",
                          (data.get("id"),owner,profile(),data.get("revision"))).fetchone()
-            if not grant:
+            if not grant or command=='pause' and grant['status']!='active':
                 raise ValueError("Approval changed.")
             db.execute("UPDATE dsh_grants SET status=?,revision=revision+1 WHERE id=?",
                        ("paused" if command=="pause" else "revoked",grant["id"]))
@@ -266,7 +270,7 @@ def control(owner, data):
         grants = [dict(r) for r in db.execute("""SELECT * FROM dsh_grants WHERE owner=? AND profile=?
                     AND status!='revoked' ORDER BY created DESC""",args)]
         for grant in grants:
-            if grant['directory']:
+            if grant['status']!='blocked':
                 grant.update(grant_rules(db,grant['id']))
         sessions = [r[0] for r in db.execute("""SELECT DISTINCT native_session_id FROM jobs
                     WHERE conversation=? AND executor='dsh' AND native_session_id IS NOT NULL
@@ -323,12 +327,14 @@ def match(db, row, *, reserved=False, checking=False):
                    (row['sid'],g['id'],row['cwd'])).fetchone():
         return None
     if (g["expires"]<=routing.now_ms() or (g["remaining"]!=report_writer.UNLIMITED and g["remaining"]<int(not reserved))
-            or g["cwd"] and row["cwd"]!=g["cwd"] or action["directory"]!=str(Path(g["directory"]))
-            or (not checking and action["root_id"]!=g["root_id"]) or (g["max_bytes"]!=report_writer.UNLIMITED and action["bytes"]>g["max_bytes"])):
+            or g["cwd"] and row["cwd"]!=g["cwd"]
+            or (operation!='delete' and (action["directory"]!=str(Path(g["directory"]))
+                  or not checking and action["root_id"]!=g["root_id"]))
+            or (g["max_bytes"]!=report_writer.UNLIMITED and action["bytes"]>g["max_bytes"])):
         return None
     if not checking:
         try:
-            if report_writer.identity(g['directory'])!=g['root_id']:
+            if report_writer.identity(action['directory'])!=action['root_id']:
                 return None
             if operation=='delete':
                 current = routing._question_job(db,row['owner'],row['dispatch'],row['attempt'])
@@ -364,6 +370,9 @@ def environment_ok(job, metadata):
         return (routing.dispatch_sandbox(job['mode'])=='full-access' and
                 trace.get("dsh_permission")=='danger-full-access' and
                 trace.get('dsh_approval_policy')==metadata['policy'] and metadata['policy'] in ('never','ask'))
+    if metadata['sandbox']=='workspace-write' and metadata['policy']=='ask':
+        return (trace.get('dsh_permission') not in ('read-only','danger-full-access')
+                and trace.get('dsh_approval_policy')!='never')
     return trace.get("dsh_permission")!='read-only'
 
 
@@ -376,7 +385,7 @@ def deletion_root(db, job, path):
     return root
 
 
-def change_status(workspace, path, original):
+def change_status(workspace, path, blobs):
     """Compare raw bytes with the committed blob. Don't use filters or shell commands."""
     if workspace['kind']=='temporary':
         return '无 Git 基线 / No Git baseline'
@@ -388,9 +397,7 @@ def change_status(workspace, path, original):
         if not row:
             return '未跟踪 / Untracked'
         oid = row.split(b'\t',1)[0].split()[-1].decode('ascii')
-        raw = original.encode()
-        digest = hashlib.new('sha256' if len(oid)==64 else 'sha1',b'blob %d\0'%len(raw)+raw).hexdigest()
-        return '与 HEAD 相同 / Matches HEAD' if digest==oid else '与 HEAD 不同 / Differs from HEAD'
+        return '与 HEAD 相同 / Matches HEAD' if oid in blobs else '与 HEAD 不同 / Differs from HEAD'
     except (OSError,ValueError,IndexError,subprocess.SubprocessError) as exc:
         raise ValueError("Cannot verify the committed file.") from exc
 
@@ -427,9 +434,12 @@ def prepare_file(job, request):
         rules=grant_rules(db,grant['id'])
         if deleting:
             registered = deletion_root(db,current,path)
+            # The user's folder picker applies only to the other file operations.
+            # Derive the exact containing directory from a registered, leased root.
+            grant = dict(grant,directory=str(path.parent),root_id=report_writer.identity(str(path.parent)))
     plan=report_writer.plan_file(tool,args,grant,rules)
     if deleting:
-        plan.update(workspace=registered,changes=change_status(registered,path,plan['before']),
+        plan.update(workspace=registered,changes=change_status(registered,path,plan['blobs']),
                     recovery=uuid.uuid4().hex)
     plan.update(grant_id=grant['id'],grant_revision=grant['revision'],tool=tool,call_id=request['call_id'])
     return plan
@@ -458,6 +468,7 @@ def register(job, req, prepared=None):
     with routing.connection(True) as db:
         schema(db)
         current = routing._question_job(db,job["conversation"],job["id"],job["attempt_id"])
+        reconcile(db,job['conversation'])
         row = dict(qid=qid,dispatch=job['id'],attempt=job["attempt_id"],sid=sid,owner=job['conversation'],
                    profile=profile(),call_id=native.get('call_id'),native_id=native.get('native_id'),
                    cwd=workspace(current),action=json.dumps(description) if description else "",
@@ -773,7 +784,7 @@ def consume(qid,report,request, *, current_request=None):
                     job = routing._question_job(db,row['owner'],row['dispatch'],row['attempt'])
                     path = Path(metadata['directory'])/metadata['filename']
                     if (deletion_root(db,job,path)!=metadata['workspace']
-                            or change_status(metadata['workspace'],path,report['before'])!=metadata['changes']):
+                            or change_status(metadata['workspace'],path,report['blobs'])!=metadata['changes']):
                         raise ValueError("Deletion workspace changed.")
                 if current_request and not current_request():
                     raise ValueError("Native request withdrawn.")

@@ -1,10 +1,12 @@
 """Child isolation, rejection, recovery, host projection and panel regressions."""
 import json
+from http.client import HTTPConnection
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +15,7 @@ from test_audit_panel import PAGE, chromium, exercise_panel
 PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
 sys.path.insert(0, str(PLUGIN))
 import dispatch_children as children
+import dashboard_server
 import dsh_bridge
 import dsh_receipts
 import routing
@@ -131,6 +134,66 @@ const rows = [msg('wrong','agent-message','sibling'),msg('ignore','subagent-sett
 assert.deepEqual(childMessages(rows,'root').map(x=>[x.role,x.body]),
   [['task','task'],['agent','relay'],['user','human'],['assistant','reply']]);
 assert.equal(childMessages([msg('old','user')],'root')[0].role,'task');
+"""
+        subprocess.run(["node","--input-type=module","-e",script,(PLUGIN/"scripts/dsh-children.mjs").as_uri()],
+                       timeout=15,check=True)
+
+    def test_web_binding_and_stale_target(self):
+        children.record(self.job,"root",self.branch)
+        class Quiet(dashboard_server.DashboardHandler):
+            def log_message(self,*args):
+                pass
+        with dashboard_server.ThreadingHTTPServer(("127.0.0.1",0),Quiet) as server:
+            threading.Thread(target=server.serve_forever,daemon=True).start()
+            try:
+                def post(owner,action,token,data):
+                    conn=HTTPConnection("127.0.0.1",server.server_port,timeout=5)
+                    conn.request("POST","/api/dispatch/subagents",json.dumps(dict(conversation_id=owner,
+                        dispatch_id="first",chat_token=token,action=action,data=data)),
+                        {"Origin":f"http://127.0.0.1:{server.server_port}","Content-Type":"application/json",
+                         "X-Monitor-Action":"subagents"})
+                    response=conn.getresponse()
+                    result=json.load(response)
+                    conn.close()
+                    return response.status,result
+                token=routing.session_routes.web_token("chat")
+                self.assertEqual(post("chat","read","bad",{})[0],400)
+                self.assertEqual(post("other","read",token,{})[0],400)
+                status,data=post("chat","read",token,{})
+                self.assertEqual(status,200)
+                self.assertEqual(data["children"][0]["token"],"live-A")
+                def cancelled(_):
+                    with routing.connection(True) as db:
+                        db.execute("UPDATE jobs SET cancel_requested=1 WHERE id='first'")
+                with patch.object(dsh_receipts,"confirm",side_effect=cancelled):
+                    self.assertEqual(post("chat","send",token,self.args)[0],400)
+                self.assertIsNone(children.claim(self.job))
+            finally:
+                server.shutdown()
+
+    def test_cold_nested_old_task_and_foreign_or_inherited_events(self):
+        script = r"""
+import assert from 'node:assert/strict';
+const {readChildren} = await import(process.argv[1]);
+const anchor='monitor-'+'1'.repeat(32);
+const catalog=id=>({type:'subagent/catalog',time:2,
+  data:{childId:id,childCreatedAt:2,name:'same',mode:'continuable'}});
+const user=(id,rpcId)=>({type:'user/message',time:3,data:{id,source:{kind:'user',rpcId},
+    content:[{type:'text',text:id}]}});
+const root={header:{id:'root',cwd:'/project'},events:[catalog('past'),user('first',anchor),catalog('a'),
+  catalog('broken'),catalog('sibling'),catalog('other-project'),{type:'turn/end'},user('second','later'),catalog('later')]};
+const ctx={get:()=>({observeSession:async id=>{
+  if(id==='broken')throw Error('damaged');
+  return {header:{id,parentSession:id==='nested'?'a':'root',origin:'subagent',createdAt:2,
+      cwd:id==='other-project'?'/unsafe':'/project'},inheritedEventCount:2,
+      events:[user('inherited'),catalog('inherited-child'),user('own-'+id),...(id==='a'?[catalog('nested')]:[]),
+        {...user('future'),time:7}]};
+}})};
+const branches=await readChildren(ctx,root,anchor,5);
+assert.deepEqual(branches.map(b=>b.sid),['a','nested','broken','sibling','other-project']);
+assert.equal(branches[1].parent,'a');
+assert.deepEqual(branches.map(b=>b.messages.map(m=>m.body)),[['own-a'],['own-nested'],[],['own-sibling'],[]]);
+await assert.rejects(readChildren(ctx,root,'monitor-'+'2'.repeat(32),5));
 """
         subprocess.run(["node","--input-type=module","-e",script,(PLUGIN/"scripts/dsh-children.mjs").as_uri()],
                        timeout=15,check=True)

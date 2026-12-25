@@ -65,13 +65,13 @@ export function mountApprovals(panel:HTMLElement){
       (g.status==='active'&&g.expires<=Date.now()?text('已到期','Expired'):
        g.status==='active'&&g.remaining===0?text('次数已用尽','Quota exhausted'):states[g.status])+'</b>'+
       '<p>'+(g.sid?text('会话：','Session: ')+escapeText(g.sid):'')+'</p><p>'+(g.directory?text('允许的目录：','Allowed folder: ')+escapeText(g.directory):'')+'</p>'+
-      (g.directory?'<p>'+text('允许的操作：','Allowed actions: ')+escapeText((g.operations||['create_text_report']).map((k:string)=>operations[k]).join(text('、',', ')))+
+      (g.status!=='blocked'?'<p>'+text('允许的操作：','Allowed actions: ')+escapeText((g.operations||['create_text_report']).map((k:string)=>operations[k]).join(text('、',', ')))+
        (g.extensions?.length?'\n'+text('文件类型：','File types: ')+escapeText(g.extensions.join(', ')):'')+'</p>':'')+
-      (g.directory?'<p>'+text('权限上限：','Permission ceiling: ')+ceiling(g.ceiling)+'\n'+
+      (g.status!=='blocked'?'<p>'+text('权限上限：','Permission ceiling: ')+ceiling(g.ceiling)+'\n'+
         text('单个文件上限：','Limit per file: ')+amount(g.max_bytes)+(g.max_bytes===-1?'':' B')+
         text('\n剩余审批次数：','\nRemaining decisions: ')+amount(g.remaining)+
         text('\n授权到期时间：','\nExpires: ')+time(g.expires)+'</p>':'')+
-      '<div class="approval-row">'+(g.directory?control('edit',text('编辑与续期','Edit or renew'),String(i)):'')+
+      '<div class="approval-row">'+(g.status!=='blocked'?control('edit',text('编辑与续期','Edit or renew'),String(i)):'')+
       (g.status==='active'?control('pause',text('暂停','Pause'),String(i)):'')+
       control('revoke',text('撤销','Revoke'),String(i))+control('filter',text('查看审计','View audit'),String(i))+'</div></section>').join('');
     const limit=(key:string,label:string,value:number)=>'<div><label>'+label+
@@ -87,7 +87,7 @@ export function mountApprovals(panel:HTMLElement){
       text('（',' (')+time(a.stamp)+text('）',')')+'</summary><p>'+escapeText(a.sid)+'<br>'+
       escapeText(a.detail)+'</p><small>'+[a.grant_id&&text('授权编号：','Grant ID: ')+escapeText(a.grant_id),
         a.qid&&text('审批编号：','Request ID: ')+escapeText(a.qid)].filter(Boolean).join('<br>')+'</small></details>').join('');
-    content.innerHTML='<p>'+text('默认由你审批。委托仅适用于所选目录中的单个 UTF-8 文件。命令和联网由本人决定。','You decide by default. Delegation covers single UTF-8 files in the selected folder. Only you can approve commands or network access.')+'</p>'+
+    content.innerHTML='<p>'+text('默认由你审批。写入仅限所选目录中的单个 UTF-8 文件。移除文件按派单工作区授权。命令和联网由本人决定。','You decide by default. Writes cover one UTF-8 file in the selected folder. Removal requires a registered dispatch workspace. Only you can approve commands or network access.')+'</p>'+
       notices+recovery+list+'<form id="approval-form"><b id="approval-summary"></b><label>'+text('范围','Scope')+'<select id="approval-scope">'+
       ['session','chat','global'].map(v=>option(v,scopeName(v))).join('')+'</select></label>'+
       '<label id="approval-session-label">'+text('DSH 会话','DSH session')+'<select id="approval-sid">'+option('',text('选择会话','Choose a session'))+choices+'</select></label>'+
@@ -127,6 +127,10 @@ export function mountApprovals(panel:HTMLElement){
       for(const k of ['count','size'])field(k).disabled=field('unlimited-'+k).checked;
       id('full').hidden=field('ceiling').value!=='danger-full-access';
       id('deletion').hidden=!field('delete').checked;
+      const deleteOnly=selected().length===1&&field('delete').checked;
+      id('change-label').hidden=!editing?.directory||deleteOnly;
+      button('grant').textContent=deleteOnly?text('确认派单工作区授权','Confirm workspace grant'):
+        editing?.directory?text('确认更改并启用','Confirm and activate'):text('选择目录并确认','Select folder and confirm');
       const now=Date.now(), end=Math.min(localEnd()??Infinity,field('hours').value?now+Number(field('hours').value)*3600000:Infinity);
       const valid=Number.isFinite(end)&&end>now;
       id('end').textContent=valid?text('预计到期时间：','Expected expiry: ')+time(end):text('请选择有效时长或未来时间。','Choose a duration or future date.');
@@ -151,9 +155,8 @@ export function mountApprovals(panel:HTMLElement){
           field(k).value=String(value>0?value:initial);
         }
         field('hours').value='24';field('until').value='';field('change').checked=false;
-        id('summary').textContent=text('编辑并重新启用 · ','Edit and reactivate · ')+g.directory;
-        button('grant').textContent=text('确认更改并启用','Confirm and activate');
-        id('change-label').hidden=button('cancel').hidden=false;
+        id('summary').textContent=text('编辑并重新启用 · ','Edit and reactivate · ')+(g.directory||text('已登记工作区','Registered workspace'));
+        button('cancel').hidden=false;
         button('block').hidden=true;
         syncSelects(content);validate();id('form').scrollIntoView({block:'start'});
       }else if(key==='cancel')draw(result);

@@ -8,7 +8,7 @@ import dsh_native
 import routing
 
 
-def confirm(message):
+def confirm(message, *, workspace=False):
     # Independent of LLM-supplied origin, panel visibility and the HTTP preview.
     # Tk must live on a main thread. Keep its lifecycle separate from the MCP worker pool.
     helper = """
@@ -18,19 +18,20 @@ root = tk.Tk()
 root.withdraw()
 try:
     root.attributes('-topmost', True)
-    ok = messagebox.askyesno('Monitor · DSH', sys.stdin.buffer.read().decode('utf-8'),
+    ok = messagebox.askyesno(sys.argv[1], sys.stdin.buffer.read().decode('utf-8'),
                              default='no', parent=root)
 finally:
     root.destroy()
 print('yes' if ok else 'no')
 """
     try:
-        proc = subprocess.run([sys.executable, '-I', '-c', helper], input=message.encode('utf-8'),
+        title = "Monitor · Workspace" if workspace else "Monitor · DSH"
+        proc = subprocess.run([sys.executable, '-I', '-c', helper, title], input=message.encode('utf-8'),
                               capture_output=True, timeout=240, creationflags=dsh_native.FLAGS)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError("A local interactive confirmation is required. No authorization issued.") from exc
     if proc.returncode or proc.stdout.strip() != b'yes':
-        raise ValueError("DSH notification authorization declined.")
+        raise ValueError(routing.localize("未确认工作区更改。") if workspace else "DSH notification authorization declined.")
 
 
 def panel(owner):

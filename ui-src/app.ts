@@ -52,7 +52,7 @@ type Turn = {
   workspace_kind?: string;
   workspace?: {requested?:string; policy:string; actual:string; directory:string; source:string; snapshot:string;
       revision?:string; shared_with:string[]; related:{dispatch_id:string;executor:string;directory:string}[];
-      waiting_for:string[]; ready:boolean};
+      waiting_for:string[]; ready:boolean; active?:{dispatch_id:string;executor:string;directory:string;shared:boolean}[]};
   cancel_token?: string;
   worker_running?: boolean;
   omitted_events?: number;
@@ -2032,18 +2032,19 @@ function workspaceDetails(t:Turn): string {
         w.snapshot==='working-copy'?[en?'Includes local changes':'含源目录中的本地改动']:
         w.snapshot==='existing'?[en?'Existing checkout':'复用已有工作树']:[]),
     ...(!w.ready && w.waiting_for?.length?[(en?'Waiting for snapshot · ':'等待快照 · ')+w.waiting_for.join(', ')]:[]),
-    ...w.related.map(r=>(w.shared_with.includes(r.dispatch_id)?(en?'Shared write':'共享写入'):(en?'Same project':'同源任务'))+
+    ...(w.active||w.related).map(r=>(('shared' in r?r.shared:w.shared_with.includes(r.dispatch_id))?(en?'Shared write':'共享写入'):(en?'Same project':'同源任务'))+
       ' · '+executorLabel(r.executor as Executor)+' · '+r.dispatch_id+' · '+r.directory),
   ];
   return lines.map(line=>'<div>'+esc(line)+'</div>').join('');
 }
 
 function workspaceRisk(t:Turn): string {
-  const count=t.workspace?.shared_with.length || 0;
+  const active=t.workspace?.active;
+  const count=active ? active.filter(peer=>peer.shared).length : t.workspace?.shared_with.length || 0;
   if(!count) return '';
   return '<div class="workspace-warning">'+(language==='en'
-    ? 'Sharing this checkout with '+count+' other writers at launch. Edit separate files. Changes will not be merged automatically.'
-    : '启动时另有 '+count+' 笔原地写单。请分开编辑不同文件，同一文件的修改不会自动合并。')+'</div>';
+    ? 'Sharing this checkout with '+count+' other writers'+(active?'':' at launch')+'. Edit separate files. Changes will not be merged automatically.'
+    : (active?'当前':'启动时')+'另有 '+count+' 笔原地写单。请分开编辑不同文件，同一文件的修改不会自动合并。')+'</div>';
 }
 
 function workspaceTag(kind?: string): string {
@@ -4208,14 +4209,14 @@ async function sendQuestion(form: HTMLFormElement): Promise<void> {
   }
 }
 
-document.addEventListener('click',async event=>{
+if (typeof document !== 'undefined') document.addEventListener?.('click', async event => {
   const open=(event.target as Element).closest<HTMLButtonElement>('[data-checkpoints]');
   if(!open)return;
   const owner=open.dataset.owner!, dispatch=open.dataset.checkpoints!;
   const view=document.createElement('dialog'), en=language==='en';
   view.className='goal-history';
   const title=document.createElement('strong'), close=document.createElement('button');
-  close.textContent=en?'Close':'关闭';close.onclick=()=>view.close();
+  close.textContent=en?'Close':'关闭';close.onclick=()=>{view.close();view.remove()};
   title.textContent=en?'Goal checkpoints':'Goal 进度记录';
   const list=document.createElement('div'), status=document.createElement('p'), next=document.createElement('button');
   next.textContent=en?'Earlier checkpoints':'更早的记录';

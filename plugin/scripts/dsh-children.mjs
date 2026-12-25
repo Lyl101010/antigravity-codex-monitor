@@ -34,6 +34,58 @@ export function childMessages(events, parent) {
   return [...rows.values()];
 }
 
+// A cold read never resumes an agent. Match the parent's precise user RPC,
+// then verify each durable catalog edge and corresponding child header.
+export async function readChildren(ctx, root, anchor, until, signal) {
+  if (!/^monitor-[a-f0-9]{32}$/.test(anchor) || !Number.isSafeInteger(until) || root.inheritedEventCount)
+    throw Error('Missing Monitor child history anchor');
+  const owned = [];
+  let found = false;
+  for (const e of root.events) {
+    if (e.type === 'user/message' && e.data?.source?.kind === 'user') {
+      if (e.data.source.rpcId === anchor) found = true;
+      else if (found) break;
+    }
+    if (found && e.type === 'turn/end') break;
+    if (found && e.type === 'subagent/catalog' && e.time <= until) owned.push(e);
+  }
+  if (!found) throw Error('Dispatch RPC is not in this DSH session');
+  const result = [], seen = new Set([root.header.id]);
+  const query = ctx.get('sessionQuery');
+  async function visit(parent, facts) {
+    for (const {data,time} of facts) {
+      signal?.throwIfAborted();
+      const sid = data?.childId;
+      if (!valid.test(sid) || seen.has(sid) || !Number.isSafeInteger(data.childCreatedAt)) continue;
+      seen.add(sid);
+      const entry = {sid, parent, created:data.childCreatedAt, activity:time, name:scrub(data.name||data.label||sid),
+        mode:data.mode||'unknown', state:data.mode === 'external' ? 'external' : 'unavailable', messages:[]};
+      result.push(entry);
+      if (entry.mode === 'external') continue;
+      let obs, nested;
+      try {
+        obs = await query.observeSession(sid,{signal});
+        const h = obs.header;
+        if (h.id !== sid || h.origin !== 'subagent' || h.parentSession !== parent ||
+            h.createdAt !== entry.created || h.cwd !== root.header.cwd) continue;
+        const events = obs.events.slice(obs.inheritedEventCount || 0,
+          obs.source === 'prepared' ? obs.persistedEventCount : undefined).filter(e=>e.time<=until);
+        entry.messages = childMessages(events,parent);
+        entry.activity = events.at(-1)?.time || time;
+        const last = events.findLast(e=>e.type==='turn/end'||e.type==='turn/start');
+        const reason = last?.data?.reason?.kind;
+        entry.state = !last ? 'idle' : reason === 'completed' ? 'completed'
+          : !reason || reason === 'aborted' ? 'interrupted' : 'failed';
+        nested = events.filter(e=>e.type==='subagent/catalog');
+      } catch { /* One missing child does not invalidate sibling evidence. */ }
+      finally { obs?.[Symbol.dispose]?.(); }
+      if (nested?.length) await visit(sid,nested);
+    }
+  }
+  await visit(root.header.id,owned);
+  return result;
+}
+
 export function watchChildren(ctx,dir,attempt,root) {
   const start = root.session?.seq, nodes = new Map(), abort = new AbortController();
   const subs = ctx.get('subagents');
@@ -98,7 +150,8 @@ export function watchChildren(ctx,dir,attempt,root) {
   const off = ctx.on?.('session/event', event);
   async function deliver(rec) {
     const node = nodes.get(rec.sid);
-    if (!node || !rec.token || node.token !== rec.token || node.turn !== rec.turn || !active(node) ||
+    if (!node || !rec.token || !Number.isSafeInteger(rec.expires) || Date.now() >= rec.expires ||
+        node.token !== rec.token || node.turn !== rec.turn || !active(node) ||
         !['steer','followup'].includes(rec.mode)) return {state:'failed', reason:'expired'};
     try {
       // Trusted local host call after the separate user confirmation bound to

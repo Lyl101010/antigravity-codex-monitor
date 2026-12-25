@@ -2,7 +2,7 @@
  * question, steer, permission and file-change bridges as ordinary dispatches. */
 import { listenApprovals, approvalPolicy, withdrawApprovals } from './dsh-approval.mjs';
 import { notifier } from './dsh-alerts.mjs';
-import { access, transaction, storeNotice } from './dsh-automation.mjs';
+import { access, transaction, storeNotice, isolateGoal } from './dsh-automation.mjs';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { readFile, realpath, unlink } from 'node:fs/promises';
@@ -110,7 +110,7 @@ function goalRecipient(proof,session,goal) {
       write('INSERT OR REPLACE INTO goal_bindings VALUES(?,?,?,?,?)',sid,owner,t.request,proof.attempt,goal);
       if(before && t.owner!==before.owner){
         write("INSERT OR IGNORE INTO metadata SELECT 'notice-route/'||id,owner FROM notices "+
-          "WHERE sid=? AND owner=? AND state IN ('queued','sending')",sid,before.owner);
+          "WHERE sid=? AND owner=? AND state IN ('queued','sending','addressed','routing')",sid,before.owner);
         write('UPDATE sessions SET owner=?,updated=? WHERE sid=?',t.owner,Date.now(),sid);
         write('UPDATE converted_checks SET owner=? WHERE sid=? AND owner=?',t.owner,sid,before.owner);
       }
@@ -131,6 +131,7 @@ export async function driveGoal(ctx, agent, cfg, objective, emit) {
     goals = ctx.get('goals');
   const stops = [];
   try {
+    stops.push(isolateGoal(ctx,agent));
     goalRecipient(cfg.ownerTicket,session,false);
     let accepted=false, authority, run;
     if(cfg.ownerTicket?.enabled){

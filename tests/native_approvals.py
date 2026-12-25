@@ -72,7 +72,7 @@ def registered_workspace(did, source=None):
     return directory
 
 
-def run(host,goal,delegated,readonly=False,control='',operation='create_text_report',preset='standard',full=False):
+def run(host,goal,delegated,readonly=False,control='',operation='create_text_report',preset='standard',full=False,large=False):
     with ExitStack() as stack:
         # Keep the DSH session tree short enough for ordinary Windows path limits.
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))).resolve()
@@ -137,18 +137,20 @@ def run(host,goal,delegated,readonly=False,control='',operation='create_text_rep
             job['cwd']=trace['workdir']=str(reports)
         if delegated:
             with patch.object(approvals,"select_directory",return_value=str(reports)),patch.object(dsh_receipts,'confirm'):
-                approvals.control('room',dict(action='grant',scope='chat',max_bytes=2048,count=2,minutes=3,
+                approvals.control('room',dict(action='grant',scope='chat',max_bytes='unlimited' if large else 2048,
+                                              count='unlimited' if large else 2,minutes=3,
                                               operation=operation,extensions=['.txt'],ceiling=job['dsh_options']['permission']))
         if operation in ('edit','replace','delete'):
             for stem in ('first','second'):
                 (reports/(stem+'.txt')).write_text('before '+stem,encoding='utf8')
         calls=['first'] if control else ['first','second']
         choices=['allow','deny']
+        suffix = 'a'*70000 if large else ''
         def respond(_,r):
             if not r.get('tools') or not calls:
                 return 'ok'
             name=calls.pop(0)
-            report=dict(directory=str(reports),filename=name+'.txt',text='approval '+name)
+            report=dict(directory=str(reports),filename=name+'.txt',text='approval '+name+suffix)
             tool='create_text_report'
             if operation!='create_text_report':
                 tool='edit' if operation=='edit' else 'write'
@@ -158,7 +160,7 @@ def run(host,goal,delegated,readonly=False,control='',operation='create_text_rep
                 elif tool=='edit':
                     report.update(old_string='before',new_string='approval')
                 else:
-                    report.update(content='approval '+name)
+                    report.update(content='approval '+name+suffix)
             if not delegated:
                 report=dict(file_path=str(reports/(name+'.txt')),content='approval '+name,
                             sandbox_permissions='danger-full-access',justification='Test one human-approved file.')
@@ -238,7 +240,7 @@ def run(host,goal,delegated,readonly=False,control='',operation='create_text_rep
                 approvals.control('room',dict(action='restore',qid=recovery[0]['qid']))
             assert (reports/'first.txt').read_text()=='before first'
         else:
-            assert (reports/'first.txt').read_text()=='approval first'
+            assert (reports/'first.txt').read_text()=='approval first'+suffix
         if operation in ('edit','replace','delete'):
             assert (reports/'second.txt').read_text()=='before second'
         else:
@@ -249,7 +251,7 @@ def run(host,goal,delegated,readonly=False,control='',operation='create_text_rep
         if full:
             assert trace['dsh_permission']=='danger-full-access' and trace['dsh_approval_policy']=='never',trace
         print("PASS",host,preset,"goal" if goal else "normal",operation,"full" if full else "workspace",
-              "delegated" if delegated else "human",records,flush=True)
+              "delegated" if delegated else "human",("70k" if large else ""),records,flush=True)
 
 
 if __name__=='__main__':
@@ -259,7 +261,7 @@ if __name__=='__main__':
                 run(host,True,False,control=control)
         run(host,True,False,readonly=True)
         for mode in [True,False]:
-            run(host,mode,True,full=True)
+            run(host,mode,True,full=True,large=mode)
             for delegated in [False,True]:
                 run(host,mode,delegated)
             for operation in ['create','edit','replace','delete']:

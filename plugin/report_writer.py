@@ -194,25 +194,35 @@ def file_target(tool, args):
     return target
 
 
-def snapshot(handle, limit, *, digest_only=False):
+def snapshot(handle, limit, *, digest_only=False, blobs=None):
     info = os.fstat(handle.fileno())
     file_id = checked_stat(info)
     if limit != UNLIMITED and info.st_size > limit:
         raise ValueError("File exceeds the approved size.")
     handle.seek(0)
     digest = hashlib.sha256()
+    identifiers = []
+    if blobs is not None:
+        # Git worktrees can use either object format. Avoid filters and never
+        # send an untrusted worktree pathname back to Git to read its contents.
+        header = b'blob %d\0' % info.st_size
+        identifiers = [hashlib.sha1(header,usedforsecurity=False),hashlib.sha256(header)]
     decoder = codecs.getincrementaldecoder('utf8')()
     parts = []
     while chunk := handle.read(CHUNK):
-        if handle.tell()>info.st_size or b'\0' in chunk:
+        if handle.tell()>info.st_size or not digest_only and b'\0' in chunk:
             raise ValueError("File changed or is not text.")
         if digest_only:
             digest.update(chunk)
+            for identifier in identifiers:
+                identifier.update(chunk)
         else:
             parts.append(decoder.decode(chunk))
     if handle.tell()!=info.st_size or checked_stat(os.fstat(handle.fileno()))!=file_id:
         raise ValueError("File changed while reading.")
     if digest_only:
+        if blobs is not None:
+            blobs.extend(identifier.hexdigest() for identifier in identifiers)
         return digest.hexdigest(),file_id
     parts.append(decoder.decode(b'', final=True))
     return ''.join(parts),file_id
@@ -235,6 +245,12 @@ def plan_file(tool, args, grant, rules):
             raise ValueError("Not a regular file.")
         with anchored(path.parent,grant['root_id']) as opener:
             with os.fdopen(opener(path.name,True,False),'rb') as handle:
+                if operation=='delete':
+                    blobs = []
+                    digest,file_id = snapshot(handle,limit,digest_only=True,blobs=blobs)
+                    return dict(operation=operation,directory=grant['directory'],root_id=grant['root_id'],
+                                filename=path.name,bytes=handle.tell(),digest=digest,file_id=file_id,
+                                before_digest=digest,blobs=blobs)
                 before,file_id = snapshot(handle,limit)
     if tool=='edit':
         old,new,all_matches = args['old_string'],args['new_string'],args.get('replace_all',False)
@@ -244,12 +260,10 @@ def plan_file(tool, args, grant, rules):
         if not count or (count!=1 and not all_matches) or (limit != UNLIMITED and len(before)+count*(len(new)-len(old))>limit):
             raise ValueError("Match or size changed.")
         text = before.replace(old,new)
-    elif operation=='delete':
-        text = before
     else:
         text = args['content']
-    if not isinstance(text,str) or (operation!='delete' and (text==before or not text.strip()
-            or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f]',text))):
+    if (not isinstance(text,str) or text==before or not text.strip()
+            or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f]',text)):
         raise ValueError("Invalid or oversized text.")
     raw = text.encode()
     if limit != UNLIMITED and len(raw)>limit:
@@ -320,15 +334,25 @@ def discard(opener, handle, name):
         os.unlink(name,dir_fd=opener.dir_fd)
 
 
+def chunks(source):
+    if isinstance(source,bytes):
+        view = memoryview(source)
+        for start in range(0,len(view),CHUNK):
+            yield view[start:start+CHUNK]
+    else:
+        source.seek(0)
+        while part := source.read(CHUNK):
+            yield part
+
+
 @contextmanager
 def staged(opener, raw, expected):
     name = '.monitor-'+uuid.uuid4().hex+'.part'
     with os.fdopen(opener(name,movable=True),'w+b',buffering=0) as handle:
         published = False
         try:
-            for start in range(0,len(raw),CHUNK):
-                part = memoryview(raw)[start:start+CHUNK]
-                if handle.write(part)!=len(part):
+            for part in chunks(raw):
+                if handle.tell()+len(part)>expected['bytes'] or handle.write(part)!=len(part):
                     raise OSError("Incomplete file write.")
             os.fsync(handle.fileno())
             if snapshot(handle,expected['bytes'],digest_only=True)[0]!=expected['digest']:
@@ -363,26 +387,24 @@ def preserve(expected, raw):
         publish_new(opener,folder,dict(expected,root_id=stamp,filename=expected['recovery']),raw,private=True)
 
 
+@contextmanager
 def backup(expected):
     folder, stamp = recovery_dir(expected['recovery'])
     with anchored(folder,stamp,private=True) as opener:
         with os.fdopen(opener(expected['recovery'],True,False),'rb') as handle:
-            text,_ = snapshot(handle,expected['bytes'])
-    raw = text.encode()
-    if hashlib.sha256(raw).hexdigest()!=expected['before_digest']:
-        raise ValueError("Recovery copy changed.")
-    return raw
+            if snapshot(handle,expected['bytes'],digest_only=True)[0]!=expected['before_digest']:
+                raise ValueError("Recovery copy changed.")
+            yield handle
 
 
 def restore(expected):
-    raw = backup(expected)
     folder = Path(expected['directory'])
-    with anchored(folder,expected['root_id']) as opener:
+    with backup(expected) as original, anchored(folder,expected['root_id']) as opener:
         path = folder/expected['filename']
         safe_target(path)
         if os.path.lexists(path):
             raise FileExistsError("Cannot restore over an existing file.")
-        publish_new(opener,folder,expected,raw)
+        publish_new(opener,folder,expected,original)
 
 
 def verify(expected):
@@ -390,18 +412,20 @@ def verify(expected):
     with anchored(folder,expected['root_id']) as opener:
         path = folder/expected['filename']
         if expected.get('operation')=='delete':
-            backup(expected)
-            return not os.path.lexists(path)
+            with backup(expected):
+                return not os.path.lexists(path)
         with os.fdopen(opener(path.name,True,False),'rb') as handle:
             return snapshot(handle,expected['bytes'],digest_only=True)[0]==expected['digest']
 
 
 def apply_file(plan, expected, *, authorize=None):
     """Stage and verify complete content before changing the approved directory entry."""
-    raw = plan['text'].encode()
-    if (describe_file(plan)!=expected or len(raw)!=expected['bytes']
-            or hashlib.sha256(raw).hexdigest()!=expected['digest']):
+    if describe_file(plan)!=expected:
         raise ValueError("File request changed.")
+    if expected['operation']!='delete':
+        raw = plan['text'].encode()
+        if len(raw)!=expected['bytes'] or hashlib.sha256(raw).hexdigest()!=expected['digest']:
+            raise ValueError("File request changed.")
     path = Path(expected['directory'])/expected['filename']
     if file_target('write',{'file_path':str(path)}).parent!=Path(expected['directory']):
         raise ValueError("Invalid target.")
@@ -423,9 +447,9 @@ def apply_file(plan, expected, *, authorize=None):
             check()
             hold = '.monitor-'+uuid.uuid4().hex+'.original'
             if expected['operation']=='delete':
-                if expected['digest']!=expected['before_digest']:
+                if expected['digest']!=expected['before_digest'] or os.fstat(handle.fileno()).st_size!=expected['bytes']:
                     raise ValueError("Deletion content changed.")
-                preserve(expected,raw)
+                preserve(expected,handle)
                 check()
                 if authorize:
                     authorize()

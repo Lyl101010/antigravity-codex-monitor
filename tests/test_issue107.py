@@ -28,8 +28,12 @@ class FileDelegation(unittest.TestCase):
         data = dict(action="grant",scope="session",sid="session-A",operations=['create_text_report'],
                     count='unlimited',max_bytes='unlimited',hours=24,extensions=['.csv'])
         data.update(kwargs)
-        with patch.object(a,'select_directory',return_value=str(self.root)),patch.object(dsh_receipts,'confirm'):
-            return a.control("room",data)['grants'][0]
+        with patch.object(a,'select_directory',return_value=str(self.root)) as picker,patch.object(dsh_receipts,'confirm'):
+            result = a.control("room",data)['grants'][0]
+            if data['operations']==['delete']:
+                picker.assert_not_called()
+                self.assertFalse(result['directory'])
+            return result
 
     def test_deadlines_use_the_first_valid_expiry(self):
         stamp = routing.now_ms()
@@ -169,6 +173,29 @@ class FileDelegation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 report_writer.identity(str(self.root/'alias'))
 
+    def test_locked_file_and_publication_failure_leave_original_intact(self):
+        self.grant(operations=['replace'])
+        path=self.root/'metrics.csv'
+        path.write_bytes(b'untouched')
+        plan=self.file_call(content='replacement')
+        expected=report_writer.describe_file(plan)
+        with report_writer.anchored(self.root,expected['root_id']) as opener:
+            with os.fdopen(opener(path.name,True,False),'rb') as held:
+                if os.name!='nt':
+                    import fcntl
+                    fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                with self.assertRaises(OSError):
+                    report_writer.apply_file(plan,expected)
+        original=report_writer.move_handle
+        def interrupt(opener,folder,handle,source,target):
+            if source.endswith('.part'):
+                raise OSError('temporary publication failure')
+            return original(opener,folder,handle,source,target)
+        with patch.object(report_writer,'move_handle',side_effect=interrupt),self.assertRaises(OSError):
+            report_writer.apply_file(plan,expected)
+        self.assertEqual(path.read_bytes(),b'untouched')
+        self.assertEqual(list(self.root.iterdir()),[path])
+
     def test_unsupported_and_unregistered_operations(self):
         self.grant(operations=['delete'])
         (self.root/'metrics.csv').write_text('keep')
@@ -220,6 +247,25 @@ class FileDelegation(unittest.TestCase):
     def test_temporary_deletion_restore(self):
         self.root=registered_workspace('job')
         self.remove_restore('temporary')
+
+    def test_binary_deletion_uses_registration_for_mixed_grants(self):
+        registered=registered_workspace('job')
+        self.grant(operations=['create','delete'],extensions=['.bin'])
+        self.root=registered/'output'
+        self.root.mkdir()
+        target=self.root/'result.bin'
+        original=b'\0\xff'*200000
+        target.write_bytes(original)
+        self.assertIsNone(self.file_call(filename=target.name,content='update'))
+        plan=self.file_call('delete_dispatch_file',target.name)
+        self.assertEqual(plan['workspace']['root'],str(registered))
+        self.assertEqual(plan['bytes'],len(original))
+        self.assertNotIn('before',plan)
+        desc=report_writer.describe_file(plan)
+        report_writer.apply_file(plan,desc)
+        self.assertFalse(target.exists())
+        report_writer.restore(desc)
+        self.assertEqual(target.read_bytes(),original)
 
     def test_workspace_registration_change_before_delete(self):
         self.root=registered_workspace('job')

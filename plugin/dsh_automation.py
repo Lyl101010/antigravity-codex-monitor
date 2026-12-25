@@ -60,6 +60,8 @@ CREATE INDEX IF NOT EXISTS routed_target ON message_routes(target);
 CREATE TABLE IF NOT EXISTS message_proofs(token TEXT PRIMARY KEY, sender TEXT, server TEXT, request TEXT,
     fingerprint TEXT, issued INTEGER, consumed INTEGER, UNIQUE(sender,server,request));
 CREATE TABLE IF NOT EXISTS goal_bindings(sid TEXT PRIMARY KEY, owner TEXT, request TEXT, attempt TEXT, goal TEXT);
+CREATE TRIGGER IF NOT EXISTS remove_report AFTER DELETE ON plans
+    BEGIN UPDATE plan_reports SET enabled=0,revision=revision+1 WHERE plan=OLD.id AND enabled=1; END;
 CREATE TRIGGER IF NOT EXISTS pause_report AFTER UPDATE ON plans WHEN
     NEW.status NOT IN ('active','ended') OR NEW.prompt IS NOT OLD.prompt OR NEW.rule IS NOT OLD.rule
     OR NEW.sid IS NOT OLD.sid
@@ -177,7 +179,9 @@ def change(db, owner, sid, scope, choice, stamp):
         raise ValueError('Refresh notification settings.')
     if scope not in ('session','chat','global') or choice not in ('inherit','allow','deny'):
         raise ValueError('Unknown DSH policy.')
-    if sid and (not db or not db.execute('SELECT 1 FROM sessions WHERE sid=? AND owner=?',(sid,owner)).fetchone()):
+    if sid and (not db or not db.execute("""SELECT 1 FROM sessions WHERE sid=? AND owner=?
+            UNION ALL SELECT 1 FROM goal_bindings WHERE sid=? AND owner=?
+            AND NOT EXISTS(SELECT 1 FROM sessions WHERE sid=?)""",(sid,owner,sid,owner,sid)).fetchone()):
         raise ValueError('Select the original conversation.')
     if scope=='session' and not sid:
         raise ValueError('Select a bound session.')
@@ -477,6 +481,11 @@ def panel(owner):
             result['sessions'].append(dict(sid=sid,host=s['host'],preset=s['preset'],tools=s['tools'],
                 issue=s['issue'],online=bool(host and host.get('automation')==2),plans=plans,
                 policy=policy(db,owner,sid),pending=pending,handoff=handoff,environment=environment))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='goal_bindings'").fetchone():
+            for sid, in db.execute("""SELECT g.sid FROM goal_bindings g WHERE g.owner=?
+                    AND NOT EXISTS(SELECT 1 FROM sessions WHERE sid=g.sid)""",(owner,)):
+                result['sessions'].append(dict(sid=sid,host='goal',online=False,preset='Goal',
+                    tools='',plans=[],policy=policy(db,owner,sid)))
         if db.execute("SELECT 1 FROM metadata WHERE key='notice_version' AND value='2'").fetchone():
             result['notices']=[dict(r) for r in db.execute("""SELECT id,sid,created,substr(body,1,160) AS body,
                 coalesce(length,length(body)) AS length,state,repeats,delivered,problem
@@ -724,6 +733,7 @@ def tick():
     if not (root()/'automation.sqlite').is_file():
         return
     dsh_notices.recover_staging()
+    dsh_notices.reconcile_routes()
     reconcile_chats()
     with ledger() as db:
         if not db or db.execute("SELECT 1 FROM metadata WHERE key='rollback'").fetchone():

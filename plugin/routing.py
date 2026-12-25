@@ -418,7 +418,13 @@ class ResourceConflictError(ValueError):
 
     def __init__(self, conflicts):
         self.conflicts = conflicts
-        details = "；".join(localize("{0} {1} 由派单 {2} 占用", localize('原生会话') if c['kind'] == 'session' else localize('工作目录'), c['path'], c['dispatch_id']) for c in conflicts)
+        def label(c):
+            kind = localize("原生会话") if c["kind"] == "session" else localize("工作目录")
+            if c.get("reason") in ("source_reserved", "unverified_snapshot"):
+                kind = localize("源目录仍被保留")
+            executor = {"dsh":"DSH", "codex":"Codex"}.get(c.get("executor"), "")
+            return localize("{0} {1} 由派单 {2} 占用", kind, c["path"], f"{executor} · {c['dispatch_id']}")
+        details = "；".join(label(c) for c in conflicts)
         super().__init__(localize("资源冲突：{0}。请等待旧单结束，或先在面板中止旧单后重试。", details))
 
 
@@ -538,6 +544,15 @@ def claim_job_resources(db, job, plan=None, *, handing_off="", parallel_write=Fa
         same_source = row["workspace_source"] and workspace.paths_overlap(source, row["workspace_source"])
         if same_chat and same_source:
             related.append(dict(dispatch_id=row["dispatch_id"], executor=row["executor"], directory=row["path"]))
+        if (reclaimed and plan.target and not plan.committed_only and row["access_mode"] != "shared"
+                and workspace.paths_overlap(plan.repo, row["path"])):
+            # Older launchers or recovered workers may not understand the snapshot barrier.
+            # Never introduce their live edits into a previously accepted local snapshot.
+            waiting = db.execute("SELECT json_extract(trace,'$.workspace_plan.wait_for') FROM jobs WHERE id=?",
+                                 (row["dispatch_id"],)).fetchone()
+            if not waiting or [job["id"], job["attempt_id"]] not in json.loads(waiting[0] or "[]"):
+                conflicts.append(dict(row, reason="unverified_snapshot"))
+                continue
         if not exclusive:
             continue
         if overlap:
@@ -565,6 +580,9 @@ def claim_job_resources(db, job, plan=None, *, handing_off="", parallel_write=Fa
             elif not owner["ready"] and not json.loads(owner["details"]).get("committed_only"):
                 waits.append([row["dispatch_id"], owner["attempt"]])
     if conflicts:
+        for blocker in conflicts:
+            blocker.update(requested=job.get("requested_workspace_mode"), selected=job.get("workspace_mode"),
+                           requested_directory=str(plan.directory))
         raise ResourceConflictError(conflicts)
     if plan.repo or plan.temp_root:
         db.execute("UPDATE jobs SET workspace_source=?,workspace_checkout=? WHERE id=?",
@@ -576,12 +594,22 @@ def claim_job_resources(db, job, plan=None, *, handing_off="", parallel_write=Fa
             plan = workspace.freeze_plan(plan, live=live, wait_for=waits, explicit=explicit)
         else:
             # A retry keeps its original target. Never pull live edits into an old snapshot.
+            # A failed first preparation may have found an invalid, unregistered
+            # checkout. Once the obstruction is gone retry at the same path.
+            if (plan.target and plan.root_identity and not job["resume"]
+                    and not os.path.lexists(path)
+                    and db.execute("""SELECT 1 FROM workspace_runs WHERE dispatch=? AND root=?
+                                     AND ready=0 AND generation IS NULL""", (job["id"], str(path))).fetchone()
+                    and not db.execute("SELECT 1 FROM workspace_registry WHERE root=?", (str(path),)).fetchone()):
+                plan = replace(plan, root_identity="")
             workspace.check_plan(plan)
             if live and not plan.committed_only:
                 plan = workspace.freeze_plan(plan, live=True)
             plan = replace(plan, wait_for=tuple(waits))
-    details = dict(requested=job["requested_workspace_mode"], policy=conversation_workspace_mode(db, job["conversation"]),
-                   selected=dict(job).get("workspace_mode"), directory=str(plan.directory), source=str(source),
+    request = job.get("requested_workspace_mode")
+    details = dict(requested=request, policy=conversation_workspace_mode(db, job["conversation"]),
+                   decision=("resume" if job["resume"] else "retry" if not initial else "request" if request else "chat"),
+                   selected=job.get("workspace_mode"), directory=str(plan.directory), source=str(source),
                    actual=("read-only" if job["mode"] == "read-only" else "worktree" if source != path else "in-place"),
                    committed_only=plan.committed_only, revision=plan.revision, explicit_in_place=explicit,
                    snapshot=("existing" if plan.target and plan.root_identity else "commit" if plan.committed_only
@@ -903,10 +931,19 @@ def lineage_columns(version):
 def workspace_details(db, job_id):
     if not db or not db.execute("SELECT 1 FROM sqlite_master WHERE name='workspace_runs'").fetchone():
         return None
-    row = db.execute("""SELECT details,ready FROM workspace_runs r JOIN jobs j
+    row = db.execute("""SELECT details,ready,j.status,j.conversation FROM workspace_runs r JOIN jobs j
           ON j.id=r.dispatch AND j.attempt_id IS r.attempt WHERE dispatch=?""", (job_id,)).fetchone()
     if row:
-        return dict(json.loads(row[0]), ready=bool(row[1]))
+        data = dict(json.loads(row[0]), ready=bool(row[1]))
+        if row["status"] == "running":
+            peers = db.execute("""SELECT j.id,j.executor,j.workspace_checkout,l.access_mode FROM resource_leases l
+                JOIN jobs j ON l.dispatch_id=j.id AND l.attempt_id IS j.attempt_id
+                WHERE l.kind='workspace' AND j.status='running' AND j.conversation=? AND j.workspace_source=?
+                AND j.id!=? ORDER BY l.acquired,j.id""", (row["conversation"],data["source"],job_id)).fetchall()
+            data["active"] = [dict(dispatch_id=p[0],executor=p[1],directory=p[2],
+                              shared=data["actual"]=="in-place" and p[2]==data["source"] and p[3]!="shared")
+                              for p in peers]
+        return data
 
 
 def _dispatch_receipt(db, conversation, job_id, *, replayed):
@@ -924,7 +961,7 @@ def _dispatch_receipt(db, conversation, job_id, *, replayed):
     if details and details["actual"] != "read-only":
         receipt["workspace"] = details
     if row["status"] == "pending" and conversation_workspace_mode(db, conversation) == "worktree" and db.execute(
-            "SELECT 1 FROM jobs WHERE id=? AND mode='write' AND requested_workspace_mode='in-place' AND resume=''",
+            "SELECT 1 FROM jobs WHERE id=? AND json_extract(trace,'$.workspace_exception')=1",
             (job_id,)).fetchone():
         receipt["workspace_confirmation"] = True
     if route:
@@ -1918,6 +1955,7 @@ def prepare(conversation, job_id, prompt, cwd, mode=None, effort="medium", resum
                        dsh_options.preferences(db, conversation).get("permission") == "read-only")
             if (not capped and available and (not request or request[1])
                     and (not cwd or workspace.git_root(pathlib.Path(cwd), writing=True))):
+                db.execute("UPDATE jobs SET trace=json_set(trace,'$.workspace_exception',1) WHERE id=?", (job_id,))
                 return _dispatch_receipt(db, conversation, job_id, replayed=old is not None)
         if request:
             target, confirmed = request
@@ -2030,14 +2068,14 @@ def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_
         with connection() as db:
             item = db and db.execute("""SELECT status,cwd,created,prompt FROM jobs
                  WHERE id=? AND conversation=? AND requested_workspace_mode='in-place'
-                 AND resume='' AND mode='write'""", (identity(job_id), conversation)).fetchone()
+                 AND resume='' AND mode='write' AND (status<>'pending' OR json_extract(trace,'$.workspace_exception')=1)""", (identity(job_id), conversation)).fetchone()
             if not item:
                 raise ValueError(localize("请刷新面板，重新确认这笔任务的工作目录。"))
             if item["status"] == "pending":
                 confirmed = tuple(item)
         if confirmed and panel_workspace == "in-place":
             dsh_receipts.confirm(localize("仅这笔任务改为原地编辑？其他任务继续使用工作副本。")
-                + f"\n{conversation} · {executor} · {job_id}\n{item['cwd']}\n{item['prompt'][:480]}")
+                + f"\n{conversation} · {executor} · {job_id}\n{item['cwd']}\n{item['prompt'][:480]}", workspace=True)
     if panel_receipt is not None:
         import dsh_receipts
         if executor != 'dsh' or not job_id or panel_receipt not in ('normal','silent'):
@@ -2336,7 +2374,8 @@ def context_with_cli(conversation):
         if pending:
             pending = dict(pending)
             if (ws_mode == "worktree" and pending["requested_workspace_mode"] == "in-place"
-                    and pending["mode"] == "write" and not pending["resume"]):
+                    and db.execute("SELECT 1 FROM jobs WHERE id=? AND json_extract(trace,'$.workspace_exception')=1",
+                                   (pending["dispatch_id"],)).fetchone()):
                 pending["workspace_confirmation"] = True
             explicit = dsh_alerts.explicit_receipt(dsh_alerts.policy(db, pending['dispatch_id']))
             if explicit:

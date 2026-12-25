@@ -32,7 +32,7 @@ const services={
 const ctx=agent.ctx={get:k=>services[k],on:(k,f)=>handlers[k]=f,effect:f=>disposers.push(f())};
 const expected=await identity(dir);
 db.prepare("UPDATE sessions SET cwd=?,ceiling=?,preset='standard' WHERE sid=?").run(JSON.stringify(expected),permission,sid);
-db.prepare("INSERT INTO plans(id,sid,host,status,modified) VALUES('once',?,'desktop','ended',?)").run(sid,slot);
+db.prepare("INSERT INTO plans(id,sid,host,status,modified) VALUES('once',?,'desktop','ended',?) ON CONFLICT(id) DO UPDATE SET status='ended', modified=excluded.modified").run(sid,slot);
 const api=installAutomation(ctx,'desktop','fixture');
 const start=(messages,step=1)=>handlers['agent/pre-step']({agent,messages,step},async()=>({kind:'enter',messages}));
 const finish=()=>handlers['session/event'](session,{type:'turn/end',data:{reason:{kind:'completed'}}});

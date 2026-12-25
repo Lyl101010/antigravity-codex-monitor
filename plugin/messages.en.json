@@ -370,6 +370,8 @@
   "请刷新面板，重新确认这笔任务的工作目录。": "Refresh the panel and confirm this task's working directory again.",
   "仅这笔任务改为原地编辑？其他任务继续使用工作副本。": "Edit in place for this task only? Other tasks retain their worktrees.",
   "此对话默认使用工作副本。请在面板选择是否仅本单原地编辑。": "This chat defaults to a worktree. Choose whether to edit in place for this task only in the panel.",
+  "未确认工作区更改。": "Workspace change declined.",
+  "源目录仍被保留": "Reserved source directory",
   "本单工作目录：{0}（{1}）。": "Working directory for this task: {0} ({1}).",
   "快照只包含提交 {0} 中的内容。": "Snapshot includes only committed files from {0}.",
   "暂不支持迁移稀疏检出、子模块或未解决冲突的工作树。": "Copying checkouts with sparse files, submodules or unresolved conflicts is unsupported.",

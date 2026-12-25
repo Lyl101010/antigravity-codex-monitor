@@ -54,6 +54,43 @@ run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.re
 </script>"""
         self.assertEqual(audit.exercise_panel(Path(__file__).resolve().parents[1]/'plugin/ui/app.html',page),'passed')
 
+    def test_goal_archive_and_owner_titles(self):
+        prefix=audit.PAGE.split("async function run(){",1)[0].replace("  const name=data.params?.name;", """
+  const name=data.params?.name;
+  if(name==='monitor_goal_history'){
+    const a=data.params.arguments;
+    if(a.conversation_id!=='chat'||a.dispatch_id!=='first')throw Error('wrong owner');
+    return reply(data.id,{items:[{goal:{rounds:a.before?1:2,phase:'active',report_ms:baseline,
+      changed_count:1,changed_files:[a.before?'OLD.txt':'<img src=invalid>']}}],before:a.before?0:2});
+  }
+""")
+        page=prefix+r"""
+async function run(){
+  const a='12345678a-original',b='12345678b-source';
+  t.session_owner=a;t.initiated_by=b;
+  state.chat_titles={[a]:'<img src=invalid> 同名',[b]:'<img src=invalid> 同名'};
+  frame.src='panel.html';
+  await until(()=>q('#single-owner')?.textContent.includes('12345678b'),'Codex sender');
+  check(q('#single-owner').title.includes(a)&&q('#single-owner').title.includes(b),'full IDs');
+  check(!q('#single-owner img')&&q('#single-owner').textContent.includes('12345678a'),'owner collision');
+  t.goal={phase:'active',rounds:2};t.executor=first.executor=state.route_executor='dsh';
+  state.chat_titles[a]='改名 '+ 'x'.repeat(100);
+  for(const lang of ['zh-CN','en'])for(const width of [320,330,331,360,480,481,780,781,1080]){
+    frame.style.width=width+'px';state.language=lang;push();
+    await until(()=>q('[data-checkpoints]')&&q('#single-owner').textContent.includes('改名')&&doc().documentElement.lang===lang,'renamed DSH owner');
+    q('[data-checkpoints]').click();
+    await until(()=>q('.goal-history div p'),'first checkpoint');
+    const view=q('.goal-history'),more=view.lastElementChild;
+    check(!view.querySelector('img')&&view.textContent.includes('<img src=invalid>'),'plain text');
+    check(view.getBoundingClientRect().right<=width+1,'history width');
+    more.click();await until(()=>more.hidden&&view.textContent.includes('OLD.txt'),'older checkpoint');
+    view.querySelector('button').click();await until(()=>!q('.goal-history'),'close');
+  }
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>"""
+        self.assertEqual(audit.exercise_panel(Path(__file__).resolve().parents[1]/'plugin/ui/app.html',page),'passed')
+
     def test_automation(self):
         prefix=audit.PAGE.split("async function run(){",1)[0].replace("  const name=data.params?.name;", """
   const name=data.params?.name,a=data.params?.arguments;
