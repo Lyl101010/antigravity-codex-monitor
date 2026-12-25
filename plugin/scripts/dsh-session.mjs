@@ -427,7 +427,9 @@ function usage(ctx, session, send) {
   if (p) send({ type: 'context', sessionId: session.id, ...p, seq: session.seq });
 }
 
-const occupied = agent => agent.status !== 'idle' || agent.inbox?.nextTurn?.length || agent.inbox?.nextStep?.length;
+// nextStep also holds non-waking context such as working-directory
+// changes. Those can only drain when the next actual turn starts.
+const occupied = agent => agent.status !== 'idle' || agent.inbox?.nextTurn?.length;
 
 // Wait before changing the working directory, tools, permission or model. This
 // never retries a native submit, switches transport or cancels the active turn.
