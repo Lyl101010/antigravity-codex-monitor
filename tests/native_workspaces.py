@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -147,6 +148,25 @@ def run():
         old = jobs["marker-dsh-1"]
         old_session = next(r["native_session_id"] for r in rows if r["id"] == "marker-dsh-1")
         assert old_session
+        # A real Git move survives a ledger failure. Keep the stranded tree,
+        # including later edits, while both native jobs use the correct copies.
+        with routing.connection(True) as db:
+            db.execute("""CREATE TRIGGER fail_copy BEFORE INSERT ON workspace_registry
+                BEGIN SELECT RAISE(ABORT,'test failed registration'); END""")
+        with patch("dsh_receipts.confirm"):
+            try:
+                routing.save_workspace_mode("room","worktree",external=True,migrate="marker-dsh-1")
+            except sqlite3.IntegrityError as exc:
+                assert "test failed registration" in str(exc)
+            else:
+                raise AssertionError("registration failure not exercised")
+        with routing.connection(True) as db:
+            db.execute("DROP TRIGGER fail_copy")
+            assert not ws.external_enabled(db,"room")
+            stranded = ws.checkout_path(ws.external_root(), "room", repo, db=db)/"scope"
+            assert stranded.is_dir()
+        (stranded/"preserve.txt").write_text("untouched")
+        (old/"after-failure.txt").write_text("latest")
         with patch("dsh_receipts.confirm") as confirm:
             routing.save_workspace_mode("room","worktree",external=True,migrate="marker-dsh-1")
             confirm.assert_called_once()
@@ -172,6 +192,11 @@ def run():
         for path, final in ((old,"5"),(new,"4")):
             assert {item.name for item in path.glob("marker-*")} == {"marker-dsh-1.txt",f"marker-dsh-{final}.txt"}
         print("PASS verified dirty checkout copied, existing DSH session and new dispatch wrote to distinct trees")
+        assert new != stranded and (new/"after-failure.txt").read_text()=="latest"
+        assert not (new/"preserve.txt").exists() and (stranded/"preserve.txt").read_text()=="untouched"
+        assert not (stranded/"after-failure.txt").exists()
+        assert {x.name for x in stranded.glob("marker-*")} == {"marker-dsh-1.txt"}
+        print("PASS failed registration, retry used latest files, stranded checkout preserved and never dispatched")
 
         routing.save_workspace_mode("room","auto")
         dsh.barrier = codex.barrier = threading.Barrier(3)

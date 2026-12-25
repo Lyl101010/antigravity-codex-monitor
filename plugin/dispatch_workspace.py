@@ -160,8 +160,36 @@ def digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:24]
 
 
-def checkout_path(root, conversation, repo):
-    return root / "worktrees" / digest(conversation + "\0" + os.path.normcase(str(repo)))
+def checkout_path(root, conversation, repo, *, db=None):
+    slot = root / "worktrees" / digest(conversation + "\0" + os.path.normcase(str(repo)))
+    if db and root == external_root() and _has_copies(db):
+        choice = db.execute("SELECT name FROM workspace_copies WHERE slot=?", (str(slot),)).fetchone()
+        if choice:
+            if not re.fullmatch("[0-9a-f]{24}", choice[0]):
+                raise ValueError(localize("会话的 Git 工作树不可用：{0}", slot))
+            return slot.with_name(choice[0])
+    return slot
+
+
+def _has_copies(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_copies'").fetchone()
+
+
+def _known_checkout(db, root):
+    return bool(db and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_registry'").fetchone()
+                and db.execute("SELECT 1 FROM workspace_registry WHERE root=?", (str(root),)).fetchone())
+
+
+def check_external(db, directory):
+    """Never infer a published external checkout from a Git link or a predictable path."""
+    parent = external_root() / "worktrees"
+    if not directory.is_relative_to(parent) or directory == parent:
+        return
+    root = parent / directory.relative_to(parent).parts[0]
+    pending = db and _has_copies(db) and db.execute(
+        "SELECT 1 FROM workspace_copies WHERE name=? AND pending<>''", (root.name,)).fetchone()
+    if pending or (os.path.lexists(root) and not _known_checkout(db, root)):
+        raise ValueError(localize("外置工作树尚未登记，已停止派单。请在工作区设置中重新复制：{0}", root))
 
 
 def external_root():
@@ -189,9 +217,10 @@ def workspace_location(db, owner):
         if old.parent != parent or old in seen:
             continue
         seen.add(old)
-        new = checkout_path(external_root(), owner, Path(row["workspace_source"]))
-        if old.is_dir() and not new.exists():
-            info["candidates"].append(dict(dispatch_id=row["id"], directory=str(old), target=str(new)))
+        new = checkout_path(external_root(), owner, Path(row["workspace_source"]), db=db)
+        retry = os.path.lexists(new)
+        if old.is_dir() and not _known_checkout(db, new):
+            info["candidates"].append(dict(dispatch_id=row["id"], directory=str(old), target=str(new), retry=retry))
             if len(info["candidates"]) == 10:
                 break
     return info
@@ -228,7 +257,7 @@ def _migration_job(db, owner, dispatch):
     if not row:
         raise ValueError(localize("请刷新面板，重新确认这笔任务的工作目录。"))
     source, old = Path(row["workspace_source"]), Path(row["workspace_checkout"])
-    target = checkout_path(external_root(), owner, source)
+    target = checkout_path(external_root(), owner, source, db=db)
     fixed = checkout_path(scratch_root(), owner, source)
     registered = db.execute("SELECT 1 FROM sqlite_master WHERE name='workspace_registry'").fetchone()
     if registered:
@@ -236,7 +265,8 @@ def _migration_job(db, owner, dispatch):
     if (not registered and old not in (fixed, fixed.with_name(digest(fixed.name + "\0" + dispatch)))):
         raise ValueError(localize("会话的 Git 工作树不可用：{0}", old))
     if (old.parent != scratch_root() / "worktrees" or physical_path(old) != old
-            or physical_path(target) != target or target.exists() or not _linked(source, old)
+            or physical_path(target) != target or _known_checkout(db, target) or not _linked(source, old)
+            or (os.path.lexists(target) and not _linked(source, target))
             or any(paths_overlap(item["path"], p) for item in routing.active_leases(db, "workspace", "")
                    for p in (old, target))):
         raise ValueError(localize("工作树仍在使用、已变化或目标已存在。请刷新面板后重试。"))
@@ -253,11 +283,19 @@ def configure_external(owner, mode, external, migrate):
         if mode != routing.conversation_workspace_mode(db, owner):
             raise ValueError(localize("请刷新面板，重新确认这笔任务的工作目录。"))
         if migrate:
-            row, source, old, target = _migration_job(db, owner, routing.identity(migrate))
+            row, source, old, prior = _migration_job(db, owner, routing.identity(migrate))
             identities = (_identity(source), _identity(old), _binding(old))
+            # Preserve interrupted copies (even pre-journal copies) in place. No
+            # attempt to discard, move, or adopt files the user may have edited.
+            retry = os.path.lexists(prior)
+            token = uuid.uuid4().hex
+            target = prior.with_name(token[:24]) if retry else prior
+            slot = checkout_path(external_root(), owner, source)
     message = localize("后续新任务使用外置工作区。续跑、定时计划和已有工作树保留原目录。") if external else localize(
         "后续新任务恢复默认工作区。已有文件保留原位。")
     if migrate:
+        if retry:
+            message += "\n" + localize("保留上次未登记的副本，重新复制到新目录：{0}", prior)
         message += "\n" + localize("复制当前文件和未忽略的改动。原工作树、暂存区及会话绑定保留。")
         message += f"\n{migrate}: {old} → {target}"
     dsh_receipts.confirm(f"{owner}\n{message}\n{external_root()}", workspace=True)
@@ -287,6 +325,19 @@ def configure_external(owner, mode, external, migrate):
             coverage.execute("INSERT OR IGNORE INTO submodule_scopes VALUES (?,'.')", (str(target),))
             layout = {"index": module_entries(stage), "manifest": module_manifest(stage)}
             coverage.execute("INSERT OR REPLACE INTO submodule_layouts VALUES (?,?)", (str(target), json.dumps(layout)))
+            # Commit the reservation before publishing a directory. A process
+            # exit can roll back SQLite, but cannot roll back git worktree move.
+            with routing.connection(True) as db:
+                current = _migration_job(db, owner, migrate)
+                if (current[1:] != (source, old, prior) or current[0]["attempt_id"] != row["attempt_id"]
+                        or enabled != external_enabled(db, owner) or mode != routing.conversation_workspace_mode(db, owner)
+                        or os.path.lexists(target) or _known_checkout(db, target)
+                        or any(paths_overlap(item["path"], target) for item in routing.active_leases(db,"workspace",""))):
+                    raise ValueError(localize("请刷新面板，重新确认这笔任务的工作目录。"))
+                db.execute("""CREATE TABLE IF NOT EXISTS workspace_copies(
+                    slot TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, pending TEXT NOT NULL)""")
+                db.execute("""INSERT INTO workspace_copies VALUES(?,?,?) ON CONFLICT(slot)
+                    DO UPDATE SET name=excluded.name,pending=excluded.pending""", (str(slot),target.name,token))
         with routing.connection(True) as db:
             if (enabled != external_enabled(db, owner)
                     or mode != routing.conversation_workspace_mode(db, owner)):
@@ -294,6 +345,8 @@ def configure_external(owner, mode, external, migrate):
             if migrate:
                 current = _migration_job(db, owner, migrate)
                 if (current[1:] != (source, old, target) or current[0]["attempt_id"] != row["attempt_id"]
+                        or os.path.lexists(target) or not db.execute("""UPDATE workspace_copies SET pending=''
+                            WHERE slot=? AND name=? AND pending=?""", (str(slot),target.name,token)).rowcount
                         or (_identity(source), _identity(old), _binding(old)) != identities):
                     raise ValueError(localize("请刷新面板，重新确认这笔任务的工作目录。"))
                 _tables(db)
@@ -351,18 +404,24 @@ def existing_speed_directory(conversation, project, pending=None):
             job["workspace_mode"] = select_mode(db, job)
             sources = active_sources(db) if version >= 18 and job["workspace_mode"] == "auto" else ()
             plan = plan_working_directory(job, busy_worktrees=busy, busy_sources=sources, parallel_write=True, db=db)
+            check_external(db, plan.directory)
         return plan.directory if not plan.target or plan.directory.is_dir() else plan.repo / plan.relative
     if project == root:
         project = previous_directory({"id": "", "resume": "", "conversation": conversation, "executor": "codex"}, root) or scratch
-    if checkout_parent(project) or scratch_session(project, root):
+    if checkout_parent(project):
+        with routing.connection() as db:
+            check_external(db, project)
+        return project
+    if scratch_session(project, root):
         return project
     for repo in (project, *project.parents):
         if (repo / ".git").exists():
             with routing.connection() as db:
                 base = external_root() if external_enabled(db, conversation) else root
-                directory = checkout_path(base, conversation, repo) / project.relative_to(repo)
+                directory = checkout_path(base, conversation, repo, db=db) / project.relative_to(repo)
                 if not directory.is_dir():
                     return project
+                check_external(db, directory)
                 mode = routing.conversation_workspace_mode(db, conversation)
                 if mode == "in-place" or (mode == "auto" and not any(
                         paths_overlap(repo, source) for source in active_sources(db))):
@@ -981,7 +1040,7 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), par
         for field in git(repo, "worktree", "list", "--porcelain", "-z").stdout.split(b"\0"):
             if field.startswith(b"worktree "):
                 source = workspace_path(os.fsdecode(field[9:])).resolve()
-                if repo.name == digest(conversation + "\0" + os.path.normcase(str(source))) and source.is_dir():
+                if repo == checkout_path(base, conversation, source, db=db) and source.is_dir():
                     cwd, repo = source / cwd.relative_to(repo), source
                     break
         else:
@@ -1009,7 +1068,7 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), par
         if any(row.get("session_id") == job["resume"] and row.get("target_root")
                and not workspace_path(row["target_root"]).resolve().is_relative_to(repo) for row in launches):
             return WorkspacePlan(cwd, repo=repo, resume_source=native)
-    target = checkout_path(base, conversation, repo)
+    target = checkout_path(base, conversation, repo, db=db)
     if not writing and not managed and db is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 18:
         # A fresh read of this project should inspect the last actual edit,
         # even if Auto isolated it or the user has since changed the mode.
@@ -1140,6 +1199,7 @@ def finish_preparation(db, job, plan, created):
             raise ValueError(localize("任务目录的物理路径已更改：{0}", root))
         kind = "temporary" if plan.temp_root else "independent" if plan.parallel_source else "worktree"
         _register(db, job, root, kind, source)
+    check_external(db, plan.directory)
     registered = _registered(db, root, record["conversation"], source)
     db.execute("UPDATE workspace_runs SET ready=1,generation=? WHERE dispatch=? AND attempt IS ?",
                (registered["generation"] if registered else None, job["id"], job["attempt_id"]))
@@ -1222,6 +1282,9 @@ def working_directory(job, resume_directory=None, *, plan=None, created=None):
             raise ValueError(localize("任务路径超出会话工作树：{0}", target / relative))
         _coverage_tables(lock)
         check_plan(plan)
+        if parent == external_root() / "worktrees":
+            with routing.connection() as db:
+                check_external(db, target)
         fresh = not target.exists()
         if fresh:
             if plan.committed_only:

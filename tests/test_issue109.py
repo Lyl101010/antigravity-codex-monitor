@@ -261,6 +261,15 @@ class ChildUi(unittest.TestCase):
   if(name==='monitor_subagents'){
     const b=a.data;
     if(a.action==='send'){
+      if(delayed){
+        writes.push(b);
+        finish=ok=>{
+          if(!ok)return reply(data.id,{error:'declined'});
+          const receipt={id:b.request,sid:b.sid,attempt:b.attempt,mode:b.mode,state:'accepted'};
+          receipts=[receipt];reply(data.id,{receipt});
+        };
+        return;
+      }
       writes.push(b); receipts=[{id:b.request,sid:b.sid,attempt:b.attempt,mode:b.mode,state:'accepted'}];
       return reply(data.id,{receipt:receipts[0]});
     }
@@ -271,7 +280,7 @@ class ChildUi(unittest.TestCase):
 """)
         page = prefix+r"""
 const writes=[];
-let receipts=[];
+let receipts=[],delayed=false,finish;
 const branches=['a','b'].map(sid=>({sid,name:'<img> same '+sid,attempt:'one',root:'root',parent:'root',
     mode:'continuable',token:'token-'+sid,state:'running',activity:1,delivery:['steer','followup'],task:'long '.repeat(60)}));
 async function run(){
@@ -314,6 +323,30 @@ async function run(){
     q('[data-child="0"]').click();
     await until(()=>q('.branch-compose textarea')?.value==='draft-A','draft restored');
     check(q('.branch-history').scrollTop===90,'restored independent scroll offset');
+    delayed=true;
+    const editor=()=>q('.branch-compose textarea');
+    const choose=async (i,name)=>{
+      q('[data-child="'+i+'"]').click();
+      await until(()=>q('.branch-target').textContent.includes('same '+name)&&editor(),'switch '+name);
+    };
+    for(const accepted of [false,true]){
+      finish=null;
+      const sent=writes.length;
+      q('.branch-compose button').click();
+      await until(()=>finish&&editor().readOnly,'awaiting reply');
+      await choose(1,'b');fill('separate draft');
+      await choose(0,'a');
+      check(editor().readOnly&&editor().value==='draft-A','pending editor');
+      finish(accepted);
+      await until(()=>!editor().readOnly,'receipt returned');
+      check(editor().value===(accepted?'':'draft-A'),'stale editor after delayed response '+lang+' '+width);
+      check(q('.branch-compose button').disabled===accepted&&writes.length===sent+1,'send availability');
+      await choose(1,'b');
+      check(editor().value==='separate draft','other draft overwritten');
+      fill('');
+      await choose(0,'a');
+    }
+    delayed=false;
     q('.branch-tabs button').click();
     check(q('.branch-pane').hidden,'parent restored');
   }

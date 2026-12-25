@@ -46,7 +46,7 @@ async function run(){
     frame.style.width=width+'px';frame.style.height='540px';
     Object.assign(state,{language,workspace_mode:'worktree',workspace_location:{enabled:false,
        root:'/home/user/.monitor-workspaces/'+'a'.repeat(90),candidates:[{
-           dispatch_id:'old',directory:'/scratch/<safe>/old',target:'/new'}]}});
+           dispatch_id:'old',directory:'/scratch/<safe>/old',target:'/new',retry:true}]}});
     push();await wait(100);
     await until(()=>doc().documentElement.lang===language,'language '+language);
     await until(()=>q('.exec-content .workspace-warning')?.textContent.includes('1'),'writer count');
@@ -57,6 +57,8 @@ async function run(){
     const location='#workspace-location';
     if(!q(location).open)await hit(location+' summary');
     check(q(location).textContent.includes('<safe>')&&!q(location+' safe'),'unescaped path');
+    check(q('[data-location=copy]').textContent.includes(language==='en'?'Retry':'重新复制'),'retry action');
+    check(q(location).textContent.includes('/new'),'preserved copy path');
     check(q(location).scrollWidth<=q(location).clientWidth+1,'external location overflow');
     if(width===360){
       fail=true;await hit('[data-location=copy]');

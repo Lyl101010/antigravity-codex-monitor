@@ -516,6 +516,7 @@ def claim_job_resources(db, job, plan=None, *, handing_off="", parallel_write=Fa
         plan = workspace.plan_working_directory(job, busy_worktrees=busy, parallel_write=parallel_write,
                                                 busy_sources=sources, db=db)
     path = plan.resource_path
+    workspace.check_external(db, plan.directory)
     if job["executor"] == "codex" and job["mode"] == "write" and plan.plain_folder:
         access = "in-place-write"
     # A checkout only owns its *target*. For the duration of a live-file snapshot,

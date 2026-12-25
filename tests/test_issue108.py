@@ -1,6 +1,9 @@
 """Exercise real repositories with both worker routes. No user workspaces or accounts."""
 import json
 import os
+import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 from threading import Event
 from concurrent.futures import ThreadPoolExecutor
@@ -194,6 +197,94 @@ class ParallelWrites(unittest.TestCase):
             self.assertEqual((directory/"new").read_text(),"new")
         self.assertEqual(ws.git(old,"show",":hello.txt").stdout,b"staged and changed")
         self.assertEqual(json.loads(self.job("old")["trace"])["workdir"],str(old))
+
+    def copy_source(self):
+        self.send("old", "dsh", "worktree")
+        old = self.activate("old")
+        (old / "hello.txt").write_text("first snapshot")
+        dispatch_worker.save(self.job("old"), dict(workdir=str(old), session_id="old-native"), "completed")
+        return old, ws.checkout_path(ws.external_root(), "room", self.repo)
+
+    def copy_again(self):
+        with patch("dsh_receipts.confirm") as confirm:
+            routing.save_workspace_mode("room", "auto", external=True, migrate="old")
+        return confirm.call_args.args[0]
+
+    def test_sqlite_failure_does_not_publish_a_checkout(self):
+        old, orphan = self.copy_source()
+        with routing.connection(True) as db:
+            db.execute("""CREATE TRIGGER refuse_register BEFORE INSERT ON workspace_registry
+                BEGIN SELECT RAISE(ABORT,'registration failed'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "registration failed"):
+            self.copy_again()
+        with routing.connection(True) as db:
+            db.execute("DROP TRIGGER refuse_register")
+            self.assertFalse(ws.external_enabled(db,"room"))
+            self.assertTrue(ws.workspace_location(db,"room")["candidates"][0]["retry"])
+        (orphan / "keep").write_text("do not discard")
+        (old / "hello.txt").write_text("updated in source")
+        with patch("dsh_receipts.confirm"):
+            routing.save_workspace_mode("room","auto",external=True)
+        with self.assertRaises(ValueError):
+            ws.existing_speed_directory("room", orphan)
+        for name, executor, cwd in [("codex-new","codex",self.repo), ("dsh-new","dsh",self.repo),
+                                    ("direct","codex",orphan)]:
+            with self.assertRaises(ValueError):
+                self.send(name, executor, "worktree", cwd=cwd)
+            self.assertIsNone(self.job(name))
+        with patch("dsh_receipts.confirm", side_effect=ValueError("declined")), self.assertRaisesRegex(ValueError, "declined"):
+            routing.save_workspace_mode("room","auto",external=True,migrate="old")
+        self.assertIn(str(orphan), self.copy_again())
+        self.send("fresh","codex","worktree")
+        new = self.activate("fresh")
+        self.assertNotIn(new, (old, orphan))
+        self.assertEqual((new/"hello.txt").read_text(),"updated in source")
+        self.assertFalse((new/"keep").exists())
+        self.assertEqual((orphan/"keep").read_text(),"do not discard")
+        self.assertEqual((orphan/"hello.txt").read_text(),"first snapshot")
+        self.stop("fresh")
+        self.assertEqual(ws.existing_speed_directory("room", self.repo, dict(
+            dispatch_id="pending", mode="write", requested_workspace_mode="worktree", cwd=str(self.repo))), new)
+        self.send("next","dsh","worktree")
+        self.assertEqual(self.activate("next"), new)
+        self.assertEqual(self.job("old")["workspace_checkout"], str(old))
+        with self.assertRaises(ValueError):
+            self.copy_again()
+
+    def test_process_exit_after_move_allows_recopy_without_adoption(self):
+        old, orphan = self.copy_source()
+        # Leave both databases to recover by closing OS handles, not Python cleanup.
+        code = """
+import os, routing, dispatch_workspace, dsh_receipts
+dsh_receipts.confirm = lambda *a, **kw: None
+dispatch_workspace._register = lambda *a: os._exit(42)
+routing.save_workspace_mode('room','auto',external=True,migrate='old')
+"""
+        env = dict(os.environ, PYTHONPATH=str(Path(ws.__file__).parent))
+        proc = subprocess.run([sys.executable, "-B", "-c", code], cwd=self.root, env=env, timeout=45)
+        self.assertEqual(proc.returncode,42)
+        self.assertTrue(orphan.is_dir())
+        with routing.connection() as db:
+            self.assertTrue(db.execute("SELECT pending FROM workspace_copies").fetchone()[0])
+            with self.assertRaises(ValueError):
+                ws.check_external(db, orphan)
+        (old/"hello.txt").write_text("after restart")
+        self.copy_again()
+        self.send("retry","codex","worktree")
+        self.assertEqual((self.activate("retry")/"hello.txt").read_text(),"after restart")
+        self.assertEqual((orphan/"hello.txt").read_text(),"first snapshot")
+
+    def test_unregistered_checkout_from_previous_build_is_not_adopted(self):
+        old, orphan = self.copy_source()
+        orphan.parent.mkdir(parents=True)
+        ws.create_checkout(old,orphan)
+        (orphan/"only-in-copy").write_text("user edits")
+        self.copy_again()
+        self.send("fresh","dsh","worktree")
+        new = self.activate("fresh")
+        self.assertNotEqual(new, orphan)
+        self.assertTrue((orphan/"only-in-copy").is_file())
+        self.assertFalse((new/"only-in-copy").exists())
 
     def test_snapshot_rejects_late_uncoordinated_writer(self):
         self.send("snapshot","dsh","worktree")

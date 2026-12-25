@@ -170,7 +170,7 @@ type DashboardState = {
   default_codex_model?: string | null;
   default_executor?: 'ask' | Executor;
   workspace_mode?: WorkspaceMode;
-  workspace_location?: {enabled:boolean;root:string;candidates:{dispatch_id:string;directory:string;target:string}[]};
+  workspace_location?: {enabled:boolean;root:string;candidates:{dispatch_id:string;directory:string;target:string;retry?:boolean}[]};
   default_workspace_mode?: WorkspaceMode;
   dsh_defaults?: DshOptions;
   dsh_options?: DshOptions;
@@ -3940,8 +3940,10 @@ function syncWorkspace(visible: boolean): void {
         '外置工作区支持单文件委托删除，仍需单独授权。已有会话和定时计划沿用原目录。')+
         '</p><code>'+esc(location.root)+'</code><button type="button" data-location="toggle" class="defaults-model-btn extra-link">'+
         (location.enabled?(en?'Restore default location':'恢复默认位置'):(en?'Use external location':'改用外置目录'))+'</button>'+
-        location.candidates.map(item=>'<button type="button" class="defaults-model-btn extra-link" data-location="copy" data-dispatch="'+
-          esc(item.dispatch_id)+'">'+(en?'Copy and use for new tasks · ':'复制并供新单使用 · ')+esc(item.dispatch_id)+
+        location.candidates.map(item=>(item.retry?'<p>'+(en?'Previous copy not activated. It will stay here. Retry copies the source to a new folder.':
+          '上次复制未完成。以下副本会保留，重试将从原工作树复制到新目录。')+'</p><code>'+esc(item.target)+'</code>':'')+
+          '<button type="button" class="defaults-model-btn extra-link" data-location="copy" data-dispatch="'+
+          esc(item.dispatch_id)+'">'+(item.retry?(en?'Retry copy · ':'重新复制 · '):(en?'Copy and use for new tasks · ':'复制并供新单使用 · '))+esc(item.dispatch_id)+
           '</button><code>'+esc(item.directory)+'</code>').join('');
       section.querySelectorAll('button').forEach(b=>b.disabled=choiceBusy);
     }

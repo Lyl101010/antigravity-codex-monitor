@@ -121,7 +121,8 @@ export function bindChildren(feed:HTMLElement, esc:(value:unknown)=>string, requ
             if(result?.error)throw Error(result.error);
             if(!r||r.id!==args.request||r.sid!==child.sid||r.attempt!==child.attempt||r.mode!==args.mode)
               throw Error(label('unknown'));
-            draft.text=input.value='';draft.request=undefined;
+            // The original textarea can already be detached after a tab switch.
+            if(draft.request===args.request){draft.text='';draft.request=undefined;}
           } catch (e) {draft.error=String(e);}
           finally {
             draft.busy=false;
@@ -133,6 +134,7 @@ export function bindChildren(feed:HTMLElement, esc:(value:unknown)=>string, requ
       }
       const input=compose.querySelector('textarea');
       if(!input)return;
+      if(input.value!==draft.text)input.value=draft.text;
       input.readOnly=!!draft.busy;
       compose.querySelector('button')!.disabled=!!draft.busy||!draft.text.trim();
       compose.querySelector('select')!.disabled=!!draft.busy;

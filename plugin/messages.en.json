@@ -1,4 +1,6 @@
 {
+  "外置工作树尚未登记，已停止派单。请在工作区设置中重新复制：{0}": "Dispatch stopped because this external checkout is not registered. Retry the copy in workspace settings: {0}",
+  "保留上次未登记的副本，重新复制到新目录：{0}": "Keep the previous unregistered copy here and copy the source into a new folder: {0}",
   "DSH 会话正在执行其他回合，最多等待 30 秒，空闲后继续本单。": "DSH is running another turn. Waiting up to 30 seconds to continue when idle.",
   "更新尚未完成，已暂停派单。请在面板中查看恢复状态。": "Dispatch is paused during the update. Check recovery in the panel.",
   "工作区“{0}”已创建，但绑定失败。请重新预览后确认。": "Workspace “{0}” was created but not linked. Preview again to confirm.",
