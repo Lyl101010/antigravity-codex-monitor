@@ -241,11 +241,12 @@ function automation(data:Automation){
     const group=disclosure(node(c,'div','','iw-group'),'project','settings',tr('项目内通信','Project messages'),
       project.enabled?tr('已开启','On'):tr('已关闭','Off'));
     node(group,'p',tr('只允许同一项目的对话互发消息。派单归属和审批权保持不变。','Only chats in this project may exchange messages. Ownership and approvals stay with the original chat.'));
-    button(group,project.enabled?tr('关闭项目互发','Disable project messages'):tr('开启项目互发','Enable project messages'),
+    const actions=node(group,'div','','iw-project-actions');
+    button(actions,project.enabled?tr('关闭项目互发','Disable project messages'):tr('开启项目互发','Enable project messages'),
       ()=>automate({operation:'messaging',scope:'project',enabled:!project.enabled,revision:project.revision,project:project.project}),'','project-messages');
-    button(group,project.receive?tr('本对话拒收','Mute this inbox'):tr('本对话允许接收','Unmute this inbox'),
+    button(actions,project.receive?tr('本对话拒收','Mute this inbox'):tr('本对话允许接收','Unmute this inbox'),
       ()=>automate({operation:'messaging',scope:'inbox',enabled:!project.receive,revision:project.inbox,project:project.project}),'','mute-inbox');
-    const peers=node(group,'details');
+    const peers=node(group,'details','','iw-peers');
     node(peers,'summary',tr('查看对话 ID','Find a chat ID'));
     for(const id of project.peers)node(peers,'p',[project.titles[id],id].filter(Boolean).join(' · '));
   }

@@ -99,7 +99,7 @@ export function bindChildren(feed:HTMLElement, esc:(value:unknown)=>string, requ
           return;
         }
         if(!modes.includes(draft.mode))draft.mode=modes[0];
-        compose.innerHTML=`<textarea rows="2" maxlength="4000" aria-label="${text('给子代理的消息','Message to subagent')}"></textarea>
+        compose.innerHTML=`<textarea rows="2" maxlength="4000" placeholder="${text('给子代理的消息','Message to subagent')}" aria-label="${text('给子代理的消息','Message to subagent')}"></textarea>
           <div><select aria-label="${text('投递方式','Delivery')}">${modes.map(mode=>
             `<option value="${esc(mode)}">${esc(label(mode))}</option>`).join('')}</select>
           <button type="button">${text('发送给子代理','Send to subagent')}</button></div>`;

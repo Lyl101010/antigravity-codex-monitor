@@ -506,9 +506,14 @@ async function run(){
     await hit('[data-codex-transport=exec]');
     check(q('#defaults-title').textContent===(language==='en'?'New chat defaults':'新对话默认配置'),'title');
     check(q('#defaults-body').scrollWidth<=q('#defaults-body').clientWidth+1,'defaults overflow '+width);
-    if(width===320 || width===360 || width===1100){
+    if(width===320 || width===360 || width===480 || width===1100){
       await hit('[data-dsh-options=global]');
       await until(()=>!q('#dsh-group').disabled && !q('#dsh-agent').disabled,'loaded DSH presets');
+      const fields = ['group','agent','permission','mode'].map(key=>q('#dsh-'+key).getBoundingClientRect());
+      const form = q('.dsh-pages');
+      check(fields.every((box,i)=>box.width>=form.clientWidth-18 &&
+        Math.abs(box.left-fields[0].left)<1 && (!i||box.top>fields[i-1].bottom)),
+        'DSH defaults must stack and fill the form '+width);
       const pick=async(key,value)=>{
         const trigger='#dsh-'+key;
         await hit(trigger);
@@ -570,6 +575,7 @@ async function run(){
       const tabsTop=q('#dsh-tabs').getBoundingClientRect().top;
       await hit('#tab-execution');
       check(Math.abs(q('#dsh-tabs').getBoundingClientRect().top-tabsTop)<2,'stable tabs');
+      check(q('#dsh-agent').offsetWidth>=q('.dsh-pages').clientWidth-18,'full execution controls');
       check(q('#dsh-workspace').hidden && !q('#dsh-run').hidden,'execution tab');
       await choose('agent','standard');
       await choose('mode','goal');

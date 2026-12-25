@@ -56,6 +56,11 @@ async function run(){
     await hit('#workspace-btn');
     const location='#workspace-location';
     if(!q(location).open)await hit(location+' summary');
+    const path=q(location+' .location-path code'), toggle=q('[data-location=toggle]');
+    check(path.textContent===state.workspace_location.root && path.scrollWidth<=path.clientWidth+1,
+      'external path must be complete and wrap at '+width);
+    check(q(location+' summary small').textContent===(language==='en'?'Default':'默认') &&
+      path.getBoundingClientRect().bottom < toggle.getBoundingClientRect().top,'location status and action');
     check(q(location).textContent.includes('<safe>')&&!q(location+' safe'),'unescaped path');
     check(q('[data-location=copy]').textContent.includes(language==='en'?'Retry':'重新复制'),'retry action');
     check(q(location).textContent.includes('/new'),'preserved copy path');

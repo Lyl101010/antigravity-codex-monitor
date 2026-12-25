@@ -2996,7 +2996,7 @@ function nativeEntries(turn:Turn) {
     nativeButton(turn,tr('收起'),'close')
   ].join('');
   return `<div class="dsh-external dsh-reader" tabindex="-1"><small>${esc(nativeTitle(entry))}</small>
-    <div class="dsh-pages">${controls}</div><p>${esc(page.text||tr('本轮无文字回复'))}</p>
+    <div class="dsh-reader-pages">${controls}</div><p>${esc(page.text||tr('本轮无文字回复'))}</p>
     <small>${length ? start+1 : 0}–${next ?? length} / ${length}</small></div>`;
 }
 async function readNativePage(button:HTMLButtonElement) {
@@ -3934,17 +3934,26 @@ function syncWorkspace(visible: boolean): void {
     const signature=JSON.stringify([location,en,choiceBusy]);
     if(section.dataset.signature!==signature) {
       section.dataset.signature=signature;
-      section.innerHTML='<summary>'+(en?'New worktrees · ':'新工作树 · ')+(location.enabled?
-        (en?'External':'外置'):(en?'Default':'默认'))+'</summary><p>'+
-        (en?'External workspaces support delegated single-file deletion with a separate grant. Existing sessions and schedules keep their directories.':
-        '外置工作区支持单文件委托删除，仍需单独授权。已有会话和定时计划沿用原目录。')+
-        '</p><code>'+esc(location.root)+'</code><button type="button" data-location="toggle" class="defaults-model-btn extra-link">'+
+      const path = (label: string, value: string) =>
+        '<div class="location-path"><span>'+label+'</span><code dir="ltr">'+esc(value).replace(/[/\\]/g,'$&<wbr>')+'</code></div>';
+      const current = location.enabled ? (en?'External':'外置') : (en?'Default':'默认');
+      const folder = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M2 6V5a1.5 1.5 0 0 1 1.5-1.5H8l2 2h6.5A1.5 1.5 0 0 1 18 7v8a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 2 15Zm0 2h16"/></svg>';
+      section.innerHTML='<summary>'+folder+'<span>'+(en?'New worktrees':'新工作树位置')+
+        '</span><small>'+current+'</small></summary><div class="location-body">'+
+        path(en?'External directory':'外置目录',location.root)+
+        '<p>'+(en?'Deleting a file by delegation requires an external worktree and separate approval. Existing sessions and schedules stay in place.':
+          '委托删除单个文件需使用外置工作树，并单独授权。已有会话和定时计划仍用原目录。')+'</p>'+
+        '<button type="button" data-location="toggle">'+
         (location.enabled?(en?'Restore default location':'恢复默认位置'):(en?'Use external location':'改用外置目录'))+'</button>'+
-        location.candidates.map(item=>(item.retry?'<p>'+(en?'Previous copy not activated. It will stay here. Retry copies the source to a new folder.':
-          '上次复制未完成。以下副本会保留，重试将从原工作树复制到新目录。')+'</p><code>'+esc(item.target)+'</code>':'')+
-          '<button type="button" class="defaults-model-btn extra-link" data-location="copy" data-dispatch="'+
-          esc(item.dispatch_id)+'">'+(item.retry?(en?'Retry copy · ':'重新复制 · '):(en?'Copy and use for new tasks · ':'复制并供新单使用 · '))+esc(item.dispatch_id)+
-          '</button><code>'+esc(item.directory)+'</code>').join('');
+        location.candidates.map(item=>'<section class="location-copy"><h3>'+
+          (en?'Task ':'任务 ')+esc(item.dispatch_id)+'</h3>'+
+          path(en?'Source worktree':'原工作树',item.directory)+
+          (item.retry?'<p>'+(en?'Previous copy not activated. Retry keeps the copy below and uses a new folder.':
+            '上次复制未完成。重试会保留下方副本，从原工作树复制到新目录。')+'</p>'+
+            path(en?'Preserved copy':'保留的副本',item.target):'')+
+          '<button type="button" data-location="copy" data-dispatch="'+esc(item.dispatch_id)+'">'+
+          (item.retry?(en?'Retry copy':'重新复制'):(en?'Copy and use for new tasks':'复制并供新单使用'))+
+          '</button></section>').join('')+'</div>';
       section.querySelectorAll('button').forEach(b=>b.disabled=choiceBusy);
     }
   }
@@ -3963,6 +3972,7 @@ function wireWorkspaceDialog(): void {
     dialog.dataset.conversation = state.conversation_id;
     dialog.showModal();
     syncWorkspace(true);
+    dialog.querySelector('.workspace-scroll')!.scrollTop = 0;
   };
   dialog.addEventListener('click', async event => {
     const action=(event.target as Element).closest<HTMLButtonElement>('[data-location]');

@@ -288,9 +288,9 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
     let currentTab = 0, original = '';
     function selectTab(index: number) {
       const split = !global && !!project;
-      // Keep both tabs under the pointer when the execution form is shorter.
-      if (split && !index) scroll.style.height = '';
-      else if (split && !currentTab) scroll.style.height = scroll.getBoundingClientRect().height + 'px';
+      // Anchor the tab strip, not the height of the longer form.
+      if (split && index && !currentTab)
+        dialog.style.setProperty('--dsh-tab-top', dialog.getBoundingClientRect().top + 'px');
       currentTab = index;
       tabs.hidden = !split || !review.hidden;
       [workspace, run].forEach((pane, i) => {

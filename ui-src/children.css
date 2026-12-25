@@ -6,7 +6,16 @@
 [data-children] button:disabled{opacity:.55;cursor:default}
 [data-children] :is(button,textarea,select):focus-visible,.branch-split:focus-visible{outline:2px solid var(--clay);outline-offset:-2px}
 [data-children] button[aria-pressed=true]{color:var(--clay);background:var(--clay-soft);border-color:transparent}
+.branch-tabs{border-radius:12px;background:var(--surface-warm);padding:3px;gap:3px;max-width:440px}
+.branch-tabs button{flex:1;border:none;background:none;color:var(--ink-2);min-height:33px;font-weight:500}
+.branch-tabs button[aria-pressed=true]{background:var(--surface);box-shadow:var(--shadow-sm);font-weight:600;color:var(--accent-text,var(--clay))}
+.branch-tabs button[aria-pressed=false]:hover,.branch-list button[aria-pressed=false]:hover{color:var(--ink);background:var(--surface-subtle)}
 .branch-pane{margin-top:10px;overflow-wrap:anywhere}
+.branch-list{display:grid;grid-template-columns:minmax(0,1fr);align-content:start;gap:4px}
+.branch-list button[aria-pressed=true]{color:var(--accent-text,var(--clay));box-shadow:inset 3px 0 currentColor}
+.branch-list strong{font-weight:600}
+.branch-list span{display:flex;align-items:center}
+.branch-receipt:not(:empty){padding:7px 10px;background:var(--surface-subtle);border-radius:9px}
 .branch-list,.branch-history{overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
 .branch-list button{width:100%;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 8px;text-align:left;border:0}
 .branch-list span,.branch-list small,.branch-history small,.branch-target,.branch-receipt{color:var(--ink-2);font-size:12px}
@@ -15,17 +24,29 @@
 .branch-split:before{content:"";width:42px;height:4px;border-radius:4px;background:var(--border)}
 .branch-split:hover:before{background:var(--ink-3)}
 .branch-target{margin:0 0 8px;user-select:text}
-.branch-history{max-height:clamp(165px,35vh,440px);border-block:1px solid var(--border);user-select:text}
+.branch-history{max-height:clamp(110px,calc(100vh - 516px),min(35vh,440px));border-block:1px solid var(--border);user-select:text}
 .branch-history>div{padding:8px 0}
 .branch-history p{white-space:pre-wrap;margin:3px 0 0}
 .branch-compose{padding:8px 0;color:var(--ink-2)}
 .branch-compose textarea{display:block;width:100%;box-sizing:border-box;background:var(--surface);color:var(--ink);font:inherit;padding:8px;border:1px solid var(--border);border-radius:9px;margin-bottom:8px;resize:vertical}
 .branch-compose>div{justify-content:space-between}
-.branch-compose button{background:var(--clay);border-color:transparent;color:white}
+.branch-compose button{background:var(--action);border-color:transparent;color:var(--on-action);font-weight:600}
+.branch-compose :is(button,select){min-height:34px;max-width:100%}
+.branch-compose select{appearance:none;padding-right:28px;background-image:linear-gradient(45deg,transparent 50%,var(--ink-2) 50%),linear-gradient(135deg,var(--ink-2) 50%,transparent 50%);background-position:right 14px center,right 10px center;background-size:4px 4px;background-repeat:no-repeat}
+.branch-compose button:hover:enabled{filter:brightness(.93)}
+@media(forced-colors:active){.branch-compose select{appearance:auto;background-image:none}}
 .branch-receipt{white-space:pre-line}
 .branch-error{color:var(--crimson)}
 @media (max-width:480px){
   .branch-tabs button,.branch-compose :is(button,select){padding:6px 8px;font-size:12px}
-  .branch-tabs button{flex:1}
+  .branch-compose select{padding-right:26px}
   .branch-split{height:26px}
+}
+@media (max-height:600px) {
+  .branch-pane{margin-top:6px}
+  .branch-split{height:16px}
+  .branch-target{margin-bottom:4px}
+  .branch-history{max-height:clamp(86px,calc(100vh - 450px),140px)}
+  .branch-compose textarea{height:46px;min-height:42px;margin-bottom:6px}
+  .branch-compose{padding-block:6px}
 }
