@@ -211,7 +211,7 @@ class ChildUi(unittest.TestCase):
       return reply(data.id,{receipt:receipts[0]});
     }
     return reply(data.id,{dispatch:'first',selected:b.sid,children:branches,
-      messages:b.sid?[{mid:b.before?'early':'latest',body:(b.before?'early ':'latest ')+b.sid,role:'task',stamp:1}]:[],
+      messages:b.sid?[{mid:b.before?'early':'latest',body:(b.before?'early ':'latest ')+b.sid+'\n'+('history\n').repeat(40),role:'task',stamp:1}]:[],
       before:b.before?null:5,receipts:receipts.filter(r=>r.sid===b.sid)});
   }
 """)
@@ -236,7 +236,12 @@ async function run(){
     const split=q('.branch-split'), h=q('.branch-list').offsetHeight;
     split.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown'}));
     check(q('.branch-list').offsetHeight>=h,'resize');
+    const history=q('.branch-history');
+    history.scrollTop=90;
+    history.dispatchEvent(new Event('scroll'));
     q('[data-child="0"]').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown'}));
+    // Clearing the stream can dispatch a scroll before the new target replies.
+    history.dispatchEvent(new Event('scroll'));
     await until(()=>q('.branch-history')?.textContent.includes('latest b'),'keyboard child');
     check(!q('.branch-list img')&&!q('.branch-compose textarea').value,'no markup or crossed draft');
     q('[data-older]').click();
@@ -254,6 +259,7 @@ async function run(){
       writes[count].mode==='followup'&&writes[count].message==='send-B','target mismatch');
     q('[data-child="0"]').click();
     await until(()=>q('.branch-compose textarea')?.value==='draft-A','draft restored');
+    check(q('.branch-history').scrollTop===90,'restored independent scroll offset');
     q('.branch-tabs button').click();
     check(q('.branch-pane').hidden,'parent restored');
   }

@@ -139,6 +139,10 @@ export function bindChildren(feed:HTMLElement, esc:(value:unknown)=>string, requ
     }
     function choose(b:Branch) {
       if(selected&&keyOf(selected)===keyOf(b))return;
+      // Clearing an overflowing list may emit a scroll before the new RPC
+      // returns. Detach the old handler before the browser resets scrollTop.
+      if(target&&history.clientHeight)draftFor(target).top=history.scrollTop;
+      history.onscroll=null;
       selected={sid:b.sid,attempt:b.attempt};
       targets.set(scope,selected);remember(scope,JSON.stringify(selected));
       target=undefined;entries=[];cursor=undefined;
@@ -205,7 +209,7 @@ export function bindChildren(feed:HTMLElement, esc:(value:unknown)=>string, requ
           const earlier=history.querySelector('button');
           if(earlier)earlier.onclick=()=>{earlier.disabled=true;void refresh(true);};
           history.scrollTop=older?top+history.scrollHeight-height:first?draft.top??history.scrollHeight:atEnd?history.scrollHeight:top;
-          history.onscroll=()=>{draft.top=history.scrollTop;};
+          history.onscroll=()=>{if(alive()&&history.clientHeight)draft.top=history.scrollTop;};
         }
         editor(current);
         const receipt=get('receipt');
