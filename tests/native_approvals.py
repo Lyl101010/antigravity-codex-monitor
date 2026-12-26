@@ -213,8 +213,9 @@ def run(host,goal,delegated,readonly=False,control='',operation='create_text_rep
                         with patch.object(event_followup,'host_state',return_value=('active',folder)):
                             result=conversation.bind(dict(conversationId='room',artifactDirectoryPath=str(folder),toolCall=call))
                         assert result['decision']=='allow',result
-                        response=reply_to_monitor_question(**result['overwrite']['Arguments'])
-                        assert response.structuredContent['reply_receipt']['delivery_state']=='accepted',response
+                        response=reply_to_monitor_question(**result['overwrite']['Arguments']).model_dump(by_alias=True)
+                        assert not response['isError'],response
+                        assert response['structuredContent']['reply_receipt']['delivery_state']=='accepted',response
                     else:
                         answer_event(row,choice)
                 else:

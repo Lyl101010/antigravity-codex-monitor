@@ -180,17 +180,18 @@ class DefaultsAndInPlaceTests(unittest.TestCase):
         personal = plugin / routing.install_recovery.PERSONAL
         with (patch.object(routing, 'ROOT', plugin), patch.object(server.model_catalog, 'configured_fast', return_value=False),
               patch.dict(os.environ, HOME=str(self.root), USERPROFILE=str(self.root), DSH_HOME=str(self.root/'dsh'))):
-            saved = server.save_global_defaults(default_executor='codex', dispatch_policy='on-demand')
-            self.assertFalse(saved.isError)
-            config = saved.structuredContent['global_defaults']
+            saved = server.save_global_defaults(default_executor='codex', dispatch_policy='on-demand').model_dump(by_alias=True)
+            self.assertFalse(saved['isError'], saved['content'])
+            config = saved['structuredContent']['global_defaults']
             self.assertEqual((config['dispatch_policy'], config['default_executor']), ('on-demand','codex'))
             self.assertFalse(config['has_personal_rule'] or personal.exists())
             personal.write_bytes(b'handwritten private text')
-            result = server.save_global_defaults(conversation_id='room',dispatch_policy='proactive')
-            self.assertFalse(result.isError)
-            self.assertTrue(result.structuredContent['global_defaults']['has_personal_rule'])
-            self.assertEqual(result.structuredContent['global_defaults']['dispatch_policy'], 'proactive')
-            self.assertNotIn('handwritten private text', str(result.structuredContent))
+            result = server.save_global_defaults(conversation_id='room', dispatch_policy='proactive').model_dump(by_alias=True)
+            self.assertFalse(result['isError'], result['content'])
+            config = result['structuredContent']['global_defaults']
+            self.assertTrue(config['has_personal_rule'])
+            self.assertEqual(config['dispatch_policy'], 'proactive')
+            self.assertNotIn('handwritten private text', str(result['structuredContent']))
             self.assertFalse(policy.exists())
             self.assertEqual(personal.read_bytes(), b'handwritten private text')
             with patch.object(routing.install_recovery, '_write', side_effect=PermissionError('locked')):
