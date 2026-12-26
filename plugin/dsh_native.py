@@ -340,11 +340,16 @@ def prepare(job, trace, private, env, *, action="run"):
     if action=="run" and not body.get("goal"):
         import dsh_automation
         host=dsh_automation.prepare(job,body,host)
+    import dsh_subagent_models
     if host:
+        if host.get("role") == "sdk" and action == "run" and not body["noSubagents"]:
+            body["childModels"] = dsh_subagent_models.inherited("sdk-preset", env)
         body["host"] = host
         args = [sys._base_executable, "-I", __file__]
     else:
         args = sdk_args(env, cwd)
+        if action == "run" and not body["noSubagents"]:
+            dsh_subagent_models.apply(args, "sdk-preset", private, env)
     trace.update(transport_kind="dsh_desktop" if host and host.get('role')!='sdk' else "dsh_sdk_preset", dsh_delivery="prepared")
     return args, json.dumps(body, ensure_ascii=False).encode()
 

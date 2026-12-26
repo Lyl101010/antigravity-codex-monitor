@@ -33,11 +33,11 @@ type QuestionAddress = {conversation_id: string; dispatch_id: string; question_i
 type QuestionNotice = QuestionAddress & {session_id: string; executor: Executor; task_title: string; source?: string; header?: string; question?: string};
 type SubmittedAnswer = {question: string; values: string[]};
 type QuestionReceipt = QuestionAddress & {reply_id: string; delivery_state: string; attempt_id: string;
-  origin?: 'agent' | 'panel'; answer_items?: SubmittedAnswer[]; answer_items_truncated?: boolean;
+  origin?: 'agent' | 'panel' | 'delegate'; answer_items?: SubmittedAnswer[]; answer_items_truncated?: boolean;
   child_dispatch_id?: string; error_message?: string; updated_ms?: number};
 type QuestionItem = {id?: string; header?: string; title?: string; question?: string; approval_label_lines?: number[]; multi_select?: boolean;
   multiSelect?: boolean; options?: {label: string; description?: string}[]};
-type PendingQuestion = {native?:{policy:string; sandbox:string; expires:number; delegated_until?:number}; detail_revision?: string; question_id: string; attempt_id: string; revision: number; kind: string; source: string;
+type PendingQuestion = {answer_until?: number; native?:{policy:string; sandbox:string; expires:number; delegated_until?:number}; detail_revision?: string; question_id: string; attempt_id: string; revision: number; kind: string; source: string;
   reply_route: string; notification_state: string; questions: QuestionItem[]; latest_reply?: QuestionReceipt};
 type DshEntry = {seq:number; prompt?:string; reply?:string; status:string; source?:string; time?:number;
   host?:string; scheduled?:boolean; plan_count?:number; truncated?:boolean; has_earlier?:boolean};
@@ -1795,7 +1795,7 @@ function submittedQuestionCard(receipt: QuestionReceipt): string {
   </div>`).join('');
   const failed = receipt.delivery_state === 'failed';
   const status = isDelivered(receipt) ? tr("已送达") : failed ? tr("送达失败") : receipt.delivery_state === 'continued' ? tr("已创建续跑，等待执行器接收…") : tr("已提交，等待执行器确认送达…");
-  const author = receipt.origin === 'agent' ? tr("原对话的回复") : tr("我的回复");
+  const author = receipt.origin === 'delegate' ? (language==='en'?'Answered by Antigravity':'反重力代答') : receipt.origin === 'agent' ? tr("原对话的回复") : tr("我的回复");
   return `<section class="question-card question-reply" data-question="${esc(questionKey(receipt))}" aria-label="${author}">
     <div class="question-reply-heading"><strong>${author}</strong><small role="status">${status}</small></div>
     ${rows ? `<dl>${rows}</dl>` : ''}
@@ -1842,6 +1842,7 @@ function questionCards(turn: Turn, owned: boolean): string {
     const by=native?.delegated_until&&native.delegated_until>Date.now()?'Antigravity':language==='en'?'You':'本人';
     cards.push(`<form class="reply-compose question-card" ${native?'data-native-approval':''} tabindex="-1" data-question="${esc(key)}"
       data-open="${!!open && owned}">
+      ${q?.answer_until&&q.answer_until>Date.now()?`<small class="question-route">${language==='en'?'Antigravity may answer. You can still reply.':'已委托反重力代答，你仍可直接回复。'}</small>`:''}
       ${native?`<small data-countdown="${Number(native.expires)}">${language==='en'?'Reviewer: ':'审批人：'}${by}${language==='en'?', sandbox: ':'，沙箱：'}${esc(native.sandbox)}${language==='en'?', policy: ':'，审批策略：'}${esc(native.policy)}${language==='en'?', ':'，'}<span></span></small>`:''}${questions}
       ${open && q?.reply_route === 'continue_session' ? `<small class="question-route">${tr("本轮已结束，回复将在原会话继续。")}</small>` : ''}
       <div class="reply-actions"><small class="notification">${open ? (q?.notification_state === 'notified' ? tr("已提醒原对话") : tr("面板已提醒，等待原对话同步")) : ''}</small>

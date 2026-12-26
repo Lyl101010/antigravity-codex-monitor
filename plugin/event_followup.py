@@ -372,6 +372,15 @@ def stage(db, conversation, artifacts):
             old_attempt, old_status, old_questions = json.loads(previous)
             if old_attempt == receipt["attempt_id"] and old_status == status and isinstance(old_questions, dict):
                 changed = any(old_questions.get(qid) != rev for qid, rev in question_versions.items())
+                # A single event offers one decision. If its question was
+                # answered, deliver the next pending delegation in this batch.
+                if not changed and old_questions.keys()-question_versions.keys() and any(
+                        q.get('answer_until') or q.get('native',{}).get('delegated_until')
+                        for q in receipt['pending_questions']):
+                    changed = bool(db.execute("""SELECT 1 FROM dsh_decisions d JOIN questions q
+                        ON q.dispatch_id=d.dispatch AND q.question_id=d.qid AND q.attempt_id=d.attempt
+                        WHERE d.dispatch=? AND d.owner=? AND d.event_id IS NULL AND d.nonce IS NOT NULL
+                        AND q.state='open' LIMIT 1""",(dispatch,conversation)).fetchone())
         if actionable and changed:
             event_id = hashlib.sha256(json.dumps([conversation, dispatch, token]).encode()).hexdigest()
             filename = followup_hook.receipt_filename(dispatch)
@@ -691,6 +700,8 @@ def _listen(sock, agentapi, events_dir, build):
                 WHERE (u.submitted=0 AND u.created>=?) OR j.status IN ('pending','running') LIMIT 1""",
                 (routing.now_ms()-120000,)).fetchone()
         try:
+            import dsh_answers
+            dsh_answers.tick()
             dsh_automation.tick()
             owners.extend(x for x in dsh_automation.owners() if x not in owners)
         except (ValueError,OSError,RuntimeError,sqlite3.Error) as exc:

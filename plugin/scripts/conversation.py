@@ -124,6 +124,16 @@ def bind(event, server_name='antigravity-codex-monitor_monitor'):
         changes = {key: value for key, value in scoped.items() if args.get(key) != value}
         if changes:
             result["overwrite"] = changes
+    if (operation=='reply_to_monitor_question' or operation.endswith(('_reply_to_monitor_question','.reply_to_monitor_question'))) and (
+            isinstance(locals().get('scoped'),dict) and scoped.get('delegation_nonce')):
+        try:
+            sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+            import dsh_answers
+            if dsh_answers.attest(event,scoped):
+                return result
+        except (OSError,ValueError,TypeError,KeyError,sqlite3.Error):
+            pass
+        return {"decision":"deny","reason":"Question delegation unavailable. Leave this question to the user."}
     if isinstance(locals().get('scoped'), dict) and any(scoped.get(k) is not None for k in (
             'receipt_policy','notify_mode')):
         root = Path(__file__).resolve().parents[1]

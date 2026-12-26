@@ -391,10 +391,12 @@ if len("mcp_antigravity-codex-monitor_monitor_" + QUESTION_REPLY_TOOL) > 64:
     name=QUESTION_REPLY_TOOL,
     title="提交本单回答 / Submit task answer",
     description=(
-        "Forward the user's own answers to a specific open Monitor question or approval in the current "
+        "Forward the user's own answers to a specific open Monitor question in the current "
         "conversation. Use steer_monitor_dispatch for a free-form message to a running turn. "
         "Reuse reply_id with the same question and answers to recover the existing receipt. Provide the displayed "
-        "attempt and revision when available. Never answer or approve on the user's behalf."
+        "attempt and revision when available. Only a verified Monitor delegation event for an ordinary DSH "
+        "question permits your own answer with delegation_nonce, attempt_id and expected_question_revision. "
+        "Never approve operations with this tool."
     ),
     meta={"ui": {"visibility": ["model", "app"]}},
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
@@ -403,7 +405,7 @@ def reply_to_monitor_question(
     dispatch_id: Annotated[str, Field(description="Monitor dispatch ID for the selected task.")],
     question_id: Annotated[str, Field(description="ID of the pending user question in this dispatch.")],
     reply_id: Annotated[str, Field(description="Stable replay key for the same question and answers.")],
-    answers: Annotated[dict | list, Field(description="Answers supplied by the user, as an object or list.")],
+    answers: Annotated[dict | list, Field(description="User answers or explicitly delegated answers, as an object or list.")],
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
     attempt_id: Annotated[
         str, Field(description="Execution attempt ID from the displayed question. Empty uses the question's attempt.")
@@ -412,10 +414,12 @@ def reply_to_monitor_question(
         int | None, Field(description="Revision from the displayed question. Null skips the stale-revision check.")
     ] = None,
     origin: Annotated[str, Field(description="Request source: agent for an LLM call or panel for a UI action.")] = "agent",
+    delegation_nonce: Annotated[str, Field(description="Only for delegated ordinary DSH answers. Copy from the current Monitor event.")] = "",
 ) -> CallToolResult:
     try:
         receipt = routing.submit_question_reply(conversation_id, dispatch_id, question_id, reply_id, answers,
-            attempt_id=attempt_id, expected_question_revision=expected_question_revision, origin=origin)
+            attempt_id=attempt_id, expected_question_revision=expected_question_revision, origin=origin,
+            delegation_nonce=delegation_nonce)
         return CallToolResult(content=[TextContent(type="text", text=receipt["delivery_state"])],
                               structuredContent={"reply_receipt": receipt})
     except (ValueError, OSError, sqlite3.Error) as exc:

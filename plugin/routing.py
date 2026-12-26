@@ -1320,8 +1320,11 @@ def _record_question(db, conversation, dispatch_id, question_id, *, attempt_id, 
     _touch_interaction(db, dispatch_id)
     if job["status"] in ("completed", "aborted", "failed"):
         _close_open_questions(db, job, True)
-    return _public_question(db.execute("SELECT * FROM questions WHERE dispatch_id=? AND question_id=?",
-                                       (dispatch_id, qid)).fetchone())
+    q = db.execute("SELECT * FROM questions WHERE dispatch_id=? AND question_id=?", (dispatch_id,qid)).fetchone()
+    if job["executor"]=="dsh" and kind!="approval":
+        import dsh_answers
+        dsh_answers.offer(db,job,q)
+    return _public_question(q)
 
 
 _REPLY_AND_QUESTION = """SELECT r.*, q.payload_json FROM question_replies r
@@ -1359,6 +1362,13 @@ def interaction_snapshot(db, dispatch_id, attempt_id, version):
                 payload = json.loads(row["payload_json"])
                 if isinstance(payload,dict) and payload.get("native"):
                     item["native"] = payload["native"]
+            elif q["executor"]=="dsh" and q["kind"]!="approval":
+                import dsh_answers
+                if dsh_answers.available(db):
+                    offer = db.execute("""SELECT deadline FROM dsh_decisions WHERE dispatch=? AND qid=? AND attempt=?
+                            AND native='ordinary' AND nonce IS NOT NULL""",(dispatch_id,q["question_id"],q["attempt_id"])).fetchone()
+                    if offer:
+                        item["answer_until"] = offer[0]
             pending.append(item)
     return {"pending_questions": pending, "awaiting_user": bool(pending),
             "latest_question_reply": next(iter(replies.values()), None), "question_replies": list(reversed(replies.values()))}
@@ -1393,7 +1403,7 @@ def _continue_reply(db, reply):
             return
         parent = head["id"]
     _continue_dispatch_in_tx(db, reply["conversation_id"], parent, child, reply["summary_text"],
-                             origin=reply["origin"], from_question=True)
+                             origin="agent" if reply["origin"]=="delegate" else reply["origin"], from_question=True)
     stamp = now_ms()
     db.execute("UPDATE question_replies SET state='continued',child_dispatch_id=?,updated_ms=? WHERE reply_id=?",
                (child, stamp, reply["reply_id"]))
@@ -1403,7 +1413,7 @@ def _continue_reply(db, reply):
 
 
 def submit_question_reply(conversation, dispatch_id, question_id, reply_id, answers, *, attempt_id="",
-                          expected_question_revision=None, origin="panel", dsh_approval=False):
+                          expected_question_revision=None, origin="panel", dsh_approval=False, delegation_nonce=""):
     key = (identity(conversation), identity(dispatch_id), identity(question_id))
     identity(reply_id)
     if origin not in ("agent", "panel") or not isinstance(answers, (dict, list)) or not answers:
@@ -1415,6 +1425,9 @@ def submit_question_reply(conversation, dispatch_id, question_id, reply_id, answ
         if not question or (attempt_id and question["attempt_id"] != attempt_id):
             raise ValueError(localize("当前对话或执行轮次找不到该问题"))
         native_approval = question["kind"]=="approval" and question["executor"]=="dsh"
+        if delegation_nonce and (origin!="agent" or not attempt_id or expected_question_revision is None
+                                 or question["kind"]=="approval" or question["executor"]!="dsh"):
+            raise ValueError("Only a current ordinary DSH question can be delegated.")
         if native_approval and (not dsh_approval or origin!="panel" or not attempt_id or expected_question_revision is None):
             raise ValueError(localize("请在 Monitor 面板中确认 DSH 审批。"))
         old = db.execute(_REPLY_AND_QUESTION + " WHERE r.reply_id=?", (reply_id,)).fetchone()
@@ -1453,7 +1466,18 @@ def submit_question_reply(conversation, dispatch_id, question_id, reply_id, answ
                             or sum(v not in labels for v in choices) > 1):
                         raise ValueError(localize("答案超出了本题可选数量"))
         summary = "\n".join(str(item.get("question") or item.get("header") or "") for item in items)
-        summary = f"{summary}\n用户回复：{encoded}"
+        if delegation_nonce:
+            import dsh_answers
+            if len(answer_items(items,answers))!=len(items):
+                raise ValueError("Answer each delegated question.")
+            dsh_answers.consume(db,question,delegation_nonce,reply_id,answers)
+            origin = "delegate"
+            summary = f"{summary}\n反重力代答（未授予额外权限） / Delegated answer (no new permissions): {encoded}"
+        else:
+            if question["executor"]=="dsh" and question["kind"]!="approval":
+                import dsh_answers
+                dsh_answers.personal(db,question)
+            summary = f"{summary}\n用户回复：{encoded}"
         db.execute("""INSERT INTO question_replies (conversation_id,dispatch_id,question_id,reply_id,attempt_id,
             answers_json,summary_text,origin,state,created_ms,updated_ms) VALUES (?,?,?,?,?,?,?,?,'accepted',?,?)""",
             (*key, reply_id, question["attempt_id"], encoded, summary, origin, stamp, stamp))

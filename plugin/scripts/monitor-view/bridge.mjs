@@ -11,7 +11,7 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { home, capabilities, installGuard, publish, runNative } from '../dsh-session.mjs';
 
-export async function startBridge(ctx, role='desktop') {
+export async function startBridge(ctx, role='desktop', run=runNative) {
   if (!ctx.on || !ctx.get?.('agents') || !ctx.get('agentPresets') || !ctx.get('workingDirectory')) return;
   installGuard(ctx);
   await watchSessions(ctx,role);
@@ -81,7 +81,7 @@ export async function startBridge(ctx, role='desktop') {
             }).then((rows) => send({ type: 'models', rows }))
           : ['sessions', 'read', 'inspect', 'workspace'].includes(req.action)
             ? control(ctx, req, controller.signal).then((data) => send({ type: 'result', data }))
-            : runNative(ctx, req, send, controller.signal);
+            : run(ctx, req, send, controller.signal);
       action
         .then(
           () => send({ type: 'closed', ok: true }),

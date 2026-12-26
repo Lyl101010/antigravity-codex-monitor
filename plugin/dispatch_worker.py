@@ -314,6 +314,12 @@ def run_dsh(job, trace, diagnostics, control=None):
         if native:
             args, body = native
         else:
+            if job.get("dsh_allow_subagents") != 0:
+                import dsh_subagent_models
+                overlay = []
+                dsh_subagent_models.apply(overlay, "headless", private, env)
+                pos = args.index("--json")
+                args[pos:pos] = overlay
             args += ["-"]
             env.update(AGCM_DSH_NORMAL="0" if goal_mode else "1", AGCM_DSH_READONLY="1" if sandbox=="read-only" else "0")
             trace["transport_kind"] = "dsh_headless_bridge"

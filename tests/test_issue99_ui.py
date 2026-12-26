@@ -7,6 +7,40 @@ from test_audit_panel import PAGE, chromium, exercise_panel
 
 @unittest.skipUnless(chromium(),"requires Chromium")
 class ApprovalUi(unittest.TestCase):
+    def test_delegated_questions_are_distinct_from_human_answers(self):
+        page=PAGE.split("async function run(){",1)[0]+r"""
+async function run(){
+  first.executor=t.executor=state.route_executor='dsh';
+  frame.src='panel.html';
+  await until(()=>q('#chat-feed .round-pair'),'initial');
+  for(const language of ['zh-CN','en'])for(const width of [320,1080]){
+    frame.style.width=width+'px';
+    state.language=language;
+    const qid='ordinary-'+language+width;
+    t.pending_questions=[{question_id:qid,kind:'user_input',source:'dsh_question',revision:1,attempt_id:'try',
+        reply_route:'dsh_bridge',answer_until:Date.now()+60000,
+        questions:[{id:'q',question:'Color?',options:[{label:'Blue'}]}]}];
+    state.history_version++;push();
+    await until(()=>q('form[data-open="true"] .question-route')?.textContent.includes(
+      language==='en'?'You can still reply':'仍可直接回复'),'pending '+qid);
+    const form=q('form[data-open="true"]');
+    check(!form.hasAttribute('data-native-approval'),'not an approval');
+    form.querySelector('[data-choice]').click();
+    check(!form.querySelector('[type=submit]').disabled,'personal answer available');
+    t.pending_questions=[];
+    t.question_replies=[{dispatch_id:t.dispatch_id,conversation_id:t.conversation_id,question_id:qid,
+      attempt_id:'try',reply_id:qid,origin:'delegate',delivery_state:'delivered',
+      answer_items:[{question:'Color?',values:['Blue']}]}];
+    state.history_version++;push();
+    await until(()=>[...doc().querySelectorAll('.question-reply')].some(el=>el.getAttribute('data-question')?.includes(qid)&&
+      el.textContent.includes(language==='en'?'Answered by Antigravity':'反重力代答')&&el.textContent.includes('Blue')),
+      'author and answer '+qid);
+  }
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>"""
+        self.assertEqual(exercise_panel(Path(__file__).resolve().parents[1]/'plugin/ui/app.html',page),'passed')
+
     def test_late_decision_and_delegation_do_not_rebind_to_new_chat(self):
         prefix=PAGE.split("async function run(){",1)[0].replace("  const name=data.params?.name;",r"""
   const name=data.params?.name, args=data.params?.arguments;
@@ -168,6 +202,18 @@ async function run(){
     await hit('#approval-scope-picker-options [data-value=session]');
     await hit('#approval-sid-picker');
     await hit('#approval-sid-picker-options [data-value=session-x]');
+    check(!q('#approval-answer_question').checked,'ordinary answers off by default');
+    await hit('#approval-answer_question');
+    check(!q('#approval-answers').hidden && q('#approval-types').hidden && q('#approval-size').disabled &&
+      !q('#approval-ceiling-picker').getClientRects().length,'answer scope without file settings');
+    check(q(button('grant')).textContent===(language==='en'?'Confirm answer delegation':'确认代答授权'),'no folder');
+    await hit(button('grant'));
+    await until(()=>q(button('revoke')),'answer-only grant created');
+    check(writes.at(-1).operations.join()==='answer_question','answer only');
+    await hit(button('revoke'));
+    await until(()=>!q(button('revoke')),'answer delegation revoked');
+    await hit('#approval-sid-picker');
+    await hit('#approval-sid-picker-options [data-value=session-x]');
     await hit('#approval-operation');
     check(q('#approval-types').hidden,'legacy report grant is isolated');
     await hit('#approval-create');await hit('#approval-edit');await hit('#approval-replace');
@@ -183,6 +229,7 @@ async function run(){
     await hit(button('edit'));
     check(q('#approval-sid').disabled&&q('#approval-scope').disabled&&q('#approval-create').checked,'edit scope');
     await hit('#approval-unlimited-count');await hit('#approval-unlimited-size');
+    await hit('#approval-answer_question');
     await hit('#approval-delete');
     check(!q('#approval-deletion').hidden&&q('#approval-size').disabled&&q('#approval-count').disabled,'file permissions');
     await hit('#approval-ceiling-picker');
@@ -197,7 +244,7 @@ async function run(){
     await until(()=>writes.at(-1).action==='edit'&&!q('#approval-scope').disabled,'edit complete');
     const edited=writes.at(-1);
     check(edited.id==='g1'&&edited.revision===1&&edited.ceiling==='danger-full-access'&&edited.count==='unlimited'&&
-      edited.max_bytes==='unlimited'&&edited.hours===48&&edited.operations.includes('delete'),'revision and limits');
+      edited.max_bytes==='unlimited'&&edited.hours===48&&edited.operations.includes('delete')&&edited.operations.includes('answer_question'),'revision and limits');
     check(q('#approval-content').scrollWidth<=q('#approval-content').clientWidth+1,'edit overflow '+width);
     await hit(button('filter'));await until(()=>writes.at(-1).filter_grant==='g2','filter');
     check(!q('#approval-content details b'),'escaped');

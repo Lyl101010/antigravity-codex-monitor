@@ -29,6 +29,8 @@ CURRENT_FILES = (WATCH_FILES - RETIRED) | SESSION_FILES | {
 
 
 def runtime(version):
+    if version >= (2, 8, 12):
+        return CURRENT_FILES | {'plugin/dsh_answers.py', 'plugin/dsh_subagent_models.py'}
     if version >= (2, 8, 11):
         return CURRENT_FILES
     return ((WATCH_FILES if version >= (2, 8, 9) else set()) |

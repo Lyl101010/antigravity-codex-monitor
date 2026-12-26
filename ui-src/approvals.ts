@@ -49,11 +49,12 @@ export function mountApprovals(panel:HTMLElement){
     const amount=(v:number)=>v===-1?unlimited:String(v);
     const ceiling=(v:string)=>v==='danger-full-access'?text('完全访问','Full access'):text('工作区可写','Workspace write');
     const choices=sessions.map((sid:string)=>option(sid,sid)).join('');
-    const notices=pending.map((p:any,i:number)=>'<section>'+text('正在等待反重力审批','Waiting for Antigravity to decide')+
+    const notices=pending.map((p:any,i:number)=>'<section>'+(p.ordinary?text('等待反重力代答普通提问','Waiting for Antigravity to answer'):text('正在等待反重力审批','Waiting for Antigravity to decide'))+
       '<p>'+text('会话：','Session: ')+escapeText(p.sid)+'\n'+text('答复截止时间：','Reply due: ')+time(p.deadline)+'</p><p>'+escapeText(p.action)+'</p>'+
       control('take',text('本人接管','Take over'),String(i))+'</section>').join('');
     const states:Record<string,string>={active:text('已开启委托','Delegation active'),paused:text('已暂停委托','Delegation paused'),blocked:text('仅限本人审批','Only you can approve')};
     const operations:Record<string,string>={
+      answer_question:text('代答 DSH 普通提问','Answer ordinary DSH questions'),
       create_text_report:text('新建报告','New report')+' (.txt / .md)',
       create:text('新建文件','Create file'), edit:text('编辑匹配文本','Edit matching text'),
       replace:text('覆盖整个文件','Replace entire file'),
@@ -61,15 +62,16 @@ export function mountApprovals(panel:HTMLElement){
     };
     const box=(name:string)=>field(name==='create_text_report'?'operation':name);
     const selected=()=>Object.keys(operations).filter(k=>box(k).checked);
+    const answersOnly=(ops:string[])=>ops?.length===1&&ops[0]==='answer_question';
     const list=grants.map((g:any,i:number)=>'<section><b>'+scopeName(g.scope)+text('：',': ')+
       (g.status==='active'&&g.expires<=Date.now()?text('已到期','Expired'):
        g.status==='active'&&g.remaining===0?text('次数已用尽','Quota exhausted'):states[g.status])+'</b>'+
       '<p>'+(g.sid?text('会话：','Session: ')+escapeText(g.sid):'')+'</p><p>'+(g.directory?text('允许的目录：','Allowed folder: ')+escapeText(g.directory):'')+'</p>'+
       (g.status!=='blocked'?'<p>'+text('允许的操作：','Allowed actions: ')+escapeText((g.operations||['create_text_report']).map((k:string)=>operations[k]).join(text('、',', ')))+
        (g.extensions?.length?'\n'+text('文件类型：','File types: ')+escapeText(g.extensions.join(', ')):'')+'</p>':'')+
-      (g.status!=='blocked'?'<p>'+text('权限上限：','Permission ceiling: ')+ceiling(g.ceiling)+'\n'+
-        text('单个文件上限：','Limit per file: ')+amount(g.max_bytes)+(g.max_bytes===-1?'':' B')+
-        text('\n剩余审批次数：','\nRemaining decisions: ')+amount(g.remaining)+
+      (g.status!=='blocked'?'<p>'+(answersOnly(g.operations)?'':text('权限上限：','Permission ceiling: ')+ceiling(g.ceiling)+'\n'+
+        text('单个文件上限：','Limit per file: ')+amount(g.max_bytes)+(g.max_bytes===-1?'':' B')+'\n')+
+        text('剩余次数：','Remaining uses: ')+amount(g.remaining)+
         text('\n授权到期时间：','\nExpires: ')+time(g.expires)+'</p>':'')+
       '<div class="approval-row">'+(g.status!=='blocked'?control('edit',text('编辑与续期','Edit or renew'),String(i)):'')+
       (g.status==='active'?control('pause',text('暂停','Pause'),String(i)):'')+
@@ -81,23 +83,24 @@ export function mountApprovals(panel:HTMLElement){
       text('执行结果待核对，请勿重试','Outcome unknown. Check before retrying.'):text('已保存恢复副本','Recovery copy saved'))+
       '</b><p>'+escapeText(r.path)+'\n'+escapeText(r.digest)+'</p>'+
       (!r.unknown&&r.deletion?control('restore',text('恢复到原位置','Restore at original location'),String(i)):'')+'</section>').join('');
-    const translations:Record<string,string>={'agent allow':'反重力允许','agent deny':'反重力拒绝','user allow':'用户允许','user deny':'用户拒绝',
+    const translations:Record<string,string>={question:'普通提问','agent answer':'反重力代答','user answer':'本人回答','agent allow':'反重力允许','agent deny':'反重力拒绝','user allow':'用户允许','user deny':'用户拒绝',
       'user cancel':'用户取消',consume:'使用许可',manual:'转人工',native:'原生决定',file:'写入结果',request:'审批请求',revoke:'撤销',active:'开启委托',pause:'暂停',blocked:'仅限本人审批'};
     const events=audit.map((a:any)=>'<details><summary>'+escapeText(!english&&translations[a.event]||a.event)+
       text('（',' (')+time(a.stamp)+text('）',')')+'</summary><p>'+escapeText(a.sid)+'<br>'+
       escapeText(a.detail)+'</p><small>'+[a.grant_id&&text('授权编号：','Grant ID: ')+escapeText(a.grant_id),
-        a.qid&&text('审批编号：','Request ID: ')+escapeText(a.qid)].filter(Boolean).join('<br>')+'</small></details>').join('');
-    content.innerHTML='<p>'+text('默认由你审批。写入仅限所选目录中的单个 UTF-8 文件。移除文件按派单工作区授权。命令和联网由本人决定。','You decide by default. Writes cover one UTF-8 file in the selected folder. Removal requires a registered dispatch workspace. Only you can approve commands or network access.')+'</p>'+
+        a.qid&&text('请求编号：','Request ID: ')+escapeText(a.qid)].filter(Boolean).join('<br>')+'</small></details>').join('');
+    content.innerHTML='<p>'+text('默认由你回答问题和审批操作。可单独委托普通提问，或另选文件操作。命令和联网仍由你审批。','You answer questions and approve actions by default. You can delegate ordinary questions and file actions separately. Commands and network access still require your approval.')+'</p>'+
       notices+recovery+list+'<form id="approval-form"><b id="approval-summary"></b><label>'+text('范围','Scope')+'<select id="approval-scope">'+
       ['session','chat','global'].map(v=>option(v,scopeName(v))).join('')+'</select></label>'+
       '<label id="approval-session-label">'+text('DSH 会话','DSH session')+'<select id="approval-sid">'+option('',text('选择会话','Choose a session'))+choices+'</select></label>'+
-      '<fieldset><legend>'+text('允许反重力代答','Delegate decisions')+'</legend>'+
+      '<fieldset><legend>'+text('允许反重力处理','Allow Antigravity to handle')+'</legend>'+
       Object.entries(operations).map(([k,label])=>'<label><input type="checkbox" id="approval-'+
-        (k==='create_text_report'?'operation':k)+'"> '+label+'</label>').join('')+
+        (k==='create_text_report'?'operation':k)+'"> '+label+'</label>'+
+        (k==='answer_question'?'<p id="approval-answers" hidden>'+text('事件跟进时，反重力按你的指示回答。每份答复扣一次，与所选文件操作共用次数。60 秒内未答复，转回你处理。','In event mode, Antigravity follows your instructions. Each reply counts once toward the limit shared with file actions. Unanswered questions return to you after 60 seconds.')+'</p>':'')).join('')+
       '<p id="approval-deletion" hidden>'+text('仅限 Monitor 登记、当前派单独占的外置工作区。原项目和宿主数据目录不可代删。','Only a registered external workspace used exclusively by this dispatch qualifies. Project sources and host data are protected.')+'</p>'+
       '<label id="approval-types" hidden>'+text('可操作的文件扩展名','Allowed file extensions')+
       '<input id="approval-extensions" type="text" value=".txt, .md" maxlength="240" required></label></fieldset>'+
-      '<label>'+text('权限上限','Permission ceiling')+'<select id="approval-ceiling">'+
+      '<label id="approval-ceiling-label">'+text('权限上限','Permission ceiling')+'<select id="approval-ceiling">'+
       ['workspace-write','danger-full-access'].map(v=>option(v,ceiling(v))).join('')+'</select></label>'+
       '<p id="approval-full" hidden>'+text('所选上限不会提高派单权限。完全访问时仅检查经过 Monitor 的文件请求，原生命令仍按宿主策略执行。','This ceiling cannot raise dispatch permissions. With full access, Monitor checks only controlled file requests. Native commands follow the host policy.')+'</p>'+
       '<div class="approval-limits">'+limit('size',text('字节上限','Bytes'),65536)+limit('count',text('次数','Uses'),1)+'</div>'+
@@ -121,15 +124,20 @@ export function mountApprovals(panel:HTMLElement){
       const sessionScope=field('scope').value==='session';
       id('session-label').hidden=!sessionScope;
       const missing=sessionScope&&!field('sid').value;
-      const files=selected().some(k=>k!=='create_text_report');
+      const ops=selected(), onlyAnswers=answersOnly(ops);
+      id('answers').hidden=!field('answer_question').checked;
+      id('ceiling-label').hidden=onlyAnswers;
+      field('size').closest('div')!.hidden=onlyAnswers;
+      const files=ops.some(k=>k!=='create_text_report'&&k!=='answer_question');
       id('types').hidden=!files;
       field('extensions').disabled=!files;
       for(const k of ['count','size'])field(k).disabled=field('unlimited-'+k).checked;
-      id('full').hidden=field('ceiling').value!=='danger-full-access';
+      if(onlyAnswers)field('size').disabled=true;
+      id('full').hidden=onlyAnswers||field('ceiling').value!=='danger-full-access';
       id('deletion').hidden=!field('delete').checked;
-      const deleteOnly=selected().length===1&&field('delete').checked;
-      id('change-label').hidden=!editing?.directory||deleteOnly;
-      button('grant').textContent=deleteOnly?text('确认派单工作区授权','Confirm workspace grant'):
+      const deleteOnly=field('delete').checked&&ops.every(k=>k==='delete'||k==='answer_question');
+      id('change-label').hidden=!editing?.directory||deleteOnly||onlyAnswers;
+      button('grant').textContent=onlyAnswers?text('确认代答授权','Confirm answer delegation'):deleteOnly?text('确认派单工作区授权','Confirm workspace grant'):
         editing?.directory?text('确认更改并启用','Confirm and activate'):text('选择目录并确认','Select folder and confirm');
       const now=Date.now(), end=Math.min(localEnd()??Infinity,field('hours').value?now+Number(field('hours').value)*3600000:Infinity);
       const valid=Number.isFinite(end)&&end>now;
@@ -155,7 +163,7 @@ export function mountApprovals(panel:HTMLElement){
           field(k).value=String(value>0?value:initial);
         }
         field('hours').value='24';field('until').value='';field('change').checked=false;
-        id('summary').textContent=text('编辑并重新启用 · ','Edit and reactivate · ')+(g.directory||text('已登记工作区','Registered workspace'));
+        id('summary').textContent=text('编辑并重新启用 · ','Edit and reactivate · ')+(g.directory||(answersOnly(g.operations)?operations.answer_question:text('已登记工作区','Registered workspace')));
         button('cancel').hidden=false;
         button('block').hidden=true;
         syncSelects(content);validate();id('form').scrollIntoView({block:'start'});

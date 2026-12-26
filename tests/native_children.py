@@ -15,6 +15,7 @@ from unittest.mock import patch
 from test_issue42_dsh_controls import MockDshMessagesHandler, PLUGIN, routing
 import dispatch_children as children
 import dispatch_worker
+import event_followup
 import dsh_automation
 import dsh_bridge
 import dsh_groups
@@ -55,12 +56,31 @@ def run(host):
                     break
                 time.sleep(.1)
             assert dsh_native.descriptor(), "Desktop bridge did not activate"
+        elif host == "resident":
+            def shutdown():
+                with dsh_automation.ledger(True) as db:
+                    db.execute("INSERT OR REPLACE INTO metadata VALUES('rollback','1')")
+                for _ in range(60):
+                    if not dsh_automation.sdk_descriptor():
+                        break
+                    time.sleep(.1)
+            stack.callback(shutdown)
+            stack.enter_context(patch.object(event_followup, 'host_state', return_value=('active',home)))
         elif host == "sdk":
             stack.enter_context(patch.object(dsh_automation, "prepare", return_value=None))
         elif host == "headless":
             stack.enter_context(patch.object(dsh_native, "prepare", return_value=None))
         else:
             raise ValueError(host)
+        # Only Desktop has this route. Use a distinct child model to prove the
+        # requested selection reached the adapter, including through the SDK bridge.
+        route = dict(provider="deepseek-official", model="deepseek-v4-pro")
+        if host != "desktop":
+            profile = dsh_groups.home() / "profiles/desktop"
+            profile.mkdir(parents=True, exist_ok=True)
+            (profile/"cordis.patch.yml").write_text(json.dumps([dict(id="subagent-model-selection-settings",
+                config=dict(enabled=True, allowedModels=[route]))]), encoding="utf8")
+        received_models = set()
         job = dict(id="dispatch", attempt_id="attempt", conversation="room", cwd=str(cwd), mode="read-only",
                    effort="medium",resume="",status="running",executor="dsh",started=routing.now_ms(),
                    prompt="Start the two fixture agents",dsh_options=dict(mode="normal",agent="standard",permission="read-only"))
@@ -79,6 +99,7 @@ def run(host):
             body = json.dumps(request.get("messages"))
             for name in names:
                 if "private-task-" + name in body and "Start the two fixture agents" not in body:
+                    received_models.add(request["model"])
                     seen.add(name)
                     for mode in ("steer","followup"):
                         if "private-input-"+name+"-"+mode in body:
@@ -89,7 +110,8 @@ def run(host):
                 name = names[len(created)]
                 created.append(name)
                 return dict(tool_use=dict(id=name,name="subagent",input=dict(
-                    name=name,description="Independent test",prompt="private-task-"+name)))
+                    name=name,description="Independent test",prompt="private-task-"+name,
+                    **(route if host != "desktop" else {}))))
             ready.wait(max(0,deadline-time.monotonic()))
             return "parent-answer"
 
@@ -125,9 +147,11 @@ def run(host):
         dispatch_worker.save(job, trace, state)
         diag.seek(0)
         snapshot = children.read("room","dispatch")
-        assert state == "completed" and len(receipts) == 4, (state, snapshot, receipts, seen, str(trace)[-1400:],diag.read()[-900:])
+        assert state == "completed" and len(receipts) == 4, (state, snapshot, receipts, seen, str(trace)[-1400:],diag.read()[:1200])
         assert all(r["state"] == "accepted" for r in receipts.values()), receipts
         assert len(consumed) == 4, (consumed, receipts)
+        if host != "desktop":
+            assert received_models == {route["model"]}, received_models
         assert "private-input-" not in str(trace) and "private-answer-" not in str(trace), trace
         for target in snapshot["children"]:
             data = children.read("room","dispatch",sid=target["sid"], attempt=target["attempt"])

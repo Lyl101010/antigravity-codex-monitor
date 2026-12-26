@@ -1,6 +1,7 @@
 """Real DSH transports and private files. Local provider and Antigravity event fixture only."""
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import shutil
@@ -147,9 +148,20 @@ def run(host,goal,delegated,readonly=False,control='',operation='create_text_rep
         choices=['allow','deny']
         suffix = 'a'*70000 if large else ''
         def respond(_,r):
+            if goal and operation=='answer_question' and not calls and r.get('tools'):
+                history=str(r['messages'])
+                if 'inspect-goal' not in history:
+                    return dict(tool_use=dict(id='inspect-goal',name='get_goal',input={}))
+                rev=re.search(r'"revision"\s*:\s*(\d+)',history)
+                if rev and 'finish-goal' not in history:
+                    return dict(tool_use=dict(id='finish-goal',name='update_goal',input=dict(
+                        action='complete',goal_id=trace['goal']['id'],revision=int(rev[1]))))
             if not r.get('tools') or not calls:
                 return 'ok'
             name=calls.pop(0)
+            if operation=='answer_question':
+                return dict(tool_use=dict(id=name,name='ask_user_question',input=dict(questions=[
+                    dict(id='color',question='Choose a color',options=[dict(label='Blue'),dict(label='Red')])])))
             report=dict(directory=str(reports),filename=name+'.txt',text='approval '+name+suffix)
             tool='create_text_report'
             if operation!='create_text_report':
@@ -189,7 +201,22 @@ def run(host,goal,delegated,readonly=False,control='',operation='create_text_rep
                     choice='cancel'
                 if delegated:
                     row=accept_event("room")
-                    answer_event(row,choice)
+                    if operation=='answer_question':
+                        from scripts import conversation
+                        from server import reply_to_monitor_question
+                        args=dict(dispatch_id=job['id'],question_id=qid,reply_id='reply-'+choice,
+                                  attempt_id='attempt',expected_question_revision=1,delegation_nonce=row['nonce'],
+                                  answers=dict(color=['Blue' if choice=='allow' else 'Red']))
+                        folder=run_models.brain_roots()[0]/'room'
+                        call=dict(name='call_mcp_tool',args=dict(ServerName='antigravity-codex-monitor_monitor',
+                                  ToolName='reply_to_monitor_question',Arguments=args))
+                        with patch.object(event_followup,'host_state',return_value=('active',folder)):
+                            result=conversation.bind(dict(conversationId='room',artifactDirectoryPath=str(folder),toolCall=call))
+                        assert result['decision']=='allow',result
+                        response=reply_to_monitor_question(**result['overwrite']['Arguments'])
+                        assert response.structuredContent['reply_receipt']['delivery_state']=='accepted',response
+                    else:
+                        answer_event(row,choice)
                 else:
                     routing.submit_question_reply("room",job['id'],qid,uuid.uuid4().hex,
                          dict(decision=[approvals.LABELS[choice]]),attempt_id='attempt',
@@ -207,6 +234,16 @@ def run(host,goal,delegated,readonly=False,control='',operation='create_text_rep
         with routing.connection(True) as db:
             approvals.schema(db)
             records=[tuple(r) for r in db.execute("SELECT actor,choice,native,result FROM dsh_decisions ORDER BY asked")]
+        if operation=='answer_question':
+            with routing.connection() as db:
+                replies=list(db.execute("SELECT state,origin,answers_json FROM question_replies ORDER BY rowid"))
+                remaining=db.execute("SELECT remaining FROM dsh_grants").fetchone()[0]
+            assert state=='completed' and len(replies)==2 and remaining==0,(state,records,trace)
+            assert all(r['state']=='delivered' and r['origin']=='delegate' for r in replies)
+            assert [json.loads(r['answers_json'])['color'][0] for r in replies]==['Blue','Red']
+            assert not list(reports.iterdir()) and len(seen)==2
+            print('PASS',host,'goal' if goal else 'normal','two delegated ordinary answers delivered',flush=True)
+            return
         if control:
             assert not list(reports.iterdir()) and len(records)==1,records
             assert records[0][2]=='cancelled',records
@@ -266,6 +303,7 @@ if __name__=='__main__':
                 run(host,True,False,control=control)
         run(host,True,False,readonly=True)
         for mode in [True,False]:
+            run(host,mode,True,operation='answer_question')
             run(host,mode,True,full=True,large=mode)
             for delegated in [False,True]:
                 run(host,mode,delegated)
