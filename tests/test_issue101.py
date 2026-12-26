@@ -48,7 +48,8 @@ class Projection(unittest.TestCase):
         turn = session['turns'][0]
         self.assertEqual(session['status'],'running')
         self.assertEqual(turn['status'],'completed')
-        self.assertFalse(turn['can_continue'])
+        self.assertTrue(turn['can_continue'])
+        self.assertTrue(turn['dsh_external_running'])
         self.assertNotIn('compact_action',turn)
         self.assertNotIn('private',json.dumps(first))
         self.assertTrue(turn['dsh_scheduled'])
@@ -56,7 +57,7 @@ class Projection(unittest.TestCase):
         status = dispatch_status.summary('room','a')
         self.assertEqual(status['final_message'],'original')
         self.assertEqual(status['dsh_latest_turn']['source'],'schedule')
-        self.assertFalse(status['can_resume'])
+        self.assertTrue(status['can_resume'])
         entry.update(status='completed',end=16,reply='done',updated=82)
         save()
         self.assertNotEqual(self.host.dashboard.compute_fingerprint(),stamp)
@@ -68,6 +69,47 @@ class Projection(unittest.TestCase):
         self.assertTrue(follow['can_continue'])
         self.assertEqual(follow['dsh_external'][-1]['reply'],'done')
         self.assertEqual(dsh_context.live('other','session-sync'),{})
+
+    def test_panel_reply_during_schedule_is_bound_to_the_same_occurrence(self):
+        import dispatch_status
+        routing = self.server.routing
+        path = self.home / 'antigravity-monitor/live/session-sync.json'
+        path.parent.mkdir(parents=True)
+        entry = dict(request='', anchor='monitor-1', seq=13, time=45, reply='checking',
+                     source='schedule', status='running')
+
+        def publish(**changes):
+            entry.update(changes)
+            path.write_text(json.dumps(dict(conversation='room', turns=[entry])))
+            state = self.server.get_codex_state(conversation_id='room').structuredContent
+            return state['sessions'][0]['turns'][0]
+
+        revision = publish()['continue_revision']
+        initial = dispatch_status.summary('room','a')['revision']
+        self.assertEqual(publish(reply='more output', updated=55)['continue_revision'], revision)
+        self.assertNotEqual(dispatch_status.summary('room','a')['revision'], initial)
+
+        def submit():
+            return routing.continue_dispatch('room','a','next','check again',origin='panel',
+                                             expected_parent_revision=revision)
+
+        # A user turn that also contains a reminder is not a schedule-only turn.
+        mixed = publish(source='user', scheduled=True)
+        self.assertFalse(mixed['can_continue'])
+        self.assertFalse(dispatch_status.summary('room','a')['can_resume'])
+        with self.assertRaises(routing.ParentRevisionError):
+            submit()
+        publish(source='schedule', scheduled=False, seq=15)
+        with self.assertRaises(routing.ParentRevisionError):
+            submit()
+        # The same check can finish between the last panel refresh and the click.
+        publish(seq=13, status='completed', reply='done', updated=70)
+        with patch.object(routing, 'start_job') as start:
+            self.assertEqual(submit()['parent_dispatch_id'], 'a')
+            self.assertTrue(submit()['replayed'])
+            start.assert_called_once()
+        with routing.connection() as db:
+            self.assertEqual(db.execute("SELECT resume FROM jobs WHERE id='next'").fetchone()[0],'session-sync')
 
     def test_uncommitted_preview_is_not_a_legacy_history(self):
         import dsh_context
@@ -222,6 +264,54 @@ class Projection(unittest.TestCase):
 
 @unittest.skipUnless(panel.chromium(),'requires Chromium')
 class ProjectionUI(unittest.TestCase):
+    def test_schedule_wait_keeps_reply_draft_and_sends_one_continuation(self):
+        prefix=panel.PAGE.split("async function run(){",1)[0].replace("  const name=data.params?.name;", """
+  const name=data.params?.name;
+  if(name==='continue_monitor_dispatch'||name==='steer_monitor_dispatch'){
+    sent.push([name,data.params.arguments]);
+    return; // Hold the request open through the second click.
+  }
+""")
+        page=prefix+r"""
+const sent=[];
+async function run(){
+  first.executor=t.executor=state.route_executor='dsh';
+  Object.assign(t,{status:'completed',native_session_id:'session-test',session_owner:'chat',owner_revision:3,
+    goal:{phase:'paused',rounds:1,limit:3}});
+  const input=()=>q('.reply-compose textarea'), button=()=>q('.reply-compose [type=submit]');
+  const type=value=>{input().value=value;input().dispatchEvent(new Event('input',{bubbles:true}))};
+  for(const language of ['zh-CN','en'])for(const width of [320,780,781,1080]){
+    frame.style.width=width+'px';frame.style.height='540px';state.language=language;
+    first.status='completed';
+    Object.assign(t,{can_continue:true,continue_revision:'idle',dsh_external_running:false,dsh_external:[]});
+    await new Promise(resolve=>{frame.onload=resolve;frame.src='panel.html?'+language+width});
+    await until(()=>q('.reply-drawer')&&q('[data-goal-action=resume]'),'idle');
+    q('.reply-drawer > summary').click();
+    type('Continue');
+    first.status='running';
+    Object.assign(t,{dsh_external_running:true,continue_revision:'scheduled',
+      dsh_external:[{source:'schedule',seq:13,status:'running',time:Date.now(),reply:'Checking'}]});
+    push();
+    await until(()=>q('.reply-actions small')?.textContent.includes(language==='en'?'30 seconds':'30 秒'),'wait hint');
+    check(input().value==='Continue'&&!button().disabled&&!q('[data-goal-action=resume]'),'draft and ordinary reply only');
+    type('/goal resume');check(button().disabled,'busy goal');
+    type('Continue');const submit=button(),n=sent.length;
+    submit.scrollIntoView({block:'center',behavior:'instant'});
+    const box=submit.getBoundingClientRect();
+    check(box.width&&box.left>=0&&box.right<=width+1&&submit.contains(doc().elementFromPoint(
+      box.left+box.width/2,box.top+box.height/2)),'blocked '+width);
+    submit.click();submit.click();
+    await until(()=>sent.length>n,'send');await wait(40);
+    const [name,args]=sent[n];
+    check(sent.length===n+1&&name==='continue_monitor_dispatch'&&args.reply==='Continue'
+      &&args.parent_dispatch_id==='first'&&args.expected_parent_revision==='scheduled'
+      &&args.expected_owner_revision===3&&args.origin==='panel','one continuation');
+  }
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>"""
+        self.assertEqual(panel.exercise_panel(ROOT/'plugin/ui/app.html',page),'passed')
+
     def test_native_pages_and_labels(self):
         prefix=panel.PAGE.split('async function run(){',1)[0].replace('  const name=data.params?.name;',r"""
   const name=data.params?.name;

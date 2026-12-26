@@ -16,23 +16,43 @@ const names = ['schedule_create','schedule_list','schedule_view','schedule_edit'
 const decline = message => ({isError:true,error:{message},content:[{type:'text',text:message}]});
 const answer = value => ({isError:false,value,content:[{type:'text',text:JSON.stringify(value)}]});
 const keyOf = s => 'session/'+s.sid;
-function access(db, s) {
+export function access(db, s) {
   const scopes=['global','chat/'+s.owner,keyOf(s)];
   const rows=scopes.map(k=>db.prepare('SELECT * FROM settings WHERE scope=?').get(k));
   const chosen=rows.find(r=>r?.choice==='deny') || [...rows].reverse().find(r=>r?.choice==='allow');
   return {allowed:chosen?.choice==='allow',denied:chosen?.choice==='deny',
-    stamp:rows.map(r=>r?.rev||0).join('.')};
+    choices:rows.map(r=>r?.choice||'inherit'),stamp:rows.map(r=>r?.rev||0).join('.')};
 }
-function transaction(db, fn) {
+export function transaction(db, fn) {
   db.exec('BEGIN IMMEDIATE');
   try { const value=fn(); db.exec('COMMIT'); return value; }
   catch(e) { db.exec('ROLLBACK'); throw e; }
+}
+// While a Goal drives the agent only its bound native rounds can report.
+export function isolateGoal(ctx,agent){
+  return services.get(ctx)?.isolateGoal(agent) || (()=>{});
 }
 export function attachAutomation(ctx, agent, req, expected, preset) {
   const handle=services.get(ctx);
   if (!handle && req.automationToken) throw Error('Reload the Monitor bridge before enabling session access.');
   return handle?.attach(agent,req,expected,preset);
 }
+// Match session_routes.binding, including Goals without a scheduler row.
+export function boundOwner(db,sid,before) {
+  return before?.owner ?? (db.prepare("SELECT 1 FROM sqlite_master WHERE name='goal_bindings'").get()
+    && db.prepare("SELECT owner FROM goal_bindings WHERE sid=?").get(sid)?.owner) ?? '';
+}
+
+// Freeze only messages already queued by this session's verified previous owner.
+export function preserveQueue(db,sid,before,owner,stamp) {
+  const previous=boundOwner(db,sid,before);
+  if(!previous || previous===owner)return;
+  db.prepare("INSERT OR IGNORE INTO metadata SELECT 'notice-route/'||id,owner FROM notices "+
+    "WHERE sid=? AND owner=? AND state IN ('queued','sending','addressed','routing')").run(sid,previous);
+  if(before)db.prepare('UPDATE converted_checks SET owner=?,stamp=? WHERE sid=? AND owner=?')
+    .run(owner,stamp,sid,previous);
+}
+
 export function installAutomation(ctx, role, instance=uid(), startupHooks) {
   if(services.has(ctx))return services.get(ctx);
   const admitWith = (name, handler) => {
@@ -104,7 +124,9 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
     }
     return next();
   },{prepend:true});
+  const goals=new WeakSet();
   function mount(agent){
+    if(goals.has(agent))return;
     const sid=agent.session.id;
     const current=attached.get(agent);
     const s=current?.preview || session(sid);
@@ -112,9 +134,11 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
     // Native tool selection precedes pre-step. Expose the tool for an
     // eligible conversion, but grant only a verified occurrence in pre-step.
     const run=live.get(agent.session);
-    const check=run?.converted || (s && !run && !paused() && one(
+    const check=run?.converted || run?.planReport || (s && !run && !paused() && (one(
       'SELECT 1 FROM converted_checks WHERE sid=? AND owner=? AND task IS NOT NULL AND expires>? AND stamp=?',
-      sid,s.owner,Date.now(),access(db,s).stamp));
+      sid,s.owner,Date.now(),access(db,s).stamp) ||
+      (one("SELECT 1 FROM sqlite_master WHERE name='plan_reports'") &&
+       one("SELECT 1 FROM plan_reports WHERE sid=? AND owner=? AND enabled=1 AND stamp=?",sid,s.owner,access(db,s).stamp))));
     // A dispatch opt-out only covers that input. Before pre-step a frozen
     // tool list must leave room for a coalesced occurrence. The ledger
     // receipt, not a reminder string or a plan row, authorizes its use.
@@ -157,13 +181,14 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
     const commit=seq=>transaction(db,()=>{
       const t=one('SELECT * FROM tickets WHERE token=?',req.automationToken);
       const prev=session(sid);
+      const previous=boundOwner(db,sid,prev);
       if(!t||t.request!==req.request||t.expires<Date.now()||t.resume!==(req.session||'')||t.host!==role||
           t.instance!==instance||t.profile!==database|| (t.resume && t.resume!==sid)||
-          (prev && prev.owner!==t.owner && route?.ownership!=='switch'))
+          (previous && previous!==t.owner && route?.ownership!=='switch'))
         throw Error('DSH session ownership changed');
-      const version=prev?Number(one('SELECT value FROM metadata WHERE key=?','owner-version/'+sid)?.value||1):0;
+      const version=previous?Number(one('SELECT value FROM metadata WHERE key=?','owner-version/'+sid)?.value||1):0;
       if(route && (route.recipient!==t.owner || route.route_session!==sid ||
-          route.bound_owner!==(prev?.owner||'') || route.bound_version!==version ||
+          route.bound_owner!==previous || route.bound_version!==version ||
           (route.ownership==='switch' && route.initiated_by!==t.owner) ||
           one('SELECT value FROM metadata WHERE key=?','route-ticket/'+req.automationToken)?.value!==proof.value))
         throw Error('DSH session ownership changed');
@@ -186,12 +211,7 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
         ceiling=excluded.ceiling,generation=CASE WHEN sessions.host=excluded.host THEN excluded.generation ELSE sessions.generation END,updated=excluded.updated,issue=NULL`,
         sid,t.owner,role,preset,JSON.stringify(expected),ceiling,instance,Date.now(),database);
       if(route){
-        if(prev && prev.owner!==t.owner){
-          write("INSERT OR IGNORE INTO metadata SELECT 'notice-route/'||id,owner FROM notices "+
-            "WHERE sid=? AND owner=? AND state IN ('queued','sending')",sid,prev.owner);
-          write('UPDATE converted_checks SET owner=?,stamp=? WHERE sid=? AND owner=?',
-            t.owner,p.stamp,sid,prev.owner);
-        }
+        preserveQueue(db,sid,prev,t.owner,p.stamp);
         write('INSERT OR REPLACE INTO metadata VALUES(?,?)','owner-version/'+sid,String(route.owner_revision));
         write('INSERT INTO metadata VALUES(?,?)','owner-event/'+sid+'/'+req.request,
           JSON.stringify({before:route.previous_owner,owner:t.owner,version:route.owner_revision,seq}));
@@ -244,7 +264,17 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
     const s=session(a.session.id);
     if(!s||s.owner!==run.owner)return 'unverified_source';
     const p=access(db,s);
-    if(run.converted && run.converted.expires<=Date.now())return 'permission_revoked';
+    if(run.occurrence){
+      const {task,slot,message,instance:issuer}=run.occurrence;
+      if(issuer!==instance || !one("SELECT 1 FROM runs r JOIN plans p ON p.id=r.plan LEFT JOIN plan_targets t ON t.id=p.id "+
+          "WHERE r.plan=? AND r.slot=? AND r.message=? AND r.instance=? AND r.sid=? AND r.state='running' "+
+          "AND p.status IN ('active','ended') AND coalesce(t.kind,'this_session')='this_session'",task,slot,message,issuer,s.sid))
+        return 'permission_revoked';
+      if(run.converted && !one('SELECT 1 FROM converted_checks WHERE task=? AND sid=? AND owner=? AND stamp=? AND expires=? AND expires>?',
+        task,s.sid,s.owner,p.stamp,run.converted.expires,Date.now()))return 'permission_revoked';
+      if(run.planReport && !one('SELECT 1 FROM plan_reports WHERE plan=? AND sid=? AND owner=? AND enabled=1 AND revision=? AND stamp=?',
+        task,s.sid,s.owner,run.planReport.revision,p.stamp))return 'permission_revoked';
+    }
     if(paused()||retired(s)||run.stamp!==p.stamp||p.denied||(!p.allowed&&!run.once))return 'permission_revoked';
   }
   function enqueue(a,run,data,call){
@@ -253,30 +283,7 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
       return transaction(db,()=>{
         const reject=blocked(a,run);
         if(reject)return reject;
-        const sid=a.session.id, source=hash([sid,run.owner,run.msg,call]);
-        const old=one('SELECT outcome FROM notices WHERE source=?',source);
-        if(old)return old.outcome;
-        const delivery=data.delivery??'wake', permit=run.once||'';
-        const revision=one('SELECT value FROM metadata WHERE key=?','owner-version/'+sid)?.value;
-        const fault=hash([data.dedupe_key?'key':'text',data.dedupe_key||data.message,
-          ...(Number(revision)>1?[revision]:[])]);
-        const previous=one(`SELECT id FROM notices WHERE sid=? AND owner=? AND stamp=? AND permit=?
-            AND fault=? AND delivery=? AND created>? AND state IN ('queued','delivered','sending','recorded')
-            AND resolved=0 ORDER BY created DESC LIMIT 1`,sid,run.owner,run.stamp,permit,fault,delivery,
-            Date.now()-(data.dedupe_key?1800000:60000));
-        const state=previous?'merged':delivery==='record'?'recorded':'queued', id=uid();
-        const chunks=data.message.match(/[\s\S]{1,4000}/gu);
-        const length=4000*(chunks.length-1)+Array.from(chunks.at(-1)).length;
-        write(`INSERT INTO notices(id,sid,owner,stamp,source,delivery,body,fault,state,created,permit,length,outcome,digest)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,id,sid,run.owner,run.stamp,source,delivery,chunks[0],fault,
-               state,Date.now(),permit,length,state,hash(data.message));
-        if(chunks.length>1)chunks.forEach((chunk,index)=>write('INSERT INTO notice_payloads VALUES(?,?,?)',id,index,chunk));
-        if(previous){
-          write('INSERT INTO notice_merges VALUES(?,?)',id,previous.id);
-          write('UPDATE notices SET repeats=repeats+1 WHERE id=?',previous.id);
-        }
-        write('UPDATE notice_failures SET recovered=? WHERE sid=? AND turn=? AND recovered IS NULL',
-          Date.now(),sid,hash(run.msg));
+        const state=storeNotice(db,a.session.id,run,data,call);
         committing=true;
         return state;
       });
@@ -284,7 +291,13 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
       return committing?'outcome_unknown':'storage_unavailable';
     }
   }
-  const api={attach:bind,edit,sync,review,instance,peer,execute:manager.execute};
+  const api={isolateGoal(agent){
+    if(goals.has(agent) || attached.has(agent) || live.has(agent.session))throw Error('Session busy');
+    mounted.get(agent)?.();
+    mounted.delete(agent);
+    goals.add(agent);
+    return ()=>{goals.delete(agent);if(!closed)mount(agent)};
+  },attach:bind,edit,sync,review,instance,peer,execute:manager.execute};
   services.set(ctx,api);
   ctx.on('tools/execute',async(exec,next)=>{
     if(!exec.name?.startsWith('schedule_'))return next();
@@ -484,6 +497,10 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
   }
   admitWith('agent/pre-step',async(step,next)=>{
     const a=step.agent, sid=a.session.id;
+    if(goals.has(a)){
+      if(step.messages?.some(m=>m.source?.kind==='schedule' && m.id))return {kind:'reject'};
+      return next();
+    }
     const pending=attached.get(a);
     if(pending?.accept && !pending.committed){
       if(!step.messages?.some(m=>m.source?.kind==='user' && m.source.rpcId===pending.request))
@@ -541,12 +558,20 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
         run.once=current.permit;
         current.permit='';
       }
-      if(!run.once && !run.disabled && run.slots.length===1 && !p.denied){
+      if(!run.once && !run.disabled && run.slots.length===1 && !p.denied && !p.allowed){
         const check=one('SELECT * FROM converted_checks WHERE sid=? AND owner=? AND task=? AND stamp=? AND expires>?',
           sid,s.owner,run.slots[0][0],p.stamp,Date.now());
-        if(check && sandbox(a)==='read-only'){
-          run.once='converted/'+check.task;
+        const [task,slot,,message]=run.slots[0];
+        const eligible=one(`SELECT 1 FROM plans p LEFT JOIN plan_targets t ON t.id=p.id
+          WHERE p.id=? AND p.sid=? AND p.status IN ('active','ended') AND coalesce(t.kind,'this_session')='this_session'`,task,sid);
+        const grant=eligible && !check && one("SELECT 1 FROM sqlite_master WHERE name='plan_reports'") &&
+          one(`SELECT * FROM plan_reports WHERE plan=? AND sid=? AND owner=? AND enabled=1 AND stamp=?
+            AND NOT EXISTS(SELECT 1 FROM converted_checks WHERE task=?)`,task,sid,s.owner,p.stamp,task);
+        if(eligible && (check || grant)){
+          run.once=check?'converted/'+task:'schedule/'+hash([task,slot,message,sid,s.owner,instance,grant.revision]);
           run.converted=check;
+          run.planReport=grant;
+          run.occurrence={task,slot,message,instance};
         }
       }
       mount(a);
@@ -674,4 +699,71 @@ export function installAutomation(ctx, role, instance=uid(), startupHooks) {
     db?.close();
   });
   return api;
+}
+
+function projectRoute(one,sender,target){
+  const path=one("SELECT value FROM metadata WHERE key='app-index'")?.value;
+  if(!path||!existsSync(path))return;
+  const {DatabaseSync}=createRequire(import.meta.url)('node:sqlite');
+  const index=new DatabaseSync(path,{readOnly:true,allowExtension:false});
+  try{
+    index.exec('PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=300');
+    const fields=index.prepare('PRAGMA table_info(conversation_summaries)').all().map(x=>x.name);
+    const rows=index.prepare('SELECT lower(project_id) AS project FROM conversation_summaries WHERE conversation_id IN (?,?)'+
+      (fields.includes('killed')?' AND coalesce(killed,0)=0':'')+
+      (fields.includes('parent_conversation_id')?" AND coalesce(parent_conversation_id,'')=''":'')).all(sender,target);
+    const project=rows[0]?.project;
+    if(!project||rows.length!==2||rows[1].project!==project)return;
+    const p=one('SELECT * FROM message_policy WHERE scope=?','project/'+project);
+    const inbox=one('SELECT * FROM message_policy WHERE scope=?','inbox/'+target);
+    const flags=['global','chat/'+target,'session/'].map(k=>one('SELECT * FROM settings WHERE scope=?',k));
+    if(!p?.enabled || inbox?.enabled===0 || flags.some(f=>f?.choice==='deny') ||
+        one("SELECT 1 FROM metadata WHERE key=?",'retired/'+target))return;
+    return {target,project,version:[p.revision,inbox?.revision||0,...flags.map(f=>f?.rev||0)].join('.')};
+  }finally{index.close()}
+}
+
+export function storeNotice(db,sid,run,data,call){
+  const one=(sql,...values)=>db.prepare(sql).get(...values);
+  const write=(sql,...values)=>db.prepare(sql).run(...values);
+  const source=hash([sid,run.owner,run.msg,call]);
+  const old=one('SELECT outcome FROM notices WHERE source=?',source);
+  if(old)return old.outcome;
+  let route;
+  if(data.target && data.target!==run.owner){
+    route=projectRoute(one,run.owner,data.target);
+    if(!route)return 'invalid_target';
+  }
+  const delivery=data.delivery??'wake', permit=run.once||'';
+  const revision=one('SELECT value FROM metadata WHERE key=?','owner-version/'+sid)?.value;
+  const fault=hash([data.dedupe_key?'key':'text',data.dedupe_key||data.message,
+    ...(Number(revision)>1?[revision]:[]),...(route?[route]:[])]);
+  const previous=one(`SELECT id FROM notices WHERE sid=? AND owner=? AND stamp=? AND permit=?
+      AND fault=? AND delivery=? AND created>? AND state IN ('queued','delivered','sending','recorded','addressed','routing')
+      AND resolved=0 ORDER BY created DESC LIMIT 1`,sid,run.owner,run.stamp,permit,fault,delivery,
+      Date.now()-(data.dedupe_key?1800000:60000));
+  const state=previous?'merged':delivery==='record'?'recorded':'queued', id=uid();
+  const stored=route && state==='queued'?'addressed':state;
+  const chunks=data.message.match(/[\s\S]{1,4000}/gu);
+  const length=4000*(chunks.length-1)+Array.from(chunks.at(-1)).length;
+  write(`INSERT INTO notices(id,sid,owner,stamp,source,delivery,body,fault,state,created,permit,length,outcome,digest)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,id,sid,run.owner,run.stamp,source,delivery,chunks[0],fault,
+         stored,Date.now(),permit,length,state,hash(data.message));
+  if(route)write("INSERT INTO message_routes VALUES(?,'dsh',?,?,?,?,NULL)",id,run.owner,route.target,route.project,route.version);
+  if(run.occurrence){
+    const {task,slot,message,instance}=run.occurrence;
+    // A converted schedule can fire before the first sidecar tick after upgrade.
+    db.exec('CREATE TABLE IF NOT EXISTS notice_runs(id TEXT PRIMARY KEY, plan TEXT, slot INTEGER, message TEXT, '+
+      'instance TEXT, revision INTEGER, expires INTEGER)');
+    write('INSERT INTO notice_runs VALUES(?,?,?,?,?,?,?)',id,task,slot,message,instance,
+         run.planReport?.revision||0,run.converted?.expires||0);
+  }
+  if(chunks.length>1)chunks.forEach((chunk,index)=>write('INSERT INTO notice_payloads VALUES(?,?,?)',id,index,chunk));
+  if(previous){
+    write('INSERT INTO notice_merges VALUES(?,?)',id,previous.id);
+    write('UPDATE notices SET repeats=repeats+1 WHERE id=?',previous.id);
+  }
+  write('UPDATE notice_failures SET recovered=? WHERE sid=? AND turn=? AND recovered IS NULL',
+    Date.now(),sid,hash(run.msg));
+  return state;
 }

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 const root = await realpath(await mkdtemp(join(process.env.DSH_HOME || tmpdir(), 'monitor-access-')));
 process.env.DSH_HOME = root;
-const { capabilities, home, identity, runNative, applyAccess } = await import('../plugin/scripts/dsh-session.mjs');
+const { awaitResumeSlot, capabilities, home, identity, runNative, applyAccess } = await import('../plugin/scripts/dsh-session.mjs');
 const source = join(root, 'repo');
 const target = join(root, 'worktrees', 'a'.repeat(24));
 const git = 'gitdir: ' + join(source, '.git', 'worktrees', 'fixture');
@@ -64,7 +64,37 @@ const sent = [];
 function submit(req) {
   return runNative(ctx, req, row => sent.push(row), new AbortController().signal);
 }
+const waiter = new AbortController();
+const active = {session: {id}, status: 'running', inbox: {nextTurn: [], nextStep: []}};
+await assert.rejects(awaitResumeSlot(active, waiter.signal, 35), /Session busy.*No prompt/);
+const interrupted = awaitResumeSlot(active, waiter.signal);
+waiter.abort();
+await assert.rejects(interrupted, {name: 'AbortError'});
+assert.equal(active.status, 'running');
+active.status = 'idle';
+active.inbox.nextTurn.push('not ours');
+await assert.rejects(awaitResumeSlot(active, new AbortController().signal, 20), /timed out/);
+assert.equal(active.inbox.nextTurn.shift(), 'not ours');
+active.inbox.nextStep.push({source:{kind:'working-directory'}});
+await awaitResumeSlot(active, new AbortController().signal,100);
+assert.equal(active.inbox.nextStep.length,1);
 assert.deepEqual((await capabilities(ctx)).permissions, ['read-only', 'workspace-write']);
+// An imported session waits for its scheduled turn, without gaining preset-switch access.
+agent.status = 'running';
+services.agents = new Map([[id, agent]]);
+services.agentPresets.recompose = () => assert.fail('Imported session changed preset');
+const imported = { ...request, cwd: source, checkoutSwitch: undefined, worktree: false,
+  monitorResume: false, agent: 'ptc', automationToken: 'fixture' };
+await assert.rejects(submit({ ...imported, goal: {} }), /Session busy/);
+await assert.rejects(submit({ ...imported, action: 'compact' }), /Session busy/);
+assert.deepEqual(sent, []);
+await assert.rejects(runNative(ctx, imported, row => {
+  sent.push(row);
+  assert.equal(mode, 'read-only');
+  assert.deepEqual(moves, []);
+  agent.status = 'idle';
+}, new AbortController().signal), /preset mismatch/);
+assert.deepEqual(sent.splice(0), [{type:'status',status:'waiting_for_idle',sessionId:id,request:'test'}]);
 await assert.rejects(submit(request), /injected after binding/);
 assert.deepEqual(moves, [target, source]);
 assert.equal(cwd, source);

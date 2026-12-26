@@ -42,6 +42,7 @@ const arrow = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke
 const pickerChevron = '<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>';
 const languageIcon = '<svg class="language-globe" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45" aria-hidden="true"><circle cx="10" cy="10" r="7.4"/><ellipse cx="10" cy="10" rx="3.3" ry="7.4"/><path d="M2.6 10h14.8"/></svg>';
 const toolbarIcon = path => `<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
+const settingsClose = '<form method="dialog"><button class="choice-later" aria-label="关闭" title="关闭"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></form>';
 const workspaceIcon = toolbarIcon('M2.5 5A1.5 1.5 0 0 1 4 3.5h4l2 2H16A1.5 1.5 0 0 1 17.5 7v8a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 15Z');
 const slidersIcon = '<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 6h3m4 0h7M3 14h7m4 0h3"/><circle cx="8" cy="6" r="2"/><circle cx="12" cy="14" r="2"/></svg>';
 const trashIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5h13M7.5 5.5V4A1 1 0 0 1 8.5 3h3a1 1 0 0 1 1 1v1.5M5.5 5.5l.7 10.4A1.3 1.3 0 0 0 7.5 17h5a1.3 1.3 0 0 0 1.3-1.1l.7-10.4M8.5 8.5v5M11.5 8.5v5"/></svg>';
@@ -843,6 +844,7 @@ for (const {family, weight, style, data} of ${JSON.stringify(panelFonts)}) {
 </script>
 <style>${css}
 ${fs.readFileSync(path.join(here, 'dispatch.css'), 'utf8')}
+${fs.readFileSync(path.join(here, 'children.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'task-tools.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'sidebar.css'), 'utf8')}
 ${fs.readFileSync(path.join(here, 'conversation-menu.css'), 'utf8')}
@@ -1124,7 +1126,7 @@ ${dshLicense}
     </dialog>
     <dialog id="model-settings" class="choice" aria-labelledby="model-title">
       <div class="choice-head"><h2 id="model-title" tabindex="-1" autofocus>Codex 模型</h2>
-        <form method="dialog"><button class="choice-later">关闭</button></form></div>
+        ${settingsClose}</div>
       <div id="model-policy" role="group" aria-label="模型策略">
         <button type="button" data-model-policy="inherit_only" aria-pressed="true">跟随配置</button>
         <button type="button" data-model-policy="allow_override" aria-pressed="false">自定义</button>
@@ -1178,16 +1180,17 @@ ${dshLicense}
       </div>
     </dialog>
     <dialog id="dispatch-tools" class="choice" aria-labelledby="tools-title">
-      <div class="choice-head"><h2 id="tools-title" tabindex="-1" autofocus></h2><form method="dialog"><button class="choice-later" aria-label="关闭" title="关闭"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></form></div>
+      <div class="choice-head"><h2 id="tools-title" tabindex="-1" autofocus></h2>${settingsClose}</div>
       <div id="tools-body"></div><p role="status" id="tools-message"></p>
     </dialog>
     <dialog id="workspace-dialog" class="choice" aria-labelledby="workspace-title" aria-describedby="workspace-note">
       <div class="choice-head"><h2 id="workspace-title" tabindex="-1" autofocus>当前对话的工作区</h2>
-        <form method="dialog"><button class="choice-later">关闭</button></form></div>
-      <p id="workspace-note">仅影响本对话新派的 Git 任务。运行中和续跑的任务沿用原目录。</p>
+        ${settingsClose}</div>
+      <div class="workspace-scroll">
+      <p id="workspace-note">仅影响新派的 Git 任务。运行中和续跑的任务保留原目录。</p>
       <div class="workspace-options">
         <button type="button" data-chat-ws="auto" aria-pressed="false">
-          <span>智能决定</span><small>项目空闲时可原地编辑，并发写入时使用 Worktree。</small>
+          <span>智能决定</span><small>空闲时原地编辑，并发写入时使用 Worktree。</small>
         </button>
         <button type="button" data-chat-ws="in-place" aria-pressed="false">
           <span>始终原地</span><small>直接修改当前项目的文件。</small>
@@ -1196,13 +1199,23 @@ ${dshLicense}
           <span>始终 Worktree</span><small>在独立的 Git 工作副本中编辑。</small>
         </button>
       </div>
-      <button type="button" class="defaults-model-btn extra-link" data-dsh-options="chat">DSH 工作区与长期目标</button>
+      <details id="workspace-location" hidden></details>
+      <button type="button" class="settings-link" data-dsh-options="chat">${slidersIcon}<span>DSH 工作区与长期目标</span></button>
+      </div>
       <p id="workspace-status" class="choice-notice" role="status" hidden></p>
     </dialog>
     <dialog id="defaults-dialog" class="choice" aria-labelledby="defaults-title">
       <div class="choice-head"><h2 id="defaults-title" tabindex="-1" autofocus>新对话默认配置</h2>
-        <form method="dialog"><button class="choice-later">关闭</button></form></div>
+        ${settingsClose}</div>
       <div id="defaults-body">
+        <section id="defaults-policy" class="model-section" aria-labelledby="defaults-policy-label" hidden>
+          <div class="model-field-heading"><span id="defaults-policy-label">派单策略</span></div>
+          <div class="defaults-seg" role="group" aria-labelledby="defaults-policy-label" aria-describedby="defaults-policy-note">
+            <button type="button" data-dispatch-policy="proactive" aria-pressed="false">主动派单</button>
+            <button type="button" data-dispatch-policy="on-demand" aria-pressed="false">仅点名派单</button>
+          </div>
+          <small class="model-note" id="defaults-policy-note" aria-live="polite"></small>
+        </section>
         <section class="model-section" aria-labelledby="defaults-exec-label">
           <div class="model-field-heading"><span id="defaults-exec-label">默认执行器</span></div>
           <div class="defaults-seg" role="group" aria-labelledby="defaults-exec-label">
@@ -1210,7 +1223,7 @@ ${dshLicense}
             <button type="button" data-default-exec="codex" aria-pressed="false">Codex</button>
             <button type="button" data-default-exec="dsh" aria-pressed="false">DSH</button>
           </div>
-          <small class="model-note">选定执行器后，新对话首单直接启动。只有一个可用时会自动使用它。</small>
+          <small class="model-note">需要派单时使用此选择。只有一个执行器可用时会自动使用它。</small>
         </section>
         <section class="model-section" aria-labelledby="defaults-ws-label">
           <div class="model-field-heading"><span id="defaults-ws-label">默认工作区（Git 仓库）</span></div>
@@ -1251,7 +1264,7 @@ ${dshLicense}
             <button type="button" class="defaults-model-btn" data-open-global-model="codex" aria-haspopup="dialog" aria-controls="model-settings">
               <span>Codex 默认模型 / 强度</span><small id="defaults-codex-summary">跟随配置，思考强度：智能分档</small>
             </button>
-            <button type="button" class="defaults-model-btn" data-dsh-options="global">DSH 工作区与长期目标</button>
+            <button type="button" class="defaults-model-btn" data-dsh-options="global"><span>DSH 工作区与长期目标</span></button>
             <button type="button" class="defaults-model-btn" data-open-global-model="dsh" aria-haspopup="dialog" aria-controls="model-settings">
               <span>DSH 默认模型 / 强度</span><small id="defaults-dsh-summary">跟随配置，思考强度：智能分档</small>
             </button>
@@ -1274,6 +1287,7 @@ ${dshLicense}
       <small class="model-note" id="pending-receipt-hint" hidden></small>
       <p id="choice-model" class="choice-note" hidden></p>
       <p id="choice-worktree" class="choice-note" hidden></p>
+      <label class="workspace-warning" hidden><input id="workspace-exception" type="checkbox"><span></span></label>
       <div class="choice-actions">
         <button type="button" data-pick="codex" class="choice-pick" aria-label="派给 Codex"><span class="pick-medal" id="choice-codex" aria-hidden="true"></span><span class="pick-name">派给 Codex<small>Codex CLI</small></span><span class="pick-arrow">${arrow}</span></button>
         <button type="button" data-pick="dsh" class="choice-pick" aria-label="派给 DSH"><span class="pick-medal" id="choice-dsh" aria-hidden="true"></span><span class="pick-name">派给 DSH<small>DeepSeek Harness</small></span><span class="pick-arrow">${arrow}</span></button>
@@ -1284,7 +1298,7 @@ ${dshLicense}
         ${fastControl("本单 Codex Fast")}
       </div>
       <p class="choice-note">本对话会记住选择，之后可在顶栏改派。</p>
-      <button type="button" class="extra-link defaults-model-btn" data-dsh-options="chat">DSH 工作区与长期目标</button>
+      <button type="button" class="settings-link extra-link" data-dsh-options="chat">${slidersIcon}<span>DSH 工作区与长期目标</span></button>
       <div id="choice-notice" class="choice-notice" role="status"></div>
       <div class="choice-footer">
         <button id="cancel-pending" type="button">${trashIcon}撤销这笔待派单</button>

@@ -15,7 +15,7 @@ import time
 import dsh_groups
 import dsh_native
 import dsh_notices
-from dsh_notices import deliver
+from dsh_notices import deliver, reconcile_delivery
 import routing
 
 SCHEMA = """
@@ -49,6 +49,28 @@ CREATE TABLE IF NOT EXISTS plan_edits(key TEXT PRIMARY KEY, sid TEXT, plan TEXT,
 CREATE TABLE IF NOT EXISTS converted_checks(sid TEXT PRIMARY KEY,owner TEXT,expires INTEGER,
   stamp TEXT,rule TEXT,folder TEXT,task TEXT);
 CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS plan_reports(plan TEXT PRIMARY KEY, sid TEXT, owner TEXT, stamp TEXT,
+  enabled INTEGER, revision INTEGER);
+CREATE TABLE IF NOT EXISTS notice_runs(id TEXT PRIMARY KEY, plan TEXT, slot INTEGER, message TEXT,
+  instance TEXT, revision INTEGER, expires INTEGER);
+CREATE TABLE IF NOT EXISTS queued_plan_reports(id TEXT PRIMARY KEY, plan TEXT, revision INTEGER);
+CREATE TRIGGER IF NOT EXISTS invalidate_queued_reports AFTER UPDATE OF enabled ON plan_reports
+    WHEN NEW.enabled=0 BEGIN DELETE FROM queued_plan_reports WHERE plan=NEW.plan; END;
+CREATE TABLE IF NOT EXISTS message_policy(scope TEXT PRIMARY KEY, enabled INTEGER, revision INTEGER);
+CREATE TABLE IF NOT EXISTS message_routes(id TEXT PRIMARY KEY, kind TEXT, sender TEXT, target TEXT,
+    project TEXT, version TEXT, related TEXT);
+CREATE INDEX IF NOT EXISTS routed_target ON message_routes(target);
+CREATE TABLE IF NOT EXISTS message_proofs(token TEXT PRIMARY KEY, sender TEXT, server TEXT, request TEXT,
+    fingerprint TEXT, issued INTEGER, consumed INTEGER, UNIQUE(sender,server,request));
+CREATE TABLE IF NOT EXISTS goal_bindings(sid TEXT PRIMARY KEY, owner TEXT, request TEXT, attempt TEXT, goal TEXT);
+CREATE TRIGGER IF NOT EXISTS remove_report AFTER DELETE ON plans
+    BEGIN UPDATE plan_reports SET enabled=0,revision=revision+1 WHERE plan=OLD.id AND enabled=1; END;
+CREATE TRIGGER IF NOT EXISTS pause_report AFTER UPDATE ON plans WHEN
+    NEW.status NOT IN ('active','ended') OR NEW.prompt IS NOT OLD.prompt OR NEW.rule IS NOT OLD.rule
+    OR NEW.sid IS NOT OLD.sid
+    BEGIN UPDATE plan_reports SET enabled=0,revision=revision+1 WHERE plan=OLD.id AND enabled=1; END;
+CREATE TRIGGER IF NOT EXISTS unbind_report AFTER UPDATE OF kind ON plan_targets WHEN NEW.kind!='this_session'
+    BEGIN UPDATE plan_reports SET enabled=0,revision=revision+1 WHERE plan=OLD.id AND enabled=1; END;
 """
 
 
@@ -93,7 +115,7 @@ def _check_cutover(folder):
 
 
 @contextmanager
-def ledger(write=False):
+def ledger(write=False, *, reserve=False):
     folder = root()
     path = folder / 'automation.sqlite'
     if not write and not path.exists():
@@ -108,7 +130,7 @@ def ledger(write=False):
             os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         except FileExistsError:
             pass
-    db = sqlite3.connect(path, timeout=4)
+    db = sqlite3.connect(path, timeout=.25 if reserve else 4)
     db.row_factory = sqlite3.Row
     try:
         if write:
@@ -124,7 +146,8 @@ def ledger(write=False):
             yield None
             return
         else:
-            db.execute('BEGIN')
+            # Keep new schedules from binding a checkout during its final removal.
+            db.execute('BEGIN IMMEDIATE' if reserve else 'BEGIN')
         meta = dict(db.execute('SELECT * FROM metadata'))
         if meta.get('instance') != profile() or Path(meta.get('home','')) != folder.parent:
             if write:
@@ -137,6 +160,27 @@ def ledger(write=False):
         db.commit()
     finally:
         db.close()
+
+
+def workspace_in_use(db, directory, retiring):
+    """DSH plans can survive deletion of their originating dispatch history."""
+    if db is None:
+        return (root()/'automation.sqlite').exists()
+    if db.execute("SELECT 1 FROM metadata WHERE key='rollback'").fetchone():
+        return True
+    def inside(path):
+        return bool(path and Path(path).resolve().is_relative_to(directory))
+    for sid, cwd in db.execute("SELECT sid,json_extract(cwd,'$.dir') FROM sessions"):
+        if sid not in retiring and inside(cwd):
+            return True
+    for sid in retiring:
+        if (db.execute("SELECT 1 FROM plans WHERE sid=? AND status NOT IN ('deleted','ended')",(sid,)).fetchone()
+                or db.execute("SELECT 1 FROM creations WHERE sid=? AND task IS NULL",(sid,)).fetchone()
+                or db.execute("SELECT 1 FROM runs WHERE sid=? AND ended IS NULL",(sid,)).fetchone()):
+            return True
+    return any(inside(row[0]) for row in db.execute("""SELECT json_extract(m.value,'$.create.cwd')
+        FROM plans p JOIN metadata m ON m.key='schedule-target/'||p.id
+        WHERE p.status NOT IN ('deleted','ended')"""))
 
 
 def policy(db, owner, sid=''):
@@ -160,7 +204,7 @@ def change(db, owner, sid, scope, choice, stamp):
         raise ValueError('Refresh notification settings.')
     if scope not in ('session','chat','global') or choice not in ('inherit','allow','deny'):
         raise ValueError('Unknown DSH policy.')
-    if sid and (not db or not db.execute('SELECT 1 FROM sessions WHERE sid=? AND owner=?',(sid,owner)).fetchone()):
+    if sid and routing.session_routes.binding(db,sid)[0] != owner:
         raise ValueError('Select the original conversation.')
     if scope=='session' and not sid:
         raise ValueError('Select a bound session.')
@@ -172,7 +216,7 @@ def change(db, owner, sid, scope, choice, stamp):
     if choice=='allow':
         return  # Adding a permission never cancels an earlier delivery.
     constraint, args = {'session':('sid=?',(sid,)), 'chat':('owner=?',(owner,)), 'global':('1',())}[scope]
-    db.execute("UPDATE notices SET state='revoked' WHERE state='queued' AND "+constraint, args)
+    db.execute("UPDATE notices SET state='revoked' WHERE state IN ('queued','addressed') AND "+constraint, args)
 
 
 def request_scope(owner, args):
@@ -186,9 +230,9 @@ def request_scope(owner, args):
             sid = row[0] if row and row[0] else ''
     with ledger() as db:
         p = policy(db,owner,sid)
-        if sid and db:
-            row = db.execute('SELECT owner FROM sessions WHERE sid=?',(sid,)).fetchone()
-            if row and row[0] != owner and args.get('ownership')=='keep':
+        if sid and db and args.get('ownership')=='keep':
+            bound, _ = routing.session_routes.binding(db,sid)
+            if bound and bound != owner:
                 raise ValueError('Only the recipient may grant access. Omit notify_mode to inherit.')
         if 'deny' in p['choices']:
             raise ValueError('Notifications disabled. Review the local panel or continue with notify_mode="off".')
@@ -216,6 +260,20 @@ tk.Button(root,text='允许 / Allow',command=finish).pack(side='right',padx=12)
 root.bind('<Escape>',lambda e:root.destroy())
 root.mainloop()
 """
+    # Match routing.prepare and dsh_options.freeze, including saved defaults.
+    # A plain reply to a Goal runs one turn unless it explicitly resumes it.
+    if parent:
+        goal = (args.get("reply") or "").strip() == "/goal resume"
+    elif args.get("dsh_mode") is not None:
+        goal = args["dsh_mode"] == "goal"
+    elif (args.get("prompt") or "").lstrip().startswith("/goal "):
+        goal = True
+    else:
+        with routing.connection() as db:
+            goal = routing.dsh_options.preferences(db, owner)["mode"] == "goal"
+    if goal:
+        helper = helper.replace('仅本次 / This turn','仅本次 Goal 执行 / This Goal run')
+        label += "\n本次 Goal 执行包含全部自动轮次。This Goal run includes all automatic rounds."
     try:
         result = subprocess.run([sys.executable,'-I','-c',helper],input=label.encode(),capture_output=True,
                                 timeout=240,creationflags=dsh_native.FLAGS)
@@ -272,39 +330,63 @@ def resident():
     raise ValueError('Could not verify the isolated DSH scheduler. Check DSH version, storage and credentials.')
 
 
+def _notification_mode(db, dispatch):
+    import dsh_alerts
+    return dsh_alerts.notification_mode(dsh_alerts.policy(db, dispatch))
+
+
 def goal_route(job,trace):
-    """A goal may take over an existing binding, without mounting notification tools."""
+    """Bind a single Goal attempt at its native creation or resume event."""
+    import event_followup
     route=trace.get('session_route')
-    if not route or not route.get('bound_version'):
+    sid=job.get('resume') or (route or {}).get('route_session','')
+    owner=job.get('conversation')
+    if not owner or not job.get('id'):
         return None
-    sid=route['route_session']
+    with routing.connection() as db:
+        mode=_notification_mode(db,job['id'])
+        approved=db.execute("SELECT * FROM monitor_session_requests WHERE dispatch=?",(job['id'],)).fetchone() if mode=='session' else None
+        active=bool(db and event_followup.watched(db,job['id']) and event_followup.available(db,owner))
+    if mode=='session' and (not approved or not active):
+        raise ValueError('Goal notifications require the active Monitor event service.')
+    if not active:
+        mode='off'
+    if not (route and route.get('bound_version')) and (mode=='off' or (not approved and not root().exists())):
+        return None
     with ledger(True) as db:
-        if (routing.session_routes.binding(db,sid)!=(route['bound_owner'],route['bound_version'])
-                or db.execute("SELECT 1 FROM metadata WHERE key IN ('rollback',?)",('retired/'+job['conversation'],)).fetchone()):
+        before,version=routing.session_routes.binding(db,sid)
+        if (route and (before,version)!=(route['bound_owner'],route['bound_version'])
+                or (before and before!=owner and (route or {}).get('ownership')!='switch')
+                or db.execute("SELECT 1 FROM metadata WHERE key IN ('rollback',?)",('retired/'+owner,)).fetchone()):
             raise ValueError('DSH session ownership changed. Refresh before starting the goal.')
+        access=policy(db,owner,sid)
+        if not approved and not before and (not access['allowed'] or mode=='off'):
+            return None
+        route = route or dict(bound_owner=before,bound_version=version,recipient=owner,owner_revision=version or 1)
         token=secrets.token_hex(32)
         request=trace.setdefault('dsh_request','monitor-'+secrets.token_hex(16))
+        scope=approved['scope'] if approved else 'inherit'
+        if scope=='turn' and not db.execute(
+                'INSERT OR IGNORE INTO notice_turns VALUES(?,?,?,?,?,NULL)',
+                (owner,job['id'],job['attempt_id'],request,token)).rowcount:
+            mode,scope='off','inherit'
         db.execute('INSERT INTO tickets VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                   (token,request,sid,job['conversation'],'goal',routing.now_ms()+120000,'off',
-                    'inherit','',profile(),job['attempt_id']))
+                   (token,request,sid,owner,'goal',routing.now_ms()+120000,mode,
+                    scope,approved['stamp'] if approved else access['stamp'],profile(),job['attempt_id']))
         db.execute('INSERT INTO metadata VALUES(?,?)',('route-ticket/'+token,json.dumps(route)))
-    return dict(token=token,file=str(root()/'automation.sqlite'),request=request,attempt=job['attempt_id'])
+    return dict(token=token,file=str(root()/'automation.sqlite'),request=request,attempt=job['attempt_id'],
+                enabled=mode!='off' and (mode=='session' or access['allowed']))
 
 
 def prepare(job, body, desktop):
     """One-use capability, only over authenticated native RPC. Prefer the verified current owner, then resume through the surviving host."""
-    import dsh_alerts
     import event_followup
     owner=job.get('conversation')
     if not owner or not job.get('id') or body.get('goal'):
         return desktop
     sid=body['session']
     with routing.connection() as db:
-        p=dsh_alerts.policy(db,job['id'])
-        mode=(p['notify'] if p else None)
-        if mode=='off' and p['request'] not in (dsh_alerts.digest(dsh_alerts.options(notify_mode='off')),
-                dsh_alerts.digest(dsh_alerts.options(p['policy'],'off'))):
-            mode=None
+        mode=_notification_mode(db,job['id'])
         explicit=mode=='session'
         known=db and db.execute("SELECT 1 FROM sqlite_master WHERE name='monitor_session_requests'").fetchone()
         approved=db.execute("SELECT * FROM monitor_session_requests WHERE dispatch=?",(job['id'],)).fetchone() if known else None
@@ -317,13 +399,13 @@ def prepare(job, body, desktop):
         prior=db.execute("SELECT * FROM sessions WHERE sid=?",(sid,)).fetchone() if db and sid else None
         blocked=db and db.execute("SELECT 1 FROM metadata WHERE key='rollback'").fetchone()
         bound,version = routing.session_routes.binding(db,sid) if sid else ('',0)
-    if blocked and (explicit or prior):
+    if blocked and (explicit or prior or bound):
         raise ValueError('Automation is paused for rollback.')
     if blocked:
         return desktop
     if route and (bound,version)!=(route['bound_owner'],route['bound_version']):
         raise ValueError('DSH session ownership changed. Refresh the session.')
-    if prior and prior['owner'] != owner and (not route or route['ownership']!='switch'):
+    if (prior and not bound) or (bound and bound != owner and (not route or route['ownership']!='switch')):
         raise ValueError('DSH session ownership changed. Refresh the session.')
     if desktop and desktop.get('automation')!=2:
         raise ValueError('Reload the Monitor v2.8.11 desktop bridge before continuing.')
@@ -350,7 +432,7 @@ def prepare(job, body, desktop):
     # Without a persistent host or an existing binding, a plain SDK
     # continuation is tracked by its accepted job. Do not start an idle
     # scheduler just to resume a CLI session.
-    if not (prior or active or explicit or (desktop and desktop.get('automation')==2) or event_followup.host_state(owner)[0]):
+    if not (bound or active or explicit or (desktop and desktop.get('automation')==2) or event_followup.host_state(owner)[0]):
         return desktop
     with ledger(True) as db:
         if role=='sdk':
@@ -380,7 +462,7 @@ def prepare(job, body, desktop):
                 # A retry or replacement attempt cannot inherit a one-turn grant.
                 mode,scope='off','inherit'
         db.execute('INSERT INTO tickets VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                   (token,body['request'],sid,owner,role,routing.now_ms()+120000,mode or 'inherit',
+                   (token,body['request'],sid,owner,role,routing.now_ms()+120000,mode,
                     scope,approved['stamp'] if approved else '',profile(),host['instance']))
     body['automationToken']=token
     return host
@@ -390,7 +472,8 @@ def owners():
     with ledger() as db:
         if db is None or not db.execute("SELECT 1 FROM metadata WHERE key='notice_version' AND value='2'").fetchone():
             return []
-        return [r[0] for r in db.execute("""SELECT DISTINCT owner FROM notices
+        targets=dsh_notices.routed_owners(db)
+        return targets + [r[0] for r in db.execute("""SELECT DISTINCT owner FROM notices
             WHERE state='sending' OR (state='queued' AND retry<=?) OR problem='legacy_confirmation'""",(routing.now_ms(),))]
 
 
@@ -399,6 +482,7 @@ def panel(owner):
     migrations=dsh_upgrade.panel(owner)
     with ledger() as db:
         result=dict(policy=policy(db,owner),sessions=[],notices=[],migrations=migrations)
+        result["messaging"]=dsh_notices.preferences(db,owner)
         if not db:
             return result
         hosts={'desktop':dsh_native.descriptor(),'sdk':sdk_descriptor()}
@@ -416,6 +500,11 @@ def panel(owner):
                     'SELECT revision,json_extract(cwd,\'$.dir\') AS directory,preset,ceiling,changed FROM environments '
                     'WHERE sid=? ORDER BY revision DESC LIMIT 8',(sid,))]
                 for plan in plans:
+                    report = db.execute("SELECT enabled,revision,stamp,owner FROM plan_reports WHERE plan=?", (plan["id"],)).fetchone() if db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='plan_reports'").fetchone() else None
+                    plan.update(report=bool(report and report[0] and report[2]==policy(db,owner,sid)['stamp'] and report[3]==owner),
+                                report_revision=report[1] if report else 0,
+                                converted=bool(db.execute("SELECT 1 FROM converted_checks WHERE task=?",(plan["id"],)).fetchone()))
                     details=db.execute('SELECT kind,reserved,revision FROM plan_targets WHERE id=?',(plan['id'],)).fetchone()
                     plan.update(dict(details) if details else dict(kind='this_session',reserved=sid))
                     plan['history']=[dict(r) for r in db.execute('SELECT host,native,state,modified FROM replicas '
@@ -425,10 +514,21 @@ def panel(owner):
             result['sessions'].append(dict(sid=sid,host=s['host'],preset=s['preset'],tools=s['tools'],
                 issue=s['issue'],online=bool(host and host.get('automation')==2),plans=plans,
                 policy=policy(db,owner,sid),pending=pending,handoff=handoff,environment=environment))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='goal_bindings'").fetchone():
+            for sid, in db.execute("""SELECT g.sid FROM goal_bindings g WHERE g.owner=?
+                    AND NOT EXISTS(SELECT 1 FROM sessions WHERE sid=g.sid)""",(owner,)):
+                result['sessions'].append(dict(sid=sid,host='goal',online=False,preset='Goal',
+                    tools='',plans=[],policy=policy(db,owner,sid)))
         if db.execute("SELECT 1 FROM metadata WHERE key='notice_version' AND value='2'").fetchone():
             result['notices']=[dict(r) for r in db.execute("""SELECT id,sid,created,substr(body,1,160) AS body,
                 coalesce(length,length(body)) AS length,state,repeats,delivered,problem
                 FROM notices WHERE owner=? ORDER BY created DESC,rowid DESC LIMIT 40""",(owner,))]
+            if dsh_notices.routes_enabled(db):
+                for item in result['notices']:
+                    route=db.execute("SELECT kind,sender,target,project,related FROM message_routes WHERE id=?",(item['id'],)).fetchone()
+                    if route:
+                        item.update(dict(route))
+                        item['state']={'addressed':'queued','routing':'sending'}.get(item['state'],item['state'])
             result['failures']=[dict(r) for r in db.execute("""SELECT sid,code,count,updated,recovered
                 FROM notice_failures WHERE owner=? ORDER BY updated DESC LIMIT 40""",(owner,))]
         return result
@@ -451,6 +551,43 @@ def control(owner,data):
         else:
             dsh_upgrade.convert(owner,data)
         return panel(owner)
+    if action == 'messaging':
+        dsh_notices.configure(owner,data)
+        return panel(owner)
+    if action == 'report':
+        task = data.get('id')
+        enabled = data.get('enabled')
+        if not isinstance(enabled,bool) or not isinstance(task,str):
+            raise ValueError('Invalid schedule notification choice.')
+        dsh_receipts.confirm(f"{owner}\n{sid}\n{task}\n" + (
+            '仅此计划触发时允许报告 / Allow reports only when this schedule fires' if enabled else
+            '撤销此计划的报告许可 / Revoke schedule reports'))
+        with ledger(True) as db:
+            p = policy(db,owner,sid)
+            row = db.execute("""SELECT p.modified,coalesce(r.revision,0) FROM plans p JOIN sessions s USING(sid)
+                 LEFT JOIN plan_reports r ON r.plan=p.id LEFT JOIN plan_targets t ON t.id=p.id
+                 WHERE p.id=? AND p.sid=? AND s.owner=? AND p.status='active' AND coalesce(t.kind,'this_session')='this_session'
+                 AND NOT EXISTS(SELECT 1 FROM converted_checks WHERE task=p.id)
+                 AND NOT EXISTS(SELECT 1 FROM metadata WHERE key IN ('rollback',?))""",
+                 (task,sid,owner,'retired/'+owner)).fetchone()
+            if (not row or row[0]!=data.get('modified') or row[1]!=data.get('revision')
+                    or data.get('stamp')!=p['stamp'] or enabled and 'deny' in p['choices']):
+                raise ValueError('Refresh the plan and its notification policy.')
+            # A new owner may enable reports without withdrawing the old owner's
+            # already queued alerts. Preserve only verified, pre-handover IDs.
+            if enabled:
+                db.execute("""INSERT OR IGNORE INTO queued_plan_reports
+                    SELECT n.id,g.plan,g.revision FROM plan_reports g
+                    JOIN notice_runs r ON r.plan=g.plan AND r.revision=g.revision AND r.expires=0
+                    JOIN notices n ON n.id=r.id AND n.owner=g.owner AND n.sid=g.sid AND n.stamp=g.stamp
+                    JOIN metadata m ON m.key='notice-route/'||n.id AND m.value=n.owner
+                    WHERE g.plan=? AND g.sid=? AND g.owner<>? AND g.enabled=1
+                    AND n.state IN ('queued','addressed','sending','routing')""", (task,sid,owner))
+            db.execute("""INSERT INTO plan_reports VALUES(?,?,?,?,?,?)
+                       ON CONFLICT(plan) DO UPDATE SET sid=excluded.sid,owner=excluded.owner,
+                       stamp=excluded.stamp,enabled=excluded.enabled,revision=excluded.revision""",
+                       (task,sid,owner,p['stamp'],int(enabled),row[1]+1))
+        return panel(owner)
     if action=='notice_page':
         return dsh_notices.page(owner,data.get('id'),data.get('page'))
     if action=='policy':
@@ -468,7 +605,7 @@ def control(owner,data):
             change(db,owner,sid,scope,choice,data.get('stamp'))
     elif action=='cancel':
         with ledger(True) as db:
-            db.execute("UPDATE notices SET state='cancelled' WHERE id=? AND owner=? AND state='queued'",(data.get('id'),owner))
+            db.execute("UPDATE notices SET state='cancelled' WHERE id=? AND owner=? AND state IN ('queued','addressed')",(data.get('id'),owner))
     elif action=='review':
         key=data.get('key')
         with ledger() as db:
@@ -574,8 +711,9 @@ def reconcile_chats():
     with ledger() as db:
         if not db:
             return
-        rows = db.execute("""SELECT DISTINCT s.owner,m.value FROM
-            (SELECT owner FROM sessions UNION SELECT owner FROM notices WHERE state IN ('queued','sending')) s
+        rows = db.execute("""WITH bound AS (""" + routing.session_routes.bound_sessions(db) + """)
+            SELECT DISTINCT s.owner,m.value FROM
+            (SELECT owner FROM bound UNION SELECT owner FROM notices WHERE state IN ('queued','sending')) s
             LEFT JOIN metadata m ON m.key='observed/'||s.owner
             WHERE s.owner>? AND NOT EXISTS(SELECT 1 FROM metadata WHERE key='retired/'||s.owner)
             ORDER BY s.owner LIMIT 16""",(_chat_cursor,)).fetchall()
@@ -599,10 +737,13 @@ def reconcile_chats():
                 continue
             db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)",('retired/'+owner,str(routing.now_ms())))
             db.execute("DELETE FROM tickets WHERE owner=?",(owner,))
+            db.execute("UPDATE notices SET state='revoked' WHERE state='addressed' AND (owner=? OR id IN "+
+                       "(SELECT id FROM message_routes WHERE target=?))",(owner,owner))
             db.execute("""INSERT INTO settings VALUES(?,'deny',1)
                 ON CONFLICT(scope) DO UPDATE SET choice='deny',rev=rev+1""",('chat/'+owner,))
-            db.execute("""UPDATE settings SET choice='inherit',rev=rev+1
-                WHERE scope IN (SELECT 'session/'||sid FROM sessions WHERE owner=?)""",(owner,))
+            db.execute("""WITH bound AS (""" + routing.session_routes.bound_sessions(db) + """)
+                UPDATE settings SET choice='inherit',rev=rev+1
+                WHERE scope IN (SELECT 'session/'||sid FROM bound WHERE owner=?)""",(owner,))
             db.execute("""UPDATE notices SET body='',state=CASE WHEN state='sending' THEN 'uncertain'
                 WHEN state IN ('queued','merged') THEN 'revoked' ELSE state END
                 WHERE owner=? AND state IN ('queued','sending','merged')""",(owner,))
@@ -627,7 +768,12 @@ def tick():
     with ledger() as db:
         if db and db.execute("SELECT 1 FROM metadata WHERE key='rollback'").fetchone():
             return
-        migrate=db and not db.execute("SELECT 1 FROM metadata WHERE key='notice_version' AND value='2'").fetchone()
+        # v2.8.11 already has notice_version=2. An idle upgraded scheduler may
+        # run indefinitely without another dispatch to open a writer.
+        migrate=db and (not db.execute("SELECT 1 FROM metadata WHERE key='notice_version' AND value='2'").fetchone()
+                        or db.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
+                            AND name IN ('notice_runs','goal_bindings','plan_reports','message_routes',
+                                         'message_proofs','message_policy','queued_plan_reports')""").fetchone()[0] != 7)
     try:
         if migrate:
             with ledger(True):
@@ -639,6 +785,7 @@ def tick():
     if not (root()/'automation.sqlite').is_file():
         return
     dsh_notices.recover_staging()
+    dsh_notices.reconcile_routes()
     reconcile_chats()
     with ledger() as db:
         if not db or db.execute("SELECT 1 FROM metadata WHERE key='rollback'").fetchone():
@@ -672,12 +819,12 @@ def rollback_status():
             ('independent','plan_targets','id,kind,original',"kind!='this_session' AND id IN (SELECT id FROM plans WHERE status NOT IN ('deleted','ended'))"),
             ('occurrences','runs','plan,slot,state',"state IN ('uncertain','running')"),
             ('conversions','converted_checks','sid,expires,task','1'),
-            ('attachments','notice_payloads','DISTINCT id',"id IN (SELECT id FROM notices WHERE state IN ('queued','sending','uncertain'))"),
+            ('attachments','notice_payloads','DISTINCT id',"id IN (SELECT id FROM notices WHERE state IN ('queued','sending','addressed','routing','uncertain'))"),
         ):
             inventory[name]=[dict(r) for r in db.execute(f"SELECT {fields} FROM {table} WHERE {where}")] if table in existing else []
         return dict(**inventory,approvals=approvals,plans=[dict(r) for r in db.execute("""SELECT id,sid,host,status,modified,due FROM plans
             WHERE status NOT IN ('deleted','ended')""")],
-            pending=db.execute("SELECT count(*) FROM notices WHERE state IN ('queued','sending')").fetchone()[0],
+            pending=db.execute("SELECT count(*) FROM notices WHERE state IN ('queued','sending','addressed','routing')").fetchone()[0],
             unconfirmed=db.execute("SELECT count(*) FROM creations WHERE task IS NULL").fetchone()[0],
             paused=bool(db.execute("SELECT 1 FROM metadata WHERE key='rollback'").fetchone()))
 
@@ -708,10 +855,13 @@ def prepare_rollback():
                 or db.execute("SELECT 1 FROM runs WHERE state IN ('running','uncertain')").fetchone()
                 or db.execute("SELECT 1 FROM handoffs WHERE phase='copying'").fetchone()
                 or db.execute("SELECT 1 FROM replicas WHERE state='retired'").fetchone()
-                or db.execute("SELECT 1 FROM notices WHERE state IN ('queued','sending')").fetchone()):
+                or db.execute("SELECT 1 FROM notices WHERE state IN ('queued','sending','addressed','routing')").fetchone()):
             raise ValueError('Resolve pending execution or delivery before rollback.')
         db.execute("INSERT OR REPLACE INTO metadata VALUES('rollback','1')")
         db.execute("DELETE FROM tickets")
+        db.execute("UPDATE plan_reports SET enabled=0,revision=revision+1")
+        db.execute("UPDATE message_policy SET enabled=0,revision=revision+1 WHERE scope LIKE 'project/%'")
+        db.execute("DELETE FROM message_proofs")
         dsh_notices.prepare_rollback(db)
     for _ in range(45):
         if not sdk_descriptor():

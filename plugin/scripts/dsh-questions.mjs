@@ -1,6 +1,6 @@
 import { listenApprovals, approvalPolicy } from './dsh-approval.mjs';
 import { randomUUID } from 'node:crypto';
-import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -61,11 +61,15 @@ export function apply(ctx) {
   );
 }
 
-export async function bridgeQuestion(dir, attempt, { agent, questions, signal }, approval = false, id = randomUUID()) {
+export async function bridgeQuestion(dir, attempt, { agent, questions, signal, manualTimeoutMs }, approval = false, id = randomUUID()) {
   signal?.throwIfAborted();
   const key = { attempt_id: attempt, question_id: id, session_id: agent.id };
   const req = join(dir, 'req-' + id + '.json');
-  await publish(req, { ...key, questions, ...(approval ? { approval: true, native: approval } : {}) });
+  const wait = join(dir, 'waiting-' + id);
+  const timeout = !approval && manualTimeoutMs;
+  let deadline = timeout ? Date.now() + timeout : Infinity;
+  await publish(req, { ...key, questions, ...(approval ? { approval: true, native: approval } : {}),
+                       ...(timeout ? {timed:true} : {}) });
   try {
     for (;;) {
       signal?.throwIfAborted();
@@ -102,9 +106,18 @@ export async function bridgeQuestion(dir, attempt, { agent, questions, signal },
         });
         return { answers: answer.answers };
       }
+      // The worker refreshes this marker only while the grant is live. It
+      // carries no answer or authority. A lost worker cannot hold a form open.
+      if (Date.now() >= deadline) {
+        const last = await stat(wait).catch(() => null);
+        if (!last || last.mtimeMs + timeout <= Date.now())
+          throw new DOMException('Question timed out', 'TimeoutError');
+        deadline = last.mtimeMs + timeout;
+      }
       await delay(80, undefined, { signal });
     }
   } finally {
+    if (timeout) await unlink(wait).catch(() => {});
     await unlink(req).catch((err) => {
       if (err.code !== 'ENOENT') throw err;
     });

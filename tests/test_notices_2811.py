@@ -188,6 +188,65 @@ class Notices(unittest.TestCase):
         subprocess.run([node,str(Path(__file__).with_name(script)),str(self.root),mode],
                        env={**os.environ,'DSH_HOME':str(self.root)},check=True,timeout=20)
 
+    def test_version_two_upgrade_before_dispatch_and_first_tick(self):
+        missing=('notice_runs','goal_bindings','message_proofs','message_routes','message_policy','plan_reports',
+                 'queued_plan_reports')
+        with auto.ledger(True) as db:
+            db.execute("INSERT INTO converted_checks(sid,owner,expires,stamp,task) VALUES(?,?,?,'0.0.0','once')",
+                       (self.sid,self.owner,routing.now_ms()+60000))
+            for trigger in ('remove_report','pause_report','unbind_report'):
+                db.execute('DROP TRIGGER '+trigger)
+            for table in missing:
+                db.execute('DROP TABLE '+table)
+            self.assertEqual(db.execute("SELECT value FROM metadata WHERE key='notice_version'").fetchone()[0],'2')
+        self.probe('scheduled')
+        with auto.ledger() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM notice_runs").fetchone()[0],1)
+        with patch.object(auto,'_restart_after',0),patch.object(auto,'sdk_descriptor',return_value=True),\
+                patch.object(auto.dsh_native,'descriptor',return_value=None):
+            auto.tick()
+        with auto.ledger() as db:
+            for table in missing:
+                db.execute('SELECT 1 FROM '+table)
+        self.send()
+        self.assertEqual(len(self.journal_entries()),1)
+
+    def test_goal_only_and_converted_messages_keep_original_recipient(self):
+        with auto.ledger(True) as db:
+            db.execute("INSERT INTO converted_checks(sid,owner,expires,stamp,task) VALUES(?,?,?,'0.0.0','once')",
+                       (self.sid,self.owner,routing.now_ms()+60000))
+            db.execute("INSERT INTO goal_bindings VALUES('goal-only',?,'request','attempt','goal')",(self.owner,))
+        self.probe('scheduled')
+        self.notice(2,sid='goal-only',permit='goal/request')
+        script="""
+import {DatabaseSync} from 'node:sqlite';
+const {preserveQueue}=await import(process.argv[1]);
+const db=new DatabaseSync(process.argv[2]);
+for(const sid of ['session-native','goal-only']){
+  const before=db.prepare('SELECT * FROM sessions WHERE sid=?').get(sid);
+  preserveQueue(db,sid,before,'case-b','0.1.0');
+  db.prepare('UPDATE '+(before?'sessions':'goal_bindings')+" SET owner='case-b' WHERE sid=?").run(sid);
+}
+db.close();
+"""
+        subprocess.run(['node','--input-type=module','-e',script,
+                        (Path(auto.__file__).parent/'scripts/dsh-automation.mjs').as_uri(),
+                        str(auto.root()/'automation.sqlite')],check=True,timeout=15,
+                       env={**os.environ,'DSH_HOME':str(self.root)})
+        self.notice(3,sid='goal-only',permit='goal/late')
+        with auto.ledger() as db:
+            self.assertEqual([notices.valid(db,r) for r in db.execute('SELECT * FROM notices ORDER BY rowid')],
+                             [True,True,False])
+        self.send()
+        self.send()
+        self.assertEqual([e['recipientId'] for e in self.journal_entries()],[self.owner])
+        with auto.ledger() as db:
+            rows=db.execute("SELECT owner,state,batch FROM notices ORDER BY rowid").fetchall()
+            self.assertEqual([(r['owner'],r['state']) for r in rows],
+                             [(self.owner,'delivered'),(self.owner,'delivered'),(self.owner,'revoked')])
+        items=json.loads((self.brain/self.owner/f"monitor-alert-{rows[0]['batch']}.json").read_bytes())['notices']
+        self.assertEqual([r['session'] for r in items],[self.sid,'goal-only'])
+
     def test_only_verified_empty_conversions_reopen(self):
         self.probe('retry','dsh-conversion.mjs')
 

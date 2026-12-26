@@ -192,6 +192,8 @@ def stale_package_files(staged, target, protected, *, retain_bridge=False):
     # Older releases had no inventory. Only sweep bytecode beside package source.
     folders = {target / src.parent.relative_to(staged) for src in staged.rglob('*.py')}
     for name in paths:
+        if install_recovery.personal_path(name):
+            continue
         rel = Path(name)
         dest = target / rel
         if rel.is_absolute() or '..' in rel.parts or dest.resolve() != dest or dest == target:
@@ -215,7 +217,8 @@ def replace_locked_install(staged, target, finish=None, protected=()):
     # In that case its files can still be replaced atomically, one at a time.
     saved = staged.parent / 'rollback'
     changed = []
-    sources = [p for p in staged.rglob('*') if p.is_file()]
+    install_recovery.local_rules(target)
+    sources = [p for p in staged.rglob('*') if p.is_file() and not install_recovery.personal_path(p.relative_to(staged))]
     sources.sort(key=lambda p: (p.name == 'plugin.json', (target / p.relative_to(staged)).exists()))
     try:
         for obsolete in stale_package_files(staged, target, protected):
@@ -408,15 +411,15 @@ def install_locked(args, target, config=None, *, protected=()):
     if args.python is None and isinstance(configured, str) and Path(configured).is_absolute():
         if not py or os.path.normcase(configured) != os.path.normcase(py['path']):
             py = discover_python(configured) or py
-    warning = None
+    warnings = []
     if not py:
         if args.python is not None:
             raise RuntimeError(localize('指定的 Python 解释器未通过 MCP 检查：{0}', args.python))
         if not args.force or target.exists():
             raise RuntimeError(localize('找不到已安装 MCP 的 Python。请运行 python -m pip install -r requirements.txt'))
         py = {'path':os.path.abspath(sys.executable), 'mcp_version':None}
-        warning = localize('已强制安装，请运行 python -m pip install -r requirements.txt 配置 MCP 依赖。')
-    if not warning:
+        warnings.append(localize('已强制安装，请运行 python -m pip install -r requirements.txt 配置 MCP 依赖。'))
+    else:
         ensure_log_reader(py['path'])
     server_script = '${PLUGIN_ROOT}/server.py'
     launch_args = monitor.get('args', [])
@@ -465,7 +468,9 @@ def install_locked(args, target, config=None, *, protected=()):
     staging_parent = target.parent.parent if app_install and target.parent.name == 'plugins' else target.parent
     with tempfile.TemporaryDirectory(dir=staging_parent, prefix=f'.{target.name}-') as staging:
         staged = Path(staging)/'plugin'
-        shutil.copytree(ROOT/'plugin', staged, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        excluded_rules = {Path(rule).name.casefold() for rule in install_recovery.LOCAL_RULES}
+        shutil.copytree(ROOT/'plugin', staged, ignore=lambda folder, names: {
+            name for name in names if name == '__pycache__' or name.endswith('.pyc') or name.casefold() in excluded_rules})
         if target == DEFAULT_TARGET.resolve() and (desktop_home/'profiles/desktop').is_dir():
             revision = dsh_groups.stage_desktop_bridge(staged)
             change = dsh_groups.desktop_change(target, data_home=desktop_home, revision=revision)
@@ -526,6 +531,7 @@ def install_locked(args, target, config=None, *, protected=()):
         backup = None
         if target.exists():
             require_owned_plugin(target)
+            install_recovery.local_rules(target)
             if app_install and not retained_install(target):
                 # Exercise the complete package before creating the recovery
                 # record. A killed verifier leaves the live installation intact.
@@ -552,6 +558,12 @@ def install_locked(args, target, config=None, *, protected=()):
                         raise
                     replace_locked_install(staged, target, finish)
                     backup = None
+            if backup:
+                # Read after the rename so edits made during validation win.
+                for name, content in install_recovery.local_rules(backup).items():
+                    if content is not None:
+                        (staged / name).write_bytes(content)
+                        shutil.copymode(backup / name, staged / name)
             if not target.exists():
                 staged.rename(target)
                 published = True
@@ -564,19 +576,29 @@ def install_locked(args, target, config=None, *, protected=()):
             raise
         if backup:
             shutil.rmtree(backup)
+    local = install_recovery.personal_rule(target)
+    if local is not None:
+        lines = local.decode('utf-8-sig', 'replace').splitlines()
+        end = lines.index('---', 1) if '---' in lines[1:] else 0
+        if not end or lines[0] != '---' or not any(line.startswith('trigger:') and line[8:].strip() for line in lines[1:end]):
+            warnings.append(str(target / install_recovery.PERSONAL) + (
+                ' — preserved. Add YAML front matter with trigger: always_on to enable this rule.'
+                if active_language() == 'en' else ' 已保留。请在文件开头的两行 --- 之间添加 trigger: always_on 以启用规则。'))
     grouped = bool(change)
     if grouped and previous_home != desktop_home:
-        warning = retire_desktop(target, previous_home, desktop_home) or warning
+        if warning := retire_desktop(target, previous_home, desktop_home):
+            warnings.append(warning)
     # Hold the existing dispatch gate through the desktop's configuration reload.
     # Disabled HMR is a supported setting. Keep the new registration for next boot.
     if grouped and live_desktop and not dsh_groups.wait_for_revision(desktop_home, revision):
-        warning = localize("Monitor 已安装，DSH 尚未加载新版桥接。请重启 DSH 桌面端。")
+        warnings.append(localize("Monitor 已安装，DSH 尚未加载新版桥接。请重启 DSH 桌面端。"))
     # Rotating a bridge entry must not rename historical workspaces.
     if first_registration:
         try:
             subprocess.run([py['path'], str(target / 'workspace_names.py')], check=True, env=service_env, cwd=target)
         except (OSError, subprocess.SubprocessError) as exc:
-            warning = localize("插件已安装，已有工作区名称同步失败：{0}", exc)
+            warnings.append(localize("插件已安装，已有工作区名称同步失败：{0}", exc))
+    warning = '\n'.join(warnings) or None
     return {'installed':str(target), 'version':version, 'major_upgrade':notice, 'python':py, 'warning':warning, 'standalone_skill_conflict':info['standalone_skill_conflict'], 'dsh_desktop_groups':grouped}
 
 
@@ -623,10 +645,11 @@ def verify(args):
         names = set(listed)
         panel_tools = {'export_monitor_logs', 'configure_dsh_project', 'copy_dsh_project_memory', 'control_dsh_goal', 'save_new_chat_models', 'save_global_defaults', 'save_workspace_mode',
                        'save_dsh_model_settings', 'save_codex_model_settings', 'set_codex_model_policy', 'set_default_codex_model', 'set_next_codex_effort',
-                       'cancel_pending_dispatch', 'get_monitor_text', 'manage_codex_cli_update', 'compact_codex_context','compact_dsh_context','approve_dsh_action'}
+                       'cancel_pending_dispatch', 'get_monitor_text', 'manage_codex_cli_update', 'compact_codex_context','compact_dsh_context','approve_dsh_action',
+                       'control_dsh_watch','control_dsh_approvals','monitor_goal_history','monitor_subagents'}
         required = {'open_codex_monitor', 'get_codex_state', 'get_dispatch_status', 'get_monitor_events', 'cancel_monitor_dispatch', 'delete_monitor_chat',
                     'confirm_monitor_dispatch', 'continue_monitor_dispatch', 'steer_monitor_dispatch', 'reply_to_monitor_question', 'set_monitor_executor', 'set_codex_dispatch_speed',
-                    'list_codex_sessions', 'list_dsh_sessions', 'read_dsh_session', 'list_dsh_workspaces', 'manage_dsh_workspace',
+                    'notify_conversation','respond_to_dsh_delegation','list_codex_sessions', 'list_dsh_sessions', 'read_dsh_session', 'list_dsh_workspaces', 'manage_dsh_workspace',
                     'list_dsh_models', 'list_codex_models', 'check_monitor_update', 'install_monitor_update', 'dismiss_monitor_upgrade'} | panel_tools
         invalid = [name for name in names if len("mcp_antigravity-codex-monitor_monitor_" + name) > 64]
         if invalid:

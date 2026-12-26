@@ -2,7 +2,7 @@ import { tr } from './language';
 import type { SessionTarget } from './task-tools';
 export type StopTarget = { dispatch_id: string; run_token: string; conversation_id: string; all_history: boolean };
 type Target = { watchTarget?:string; row: string; title: string; session_id: string; dispatch_id: string; conversation_id: string; all_history: boolean; stop?: StopTarget; native?: SessionTarget };
-export type DeleteReply = { owners?: string[]; blocked_shared?: boolean; confirmation?: string; count?: number; native?: boolean; executor?: string; deleted?: boolean; dispatch_ids?: string[]; error?: string };
+export type DeleteReply = { owners?: string[]; blocked_shared?: boolean; confirmation?: string; count?: number; native?: boolean; executor?: string; deleted?: boolean; dispatch_ids?: string[]; independent_worktrees?: number; error?: string };
 
 export function wireConversationMenu(find: (sid: string) => Target | undefined,
     request: (target: Target, confirmation: string) => Promise<DeleteReply>,
@@ -175,7 +175,9 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
       revision = plan.confirmation;
       const records = (plan.count ?? 1) > 1 ? plan.count + tr(" 条派发记录") : tr("对应的派发记录");
       description.textContent = tr("将删除") + (plan.native ? tr("本机聊天文件及") : '') + records + tr('。')
-        + (plan.native && plan.executor === 'codex' ? tr("如有派生的子对话，也会一并删除。") : '');
+        + (plan.native && plan.executor === 'codex' ? tr("如有派生的子对话，也会一并删除。") : '')
+        + (plan.executor === 'dsh' ? tr("关联的 Goal 进度记录和代删文件的恢复副本也会永久删除。") : '');
+      if (plan.independent_worktrees) description.textContent += tr("没有其他任务或计划使用且内容未改动的并行工作树也会一并清理。");
       if (plan.owners?.length) description.textContent += tr("涉及以下对话：{0}", plan.owners.join(", "));
       confirm.disabled = false;
     } catch (e) {

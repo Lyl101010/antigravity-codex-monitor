@@ -504,6 +504,10 @@ onDispose();
             def poll(self): return 0
             def wait(self): return 0
 
+        profile = self.root / "profiles/desktop"
+        profile.mkdir(parents=True,exist_ok=True)
+        (profile/"cordis.patch.yml").write_text(json.dumps([dict(id="subagent-model-selection-settings",
+            config=dict(enabled=True,allowedModels=[dict(provider="magpie",model="group/flash-2")]))]),encoding="utf8")
         for allow_val, expect_patch in ((0, True), (1, False)):
             captured_cmds.clear()
             job = dict(id="j", conversation="fresh-chat", cwd=workdir_str, mode="read-only", effort="low",
@@ -517,6 +521,7 @@ onDispose();
             self.assertEqual(status, "completed")
             has_patch = str(PLUGIN / "dsh-no-subagent.yml") in captured_cmds[0]
             self.assertEqual(has_patch, expect_patch)
+            self.assertEqual(any(arg.endswith("monitor-child-models.yml") for arg in captured_cmds[0]),bool(allow_val))
 
     @unittest.skipUnless(REAL_DSH, "requires DeepSeek Harness")
     def test_real_dsh_subagent_toggle_and_live_steer(self):
@@ -718,10 +723,7 @@ onDispose();
                 text='session "s-1" is already owned by an active write handle'))
             diagnostics.write(b'dsh: session "s-1" is already owned by an active write handle\n')
             return "failed"
-        plan = SimpleNamespace(record=lambda: {}, resume_source=None, parallel_source=None, repo=self.cwd, relative=".", target=None)
         with patch.object(dispatch_worker, "run_dsh", side_effect=fake_run_dsh), \
-             patch.object(dispatch_worker.routing, "claim_job_resources", return_value=plan), \
-             patch.object(dispatch_worker.dispatch_workspace, "working_directory", return_value=self.cwd), \
              patch.object(dispatch_worker.dsh_control, "live_run") as mock_live:
             mock_live.return_value.__enter__.return_value = ({}, None)
             mock_live.return_value.__exit__.return_value = False

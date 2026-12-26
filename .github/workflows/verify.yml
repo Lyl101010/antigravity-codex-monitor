@@ -50,7 +50,7 @@ jobs:
         working-directory: ui-src
       - run: git diff --exit-code -- plugin/ui/app.html
       - name: Require the browser tests on macOS
-        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/monitor-2811'
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/codex/monitor-2811' || github.ref == 'refs/heads/codex/monitor-105-114')
         run: |
           if ! PYTHONPATH=tests python -c 'from test_multitask_ui import chromium; assert chromium()'; then
             export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/browsers"
@@ -74,7 +74,7 @@ jobs:
           python install.py uninstall --target-dir "$target"
 
   native:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/monitor-2811'
+    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/codex/monitor-2811' || github.ref == 'refs/heads/codex/monitor-105-114')
     strategy:
       fail-fast: false
       matrix:
@@ -107,6 +107,12 @@ jobs:
       - name: Check a returning desktop during slow history recovery
         if: success() || failure()
         run: python -u tests/native_schedule_return.py .github/native-ci/node_modules/@deepseek-ai/dsh/lib/bin.js
+      - name: Verify native subagent inboxes and Goal reports
+        if: success() || failure()
+        run: |
+          export PATH="$GITHUB_WORKSPACE/.github/native-ci/node_modules/.bin:$PATH"
+          python -u tests/native_children.py
+          python -u tests/native_goal_reports.py
       - name: Verify private approvals and explicit denial
         if: success() || failure()
         run: |
@@ -121,6 +127,7 @@ jobs:
           for pair in "desktop ptc" "sdk standard"; do
             python -u tests/native_2811.py "$cli" transfer $pair || fail=1
             python -u tests/native_2811.py "$cli" inflight $pair || fail=1
+            python -u tests/native_2811.py "$cli" busy $pair || fail=1
             python -u tests/native_2811.py "$cli" targets $pair || fail=1
             python -u tests/native_sync.py "$cli" $pair 2 || fail=1
             python -u tests/native_notices.py "$cli" $pair || fail=1
@@ -138,6 +145,8 @@ jobs:
           python -c 'import test_codex_resume_model as c; assert c.executables.executable("codex")'
           python -m unittest -v test_codex_resume_model
           python -u native_codex_route.py
+          python -u native_codex_children.py
+          python -u native_workspaces.py
       - name: Run the DSH-dependent regressions with a loopback provider
         if: success() || failure()
         working-directory: tests

@@ -1,5 +1,5 @@
 import { bindPicker, type PickerOption } from './picker';
-import { tr } from './language';
+import { tr, language } from './language';
 
 export type DshOptions = {
   agent?: string;
@@ -27,6 +27,7 @@ type RecordTurn = {
   goal?: Goal;
   goal_attempt?: string;
   can_continue?: boolean;
+  dsh_external_running?: boolean;
   continue_revision?: string;
 };
 type Props = {
@@ -49,24 +50,28 @@ export type SessionTarget = {
   native_session_id: string;
 };
 
+export function goalPhaseLabel(phase: string): string {
+  switch (phase) {
+    case 'active': return tr('执行中');
+    case 'complete': return tr('已完成');
+    case 'blocked': return tr('阻塞');
+    case 'paused': return tr('已暂停');
+    case 'cleared': return tr('已清除');
+    case 'interrupted': return tr('已中断');
+    default: return phase;
+  }
+}
+
 export function goalTools(t: RecordTurn, esc: Props['escape']) {
   if (!t.goal) return '';
   const g = t.goal;
-  const phase: Record<string, string> = {
-    active: tr('执行中'),
-    complete: tr('已完成'),
-    blocked: tr('阻塞'),
-    paused: tr('已暂停'),
-    cleared: tr('已清除'),
-    interrupted: tr('已中断'),
-  };
   const controls =
     g.phase === 'active' && t.status === 'running'
       ? `<button data-goal-action="pause">${tr('暂停目标')}</button><button data-goal-action="clear">${tr('清除目标')}</button>`
-      : ['paused', 'blocked', 'interrupted'].includes(g.phase) && t.can_continue
+      : ['paused', 'blocked', 'interrupted'].includes(g.phase) && t.can_continue && !t.dsh_external_running
         ? `<button data-goal-action="resume">${tr('恢复目标')}</button>`
         : '';
-  return `<div class="goal-tools" data-tools-id="${esc(t.dispatch_id)}"><span class="goal-label">${tr('长期目标')}${tr('：')}${esc(phase[g.phase] || g.phase)}${tr('（{0}）',esc(g.rounds)+' / '+esc(g.limit)+' '+tr('轮'))}</span>${controls}</div>`;
+  return `<div class="goal-tools" data-tools-id="${esc(t.dispatch_id)}"><span class="goal-label">${tr('长期目标')}${tr('：')}${esc(goalPhaseLabel(g.phase))}${tr('（{0}）',esc(g.rounds)+' / '+esc(g.limit)+' '+tr('轮'))}</span>${controls}</div>`;
 }
 
 async function copy(value: string) {
@@ -182,7 +187,7 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
           <button id="dsh-mode" name="mode" type="button"></button></div>
         <div class="goal-fields" hidden><label class="tool-field">${tr('最大轮数')}<input type="number" inputmode="numeric" required min="1" max="1000" name="rounds"></label>
         <label class="tool-field">${tr('回报间隔（分钟）')}<input type="number" inputmode="numeric" required min="0" max="1440" name="minutes"></label></div>
-        <p data-goal-hint hidden>${tr('长期目标会持续消耗额度。回报间隔填 0 可关闭定时回报。')}</p>
+        <p data-goal-hint hidden>${language==='en'?'Checkpoints are silent. Set 0 to disable them. Timer polling uses additional turns.':'进度仅记录，不唤醒聊天。填 0 关闭记录。另设的定时轮询仍消耗回合。'}</p>
         <div id="dsh-git" hidden>
           <div class="dsh-caption">${tr('Git 隔离')}${info('dsh-git-note',tr('任务在哪个目录执行？'))}<span id="dsh-execution"></span></div>
           <p id="dsh-git-note" class="dsh-explain" hidden>${tr('新任务沿用对话的 Git 设置，也可以单独指定。续派继续使用原目录。')}</p>
@@ -288,9 +293,9 @@ export function wireTaskTools({ current, find, escape: esc, save, call }: Props)
     let currentTab = 0, original = '';
     function selectTab(index: number) {
       const split = !global && !!project;
-      // Keep both tabs under the pointer when the execution form is shorter.
-      if (split && !index) scroll.style.height = '';
-      else if (split && !currentTab) scroll.style.height = scroll.getBoundingClientRect().height + 'px';
+      // Anchor the tab strip, not the height of the longer form.
+      if (split && index && !currentTab)
+        dialog.style.setProperty('--dsh-tab-top', dialog.getBoundingClientRect().top + 'px');
       currentTab = index;
       tabs.hidden = !split || !review.hidden;
       [workspace, run].forEach((pane, i) => {

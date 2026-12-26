@@ -430,39 +430,78 @@ console.log(JSON.stringify(groups.map(g=>g.sessionIds)));
         with patch.object(event_followup, "host_state", return_value=("busy", directory)):
             event_followup.process_owner("room", {}, "unused", directory)
         self.assertFalse(result.exists())
-        first, = stage()
-        self.assertEqual(files(), ["A.py", "B.py", "C.py"])
-        with patch.object(event_followup, "host_state", return_value=("CASCADE_RUN_STATUS_IDLE", directory)), \
-                patch.object(event_followup.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)):
-            with self.assertRaises(RuntimeError):
-                event_followup.deliver_one("room", "unused", directory)
-        tick("D.py", "A.py")
-        self.assertEqual(stage(), [first])
-        self.assertEqual(files(), ["A.py", "B.py", "C.py"])
-        with routing.connection(True) as db:
-            self.assertEqual(db.execute("SELECT confirmed FROM event_goal_files").fetchone()[0], 0)
-            db.execute("UPDATE event_outbox SET attempted_ms=1")
-
-        def accept(command, **kwargs):
-            data = dict(response=dict(sendMessage=dict(recipientId=command[-2], content=command[-1])))
-            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(data))
-
-        with patch.object(event_followup, "host_state", return_value=("CASCADE_RUN_STATUS_IDLE", directory)), \
-                patch.object(event_followup, "accepted", return_value=False), \
-                patch.object(event_followup.subprocess, "run", side_effect=accept):
-            event_followup.deliver_one("room", "unused", directory)
-        second, = stage()
-        self.assertEqual(files(), ["D.py", "A.py"])
-        event_followup.acknowledge(first[0])
-        tick("E.py")
-        tick("F.py", end=True)
-        self.assertEqual(stage(), [second])
-        event_followup.acknowledge(second[0])
+        self.assertEqual(stage(), [])
+        entries = event_followup.checkpoint_page("room", "busy")["items"]
+        self.assertEqual([e["goal"]["changed_files"] for e in entries], [["C.py"],["B.py","A.py"],["A.py"]])
+        self.assertEqual(event_followup.checkpoint_page("other", "busy")["items"], [])
+        self.assertEqual(len(list(directory.glob("monitor-goal-*.json"))),3)
+        tick("D.py","A.py")
+        self.assertEqual(stage(), [])
+        tick("F.py",end=True)
         final, = stage()
-        self.assertEqual(files(), ["E.py", "F.py"])
+        self.assertEqual(files(), ["A.py","B.py","C.py","D.py","F.py"])
         self.assertEqual(json.loads(result.read_bytes())["status"], "completed")
         event_followup.acknowledge(final[0])
         self.assertEqual(stage(), [])
+
+    def test_checkpoint_retry_preserves_intervals_across_archive_and_history_pages(self):
+        folder, tick = self.progress_fixture("cold", event=True)
+        for number in range(34):
+            tick(f"{number}.py")
+
+        def poll():
+            with patch.object(event_followup, "host_state", return_value=("busy", folder)):
+                event_followup.process_owner("room", {}, "unused", self.home)
+
+        with patch.object(followup_hook, "save", side_effect=OSError("disk unavailable")):
+            poll()
+        self.assertFalse(list(folder.glob("monitor-goal-*.json")))
+        for _ in range(3):
+            poll()
+        items = list(folder.glob("monitor-goal-*.json"))
+        self.assertEqual(sorted(json.loads(p.read_bytes())["seq"] for p in items), list(range(1, 35)))
+        first = event_followup.checkpoint_page("room", "cold")
+        second = event_followup.checkpoint_page("room", "cold", first["before"])
+        self.assertEqual((len(first["items"]), len(second["items"])), (20, 14))
+        self.assertEqual(
+            [v["goal"]["changed_files"] for v in first["items"] + second["items"]],
+            [[f"{i}.py"] for i in reversed(range(34))],
+        )
+
+    def check_legacy_progress(self, attempted, matched, expected):
+        folder, _ = self.progress_fixture("legacy", event=True)
+        journal = self.home / "events"
+        journal.mkdir()
+        prompt = "Monitor event old. DSH goal progress for dispatch legacy"
+        if matched:
+            message = dict(recipientId="room", content=prompt)
+            (journal / "delivered.json").write_text(json.dumps(dict(payload=dict(sendMessage=message))))
+        receipt = folder / followup_hook.receipt_filename("legacy")
+        receipt.write_text(json.dumps(dict(legacy=True)))
+        with routing.connection(True) as db:
+            db.execute("INSERT INTO event_outbox VALUES(?,?,?,?)", ("old", "legacy", prompt, int(attempted)))
+        with (
+            patch.object(event_followup, "host_state", return_value=("CASCADE_RUN_STATUS_IDLE", folder)),
+            patch.object(event_followup, "send_agentapi") as sender,
+            patch.object(event_followup, "accepted", wraps=event_followup.accepted) as lookup,
+        ):
+            for _ in range(2):
+                event_followup.process_owner("room", {"room": time.monotonic()-3}, None, journal)
+            sender.assert_not_called()
+            self.assertEqual(lookup.call_count, int(attempted))
+        with routing.connection() as db:
+            self.assertFalse(list(db.execute("SELECT * FROM event_outbox")))
+            self.assertEqual([r[0] for r in db.execute("SELECT outcome FROM archived_progress")], [expected])
+        self.assertEqual(len(list(folder.glob("monitor-goal-*.json"))), 1)
+
+    def test_legacy_progress_unsent(self):
+        self.check_legacy_progress(False, False, "archived")
+
+    def test_legacy_progress_confirmed(self):
+        self.check_legacy_progress(True, True, "confirmed")
+
+    def test_legacy_progress_uncertain(self):
+        self.check_legacy_progress(True, False, "uncertain")
 
     def test_slow_timer_acknowledges_only_after_successful_output(self):
         directory, tick = self.progress_fixture("slow", event=False)
@@ -483,12 +522,9 @@ console.log(JSON.stringify(groups.map(g=>g.sessionIds)));
             tick("B.py")
             self.assertEqual(followup_hook.deliver(dict(wake, lastUserInput="other")), {})
             tick("C.py", "A.py")
-            with self.assertRaises(OSError):
-                followup_hook.deliver(wake, fail)
-            self.assertEqual(json.loads(marker.read_bytes())["goal_attempt"], "old")
-            self.assertIsNone(followup_hook.deliver(wake, emitted.append))
-            self.assertEqual(json.loads(result.read_bytes())["goal"]["changed_files"], ["A.py", "B.py", "C.py"])
             self.assertEqual(followup_hook.deliver(wake), {})
+            self.assertEqual(len(list(directory.glob("monitor-goal-*.json"))), 3)
+            self.assertEqual(json.loads(marker.read_bytes())["goal_attempt"], "old")
             tick("A.py")
             tick("D.py", end=True)
             self.assertEqual(followup_hook.deliver(dict(wake, lastUserInput="other")), {})
@@ -496,9 +532,9 @@ console.log(JSON.stringify(groups.map(g=>g.sessionIds)));
                 followup_hook.deliver(wake, fail)
             self.assertTrue(marker.is_file())
             self.assertIsNone(followup_hook.deliver(wake, emitted.append))
-            self.assertEqual(json.loads(result.read_bytes())["goal"]["changed_files"], ["A.py", "D.py"])
+            self.assertEqual(json.loads(result.read_bytes())["goal"]["changed_files"], ["A.py", "B.py", "C.py", "D.py"])
             self.assertFalse(marker.exists())
-            self.assertEqual(len(emitted), 2)
+            self.assertEqual(len(emitted), 1)
             self.assertEqual(followup_hook.deliver(wake), {})
 
     def test_timer_progress_without_event_service(self):
@@ -524,8 +560,7 @@ console.log(JSON.stringify(groups.map(g=>g.sessionIds)));
             event_followup.stage(db, "room", directory)
             db.execute("UPDATE event_watches SET dirty=1")
             event_followup.stage(db, "room", directory)
-            self.assertEqual(db.execute("SELECT count(*) FROM event_outbox").fetchone()[0], 1)
-            self.assertIn("progress", db.execute("SELECT prompt FROM event_outbox").fetchone()[0])
+            self.assertEqual(db.execute("SELECT count(*) FROM event_outbox").fetchone()[0], 0)
         with self.assertRaises(ValueError):
             dsh_options.command("other", "first", "try", "gid", "pause")
         with self.assertRaises(ValueError):
@@ -535,7 +570,6 @@ console.log(JSON.stringify(groups.map(g=>g.sessionIds)));
             db.execute("UPDATE jobs SET status='completed',trace=json_set(trace,'$.goal.phase','complete')")
             event_followup.stage(db, "room", directory)
             event_id, = db.execute("SELECT id FROM event_outbox").fetchall()
-        event_followup.acknowledge(event_id[0])
         with routing.connection(True) as db:
             event_followup.stage(db, "room", directory)
             self.assertEqual(db.execute("SELECT count(*) FROM event_outbox").fetchone()[0], 1)

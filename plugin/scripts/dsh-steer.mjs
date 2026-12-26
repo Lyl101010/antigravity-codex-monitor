@@ -2,6 +2,7 @@ import { watch } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { watchChildren } from './dsh-children.mjs';
 
 let buildUserMessage;
 async function makeUserMessage(text) {
@@ -57,13 +58,30 @@ export function watchSteer(ctx,dir,attempt,rootAgent,rpcId) {
   let draining = false;
   let queued = false;
   const delivered = new Set();
+  const children = watchChildren(ctx,dir,attempt,rootAgent);
+  const receipts = new Map();
 
   async function drain() {
     if (draining) { queued = true; return; }
     if (!rootAgent || ctx.get('agents')?.get(rootAgent.id) !== rootAgent) return;
     draining = true;
     try {
-      const names = (await readdir(dir)).filter(n => n.startsWith('steer-') && n.endsWith('.json')).sort();
+      const files = await readdir(dir);
+      for (const name of files.filter(n=>/^child-in-[a-f0-9]{64}\.json$/.test(n))) {
+        const input = join(dir,name);
+        let rec;
+        try { rec = JSON.parse(await readFile(input,'utf8')); }
+        catch { continue; }
+        if (!rootAgent || rec?.attempt !== attempt || rec.root !== rootAgent.id || typeof rec.id !== 'string' ||
+            typeof rec.message !== 'string' || !rec.message.trim() ||
+            name !== 'child-in-'+createHash('sha256').update(rec.id).digest('hex')+'.json') continue;
+        if (!receipts.has(rec.id)) receipts.set(rec.id,children.deliver(rec).catch(()=>({state:'unknown'})));
+        const {id,attempt:batch,root,sid,token,mode} = rec;
+        await publish(join(dir,name.replace('child-in-','child-out-')),
+          {id,attempt:batch,root,sid,token,mode,...await receipts.get(id)});
+        await unlink(input).catch(()=>{});
+      }
+      const names = files.filter(n => n.startsWith('steer-') && n.endsWith('.json')).sort();
       const messages = [];
       for (const name of names) {
         const file = join(dir, name);
@@ -118,7 +136,7 @@ export function watchSteer(ctx,dir,attempt,rootAgent,rpcId) {
 
   try {
     watcher = watch(dir, {persistent:false}, (_event, name) => {
-      if (!name || (name.startsWith('steer-') && name.endsWith('.json'))) void drain();
+      if (!name || ((name.startsWith('steer-') || name.startsWith('child-in-')) && name.endsWith('.json'))) void drain();
     });
     watcher.on('error', () => { watcher?.close(); watcher = null; });
   } catch { /* The interval also covers filesystems without native notifications. */ }
@@ -126,6 +144,7 @@ export function watchSteer(ctx,dir,attempt,rootAgent,rpcId) {
   timer = setInterval(() => { void drain(); }, watcher ? 1000 : 100);
   timer.unref?.();
   return () => {
+    children.close();
     watcher?.close();
     rootAgent = null;
     clearInterval(timer);

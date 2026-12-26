@@ -71,6 +71,11 @@ export async function control(ctx, req, signal) {
   try {
     if (!root(obs.header) || obs.header.id !== req.session) throw Error('Invalid native DSH root');
     const result = info(obs.header);
+    if (req.action === 'read' && req.childRequest) {
+      const { readChildren } = await import('./dsh-children.mjs');
+      const branches = await readChildren(ctx,obs,req.childRequest,req.until,signal);
+      return { ...result, branches, childRequest:req.childRequest };
+    }
     let cwd = result.cwd;
     const messages = [];
     let count = 0, remaining = 32000, next = null;

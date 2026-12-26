@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English** · [🎮 Live Interactive Demo (No Install)](https://lyl101010.github.io/antigravity-codex-monitor/?lang=en)
 
-[![Version](https://img.shields.io/badge/version-2.8.11-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.12-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![GitHub stars](https://img.shields.io/github/stars/Lyl101010/antigravity-codex-monitor?style=flat-square)](https://github.com/Lyl101010/antigravity-codex-monitor/stargazers)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#quick-install-new-users)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#quick-install-new-users)
@@ -30,13 +30,15 @@ During a task, the panel reads local state about every 0.8 seconds. When idle, i
 
 ---
 
-## What’s new in v2.8.11?
+## What’s new in v2.8.12?
 
-You can continue a Codex or DSH session from another chat in the same project. Say you started a task in chat A and want to add instructions from chat B. Choose **Keep sending to** to send the receipt to A, or **Switch to this chat** to send this receipt and future notifications to B. The panel header shows which chat receives them.
+**See where a subagent got stuck and send it a message.** Open **Subagents** under a task to inspect each child's progress. You can steer active DSH subagents and Codex app-server threads. Codex `exec` supports viewing their history.
 
-Silent DSH schedule results now appear in the original task. You review both regular and Goal tasks by default. You can delegate a limited number of text file operations in a folder you choose. You can also name a Codex or DSH model for one task without replacing your saved model.
+Codex and DSH can **edit different files in parallel** in the same checkout or use separate worktrees. Turn on **Project messages** so a review chat can send its findings directly to the chat implementing the change. Messages wait until the recipient is idle.
 
-Thanks to [@Henghada](https://github.com/Henghada) for testing and suggesting improvements to schedules and notifications [#98](https://github.com/Lyl101010/antigravity-codex-monitor/issues/98), delegated approvals [#99](https://github.com/Lyl101010/antigravity-codex-monitor/issues/99), silent results [#101](https://github.com/Lyl101010/antigravity-codex-monitor/issues/101), cross-chat sessions [#102](https://github.com/Lyl101010/antigravity-codex-monitor/issues/102) and model selection [#103](https://github.com/Lyl101010/antigravity-codex-monitor/issues/103). See the [full changelog and upgrade instructions](https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.8.11).
+Prefer to choose when to delegate? Select **New chat defaults → Dispatch policy → On demand**, save, reload Monitor and start a new chat. You can also authorize Antigravity to answer ordinary DSH questions. By default, you still answer them yourself.
+
+Thanks to [@Henghada](https://github.com/Henghada) for testing parallel tasks, subagents and DSH, and to [@luo1999-alter](https://github.com/luo1999-alter) for suggesting persistent personal rules and a dispatch policy switch. See the [full changelog and upgrade instructions](https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.8.12).
 
 ---
 
@@ -79,7 +81,7 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
 - **Codex & DSH in One Panel**<br>
   If only one executor is available, the first task starts immediately. With both installed, choose once per chat or set a default. With a fixed default, you can ask the main chat to switch to Codex or DSH before the first task. New tasks in that chat keep using your choice until you switch again. Write tasks use full access by default, with optional workspace-only sandboxing. Reviews keep read-only access.
 - **New chat defaults**<br>
-  Select the sliders in the wide header or **⋯ → New chat defaults** in a narrow pane. Set the executor, Git workspace, Codex speed, models, reasoning effort and DSH subagent permission. Each chat keeps its own settings from the first dispatch or settings edit, even when you change the defaults later.
+  Select the sliders in the wide header or **⋯ → New chat defaults** in a narrow pane. Set the dispatch policy, default executor, Git workspace, Codex speed, models, reasoning effort and DSH subagent permission. Each chat keeps its own settings from the first dispatch or settings edit, even when you change the defaults later.
 - **Workspace for this chat**<br>
   Select the folder button on the main panel or **⋯ → Workspace** in a narrow pane. Choosing Auto, In-place or Worktree immediately saves the mode for new Git tasks in this chat. Running and resumed tasks keep their original directory.
 - **Mid-Turn Steer, In-Card Question Replies & Multi-Turn Recovery**<br>
@@ -88,20 +90,27 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
   - **Multi-turn continuation & failed-run recovery**: Click **Reply and continue** (or call `continue_monitor_dispatch`) across multiple rounds in the same native session and workdir—even recovering from a failed or timed-out child turn while switching `dsh_model` or subagent permissions on retry.
 - **Two-Mode Model Control, Codex Fast & DSH Subagent Toggle**<br>
   **Follow configuration** uses the local CLI or environment default. An explicit `codex_model` or `dsh_model` (including `provider/model`) on a task or continuation turns on **Customize** for that executor in the sending chat. The named model applies to that task only. Omit it to use the panel default. Save a preferred model and effort using **Codex model** or **DSH model** in the toolbar. Use **Fast** to set the speed for this chat. After a manual change, the reset arrow beside the switch restores the Codex speed setting. DSH supports **Allow subagent calls** (`dsh_allow_subagents`) per chat or dispatch.
+
+  When subagents are allowed, Monitor reads the enabled Desktop child model allowlist for each dispatch. An explicit setting in `headless`, `sdk-preset` or the shared DSH profile takes precedence, including an explicit opt-out. Monitor leaves those files unchanged.
 - **Event-Driven Automatic Follow-Up**<br>
   Installing or upgrading in the standard Antigravity App plugin directory automatically enables Monitor's **Followup Sidecar**: completions, errors, stops, and pending questions arrive back in the originating chat once idle—even if you switch chats or close the panel—with **zero model polling and no 20-check cap** while waiting ([Sidecar docs](https://antigravity.google/docs/sidecars/#user-configuration-configjson)). Automatically falls back to host timer follow-up (up to 20 checks) when the sidecar is unavailable.
 
   Windows users with non-ASCII profile paths can keep their current code page. Notifications prefer the executable supplied by `ANTIGRAVITY_AGENTAPI_EXE` and can also resolve the native executable from a standard UTF-8 batch wrapper. For pending receipts, check the event ID, exit code and diagnostic excerpt in `sidecar.log`.
-- **Built-In Proactive Delegation Rules**<br>
-  Enabling the plugin automatically loads collaboration rules in new chats: Antigravity focuses on architecture, independent verification, and concise summaries while **proactively dispatching** coding, refactoring, scripts, tests, charts, and read-only reviews to Codex or DSH—handling 1–3 line micro-edits directly and strictly honoring requests to edit directly, plan only, or pause.
+- **Choose when to dispatch**<br>
+  With **Proactive** (the default), Antigravity delegates coding, tests, charts and reviews to Codex or DSH. To have Antigravity handle routine work itself, select **New chat defaults → Dispatch policy → On demand**. Save, reload Monitor and start a new chat. Both modes honor requests to edit directly, plan only or pause.
 
 ### 3. Safe Concurrency & Effortless Maintenance
 
 - **Parallel Dispatches & Isolated Git Worktrees**<br>
   - **Worktree** remains the default after installing or upgrading. A new worktree carries over uncommitted changes, deletions, new files and initialized submodules in the selected scope. Repositories without a first commit require Git 2.42 or later.
-  - **In-place** edits the open project directly, so your IDE, local dependencies and dev server see changes immediately. Monitor asks you to wait if another task has a conflicting reservation.
-  - **Auto** can edit in place when idle and uses a worktree for concurrent writes or when the model requests isolation. Antigravity can select Auto, In-place or Worktree for one new DSH write. Omitting the mode inherits the chat setting. A single task leaves that setting unchanged. Resumed sessions keep their directory and fixed Codex modes take precedence. During an in-place write, a new worktree starts from committed files only. Wait for that task to finish if you need uncommitted files or submodules.
-  - Look for **In-place / Worktree** in the task header and history. Expand the workspace details to check the path. Continuing an existing task keeps its directory.
+  - **In-place** writes directly in your project. New tasks in the same chat inherit this setting. Monitor warns you about active writers and lets the tasks run in parallel. You can resume a finished in-place writer in its original directory while other sessions are still working. Assign separate files to each task. Check the active writers and physical paths in workspace details. Monitor does not merge concurrent changes to one file.
+  - **Auto** writes in place when idle and uses a separate worktree when busy. Both executors can override the chat setting for a new write. Switching a fixed worktree choice to in-place requires confirmation. During an in-place write, new worktrees start from committed files. Wait if you need local edits.
+  - When you permanently delete the last linked conversation, Monitor tries to remove the extra worktree created for a parallel dispatch. It keeps fixed worktrees, those still used by tasks or schedules, and those with edits, new files (including Git-ignored files) or local commits.
+  - Before cleanup, Monitor checks Codex threads (including archived threads) and native DSH sessions in the current profiles, including sessions started outside Monitor. It keeps the worktree if a session references it or a subdirectory, if the history cannot be verified, or if the check times out or detects a change.
+  - Under **New worktrees**, select **Use external location** to change where new tasks run. Select **Copy and use for new tasks** to include edits from an existing checkout. Existing sessions, continuations and schedules keep their original paths.
+  - If copying stops before registration, the unfinished copy stays in place and new tasks cannot use it. **Retry copy** copies the latest source checkout into a new folder. Review any edits you made in the unfinished copy separately.
+
+Open **Subagents** under a task to read verified child histories. Interactive DSH children accept steering or next-turn input. Codex app-server can steer a matching active turn. Codex exec supports reading only. An inbox receipt confirms acceptance. Check history before retrying an uncertain result. From the plugin folder run `python dispatch_children.py <chat-id> <dispatch-id>` to inspect a task locally.
   - **Sparse checkouts** carry over newly included files when you dispatch to a newly selected directory in the same chat. Existing worktree edits, staged changes and deletions stay in place.
   - **Plain-folder concurrency**: Run concurrent tasks on distinct subdirectories/files in non-Git folders (e.g., `frontend/` vs `backend/`); no-workspace chats share one clean scratch directory across both executors.
 - **Instant Stop, Safe Cleanup & Opt-In In-Panel Updates**<br>
@@ -126,6 +135,23 @@ When a session resumes in Monitor or DSH Desktop, the plugin repairs missing or 
 Choose **Resume a native session** in the panel menu, or use `list_dsh_sessions` or `list_codex_sessions` to find root sessions in this project. Use `read_dsh_session` to page through DSH messages. `get_dispatch_status` reports the latest desktop turn separately. Pass `resume_session_id` to `open_codex_monitor` with the original `cwd` or omit the directory. Initial binding needs no confirmation. Directory checks and action approvals still apply. Check native history before retrying an unconfirmed delivery.
 
 Sessions can move between chats in the same project. In projects without a linked folder, a new chat can resume a session after Monitor verifies both chats’ project IDs and the native session’s working directory. The standalone browser panel also lets you select a chat in the same project that has never dispatched a task. The header shows the current owner. When replying across chats, choose whether to switch or keep ownership in the panel. On both `open_codex_monitor` and `continue_monitor_dispatch`, `ownership` defaults to `switch` for delivery of this receipt and future notifications to the sending chat. Use `keep` to continue on behalf of the current owner. Earlier receipts and queued notices retain their recipients. Granting access in the new chat leaves queued notices intact. Revoking the original permission stops their delivery.
+
+The panel shows chat titles with short IDs. Hover for full IDs. If a scheduled turn is active, a normal DSH continuation waits up to 30 seconds in the same session. A timeout reports that no input was submitted. Check history before retrying an uncertain submission.
+
+### Personal dispatch rules
+
+In **On demand** mode, Antigravity handles “Write a script” itself and sends “Ask DSH to write a script” to DSH. The default executor only determines who handles a dispatch. Changing the policy leaves running tasks alone.
+
+Monitor saves **On demand** as `rules/monitor-on-demand.md` in the installed plugin. Switching back to **Proactive** removes only the rule the panel created. If you edited that file, the panel asks you to check it and leaves it intact.
+
+For finer control, create `rules/AGENTS.local.md` in the installed plugin. Your current instructions take priority, followed by active personal rules and then the panel preference. The switch leaves personal rules untouched. Upgrades and reinstalls preserve both files. Reload Monitor and start a new chat after changes.
+
+```markdown
+---
+trigger: always_on
+---
+Handle routine tasks directly. Only delegate through Monitor when I explicitly name Codex or DSH.
+```
 
 Before resuming Codex, exit any other CLI holding the session, even one waiting at a prompt. Recent rollout activity triggers an advisory warning. Monitor cannot lock external Codex processes. DSH retains its host busy check. Both use Monitor session and workspace leases.
 
@@ -159,7 +185,7 @@ An identical continuation request to the same parent without a `dispatch_id` reu
 
 Changes to the desktop configuration create backups under DSH_HOME/antigravity-monitor/backups. Upgrades back up the existing dispatch database under CODEX_HOME/antigravity-monitor-backups. Keep these files private.
 
-Ordinary tasks run one turn by default. Select **Long-term goal** or prefix a single DSH task with `/goal ` to use the native goal service on a supported DSH installation. The default limit is 10 rounds. Periodic reports start off disabled. Set a minute interval to report rounds and changed files when the original chat is idle in event mode or at the next check in timer mode. Reports combine undelivered file changes across intervals. The final receipt includes any remaining changes. Resuming a goal at its limit adds the chat's configured number of rounds. Pause and clear stop further rounds. The final receipt includes the phase and cumulative round count.
+Ordinary tasks run one turn by default. Select **Long-term goal** or prefix a single DSH task with `/goal ` to use the native goal service on a supported DSH installation. The default limit is 10 rounds. Checkpoints are off by default. Set an interval in minutes to save round counts and file changes without waking the original chat. Selecting silent receipts preserves existing permission to send proactive notices. Resuming a goal at its limit adds the chat's configured number of rounds. Pause and clear stop further rounds. The final receipt includes the phase and cumulative round count.
 
 ### Automatic Reasoning Effort Matching
 
@@ -228,12 +254,18 @@ Paste this prompt into Antigravity:
 
 ### Option 2: Install Monitor Manually
 
-Clone the repo or download and extract the latest `.zip` from [Releases](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest), then run:
+For a manual install, download only **`antigravity-codex-monitor-v2.8.12.zip`** from [Releases](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest). Extract it and open the folder containing `install.py`. The panel reads `monitor-update.json` for version and ZIP information when GitHub temporarily limits update queries. You can skip that file.
+
+If you prefer to use Git, clone the repository. Skip this step if you extracted the ZIP.
 
 ```bash
 git clone https://github.com/Lyl101010/antigravity-codex-monitor.git
 cd antigravity-codex-monitor
+```
 
+Run the following commands in the installation folder.
+
+```bash
 python3 -m pip install -r requirements.txt
 python3 install.py doctor --lang en
 python3 install.py install --lang en
@@ -288,7 +320,7 @@ The dialog shows the Monitor and terminal versions separately. If an older Deskt
 ## Advanced Configuration & Troubleshooting
 
 ### Optional: Customizing Global Delegation Rules
-The bundled plugin rules automatically guide Antigravity to delegate implementation, refactoring, scripting, tests, visuals, and reviews to Codex or DSH. To tailor those boundaries further (for example, pairing local Codex coding with remote GPU SSH workflows), copy [`examples/codex-delegation-rule.md`](./examples/codex-delegation-rule.md) into `~/.gemini/config/rules/` and adjust as needed.
+To change when Monitor delegates tasks, see [Personal dispatch rules](#personal-dispatch-rules). For a workflow that spans projects, such as writing code locally and running training on a remote GPU server, copy [`examples/codex-delegation-rule.md`](./examples/codex-delegation-rule.md) to `~/.gemini/config/rules/` and customize it.
 
 <details>
 <summary><strong>🛠️ Environment variables, portable CLI paths & manual cancel/archive commands</strong></summary>
@@ -331,13 +363,27 @@ Stop unwanted schedules before deleting the original chat. When the sidecar conf
 
 Ask an ordinary DSH session to check a training log every five minutes, report two consecutive failures and stop when training finishes. Use native `schedule_create` with `this_session`, then `schedule_list`, `schedule_view` and `schedule_edit` for that session. Verify the ID and next occurrence. Edit with the latest version. Keep credentials out of prompts and use only approved directories.
 
-Request `notify_mode="session"` and choose this turn, session, chat or all bound chats in the local dialog. Omit to inherit or use `off` to silence this dispatch. An independently authorized scheduled occurrence can still notify in a mixed turn. For the former turn mode choose This turn. Call `notify_commander` with `{"message":"Training finished","delivery":"wake"}`. Only message is required. Optional delivery defaults to wake. Use record for a local note and dedupe_key to group repeated events. Reports over 4,000 characters have a paged body and a full attachment. The original chat follows existing user instructions. Alert contents cannot grant permission.
+Request `notify_mode="session"` and choose this turn, session, chat or all bound chats in the local dialog. Omit to inherit or use `off` to silence this dispatch. In Notifications and schedules, allow individual `this_session` plans to report on verified occurrences. Check the grant again after pausing or changing the plan. Independent targets and children never inherit it.
+
+Goal checkpoints are silent. Set `report_minutes` to 0 to disable them. Open **Goal checkpoints** to inspect changes by interval. Questions, approvals and final results are handled separately. Specify reporting conditions and approve proactive notices if needed. A single Goal grant covers automatic rounds of that execution. Additional timer polling consumes model turns.
+
+Use `notify_commander({"message":"Training finished"})` to wake the owner. Use `delivery="record"` for local notes and `dedupe_key` to group repeats. Messages over 4,000 characters include a full attachment.
+
+Enable messaging under **DSH controls → Schedules → Project messages** and look up the full chat ID there. A DSH session with notification permission can set `target` for one message. App chats can use `notify_conversation(target, message)` directly. Recipients can mute delivery. Messages wait until the recipient is idle and permissions are checked again before delivery. Ownership, schedules and approvals stay with the original chat.
+
+In the reporting chat, you can specify the task, recipient and reporting conditions in advance. For example, “After each review, send Carbon the verdict on that proposal. Notify Carbon separately if you need my decision to proceed.” The chat can send those updates without asking you each time. An incoming message grants no permissions. Without new progress, results or blockers, the chat should stay silent.
+
+When replying to the sender, set `related` to the original item's `id` in `notices`. Two reviews in one batch can both receive “Approved” without losing either reply. Repeated replies to the same item are still grouped by text or `dedupe_key`. Omit `related` for a new message.
 
 Describe schedules in natural language with the timezone and stop conditions. Correct definite input errors using the returned reason. Check uncertain results under Sessions and schedules before retrying. Desktop and the resident SDK use separate stores. The surviving host can resume `this_session` after the owner exits. Independent targets stay on the creating host. Use `new_once` to reuse one new session and `new` for a fresh session each time. Silent scheduled turns remain visible in the original dispatch. Reload Monitor, the event sidecar and the desktop bridge after upgrading. Confirm conversion of legacy checks only after the old host stops them. The SDK requires DSH authentication, native schedules and Node SQLite.
 
-Normal and Goal write tasks use human approval by default. Resume a read-only task with explicit `mode="write"` after authorization. In **⋯ → DSH controls → Approvals**, choose session, chat or global scope. Select new reports, file creation, literal edits or whole-file replacement separately. Confirm a local folder, allowed extensions, byte limit (up to 64 KiB), duration and uses. Existing report grants still cover only new .txt and .md files via `create_text_report`.
+For unattended work, open **⋯ → DSH controls → Approvals**, select **Answer ordinary DSH questions**, choose the scope, limit and expiry, then confirm. This option is off by default. Agree on decision criteria with Antigravity in the original chat. In event mode it can answer forms and choices detected at the end of a turn. You can answer first or take over. Questions wait while the chat is busy. The 60-second reply window starts when Antigravity confirms delivery. Unanswered questions return to you when the window closes, delegation expires or you switch to timer mode. Each reply counts once toward the limit shared with any selected file actions. Delegating questions alone requires no folder and grants no file, command or network access.
 
-For a single local UTF-8 file directly in the selected folder outside the workspace, use `write` or `edit` with an absolute path under `workspace-write`. Changes to the original file invalidate the decision. File deletion, commands, network, remote hosts and full access cannot be delegated. The receiving chat has 60 seconds to decide. Timeouts, handback and lapsed grants return to human review. Use the panel to take over, pause, revoke or inspect the audit trail.
+Ordinary and Goal write tasks default to human review. Resume a read-only task with explicit `mode="write"` after authorization. In **⋯ → DSH controls → Approvals**, choose scope and grant reports, creation, edits, replacement or single-file deletion individually. Edit or renew grants with a duration or local end time. The earlier limit applies. Uses and bytes may each be unlimited. Zero remaining uses means exhausted.
+
+Use `write` or `edit` with an absolute path directly inside the selected external folder. Report grants cover only new .txt or .md files via `create_text_report`. The separate `delete_dispatch_file(file_path)` request requires an exclusive registered external worktree or temporary dispatch workspace. Recovery copies cannot overwrite new files. Restore any files you want to keep before permanently deleting dispatch history. This also removes the associated recovery copies and Goal checkpoints. Main checkouts, host data and linked files are excluded. A higher ceiling only affects controlled requests on already authorized jobs. Native commands still follow host policy. Keep commands, network access, remote work and escalation under human control. Timeout after 60 seconds, handback or revocation returns control to the user.
+
+File grants cannot constrain what a command does or which hosts it contacts, so command and network approvals cannot currently be delegated. Future support would require allowlists for executables and argument prefixes, and for destination hosts and permitted uses. Before each operation the executor would need to check the grant revision, expiry and remaining uses, block out-of-scope requests and log the approval decision and execution result.
 
 Before downgrading, use the same DSH_HOME and CODEX_HOME and run `python plugin/dsh_automation.py status` from the package root. Pause legacy watches. To pause all managed plans and revoke notifications, explicitly run `python plugin/dsh_automation.py pause-and-revoke`. Resolve any unconfirmed state before downgrading. After reinstalling, use `enable-host` and separately restore desired plans and access.
 

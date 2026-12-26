@@ -54,6 +54,46 @@ run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.re
 </script>"""
         self.assertEqual(audit.exercise_panel(Path(__file__).resolve().parents[1]/'plugin/ui/app.html',page),'passed')
 
+    def test_goal_archive_and_owner_titles(self):
+        prefix=audit.PAGE.split("async function run(){",1)[0].replace("  const name=data.params?.name;", """
+  const name=data.params?.name;
+  if(name==='monitor_goal_history'){
+    const a=data.params.arguments;
+    if(a.conversation_id!=='chat'||a.dispatch_id!=='first')throw Error('wrong owner');
+    return reply(data.id,{items:[{goal:{rounds:a.before?1:2,phase:a.before?'paused':'active',report_ms:baseline,
+      changed_count:a.before?2:1,changed_files:a.before?['OLD.txt','src/main.ts']:['<img src=invalid>']}}],before:a.before?0:2});
+  }
+""")
+        page=prefix+r"""
+async function run(){
+  const a='12345678a-original',b='12345678b-source';
+  t.session_owner=a;t.initiated_by=b;
+  state.chat_titles={[a]:'<img src=invalid> 同名',[b]:'<img src=invalid> 同名'};
+  frame.src='panel.html';
+  await until(()=>q('#single-owner')?.textContent.includes('12345678b'),'Codex sender');
+  check(q('#single-owner').title.includes(a)&&q('#single-owner').title.includes(b),'full IDs');
+  check(!q('#single-owner img')&&q('#single-owner').textContent.includes('12345678a'),'owner collision');
+  t.goal={phase:'active',rounds:2};t.executor=first.executor=state.route_executor='dsh';
+  state.chat_titles[a]='改名 '+ 'x'.repeat(100);
+  for(const lang of ['zh-CN','en'])for(const width of [320,330,331,360,480,481,780,781,1080]){
+    frame.style.width=width+'px';state.language=lang;push();
+    await until(()=>q('[data-checkpoints]')&&q('#single-owner').textContent.includes('改名')&&doc().documentElement.lang===lang,'renamed DSH owner');
+    q('[data-checkpoints]').click();
+    await until(()=>q('.goal-history div p'),'first checkpoint');
+    const view=q('.goal-history'),more=view.lastElementChild;
+    check(!view.querySelector('img')&&view.textContent.includes('<img src=invalid>'),'plain text');
+    check(view.getBoundingClientRect().right<=width+1,'history width');
+    more.click();await until(()=>more.hidden&&view.textContent.includes('OLD.txt'),'older checkpoint');
+    const [current,older]=view.querySelectorAll('div p');
+    check(current.textContent.split('\n')[0].endsWith(lang==='en'?'Running · 1 file':'执行中 · 1 个文件'),'checkpoint status and singular count');
+    check(older.textContent.split('\n')[0].endsWith(lang==='en'?'Paused · 2 files':'已暂停 · 2 个文件'),'older status and plural count');
+    view.querySelector('button').click();await until(()=>!q('.goal-history'),'close');
+  }
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>"""
+        self.assertEqual(audit.exercise_panel(Path(__file__).resolve().parents[1]/'plugin/ui/app.html',page),'passed')
+
     def test_automation(self):
         prefix=audit.PAGE.split("async function run(){",1)[0].replace("  const name=data.params?.name;", """
   const name=data.params?.name,a=data.params?.arguments;
@@ -92,13 +132,16 @@ async function run(){
     frame.style.width=width+'px';frame.style.height='540px';
     policy={choices:['inherit','inherit','inherit'],source:'',allowed:false,stamp:'0.0.0'};
     plan={kind:'new_once',host:'sdk',history:[{host:'sdk',native:'schedule-1',state:'current',modified:'2026-12-23T01:00:00Z'}],id:'schedule-1',title:'<img src=invalid>'+'a'.repeat(150),prompt:'test',rule:'RRULE:COUNT=5',status:'active',modified:'version1'};
-    automation={policy,sessions:[{sid:'session-a',host:'sdk',preset:'ptc',tools:'program',online:true,policy,plans:[plan],pending:['attempt']}],
+    automation={policy,messaging:{project:'project-1',enabled:false,revision:1,receive:true,inbox:0,peers:['peer'],titles:{peer:'<img src=invalid>'}},sessions:[{sid:'session-a',host:'sdk',preset:'ptc',tools:'program',online:true,policy,plans:[plan,{...plan,id:'local',kind:'this_session',history:[],report_revision:0}],pending:['attempt']}],
       migrations:[{id:'legacy',state:'draft',host:'sdk',revision:1,minutes:5,expires:Date.now()+360000,
         targets:['owned'],logs:['very-long-log-path'.repeat(15)],review:'<img src=invalid>'}],
       notices:[{id:'n',state:'queued',body:'<img src=invalid>',created:Date.now(),repeats:0,sid:'session-a'}]};
     state.language=language;push();await wait(80);
     await until(()=>doc().documentElement.lang===language,'language');
     await hit('#more-btn');await hit('#inspection-entry');await hit(op('schedules'));
+    await hit('details[data-key=project] summary');
+    await write('project-messages','messaging');check(writes.at(-1).enabled===true,'project consent');
+    await write('mute-inbox','messaging');check(writes.at(-1).enabled===false,'mute');
     await hit('details[data-key=legacy] summary');
     q('details[data-key=legacy] input[type=number]').value='10';
     await hit('details[data-key=legacy] input[type=checkbox]');
@@ -119,6 +162,7 @@ async function run(){
       check(writes.at(-1).choice===value&&writes.at(-1).sid==='session-a','session');
     }
     check(!q('#iw-content img'),'unsafe title');
+    await write('schedule-report','report');check(writes.at(-1).id==='local'&&writes.at(-1).enabled,'schedule grant');
     await hit('details[data-key=schedule-1-hosts] summary');
     await hit('details[data-key=schedule-1] summary');
     const picker=q('details[data-key=schedule-1] select');

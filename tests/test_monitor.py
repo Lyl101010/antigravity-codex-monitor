@@ -854,7 +854,7 @@ class MonitorTests(unittest.TestCase):
     def test_mcp_tool_input_schema_metadata(self):
         server = load('monitor_server_schema', ROOT/'plugin/server.py')
         tools = asyncio.run(server.mcp.list_tools())
-        self.assertEqual(len(tools), 44)
+        self.assertEqual(len(tools), 47)
         control = next(t for t in tools if t.name=="control_dsh_watch")
         self.assertEqual(control.model_dump(by_alias=True)["_meta"]["ui"]["visibility"],["app"])
         by_name = {t.name: t.model_dump(by_alias=True)["inputSchema"]["properties"] for t in tools}
@@ -1380,6 +1380,16 @@ if sys.argv[1] != 'child':
         self.assertTrue(latest["answer_items"][0]["values"][0].endswith("…"))
         self.assertEqual(turn["question_replies"], replies[turn["omitted_question_replies"]:-1])
 
+    def test_oversize_titles_fall_back_to_full_ids(self):
+        server = self.load_server()
+        state = dict(chat_titles={"owner-123": "长标题"*1000}, sessions=[dict(session_id="s",turns=[
+            dict(session_owner="owner-123",dispatch_id="d",owner_revision=3,cancel_token="safe")])])
+        small = server._fit_state(state, 1200)
+        self.assertNotIn("chat_titles",small)
+        self.assertLessEqual(server._payload_size(small),1200)
+        self.assertEqual(small["sessions"][0]["turns"][0],dict(
+            session_owner="owner-123",dispatch_id="d",owner_revision=3,cancel_token="safe"))
+
     def test_compaction_preserves_target_turn_and_final_utf8_budget(self):
         start, resume = '2026-11-26T10:00:00Z', '2026-11-26T10:01:00Z'
         huge = '测🙂\ud800' * 140_000
@@ -1477,8 +1487,8 @@ if sys.argv[1] != 'child':
             installer.install(args)
             self.assertEqual(json.loads((target/'mcp_config.json').read_text(encoding='utf-8')), config)
             fake = self.path/'fake.py'
-            panel_names = ["export_monitor_logs","configure_dsh_project","copy_dsh_project_memory","control_dsh_goal","save_new_chat_models", "save_global_defaults", "save_workspace_mode", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text", "manage_codex_cli_update", "compact_codex_context","compact_dsh_context","approve_dsh_action"]
-            tools = [{"name": name} for name in ("open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
+            panel_names = ["monitor_goal_history","monitor_subagents","control_dsh_watch","control_dsh_approvals","export_monitor_logs","configure_dsh_project","copy_dsh_project_memory","control_dsh_goal","save_new_chat_models", "save_global_defaults", "save_workspace_mode", "save_dsh_model_settings", "save_codex_model_settings", "set_codex_model_policy", "set_default_codex_model", "set_next_codex_effort", "cancel_pending_dispatch", "get_monitor_text", "manage_codex_cli_update", "compact_codex_context","compact_dsh_context","approve_dsh_action"]
+            tools = [{"name": name} for name in ("notify_conversation","respond_to_dsh_delegation","open_codex_monitor", "get_codex_state", "get_dispatch_status", "get_monitor_events",
                      "cancel_monitor_dispatch", "delete_monitor_chat", "check_monitor_update", "install_monitor_update",
                      "dismiss_monitor_upgrade", "confirm_monitor_dispatch", "continue_monitor_dispatch", "steer_monitor_dispatch",
                      "list_codex_sessions", "list_dsh_sessions", "read_dsh_session", "list_dsh_workspaces", "manage_dsh_workspace",
@@ -1654,7 +1664,7 @@ for line in sys.stdin:
 
     def test_static_and_shell_syntax(self):
         manifest = json.loads((ROOT/'plugin/plugin.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['version'],'2.8.11')
+        self.assertEqual(manifest['version'],'2.8.12')
         ps = (ROOT/'plugin/scripts/run-codex.ps1').read_text(encoding='utf-8')
         sh = (ROOT/'plugin/scripts/run-codex.sh').read_bytes().decode('utf-8')
         self.assertNotIn('\r', sh)
@@ -1955,6 +1965,7 @@ const syntax = require('esbuild').buildSync({entryPoints:['highlighting.ts'], bu
   format:'iife', globalName:'syntax', write:false}).outputFiles[0].text;
 const feed = {querySelectorAll: () => []};
 const context = {
+  bindChildren() {},
   window: {matchMedia: () => ({matches:true})},
   document: { getElementById: (id) => id === 'chat-feed' ? feed : null, querySelectorAll: () => [] },
   app: null, refreshConversationMenu: undefined, stopFeedback: new Map(), expandedKeys: new Set(), userToggledTraces: new Map(), earlierEvents: new Map(),

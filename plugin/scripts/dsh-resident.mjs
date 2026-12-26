@@ -2,7 +2,8 @@ import {watchSessions} from './monitor-view/sync.mjs';
 import {startBridge} from './monitor-view/bridge.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
-import {home,activate} from './dsh-session.mjs';
+import {AsyncLocalStorage} from 'node:async_hooks';
+import {home,activate,runNative} from './dsh-session.mjs';
 import {installAutomation} from './dsh-automation.mjs';
 
 export function apply(ctx){
@@ -34,7 +35,30 @@ export function apply(ctx){
       }catch{}
     },3000);
     ctx.effect(()=>()=>{clearInterval(check);db.close()});
-    await startBridge(ctx,'sdk');
+    await startBridge(ctx,'sdk',withChildModels(ctx));
   }
   void start().catch(e=>{console.error(String(e));exit(1)});
+}
+
+// A resident SDK serves concurrent chats and scheduled tasks. Read a validated
+// snapshot only in the async context of its own authenticated dispatch.
+export function withChildModels(ctx, run=runNative) {
+  const service=ctx.get('subagentModelSelection');
+  if(typeof service?.allowedRoutes!=='function' || typeof service.defaultRoute!=='function')return run;
+  const scope=new AsyncLocalStorage();
+  for(const [method,key] of [['allowedRoutes','allowedModels'],['defaultRoute','defaultModel']]){
+    const original=service[method];
+    const read=function(...args){
+      const config=scope.getStore()?.config;
+      return config ? structuredClone(config[key]) : original.apply(this,args);
+    };
+    service[method]=read;
+    ctx.effect(()=>()=>{if(service[method]===read)service[method]=original});
+  }
+  return async function(context, request, ...args){
+    const state={config:request.action==='run' && !request.noSubagents && request.childModels?.enabled
+      ? request.childModels : undefined};
+    try{return await scope.run(state,run,context,request,...args)}
+    finally{state.config=undefined}
+  };
 }

@@ -15,18 +15,30 @@
 }
 #approval-content label {display:block; min-width:0; margin:8px 0 12px; color:var(--ink-2); font-size:12.5px}
 #approval-form>label:first-child {margin-top:0}
-#approval-content label:has(input[type=checkbox]) {color:var(--ink)}
+#approval-content label:has(input[type=checkbox]) {
+  display:flex; gap:9px; align-items:flex-start; color:var(--ink); line-height:1.55; cursor:pointer;
+  padding-block:4px; margin:5px 0; font-weight:500;
+}
+#approval-content fieldset {min-width:0; border-inline:0; border-block:1px solid var(--iw-line); margin:16px 0; padding:10px 0}
+#approval-content legend {font-size:12.5px; color:var(--ink-2); padding:0 10px 0 0}
+#approval-content .approval-limits label {margin-bottom:5px}
+#approval-content .approval-limits:has(> [hidden]) {grid-template-columns:1fr}
+#approval-content :is(#approval-answers,#approval-deletion,#approval-full):not([hidden]) {
+  margin:8px 0 14px; padding:10px 12px; border-radius:9px; color:var(--ink); background:var(--iw-tint);
+}
 #approval-content p {line-height:1.65; white-space:pre-line}
 #approval-content>p:first-child {margin-top:0}
-#approval-content fieldset {min-width:0; border:0; margin:16px 0; padding:0}
-#approval-content legend {font-size:12.5px; color:var(--ink-2); padding:0}
 #approval-content label[hidden] {display:none}
-#approval-content input:is([type=number],[type=text]) {
+#approval-content input:is([type=number],[type=text],[type=datetime-local]) {
+  min-width:0; box-sizing:border-box;
   width:100%; min-height:34px; margin-top:6px; border:1px solid var(--border);
   padding:6px 8px; border-radius:10px; color:var(--ink); background:var(--surface-subtle);
 }
 #approval-content .approval-row {display:flex; flex-wrap:wrap; gap:7px; margin-top:5px}
-#approval-content .approval-limits {display:grid; grid-template-columns:1.4fr 1fr 1fr; gap:8px}
+#approval-content .approval-limits {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px}
+#approval-content [hidden] {display:none}
+#approval-content :is(p,b,small) {overflow-wrap:anywhere}
+#approval-content :is(#approval-answers,#approval-full,#approval-deletion,#approval-end) {font-size:12px; color:var(--ink-2)}
 #approval-content [data-approval=grant]{color:var(--iw-accent); background:var(--iw-tint); border-color:transparent; font-weight:600}
 #approval-content [data-approval=revoke]{color:var(--crimson)}
 #approval-content details {font-size:12px; font-variant-numeric:tabular-nums}

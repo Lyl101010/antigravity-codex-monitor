@@ -56,6 +56,31 @@ def bind(event, server_name='antigravity-codex-monitor_monitor'):
     args = call.get("args") or {}
     wrapped = call.get("name")=="call_mcp_tool"
     operation = str(args.get("ToolName","")).strip('"') if wrapped else str(call.get("name",""))
+    if operation=='notify_conversation' or operation.endswith('_notify_conversation') or operation.endswith('.notify_conversation'):
+        denied={"decision":"deny","reason":"Use the verified Monitor server and a permitted project chat."}
+        if wrapped and args.get("ServerName") not in (server_name,json.dumps(server_name)):
+            return denied
+        if operation not in ('notify_conversation',server_name+'_notify_conversation',
+                             'mcp_'+server_name+'_notify_conversation',server_name+'.notify_conversation'):
+            return denied
+        try:
+            sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+            import dsh_notices
+            nested=args.get("Arguments") if wrapped else args
+            encoded=isinstance(nested,str)
+            if encoded:
+                nested=json.loads(nested)
+            if not isinstance(nested,dict):
+                return denied
+            token=dsh_notices.attest(event,nested,server_name)
+            if wrapped:
+                scoped=dict(nested,proof=token)
+                result["overwrite"]={"Arguments":json.dumps(scoped,ensure_ascii=False) if encoded else scoped}
+            else:
+                result["overwrite"]={"proof":token}
+            return result
+        except (ValueError,TypeError,KeyError,sqlite3.Error,OSError):
+            return denied
     if not wrapped or args.get("ServerName") in (server_name,json.dumps(server_name)):
         if any(operation==name or operation.endswith("_"+name)
                for name in ("control_dsh_approvals","approve_dsh_action")):
@@ -99,6 +124,16 @@ def bind(event, server_name='antigravity-codex-monitor_monitor'):
         changes = {key: value for key, value in scoped.items() if args.get(key) != value}
         if changes:
             result["overwrite"] = changes
+    if (operation=='reply_to_monitor_question' or operation.endswith(('_reply_to_monitor_question','.reply_to_monitor_question'))) and (
+            isinstance(locals().get('scoped'),dict) and scoped.get('delegation_nonce')):
+        try:
+            sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+            import dsh_answers
+            if dsh_answers.attest(event,scoped):
+                return result
+        except (OSError,ValueError,TypeError,KeyError,sqlite3.Error):
+            pass
+        return {"decision":"deny","reason":"Question delegation unavailable. Leave this question to the user."}
     if isinstance(locals().get('scoped'), dict) and any(scoped.get(k) is not None for k in (
             'receipt_policy','notify_mode')):
         root = Path(__file__).resolve().parents[1]

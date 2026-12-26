@@ -57,7 +57,6 @@
     min-height: 32px;
   }
 }
-#workspace-dialog,
 #dispatch-tools {
   max-height: calc(100% - 20px);
   overflow-y: auto;
@@ -223,7 +222,7 @@
   padding: 18px clamp(16px, 4vw, 24px) 16px;
   border-radius: 18px;
 }
-#dispatch-tools .choice-later {
+.choice-head .choice-later {
   display: grid;
   place-items: center;
   width: 30px;
@@ -231,7 +230,7 @@
   padding: 0;
   margin-right: -6px;
 }
-#dispatch-tools .choice-later:hover { background: var(--surface-warm); }
+.choice-head .choice-later:hover { background: var(--surface-warm); }
 #dispatch-tools:has(.dsh-form) .choice-head { margin-bottom: 14px; }
 #dispatch-tools:has(#dsh-tabs:not([hidden])) .choice-head { margin-bottom: 8px; }
 #tools-body .dsh-form { gap: 0; }
@@ -265,7 +264,14 @@
   background: currentColor;
   border-radius: 2px;
 }
-.dsh-pages { align-content: start; padding-bottom: 6px; }
+/* The settings form is a grid. Native session pagination uses .dsh-reader-pages. */
+.dsh-pages { align-content: start; grid-auto-rows: max-content; padding-bottom: 6px; }
+#dispatch-tools:has(#dsh-tabs:not([hidden]) #tab-execution[aria-selected=true]) {
+  --tab-offset: clamp(10px, var(--dsh-tab-top, 10px), 30vh);
+  margin-block: var(--tab-offset) auto;
+  max-height: calc(100% - var(--tab-offset) - 10px);
+}
+#dsh-workspace > #group-hint { margin-top: -7px; text-wrap: pretty; }
 .dsh-pages .tool-section, #workspace-tools, #history-action {
   display: grid;
   align-content: start;
@@ -550,5 +556,5 @@
 .dsh-external p.dsh-prompt { font-weight:600 }
 .dsh-external .older-events { max-width:100%; white-space:normal; overflow-wrap:anywhere; }
 .dsh-reader { scroll-margin-top:10px; }
-.dsh-pages { display:flex; flex-wrap:wrap; gap:6px; margin-block:6px; }
-.dsh-pages .older-events { margin:0; width:auto; }
+.dsh-reader-pages { display:flex; flex-wrap:wrap; gap:6px; margin-block:6px; }
+.dsh-reader-pages .older-events { margin:0; width:auto; }

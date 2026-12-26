@@ -166,9 +166,14 @@ def _checkout_switch(job, trace, cwd, saved):
     source = Path(old)
     repo = Path(job.get("workspace_source") or "")
     target = Path(job["workspace_checkout"])
+    with routing.connection() as db:
+        external = ws.checkout_path(ws.external_root(), job["conversation"], repo, db=db)
+        registered = bool(db and db.execute("SELECT 1 FROM sqlite_master WHERE name='workspace_registry'").fetchone()
+                          and ws._registered(db, target, job["conversation"], repo))
     if (not source.is_absolute() or not repo.is_absolute() or not target.is_absolute()
-            or not source.is_relative_to(repo) or repo.is_relative_to(ws.scratch_root() / "worktrees")
-            or target != ws.checkout_path(ws.scratch_root(), job["conversation"], repo)
+            or not source.is_relative_to(repo) or ws.checkout_parent(repo)
+            or (target != ws.checkout_path(ws.scratch_root(), job["conversation"], repo)
+                and not (registered and target == external))
             or cwd != target / source.relative_to(repo)
             or source.resolve(strict=True) != source or target.resolve(strict=True) != target
             or ws.git_root(source) != repo or ws.git_root(cwd) != target):
@@ -328,16 +333,23 @@ def prepare(job, trace, private, env, *, action="run"):
         body["checkoutSwitch"] = switch
     if opts.get("mode") == "goal" and action == "run":
         body["goal"] = dict(rounds=opts["rounds"], dir=str(private), resume_goal=opts.get("resume_goal"), ownerTicket=opts.get("owner_ticket"))
+        if host and (opts.get("owner_ticket") or {}).get("enabled") and host.get("goalReports")!=1:
+            raise ValueError("Reload the Monitor desktop bridge before using Goal reports.")
         if host and opts.get("owner_ticket") and host.get("sessionOwnership")!=1:
             raise ValueError("Reload the Monitor desktop bridge before transferring the goal.")
     if action=="run" and not body.get("goal"):
         import dsh_automation
         host=dsh_automation.prepare(job,body,host)
+    import dsh_subagent_models
     if host:
+        if host.get("role") == "sdk" and action == "run" and not body["noSubagents"]:
+            body["childModels"] = dsh_subagent_models.inherited("sdk-preset", env)
         body["host"] = host
         args = [sys._base_executable, "-I", __file__]
     else:
         args = sdk_args(env, cwd)
+        if action == "run" and not body["noSubagents"]:
+            dsh_subagent_models.apply(args, "sdk-preset", private, env)
     trace.update(transport_kind="dsh_desktop" if host and host.get('role')!='sdk' else "dsh_sdk_preset", dsh_delivery="prepared")
     return args, json.dumps(body, ensure_ascii=False).encode()
 

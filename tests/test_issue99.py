@@ -27,8 +27,8 @@ class Approvals(unittest.TestCase):
     def setUp(self):
         test_v284.LocalProfile.setUp(self)
         self.job=dict(id="job",attempt_id="try",conversation="room")
-        self.root=self.home/"报告"
-        self.root.mkdir()
+        self.root=self.home/"work"/"报告"
+        self.root.mkdir(parents=True)
         with routing.connection(True) as db:
             db.execute("""INSERT INTO jobs(id,conversation,executor,mode,status,attempt_id,cwd,native_session_id,
                        prompt,effort,resume,created,started,updated)
@@ -115,7 +115,7 @@ class Approvals(unittest.TestCase):
             self.file_call(content='another')
         self.assertIsNone(self.file_call('edit',old_string='line',new_string='title'))
         self.assertEqual((self.root/'metrics.csv').read_text(),'line 1')
-        for operations in ([],['shell'],['delete'],['danger-full-access'],['network']):
+        for operations in ([],['shell'],['delete_directory'],['danger-full-access'],['network']):
             with self.assertRaises(ValueError):
                 self.grant_files(operations)
 
@@ -335,21 +335,20 @@ class Approvals(unittest.TestCase):
         folder.mkdir()
         return folder,folder/followup_hook.receipt_filename("job")
 
-    def test_event_keeps_unconfirmed_goal_then_delivers_question(self):
+    def test_silent_goal_does_not_delay_or_overwrite_question(self):
         folder,path=self.goal_progress()
         with routing.connection(True) as db:
             event_followup.stage(db,'room',folder)
-            event=db.execute("SELECT * FROM event_outbox").fetchone()
-            self.assertIn("progress",event["prompt"])
-        original=path.read_bytes()
+            self.assertIsNone(db.execute("SELECT * FROM event_outbox").fetchone())
+        self.assertFalse(path.exists())
         self.ask()
         with routing.connection(True) as db:
             event_followup.stage(db,'room',folder)
-        self.assertEqual(path.read_bytes(),original)
-        event_followup.acknowledge(event["id"])
-        with routing.connection(True) as db:
-            event_followup.stage(db,'room',folder)
             self.assertEqual(db.execute("SELECT count(*) FROM event_outbox").fetchone()[0],1)
+            original=path.read_bytes()
+            db.execute("UPDATE event_watches SET dirty=1")
+            event_followup.stage(db,'room',folder)
+            self.assertEqual(path.read_bytes(),original)
         receipt=json.loads(path.read_bytes())
         self.assertEqual(receipt["interaction_state"],"awaiting_user")
         self.assertEqual(receipt["pending_questions"][0]["question_id"],self.qid)
@@ -367,7 +366,7 @@ class Approvals(unittest.TestCase):
                   hookEventName="PreInvocation",lastUserInput="Monitor-Dispatch: job")
         with patch.object(followup_hook,"use_server_home"):
             response=followup_hook.deliver(wake)
-            self.assertGreaterEqual(len(response["injectSteps"]),2)
+            self.assertEqual(len(response["injectSteps"]),1)
             self.assertEqual(followup_hook.deliver(wake),{})
         receipt=json.loads(path.read_bytes())
         self.assertEqual(receipt["interaction_state"],"awaiting_user")

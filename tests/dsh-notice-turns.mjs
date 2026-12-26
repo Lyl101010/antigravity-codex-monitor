@@ -18,26 +18,40 @@ const reminder={id:'due',source:{kind:'schedule'},content:[{type:'text',
     {schedule_id:'once',occurrence_at:slot,reminder_prompt:'fixture'}])}]};
 const user=id=>({id,source:{kind:'user',rpcId:id}});
 let tool;
+const permission=process.argv[4]||'read-only';
 const services={
   schedule:{
     async catalog(){return [{target:{sessionId:sid},id:'once',status:'ended',updatedAt:slot}]},
     async history(){return {records:[{messageId:'due',targetSessionId:sid,scheduledAt:slot}]}}
   },
   agents:{get:()=>undefined}, workingDirectory:{get:()=>dir},
-  sandboxPolicy:{overrideOf:()=> 'read-only'},agentPresets:{presetForSession:()=> 'standard'},
+  sandboxPolicy:{overrideOf:()=> permission},agentPresets:{presetForSession:()=> 'standard'},
   tools:{get:name=>name.startsWith('schedule_') || (name==='notify_commander'?tool:undefined),
     register(definition){assert.equal(tool,undefined);tool=definition;return ()=>{tool=undefined}}}
 };
 const ctx=agent.ctx={get:k=>services[k],on:(k,f)=>handlers[k]=f,effect:f=>disposers.push(f())};
 const expected=await identity(dir);
-db.prepare("UPDATE sessions SET cwd=?,ceiling='read-only',preset='standard' WHERE sid=?").run(JSON.stringify(expected),sid);
-db.prepare("INSERT INTO plans(id,sid,host,status,modified) VALUES('once',?,'desktop','ended',?)").run(sid,slot);
+db.prepare("UPDATE sessions SET cwd=?,ceiling=?,preset='standard' WHERE sid=?").run(JSON.stringify(expected),permission,sid);
+db.prepare("INSERT INTO plans(id,sid,host,status,modified) VALUES('once',?,'desktop','ended',?) ON CONFLICT(id) DO UPDATE SET status='ended', modified=excluded.modified").run(sid,slot);
 const api=installAutomation(ctx,'desktop','fixture');
 const start=(messages,step=1)=>handlers['agent/pre-step']({agent,messages,step},async()=>({kind:'enter',messages}));
 const finish=()=>handlers['session/event'](session,{type:'turn/end',data:{reason:{kind:'completed'}}});
 const call=(id,args)=>tool.execute(args,{agent,callId:id});
 try{
-  if(process.argv[3]==='switch'){
+  if(process.argv[3]==='scheduled'){
+    const incoming=[reminder];
+    assert.equal((await start(incoming)).kind,'enter');
+    assert.ok(tool);
+    assert.equal(await call('first',{message:'timed alert'}),'queued');
+    assert.equal(await call('first',{message:'timed alert'}),'queued');
+    finish();
+    assert.match(await call('late',{message:'late'}),/turn_ended/);
+    assert.equal((await start([user('normal')])).kind,'enter');
+    assert.equal(tool,undefined);
+    finish();
+    assert.equal(db.prepare('SELECT count(*) AS n FROM notices').get().n,1);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM settings').get().n,0);
+  }else if(process.argv[3]==='switch'){
     session.seq=1;
     const direct=await start([user('from-A')]);
     assert.equal(direct.kind,'enter');

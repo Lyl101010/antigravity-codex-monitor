@@ -12,6 +12,7 @@ import tempfile
 INPUTS = ("plugin", "install.py", "requirements.txt", "INSTALL_SKILL.md", "INSTALL_SKILL.en.md",
           "README.md", "README.en.md", "SECURITY.md", "LICENSE", "assets", "examples")
 HELPERS = {"plugin/install_recovery.py", "plugin/mcp_handoff.py", "plugin/monitor_source.py"}
+LOCAL_RULES = ("/rules/agents.local.md", "/rules/monitor-on-demand.md")
 
 
 WATCH_FILES = {"plugin/dsh_watch.py", "plugin/dsh_alerts.py", "plugin/dsh-watch.yml",
@@ -29,6 +30,8 @@ CURRENT_FILES = (WATCH_FILES - RETIRED) | SESSION_FILES | {
 
 
 def runtime(version):
+    if version >= (2, 8, 12):
+        return CURRENT_FILES | {'plugin/dsh_answers.py', 'plugin/dsh_subagent_models.py'}
     if version >= (2, 8, 11):
         return CURRENT_FILES
     return ((WATCH_FILES if version >= (2, 8, 9) else set()) |
@@ -42,10 +45,14 @@ def package_tree(root, archive, prefix):
     names = set(raw.decode().strip("\0").split("\0")) | HELPERS
     version = tuple(map(int, json.loads((root / "plugin/plugin.json").read_bytes())["version"].split(".")))
     names |= runtime(version)
+    if (root / "plugin/dispatch_children.py").is_file():
+        names.update({"plugin/dispatch_children.py", "plugin/codex_children.py", "plugin/scripts/dsh-children.mjs"})
     if version >= (2, 8, 11):
         names -= RETIRED
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
         for name in sorted(names):
+            if name.casefold().endswith(LOCAL_RULES):
+                continue
             path = root / name
             if path.is_symlink() or path.resolve() != path or not path.is_file():
                 raise ValueError(f"Invalid package input: {name}")
@@ -87,6 +94,8 @@ def main():
             subprocess.run(["git", "archive", "--format=zip", f"--prefix={prefix}", "-o", str(pending), sha,
                             "--", *INPUTS], cwd=root, check=True)
         with zipfile.ZipFile(pending) as bundle:
+            if any(n.casefold().endswith(LOCAL_RULES) for n in bundle.namelist()):
+                raise ValueError("Personal rule in package input")
             if json.loads(bundle.read(prefix + "plugin/plugin.json")) != manifest or bundle.testzip():
                 raise ValueError("Inconsistent release archive")
             if tuple(map(int, manifest["version"].split("."))) >= (2, 8, 8):

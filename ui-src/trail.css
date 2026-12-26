@@ -80,6 +80,20 @@
 .shell .trace-body>.step-note:not(.step-steer):not(:last-child)::before {top:26px;height:calc(100% - 1px)}
 @media(max-width:480px){
   .shell .trace-body>.step>.step-box summary {padding-inline:5px;gap:4px}
+  .shell .trace-body>.step>.step-box summary:has(.file-name) {
+    display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 10px;padding:8px 10px
+  }
+  .shell .file-kind {justify-self:start}
+  .shell .diff-hint {grid-area:1 / 2}
+  .shell .file-name {grid-column:1/-1;grid-row:2;line-height:1.55}
+  .shell .step-box[open] .file-name {white-space:normal;overflow-wrap:anywhere}
+  .shell .touched-chip {min-width:0;max-width:100%;align-items:baseline}
+  .shell .touched-chip>:last-child {min-width:0;overflow-wrap:anywhere}
+  .shell .touched-chip[data-move] {
+    display:grid;grid-template-columns:minmax(0,1fr);justify-items:start;gap:4px;padding-block:7px
+  }
+  .shell .mt-deck-head {gap:5px}
+  .shell #mt-expand-btn {padding-inline:5px}
 }
 .shell .trace-body>.step-note::before,.shell .trace-body>.step-note::after {left:3px}
 .shell .trace-body>.step-note:not(.step-steer)>.step-icon {visibility:hidden}

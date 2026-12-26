@@ -94,10 +94,6 @@ def save(job, trace, status="running", *, native_session=None):
             db.execute("UPDATE jobs SET native_session_id=? WHERE id=?", (native_session, job["id"]))
         if trace.pop('_ack_forwarded', False):
             routing.update_forwarded_answer(db, job, delivered=True)
-        if trace.pop("_report_due", False) and status == "running":
-            import event_followup
-            if event_followup.watched(db, job["id"]):
-                db.execute("UPDATE event_watches SET dirty=1 WHERE dispatch=? AND owner=?", (job["id"], job["conversation"]))
         if status != "running":
             status = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()[0]
             routing.release_resources(db, job["id"], attempt)
@@ -115,6 +111,10 @@ def save(job, trace, status="running", *, native_session=None):
                 compact = manual_compaction.take_queued(db, job["id"], attempt, trace)
         if isinstance(events, EventJournal):
             events.persist(db, job["id"])
+        if trace.get("_report_due") and status == "running":
+            import event_followup
+            event_followup.checkpoint(db, job, trace["goal"])
+    trace.pop("_report_due", None)
     if isinstance(events, EventJournal):
         events.saved_length = len(events)
         events.changed.clear()
@@ -148,7 +148,26 @@ def capture_final_question(trace, record, item=None):
         trace["_text_question"] = question
 
 
+def record_files(trace, changes):
+    if not changes:
+        return False
+    trace["events"].append({"kind":"file_change","ts":"","changes":changes})
+    trace.setdefault("files", []).extend({"path":row["path"],"kind":row["kind"]} for row in changes)
+    return True
+
+
+def bridge_files(trace, bridge):
+    # Only the approving worker has verified the report or deletion on disk.
+    changes, bridge.file_changes = bridge.file_changes, []
+    for item in changes:
+        item['path'] = dsh_file_changes.display_path(item['path'],trace.get('workdir'))
+    return record_files(trace,changes)
+
+
 def project_event(trace, record, stamp, *, detect_final=True):
+    if (record.get("parent_agent_id") or record.get("source") == "subagent"
+            or record.get("sessionId") and trace.get("session_id") and record["sessionId"] != trace["session_id"]):
+        return False
     kind = record.get("type")
     if kind in ("context", "accepted", "rejected", "checkout_unchanged"):
         return dsh_native.project(trace,record,stamp)
@@ -194,9 +213,7 @@ def project_event(trace, record, stamp, *, detect_final=True):
         pending = trace.get("pending_files", {}).pop(event["call_id"], None)
         if pending and not failed and code in (None, 0):
             changes = dsh_file_changes.confirmed(pending, event["tool"], output, trace.get("workdir"), record.get("truncated"))
-            if changes:
-                trace["events"].append({"kind": "file_change", "ts": "", "changes": changes})
-                trace.setdefault("files", []).extend({"path": row["path"], "kind": row["kind"]} for row in changes)
+            record_files(trace,changes)
     elif kind == "monitor_policy" and record.get("sessionId") == trace.get("session_id"):
         trace.update(dsh_approval_policy=record.get("approvalPolicy","unknown"),dsh_permission=record.get("permission"))
     elif kind == "monitor_goal" and record.get("sessionId") == trace.get("session_id"):
@@ -215,6 +232,10 @@ def project_event(trace, record, stamp, *, detect_final=True):
             trace["events"].pop()
     elif kind == "error":
         trace["events"].append(dict(kind="commentary", ts="", text=record.get("message") or localize("DSH 执行失败")))
+    elif (kind == "status" and record.get("status") == "waiting_for_idle"
+          and record.get("request") == trace.get("dsh_request") and trace.get("dsh_request")):
+        trace["events"].append(dict(kind="commentary", ts="",
+            text=localize("DSH 会话正在执行其他回合，最多等待 30 秒，空闲后继续本单。")))
     elif kind != "status":
         return False
     # Opening a Session alone is not an execution step.
@@ -293,6 +314,12 @@ def run_dsh(job, trace, diagnostics, control=None):
         if native:
             args, body = native
         else:
+            if job.get("dsh_allow_subagents") != 0:
+                import dsh_subagent_models
+                overlay = []
+                dsh_subagent_models.apply(overlay, "headless", private, env)
+                pos = args.index("--json")
+                args[pos:pos] = overlay
             args += ["-"]
             env.update(AGCM_DSH_NORMAL="0" if goal_mode else "1", AGCM_DSH_READONLY="1" if sandbox=="read-only" else "0")
             trace["transport_kind"] = "dsh_headless_bridge"
@@ -366,7 +393,8 @@ def run_dsh(job, trace, diagnostics, control=None):
                                     json.dumps(dict(id=goal["id"],action=request[0])).encode())
                                 control_sent = True
                         bridge.poll(session)
-                        if steer_bridge.poll(session, trace):
+                        changed = bridge_files(trace,bridge)
+                        if steer_bridge.poll(session, trace) or changed:
                             save(job, trace)
                 try:
                     line = lines.get(timeout=.12)
@@ -422,7 +450,8 @@ def run_dsh(job, trace, diagnostics, control=None):
                     save(job, trace)
             code = child.wait()
             bridge.poll(trace.get("session_id"), exiting=True)
-            if steer_bridge.poll(trace.get("session_id"), trace, exiting=True):
+            changed = bridge_files(trace,bridge)
+            if steer_bridge.poll(trace.get("session_id"), trace, exiting=True) or changed:
                 save(job, trace)
             if (trace.get("_text_question") or {}).get("question", "").strip() in bridge.question_texts:
                 trace.pop("_text_question", None)
@@ -513,6 +542,8 @@ def run_codex(job, trace, diagnostics):
                 model_catalog.check_effort(row["model"], job["effort"], row["efforts"])
                 break
     windows = os.name == "nt"
+    import codex_children
+    children = codex_children.ExecChildren(job)
     script = routing.ROOT / "scripts" / ("run-codex.ps1" if windows else "run-codex.sh")
     args = (["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
             if windows else ["bash", str(script)])
@@ -562,6 +593,8 @@ def run_codex(job, trace, diagnostics):
                         raise
                 if isinstance(record, dict) and record.get("type") == "item.completed":
                     item = record.get("item")
+                    if isinstance(item, dict) and trace.get("session_id"):
+                        children.capture(trace["session_id"], item)
                     if (isinstance(item, dict) and item.get("type") == "agent_message"
                             and item.get("phase") != "commentary" and isinstance(item.get("text"), str) and item["text"]):
                         trace["final_message"] = item["text"]
@@ -572,6 +605,7 @@ def run_codex(job, trace, diagnostics):
                     trace["last_event_ms"] = stamp
                     save(job, trace)
             code = child.wait()
+            children.finish()
             if code:
                 trace["events"].append(dict(kind="commentary", ts="",
                     text=error_message or localize("Codex CLI 退出，状态码 {0}。", code)))
@@ -632,6 +666,8 @@ def main(job_id, attempt=None):
         planned = launch.get("workspace_plan")
         parent = launch.get("wait_for_parent")
         audit = routing.session_routes.trace_fields(launch)
+        if planned:
+            audit["workspace_plan"] = planned
         db.execute("UPDATE jobs SET trace=? WHERE id=?", (json.dumps({**audit, "worker": os.getpid()}), job_id))
     def check_cancel():
         if routing.attempt_cancelled(job_id, attempt):
@@ -659,13 +695,35 @@ def main(job_id, attempt=None):
                     raise Cancelled()
                 plan = dispatch_workspace.WorkspacePlan.from_record(planned) if planned else None
                 plan = routing.claim_job_resources(db, job, plan)
-            workdir = str(dispatch_workspace.working_directory(job, plan=plan))
+            # A source write queued while a checkout was copying local changes
+            # may only start after those exact attempts have finished the snapshot.
+            while plan.wait_for:
+                check_cancel()
+                with routing.connection() as db:
+                    copying = any(db.execute("""SELECT 1 FROM workspace_runs r JOIN jobs j
+                        ON j.id=r.dispatch AND j.attempt_id IS r.attempt AND j.status='running'
+                        WHERE r.dispatch=? AND r.attempt IS ? AND r.ready=0""", pair).fetchone()
+                                  for pair in plan.wait_for)
+                if not copying:
+                    break
+                routing.reap_interrupted()
+                time.sleep(.2)
+            check_cancel()
+            created = []
+            workdir = str(dispatch_workspace.working_directory(job, plan=plan, created=created))
+            check_cancel()
+            with routing.connection(True) as db:
+                dispatch_workspace.finish_preparation(db, job, plan, created)
+                workspace = routing.workspace_details(db, job_id)
+            if workspace["shared_with"]:
+                trace["events"].append(dict(kind="commentary", ts="", text=localize(
+                    "另有 {0} 笔原地写单。请分开编辑不同文件，同一文件的修改不会自动合并。", len(workspace["shared_with"]))))
             native_dir = plan.resume_source if job["mode"] == "write" else None
             trace["workdir"] = workdir
             if plan.parallel_source:
                 trace["parallel_source"] = str(plan.parallel_source)
             check_cancel()
-            if Path(workdir).is_relative_to(dispatch_workspace.scratch_root() / "worktrees"):
+            if dispatch_workspace.checkout_parent(Path(workdir)):
                 trace["workspace_kind"] = "worktree"
                 if plan.committed_only:
                     trace["events"].append(dict(kind="commentary", ts="", text=localize(

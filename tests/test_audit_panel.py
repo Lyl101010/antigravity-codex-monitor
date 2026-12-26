@@ -82,6 +82,7 @@ class BrowserAudit(unittest.TestCase):
       if(args.workspace_mode)state.global_defaults.workspace_mode=args.workspace_mode;
       if(args.codex_speed)state.global_defaults.codex.speed=args.codex_speed;
       if(args.codex_transport)state.global_defaults.codex_transport=args.codex_transport;
+      if(args.dispatch_policy)state.global_defaults.dispatch_policy=args.dispatch_policy;
     }else state.workspace_mode=args.workspace_mode;
     return reply(data.id,state);
   }
@@ -355,6 +356,8 @@ async function run(){
       for (const el of [names,chip]) {
         check(el.getBoundingClientRect().right<=width && el.scrollWidth<=el.clientWidth+1, 'path overflows '+locale+' '+width);
       }
+      if(width===320)check(names.getBoundingClientRect().top>=step.querySelector('.file-kind').getBoundingClientRect().bottom &&
+        names.clientWidth>=step.clientWidth-24,'narrow rename needs a separate row');
       const diff=step.querySelector('.diff-view');
       step.querySelector('summary').click();
       check(step.open && diff.getBoundingClientRect().height>0 && diff.textContent.includes('-before') &&
@@ -485,6 +488,7 @@ async function run(){
     state.dsh_defaults={group:'original',mode:'normal',target:'',name:'',rounds:10,minutes:0};
     state.dsh_options={...state.dsh_defaults, group:'existing', target:'w'};
     Object.assign(state,{language,workspace_mode:'worktree',global_defaults:{codex_transport:'app-server',
+      dispatch_policy:'proactive',has_personal_rule:width===320||width===1100,
       default_executor:'ask',workspace_mode:'worktree',
       codex:{policy:'inherit_only',speed:'inherit'},dsh:{policy:'inherit_only',allow_subagents:true}}});
     push();await wait(80);
@@ -501,14 +505,29 @@ async function run(){
     check(q(width<=780?'#task-trigger .ws-tag':'#side-list .ws-tag')?.textContent===label,'history label '+width);
     await open();
     check(!q('#defaults-dialog [data-chat-ws]'),'chat workspace in defaults');
+    check(q('#defaults-policy-label').textContent===(language==='en'?'Dispatch policy':'派单策略'),'policy language');
+    const policy=mode=>'[data-dispatch-policy="'+mode+'"]';
+    const policySelected=mode=>q(policy(mode)).getAttribute('aria-pressed')==='true';
+    check(policySelected('proactive')&&!policySelected('on-demand'),'proactive default');
+    await hit(policy('on-demand'));
+    const note=q('#defaults-policy-note').textContent;
+    check(policySelected('on-demand')&&note.includes(language==='en'?'reload Monitor':'重新加载 Monitor'),'reload instructions');
+    check(note.includes('AGENTS.local.md')===state.global_defaults.has_personal_rule,'personal rule priority');
+    for (const el of doc().querySelectorAll('#defaults-policy button, #defaults-policy-note'))
+      check(el.clientWidth>0 && el.scrollWidth<=el.clientWidth+1,'policy clipped '+width);
     check(q('#defaults-transport-label').textContent===(language==='en'?'Codex transport':'Codex 传输模式'),'transport language');
     check(q('[data-codex-transport=app-server]').getAttribute('aria-pressed')==='true','transport default');
     await hit('[data-codex-transport=exec]');
     check(q('#defaults-title').textContent===(language==='en'?'New chat defaults':'新对话默认配置'),'title');
     check(q('#defaults-body').scrollWidth<=q('#defaults-body').clientWidth+1,'defaults overflow '+width);
-    if(width===320 || width===360 || width===1100){
+    if(width===320 || width===360 || width===480 || width===1100){
       await hit('[data-dsh-options=global]');
       await until(()=>!q('#dsh-group').disabled && !q('#dsh-agent').disabled,'loaded DSH presets');
+      const fields = ['group','agent','permission','mode'].map(key=>q('#dsh-'+key).getBoundingClientRect());
+      const form = q('.dsh-pages');
+      check(fields.every((box,i)=>box.width>=form.clientWidth-18 &&
+        Math.abs(box.left-fields[0].left)<1 && (!i||box.top>fields[i-1].bottom)),
+        'DSH defaults must stack and fill the form '+width);
       const pick=async(key,value)=>{
         const trigger='#dsh-'+key;
         await hit(trigger);
@@ -543,14 +562,16 @@ async function run(){
       q('[data-default-ws=auto]').getAttribute('aria-pressed')==='true','draft lost');
     await hit('#defaults-confirm');await until(()=>!q('#defaults-dialog').open,'save');
     const {name,args}=writes.at(-1);
-    check(name==='save_global_defaults' && args.default_executor==='dsh' && args.workspace_mode==='auto' &&
+    check(name==='save_global_defaults' && args.dispatch_policy==='on-demand' && args.default_executor==='dsh' && args.workspace_mode==='auto' &&
       args.codex_speed==='fast'&&args.codex_transport==='exec'&&!('chat_workspace_mode' in args)&&args.conversation_id==='chat','defaults only');
     check(modelWrites.at(-1).conversation_id==='chat' && !state.default_codex_model,'chat model changed');
     await open();
+    check(policySelected('on-demand')&&!policySelected('proactive'),'policy reopened');
+    await hit(policy('proactive'));
     check(q('[data-codex-transport=exec]').getAttribute('aria-pressed')==='true','transport reopened');
     await hit('[data-codex-transport=app-server]');await hit('#defaults-confirm');
     await until(()=>!q('#defaults-dialog').open,'reset transport');
-    check(writes.at(-1).args.codex_transport==='app-server','transport restored');
+    check(writes.at(-1).args.codex_transport==='app-server'&&writes.at(-1).args.dispatch_policy==='proactive','defaults restored');
     check(q('#workspace-current').textContent==='Worktree','defaults changed chat');
     await hit('#workspace-btn');
     check(q('#workspace-title').textContent===(language==='en'?'Workspace for this chat':'当前对话的工作区'),'workspace title');
@@ -570,6 +591,7 @@ async function run(){
       const tabsTop=q('#dsh-tabs').getBoundingClientRect().top;
       await hit('#tab-execution');
       check(Math.abs(q('#dsh-tabs').getBoundingClientRect().top-tabsTop)<2,'stable tabs');
+      check(q('#dsh-agent').offsetWidth>=q('.dsh-pages').clientWidth-18,'full execution controls');
       check(q('#dsh-workspace').hidden && !q('#dsh-run').hidden,'execution tab');
       await choose('agent','standard');
       await choose('mode','goal');

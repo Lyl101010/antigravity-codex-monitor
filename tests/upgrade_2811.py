@@ -73,7 +73,7 @@ with sqlite3.connect(routing.database()) as c:
                     '207abb4817ce9194b91fef6041878ea1921feead'],cwd=repo,check=True)
     with zipfile.ZipFile(previous) as bundle:
         bundle.extractall(temp)
-    install(temp/'early',candidate,'--force')
+    install(temp/'early','2.8.11','--force')
     assert not (target/'session_routes.py').exists()
     install(new,candidate,'--force')
     assert (target/'session_routes.py').is_file()
@@ -92,6 +92,33 @@ with sqlite3.connect(routing.database()) as c:
     assert invoke(new,'plugin/dsh_automation.py','status')['paused']
     assert not invoke(new,'plugin/dsh_automation.py','enable-host')['paused']
     print('PASS temporary rollback and re-upgrade')
+    previous=temp/'stable.zip'
+    subprocess.run(['git','archive','--format=zip','--prefix=stable/','-o',str(previous),
+                    '68137d1af635d56bf84f3e39dce6a923fab8c9b0'],cwd=repo,check=True)
+    with zipfile.ZipFile(previous) as bundle:
+        bundle.extractall(temp)
+    install(temp/'stable','2.8.11','--force')
+    personal=target/'rules/AGENTS.local.md'
+    content='\ufeff---\r\ntrigger: always_on\r\n---\r\n仅按点名派单。'.encode()
+    personal.write_bytes(content)
+    install(new,candidate,'--force')
+    assert personal.read_bytes()==content
+    assert 'rules/AGENTS.local.md' not in json.loads((target/'.monitor-package-files.json').read_bytes())
+    def panel_policy(mode=None):
+        program = "import json,routing\n"
+        if mode:
+            program += f"routing.save_global_defaults(dispatch_policy={mode!r})\n"
+        return invoke(target,'-B','-c',program+"print(json.dumps(routing.dispatch_policy()))")
+    assert panel_policy()=='proactive'
+    assert panel_policy('on-demand')=='on-demand'
+    panel_rule=target/'rules/monitor-on-demand.md'
+    assert panel_rule.is_file() and personal.read_bytes()==content
+    install(new,candidate,'--force')
+    assert panel_policy()=='on-demand' and personal.read_bytes()==content
+    assert 'rules/monitor-on-demand.md' not in json.loads((target/'.monitor-package-files.json').read_bytes())
+    assert panel_policy('proactive')=='proactive'
+    assert not panel_rule.exists() and personal.read_bytes()==content
+    print('PASS v2.8.11 upgrade, reinstall and policy reset preserve personal rules')
     invoke(new,'install.py','uninstall','--target-dir',str(target),'--json')
     assert not (target/'plugin.json').exists()
     print('PASS uninstall')

@@ -229,7 +229,7 @@ def _plan(owner, cwd, draft):
             directory = Path(row["cwd"])
             try:
                 if not directory.is_dir() or (
-                        directory.is_relative_to(ws.scratch_root() / "worktrees") and
+                        ws.checkout_parent(directory) and
                         (not row["source"] or
                          dsh_options.source_project(row["conversation"], directory, None) != Path(row["source"]))):
                     # Old sessions may predate identity bindings. A directory

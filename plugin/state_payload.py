@@ -111,8 +111,18 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
     if size <= max_bytes:
         return state
 
+    # Title hints are disposable. Keep the complete chat IDs and action
+    # tokens even when a large project exhausts the state byte budget.
+    if "chat_titles" in state and (not state["chat_titles"] or
+            _payload_size(state["chat_titles"]) > max_bytes // 8):
+        state.pop("chat_titles")
+        if _payload_size(state) <= max_bytes:
+            return state
     sessions = state.get("sessions", [])
     minimum = _payload_size({**state, "sessions": []})
+    if minimum > max_bytes and "chat_titles" in state:
+        state.pop("chat_titles")
+        minimum = _payload_size({**state, "sessions": []})
     if minimum > max_bytes:
         raise ValueError("Dashboard payload exceeds its byte budget")
     for sess in sessions:
@@ -266,7 +276,7 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
         if _payload_size(state) <= max_bytes:
             return state
     # At the smallest budgets preserve the focused turn, its action tokens and the poll fingerprint.
-    for key in ("runtime", "supports_overview_owner", "supports_history_previews",
+    for key in ("chat_titles", "runtime", "supports_overview_owner", "supports_history_previews",
                 "language", "opened_at_ms", "server_time_ms", "write_sandbox"):
         if key in state:
             state.pop(key)

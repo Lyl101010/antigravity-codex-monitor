@@ -45,6 +45,8 @@ For an existing installation, wait for active tasks to finish, then use `install
 
 Open Codex Monitor in the side pane. On first use the panel shows Simplified Chinese. Choose **⋯ → Language / 语言 → English**. A wide panel has the same control beside the theme button. The first-dispatch dialog also has a language button. The choice is shared across chats on this installation and survives upgrades. Installer `--lang en` applies to the current command.
 
+New installations use proactive dispatch. To have Antigravity handle routine work itself, choose **New chat defaults → Dispatch policy → On demand**. Save, reload Monitor and start a new chat. Upgrades and reinstalls preserve your choice and the installed plugin's `rules/AGENTS.local.md`. Active personal dispatch rules take priority.
+
 ## Uninstall
 
 ```sh

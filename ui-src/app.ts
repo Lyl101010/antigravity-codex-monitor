@@ -3,10 +3,11 @@ import {
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
 import { bindApprovals } from './approvals';
+import { bindChildren } from './children';
 import { openInspection, renderInspection, type Inspection } from './inspection';
 import { bindPicker, positionPicker, togglePicker, syncSelects } from './picker';
 import { wireDeckSize } from './deck-size';
-import { wireTaskTools, goalTools, type DshOptions, type Goal } from './task-tools';
+import { wireTaskTools, goalTools, goalPhaseLabel, type DshOptions, type Goal } from './task-tools';
 import { bindShell, language, tr, type Language } from './language';
 import { wireConversationMenu, type DeleteReply, type StopTarget } from './conversation-menu';
 import { wireUpdates, type UpdateAction, type UpdateState } from './updates';
@@ -32,11 +33,11 @@ type QuestionAddress = {conversation_id: string; dispatch_id: string; question_i
 type QuestionNotice = QuestionAddress & {session_id: string; executor: Executor; task_title: string; source?: string; header?: string; question?: string};
 type SubmittedAnswer = {question: string; values: string[]};
 type QuestionReceipt = QuestionAddress & {reply_id: string; delivery_state: string; attempt_id: string;
-  origin?: 'agent' | 'panel'; answer_items?: SubmittedAnswer[]; answer_items_truncated?: boolean;
+  origin?: 'agent' | 'panel' | 'delegate'; answer_items?: SubmittedAnswer[]; answer_items_truncated?: boolean;
   child_dispatch_id?: string; error_message?: string; updated_ms?: number};
 type QuestionItem = {id?: string; header?: string; title?: string; question?: string; approval_label_lines?: number[]; multi_select?: boolean;
   multiSelect?: boolean; options?: {label: string; description?: string}[]};
-type PendingQuestion = {native?:{policy:string; sandbox:string; expires:number; delegated_until?:number}; detail_revision?: string; question_id: string; attempt_id: string; revision: number; kind: string; source: string;
+type PendingQuestion = {answer_until?: number; native?:{policy:string; sandbox:string; expires:number; delegated_until?:number}; detail_revision?: string; question_id: string; attempt_id: string; revision: number; kind: string; source: string;
   reply_route: string; notification_state: string; questions: QuestionItem[]; latest_reply?: QuestionReceipt};
 type DshEntry = {seq:number; prompt?:string; reply?:string; status:string; source?:string; time?:number;
   host?:string; scheduled?:boolean; plan_count?:number; truncated?:boolean; has_earlier?:boolean};
@@ -49,6 +50,9 @@ type Turn = {
   latest_question_reply?: QuestionReceipt;
   direction?: string;
   workspace_kind?: string;
+  workspace?: {requested?:string; policy:string; actual:string; directory:string; source:string; snapshot:string;
+      revision?:string; shared_with:string[]; related:{dispatch_id:string;executor:string;directory:string}[];
+      waiting_for:string[]; ready:boolean; active?:{dispatch_id:string;executor:string;directory:string;shared:boolean}[]};
   cancel_token?: string;
   worker_running?: boolean;
   omitted_events?: number;
@@ -66,6 +70,8 @@ type Turn = {
   origin?: 'agent' | 'panel';
   can_continue?: boolean;
   session_owner?: string;
+  initiated_by?: string;
+  child_count?: number;
   owner_revision?: number;
   latest_parent?: string;
   continue_revision?: string;
@@ -98,6 +104,7 @@ type Turn = {
   dsh_context?: {used?:number; window?:number; updated_ms?:number; compactions?:number; compacting?:boolean; estimated?:boolean};
   omitted_dsh_external?:number;
   dsh_external?: DshEntry[];
+  dsh_external_running?: boolean;
   dsh_history?:string;
   dsh_earlier?:boolean;
   dsh_sync_issue?:string;
@@ -144,6 +151,7 @@ type DashboardState = {
   history_query?: string;
   history_session_ids?: string[];
   history_keys?: [string, string, string][];
+  chat_titles?: Record<string,string>;
   chat_tokens?: Record<string,string>;
   write_sandbox?: string;
   configured_fast?: boolean | null;
@@ -163,10 +171,13 @@ type DashboardState = {
   default_codex_model?: string | null;
   default_executor?: 'ask' | Executor;
   workspace_mode?: WorkspaceMode;
+  workspace_location?: {enabled:boolean;root:string;candidates:{dispatch_id:string;directory:string;target:string;retry?:boolean}[]};
   default_workspace_mode?: WorkspaceMode;
   dsh_defaults?: DshOptions;
   dsh_options?: DshOptions;
   global_defaults?: {
+    dispatch_policy?: DispatchPolicy | 'unavailable';
+    has_personal_rule?: boolean;
     codex_transport?: CodexTransport;
     dsh_receipt?: 'normal' | 'silent';
     receipt_revision?: number;
@@ -175,7 +186,7 @@ type DashboardState = {
     codex: { policy: 'inherit_only' | 'allow_override'; model: string | null; effort: string | null; speed: CodexSpeed };
     dsh: { policy: 'inherit_only' | 'allow_override'; model: string | null; effort: string | null; allow_subagents: boolean };
   };
-  pending_choice?: { dispatch_id: string; prompt: string; receipt_policy?: 'normal' | 'silent'; followup_mode?: FollowupMode; cwd?: string; mode?: string; effort?: string; requested_codex_model?: string | null; codex_speed?: CodexSpeed | null } | null;
+  pending_choice?: { dispatch_id: string; prompt: string; requested_workspace_mode?: WorkspaceMode; workspace_confirmation?: boolean; receipt_policy?: 'normal' | 'silent'; followup_mode?: FollowupMode; cwd?: string; mode?: string; effort?: string; requested_codex_model?: string | null; codex_speed?: CodexSpeed | null } | null;
   executors?: Availability;
   generated_at?: string;
   server_time_ms?: number;
@@ -192,7 +203,7 @@ export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 const isWebMode = window.parent === window;
 let demoMode = false;
 
-const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.11' }, {});
+const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.12' }, {});
 let app = isWebMode ? null : newApp();
 let releasePanel: ReturnType<typeof wireUpdates> | undefined;
 
@@ -825,6 +836,7 @@ function patchLogNode(old: Node, fresh: Node): void {
     return;
   }
   // IntersectionObserver owns this flag and only reports changes in visibility.
+  if (old.hasAttribute('data-children') && fresh.hasAttribute('data-children')) return;
   for (const attr of Array.from(old.attributes)) {
     if (attr.name !== 'data-offscreen' && !fresh.hasAttribute(attr.name)) old.removeAttribute(attr.name);
   }
@@ -1480,8 +1492,20 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const workspaceHint = document.getElementById('choice-worktree');
   if (workspaceHint) {
     workspaceHint.hidden = pending?.mode !== 'write';
-    workspaceHint.textContent = state.workspace_mode === 'in-place' ? tr("此对话会直接修改 Git 项目中的文件。")
-      : state.workspace_mode === 'auto' ? tr("智能决定会在项目空闲时原地编辑，并发写入时使用 Worktree。")
+    const exception = document.getElementById('workspace-exception') as HTMLInputElement;
+    const scope = [owner,pending?.dispatch_id].join('/');
+    if (exception.dataset.scope !== scope || !pending?.workspace_confirmation) exception.checked = false;
+    exception.dataset.scope = scope;
+    exception.parentElement!.hidden = !pending?.workspace_confirmation;
+    exception.disabled = !!sendingTo || choiceBusy || verifying;
+    exception.nextElementSibling!.textContent = language==='en' ? 'Write in place for this task only' : '仅本单改为原地编辑';
+    const requestedMode = state.workspace_mode==='worktree' && pending?.requested_workspace_mode==='auto'
+        ? 'worktree' : pending?.requested_workspace_mode || state.workspace_mode;
+    workspaceHint.textContent = pending?.workspace_confirmation ? ((language==='en'
+        ? 'This chat uses a worktree. Writing in place requires local confirmation. '
+        : '本对话使用工作副本。改为原地编辑需在本机确认。')+(pending.cwd||''))
+      : requestedMode === 'in-place' ? tr("此对话会直接修改 Git 项目中的文件。")
+      : requestedMode === 'auto' ? tr("智能决定会在项目空闲时原地编辑，并发写入时使用 Worktree。")
       : tr("Git 写任务默认使用隔离的工作副本。");
   }
   document.querySelectorAll<HTMLButtonElement>('[data-route-pick], [data-pick]').forEach((btn) => {
@@ -1548,6 +1572,8 @@ async function confirmDispatch(executor: Executor): Promise<void> {
   try {
     const response = await app.callServerTool({name:'confirm_monitor_dispatch', arguments:{
       dispatch_id:id, executor, conversation_id:conversation, ...speed, ...preference,
+      ...(pending.workspace_confirmation ? {workspace_choice:
+        (document.getElementById('workspace-exception') as HTMLInputElement).checked ? 'in-place' : 'worktree'} : {}),
       ...(executor==='dsh' && !pending.receipt_policy && pendingReceipt?.owner===conversation &&
           pendingReceipt.id===id && pendingReceipt.value ? {dsh_receipt:pendingReceipt.value} : {}),
       ...(conversation === hostConversation && hostCatalogCwd ? {cwd:hostCatalogCwd} : {}),
@@ -1609,7 +1635,7 @@ async function submitSetting(name: string, args: Record<string, unknown>, saved?
   try {
     const callArgs = { ...args, ...(conversation ? {conversation_id: conversation} : {}),
       ...(conversation && conversation === hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}) };
-    const res = await app.callServerTool({ name, arguments: callArgs },args.dsh_receipt?{timeout:260000}:undefined);
+    const res = await app.callServerTool({ name, arguments: callArgs },args.dsh_receipt || args.external!==undefined?{timeout:260000}:undefined);
     if (request !== settingRequest || conversation !== state.conversation_id) return false;
     const result = res.structuredContent;
     const data = defaults && !conversation && result && typeof result === 'object'
@@ -1690,6 +1716,10 @@ function canContinue(turn?: Turn): boolean {
   return turn?.can_continue === true && ['completed', 'aborted', 'failed'].includes(turn.status) && !turn.pending_questions?.length;
 }
 
+function goalResumeBusy(turn: Turn | undefined, text: string): boolean {
+  return !!turn?.dsh_external_running && text.trim() === '/goal resume';
+}
+
 function questionDraft(address: QuestionAddress): QuestionDraft {
   const key = questionKey(address);
   let draft = questionDrafts.get(key);
@@ -1767,7 +1797,7 @@ function submittedQuestionCard(receipt: QuestionReceipt): string {
   </div>`).join('');
   const failed = receipt.delivery_state === 'failed';
   const status = isDelivered(receipt) ? tr("已送达") : failed ? tr("送达失败") : receipt.delivery_state === 'continued' ? tr("已创建续跑，等待执行器接收…") : tr("已提交，等待执行器确认送达…");
-  const author = receipt.origin === 'agent' ? tr("原对话的回复") : tr("我的回复");
+  const author = receipt.origin === 'delegate' ? (language==='en'?'Answered by Antigravity':'反重力代答') : receipt.origin === 'agent' ? tr("原对话的回复") : tr("我的回复");
   return `<section class="question-card question-reply" data-question="${esc(questionKey(receipt))}" aria-label="${author}">
     <div class="question-reply-heading"><strong>${author}</strong><small role="status">${status}</small></div>
     ${rows ? `<dl>${rows}</dl>` : ''}
@@ -1814,6 +1844,7 @@ function questionCards(turn: Turn, owned: boolean): string {
     const by=native?.delegated_until&&native.delegated_until>Date.now()?'Antigravity':language==='en'?'You':'本人';
     cards.push(`<form class="reply-compose question-card" ${native?'data-native-approval':''} tabindex="-1" data-question="${esc(key)}"
       data-open="${!!open && owned}">
+      ${q?.answer_until&&q.answer_until>Date.now()?`<small class="question-route">${language==='en'?'Antigravity may answer. You can still reply.':'已委托反重力代答，你仍可直接回复。'}</small>`:''}
       ${native?`<small data-countdown="${Number(native.expires)}">${language==='en'?'Reviewer: ':'审批人：'}${by}${language==='en'?', sandbox: ':'，沙箱：'}${esc(native.sandbox)}${language==='en'?', policy: ':'，审批策略：'}${esc(native.policy)}${language==='en'?', ':'，'}<span></span></small>`:''}${questions}
       ${open && q?.reply_route === 'continue_session' ? `<small class="question-route">${tr("本轮已结束，回复将在原会话继续。")}</small>` : ''}
       <div class="reply-actions"><small class="notification">${open ? (q?.notification_state === 'notified' ? tr("已提醒原对话") : tr("面板已提醒，等待原对话同步")) : ''}</small>
@@ -1886,7 +1917,7 @@ function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now
     return count ? [count + ' ' + tr(label)] : [];
   });
   if (cohort.length >= 3) counts.unshift(tr("共 {0} 笔", cohort.length));
-  if (summary) summary.textContent = counts.join(tr('，'));
+  if (summary) summary.title = summary.textContent = counts.join(tr('，'));
 
   const existing = new Map([...list.children].map(el => [(el as HTMLElement).dataset.row, el as HTMLButtonElement]));
   const featured = cohort.find(s=>s.status==='running' && rowKey(s)===selectedKey)
@@ -1992,6 +2023,36 @@ function openDetail(detail: HTMLDetailsElement) {
       if (placeholder.isConnected && detail.open) placeholder.scrollTop = position;
     });
   }
+}
+
+function workspaceDetails(t:Turn): string {
+  const w=t.workspace;
+  if(!w) return '<code>'+esc(t.cwd)+'</code>';
+  const en=language==='en';
+  const name=(mode:string)=>mode==='in-place'?tr("原地"):mode==='worktree'?'Worktree':
+      mode==='read-only'?(en?'Read only':'只读'):tr("智能决定");
+  const lines=[
+    (en?'Requested ':'请求 ')+(w.requested?name(w.requested):(en?'Chat default ':'沿用对话 ')+name(w.policy))+
+      (en?' → Actual ':' → 实际 ')+name(w.actual),
+    w.directory,
+    ...(w.source!==w.directory?[(en?'Source · ':'源项目 · ')+w.source]:[]),
+    ...(w.snapshot==='commit'?[(en?'Committed files only · ':'仅已提交内容 · ')+w.revision]:
+        w.snapshot==='working-copy'?[en?'Includes local changes':'含源目录中的本地改动']:
+        w.snapshot==='existing'?[en?'Existing checkout':'复用已有工作树']:[]),
+    ...(!w.ready && w.waiting_for?.length?[(en?'Waiting for snapshot · ':'等待快照 · ')+w.waiting_for.join(', ')]:[]),
+    ...(w.active||w.related).map(r=>(('shared' in r?r.shared:w.shared_with.includes(r.dispatch_id))?(en?'Shared write':'共享写入'):(en?'Same project':'同源任务'))+
+      ' · '+executorLabel(r.executor as Executor)+' · '+r.dispatch_id+' · '+r.directory),
+  ];
+  return lines.map(line=>'<div>'+esc(line)+'</div>').join('');
+}
+
+function workspaceRisk(t:Turn): string {
+  const active=t.workspace?.active;
+  const count=active ? active.filter(peer=>peer.shared).length : t.workspace?.shared_with.length || 0;
+  if(!count) return '';
+  return '<div class="workspace-warning">'+(language==='en'
+    ? 'Sharing this checkout with '+count+' other writers'+(active?'':' at launch')+'. Edit separate files. Changes will not be merged automatically.'
+    : (active?'当前':'启动时')+'另有 '+count+' 笔原地写单。请分开编辑不同文件，同一文件的修改不会自动合并。')+'</div>';
 }
 
 function workspaceTag(kind?: string): string {
@@ -2191,16 +2252,19 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const retainedMeters = new Set<string>();
   const now = displayTime();
   renderMultiTaskDeck(cohort, retainedMeters, now);
-  const currentOwner=ownerLabel(sess?.turns.at(-1));
+  const origin=sess?.turns.at(-1);
+  const currentOwner=ownerLabel(origin);
+  const ownerDetail=[currentOwner,origin?.session_owner,origin?.initiated_by].filter(Boolean).join('\n');
   const ownerNode=document.getElementById('session-owner');
   const singleOwner=document.getElementById('single-owner');
   if(singleOwner){
     singleOwner.hidden=!currentOwner || cohort.length>=2;
-    singleOwner.querySelector('strong')!.textContent=language==='en'?'Tasks in this chat':'本对话任务';
-    singleOwner.querySelector('span')!.textContent=singleOwner.title=currentOwner;
+    singleOwner.querySelector('strong')!.textContent=tr('本对话任务');
+    singleOwner.querySelector('span')!.textContent=currentOwner;
+    singleOwner.title=ownerDetail;
   }
   if(ownerNode){
-    ownerNode.textContent=ownerNode.title=currentOwner;
+    ownerNode.textContent=currentOwner;ownerNode.title=ownerDetail;
     ownerNode.hidden=!currentOwner;
   }
 
@@ -2541,11 +2605,15 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               received.dsh_approval_policy && tr('审批策略：{0}',received.dsh_approval_policy)
             ].filter(Boolean).join(tr('，')))}</div>` : ''}
             ${parent && owned && app && received.goal ? goalTools(received, esc) : ''}
+            ${parent && received.goal && received.conversation_id && (owned || isWebMode) ?
+              '<button class="goal-history-btn" data-checkpoints="'+esc(received.dispatch_id)+'" data-owner="'+esc(received.conversation_id)+'">'+
+              (language==='en'?'Goal checkpoints':'Goal 进度记录')+'</button>' : ''}
 
             <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
               ${(received.status === 'running' || received.worker_running) && received.cancel_token && received.dispatch_id ? `<details class="workspace-path" data-key="${esc(cancelKey)}" ${expandedKeys.has(cancelKey) ? 'open' : ''}>
                 <summary>${tr("中止本单")}</summary><button type="button" class="older-events" data-stop-job="${esc(received.dispatch_id)}" data-run="${esc(received.cancel_token)}"${stopState?.pending ? ' disabled' : ''}>${esc(stopState?.message || tr("确认中止这笔 {0} 任务", executorName))}</button></details>` : ''}
-              ${t.workspace_kind === 'worktree' ? `<details class="workspace-path" data-key="${esc(tKey)}:worktree" ${expandedKeys.has(tKey + ':worktree') ? 'open' : ''}><summary>${tr("本对话的 Git 工作副本")}</summary><code>${esc(t.cwd)}</code></details>` : t.workspace_kind === 'in-place' ? `<details class="workspace-path" data-key="${esc(tKey)}:inplace" ${expandedKeys.has(tKey + ':inplace') ? 'open' : ''}><summary>${tr("原地编辑工作目录")}</summary><code>${esc(t.cwd)}</code></details>` : ''}
+              ${workspaceRisk(t)}
+              ${t.workspace_kind === 'worktree' ? `<details class="workspace-path" data-key="${esc(tKey)}:worktree" ${expandedKeys.has(tKey + ':worktree') ? 'open' : ''}><summary>${tr("本对话的 Git 工作副本")}</summary>${workspaceDetails(t)}</details>` : t.workspace_kind === 'in-place' ? `<details class="workspace-path" data-key="${esc(tKey)}:inplace" ${expandedKeys.has(tKey + ':inplace') ? 'open' : ''}><summary>${tr("原地编辑工作目录")}</summary>${workspaceDetails(t)}</details>` : ''}
               ${usageDetails(t.tokens, t === latest ? sess.tokens_used : undefined, tKey + ':usage')}
               ${
                 hasSteps
@@ -2583,7 +2651,10 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       const canResumeHere = canContinue(received) && received.session_owner !== undefined && !!received.native_session_id;
       const composing = parent && (owned || canResumeHere) && !received.pending_questions?.length && (canContinue(received) ||
         (received === latest && (received.worker_running || received.status === 'running')) || replyDrafts.has(parent));
-      return `<div class="round-pair${finishing ? ' finishing-turn' : ''}" data-executor="${executor}"${received.origin ? ` data-origin="${esc(received.origin)}"` : ''}>${agBubble}${codexBubble}
+      const childPanel = parent && owned && received.child_count && !demoMode ?
+        `<section data-children="${esc(parent)}" data-owner="${esc(received.conversation_id)}"
+          data-key="${esc(JSON.stringify([received.conversation_id,parent,received.child_count,language]))}"></section>` : '';
+      return `<div class="round-pair${finishing ? ' finishing-turn' : ''}" data-executor="${executor}"${received.origin ? ` data-origin="${esc(received.origin)}"` : ''}>${childPanel}${agBubble}${codexBubble}
         ${parent && received.conversation_id ? questionCards(received, !!owned) : ''}
         ${composing ? `<details class="reply-drawer" data-key="${esc(tKey)}:reply" ${expandedKeys.has(tKey + ':reply') ? 'open' : ''}>
           <summary><span>${canSteer(received) ? tr("插队补充") : tr("回复并继续")}</span><small></small></summary>
@@ -2618,6 +2689,19 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     if (position != null && position !== el.scrollTop) el.scrollTop = position;
   });
   lastRoundMarkup = blocks;
+  bindChildren(feedEl, esc, compactCommandText, async (owner, dispatch, action, data) => {
+    if (hostConversation && hostConversation!==owner || !state.sessions?.some(s=>s.turns.some(t=>
+        t.conversation_id===owner && t.dispatch_id===dispatch && t.child_count))) throw Error(language==='en'?'Refresh the panel':'请刷新面板');
+    const args = {conversation_id:owner, dispatch_id:dispatch, action, data};
+    if (isWebMode) {
+      const response = await fetch('/api/dispatch/subagents',{method:'POST',headers:{
+          'Content-Type':'application/json','X-Monitor-Action':'subagents'},
+          body:JSON.stringify({...args, chat_token:state.chat_tokens?.[owner]})});
+      return await response.json();
+    }
+    if (!app || !connected) throw Error(tr("面板尚未连接，请稍后重试"));
+    return (await app.callServerTool({name:'monitor_subagents',arguments:args})).structuredContent;
+  });
   feedEl.querySelectorAll<HTMLFormElement>('form[data-parent]').forEach(form => syncReply(form));
   feedEl.querySelectorAll<HTMLFormElement>('form[data-question]').forEach(syncQuestion);
   refreshApprovalClocks();
@@ -2722,6 +2806,7 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
   const updateNotice = document.getElementById('service-update');
   if (updateNotice) updateNotice.hidden = (next.history_version || 0) >= 3 || !next.sessions?.length;
   if (state.conversation_id !== next.conversation_id) choiceError = '';
+  if (next.conversation_id !== state.conversation_id) { document.querySelector<HTMLDialogElement>('.goal-history')?.close();selectedInitiator='';ownerPicks.clear();nativeDrafts.clear(); }
   if (next.conversation_id && next.conversation_id !== state.conversation_id) {
     try { autoFollow = localStorage.getItem('ag_monitor_follow:' + next.conversation_id) !== 'off'; } catch { /* embedded storage may be disabled */ }
     syncFollowUi();
@@ -2919,7 +3004,7 @@ function nativeEntries(turn:Turn) {
     nativeButton(turn,tr('收起'),'close')
   ].join('');
   return `<div class="dsh-external dsh-reader" tabindex="-1"><small>${esc(nativeTitle(entry))}</small>
-    <div class="dsh-pages">${controls}</div><p>${esc(page.text||tr('本轮无文字回复'))}</p>
+    <div class="dsh-reader-pages">${controls}</div><p>${esc(page.text||tr('本轮无文字回复'))}</p>
     <small>${length ? start+1 : 0}–${next ?? length} / ${length}</small></div>`;
 }
 async function readNativePage(button:HTMLButtonElement) {
@@ -3359,7 +3444,8 @@ let toolbarModelExecutor: Executor = 'codex';
 let dialogModelExecutor: Executor = 'codex';
 let dialogGlobalDefaults = false;
 let openModelSettingsFn: ((executor: Executor, pending?: string, empty?: boolean, globalDefaults?: boolean) => void) | null = null;
-type DefaultsDraft = { codex_transport?: CodexTransport; default_executor?: 'ask' | Executor; workspace_mode?: WorkspaceMode; codex_speed?: CodexSpeed;
+type DispatchPolicy = 'proactive' | 'on-demand';
+type DefaultsDraft = { dispatch_policy?: DispatchPolicy; codex_transport?: CodexTransport; default_executor?: 'ask' | Executor; workspace_mode?: WorkspaceMode; codex_speed?: CodexSpeed;
   dsh_receipt?: 'normal'|'silent'; receipt_revision?: number };
 let defaultsDraft: DefaultsDraft = {};
 
@@ -3850,6 +3936,36 @@ function syncWorkspace(visible: boolean): void {
     btn.setAttribute('aria-pressed', String(btn.dataset.chatWs === mode));
     btn.disabled = choiceBusy;
   }
+  const location=state.workspace_location, en=language==='en';
+  const section=document.getElementById('workspace-location')!;
+  section.hidden=!location;
+  if (location) {
+    const signature=JSON.stringify([location,en,choiceBusy]);
+    if(section.dataset.signature!==signature) {
+      section.dataset.signature=signature;
+      const path = (label: string, value: string) =>
+        '<div class="location-path"><span>'+label+'</span><code dir="ltr">'+esc(value).replace(/[/\\]/g,'$&<wbr>')+'</code></div>';
+      const current = location.enabled ? (en?'External':'外置') : (en?'Default':'默认');
+      const folder = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M2 6V5a1.5 1.5 0 0 1 1.5-1.5H8l2 2h6.5A1.5 1.5 0 0 1 18 7v8a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 2 15Zm0 2h16"/></svg>';
+      section.innerHTML='<summary>'+folder+'<span>'+(en?'New worktrees':'新工作树位置')+
+        '</span><small>'+current+'</small></summary><div class="location-body">'+
+        path(en?'External directory':'外置目录',location.root)+
+        '<p>'+(en?'Deleting a file by delegation requires an external worktree and separate approval. Existing sessions and schedules stay in place.':
+          '委托删除单个文件需使用外置工作树，并单独授权。已有会话和定时计划仍用原目录。')+'</p>'+
+        '<button type="button" data-location="toggle">'+
+        (location.enabled?(en?'Restore default location':'恢复默认位置'):(en?'Use external location':'改用外置目录'))+'</button>'+
+        location.candidates.map(item=>'<section class="location-copy"><h3>'+
+          (en?'Task ':'任务 ')+esc(item.dispatch_id)+'</h3>'+
+          path(en?'Source worktree':'原工作树',item.directory)+
+          (item.retry?'<p>'+(en?'Previous copy not activated. Retry keeps the copy below and uses a new folder.':
+            '上次复制未完成。重试会保留下方副本，从原工作树复制到新目录。')+'</p>'+
+            path(en?'Preserved copy':'保留的副本',item.target):'')+
+          '<button type="button" data-location="copy" data-dispatch="'+esc(item.dispatch_id)+'">'+
+          (item.retry?(en?'Retry copy':'重新复制'):(en?'Copy and use for new tasks':'复制并供新单使用'))+
+          '</button></section>').join('')+'</div>';
+      section.querySelectorAll('button').forEach(b=>b.disabled=choiceBusy);
+    }
+  }
   const status = document.getElementById('workspace-status')!;
   status.textContent = choiceBusy ? tr("正在保存…") : modelError;
   status.hidden = !status.textContent;
@@ -3865,8 +3981,16 @@ function wireWorkspaceDialog(): void {
     dialog.dataset.conversation = state.conversation_id;
     dialog.showModal();
     syncWorkspace(true);
+    dialog.querySelector('.workspace-scroll')!.scrollTop = 0;
   };
   dialog.addEventListener('click', async event => {
+    const action=(event.target as Element).closest<HTMLButtonElement>('[data-location]');
+    if(action && dialog.open && dialog.dataset.conversation===state.conversation_id && !choiceBusy && state.workspace_location) {
+      const copy=action.dataset.location==='copy';
+      await submitSetting('save_workspace_mode',{workspace_mode:state.workspace_mode,external:copy||!state.workspace_location.enabled,
+        ...(copy?{migrate_dispatch_id:action.dataset.dispatch}:{})});
+      return;
+    }
     const mode = (event.target as Element).closest<HTMLButtonElement>('[data-chat-ws]')?.dataset.chatWs;
     if (!mode || choiceBusy || !dialog.open || dialog.dataset.conversation !== state.conversation_id) return;
     if (mode === state.workspace_mode || await submitSetting('save_workspace_mode', {workspace_mode: mode})) {
@@ -3882,6 +4006,25 @@ function syncDefaultsDialog(): void {
   const curExec = defaultsDraft.default_executor ?? g?.default_executor ?? state.default_executor ?? 'ask';
   const curWs = defaultsDraft.workspace_mode ?? g?.workspace_mode ?? state.default_workspace_mode ?? 'worktree';
   const curSpeed = defaultsDraft.codex_speed ?? g?.codex?.speed ?? 'inherit';
+  const policySection = document.getElementById('defaults-policy')!;
+  policySection.hidden = !g?.dispatch_policy;
+  if (g?.dispatch_policy) {
+    const locked = g.dispatch_policy === 'unavailable';
+    const policy = locked ? 'unavailable' : defaultsDraft.dispatch_policy ?? g.dispatch_policy;
+    for (const btn of policySection.querySelectorAll<HTMLButtonElement>('[data-dispatch-policy]')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.dispatchPolicy === policy));
+      btn.disabled = choiceBusy || locked;
+    }
+    const notes = [policy === 'on-demand'
+      ? tr("反重力直接处理常规任务。只有你明确要求 Codex 或 DSH 执行时才派单。")
+      : tr("反重力会主动将编程、测试和评审等任务派给执行器。")];
+    if (g.has_personal_rule) notes.push(tr("已启用的 AGENTS.local.md 个人派单规则优先。"));
+    if (policy !== g.dispatch_policy) notes.push(tr("保存后请重新加载 Monitor，再新建对话。"));
+    const note = document.getElementById('defaults-policy-note')!;
+    const text = locked ? tr("派单策略文件已被修改或无法读取。请检查 rules/monitor-on-demand.md。")
+      : notes.join(language === 'en' ? ' ' : '');
+    if (note.textContent !== text) note.textContent = text;
+  }
   const transport = document.getElementById('defaults-transport');
   if (transport) transport.hidden = !g?.codex_transport;
   for (const btn of dialog.querySelectorAll<HTMLButtonElement>('[data-codex-transport]')) {
@@ -3942,9 +4085,16 @@ function wireDefaultsDialog(): void {
     dialog.dataset.conversation = state.conversation_id || '';
     dialog.showModal();
     syncDefaultsDialog();
+    document.getElementById('defaults-body')!.scrollTop = 0;
   };
   dialog.addEventListener('click', event => {
     const target = event.target as Element;
+    const policyBtn = target.closest<HTMLButtonElement>('[data-dispatch-policy]');
+    if (policyBtn && !policyBtn.disabled) {
+      defaultsDraft.dispatch_policy = policyBtn.dataset.dispatchPolicy as DispatchPolicy;
+      syncDefaultsDialog();
+      return;
+    }
     const transportBtn = target.closest<HTMLButtonElement>('[data-codex-transport]');
     if (transportBtn && !transportBtn.disabled) {
       defaultsDraft.codex_transport = transportBtn.dataset.codexTransport as CodexTransport;
@@ -3994,6 +4144,9 @@ function wireDefaultsDialog(): void {
       const savedWs = g?.workspace_mode ?? state.default_workspace_mode ?? 'worktree';
       const savedSpeed = g?.codex?.speed ?? 'inherit';
       const globalChanges: Record<string, unknown> = {};
+      if (defaultsDraft.dispatch_policy && defaultsDraft.dispatch_policy !== g?.dispatch_policy) {
+        globalChanges.dispatch_policy = defaultsDraft.dispatch_policy;
+      }
       // Re-selecting the current environment value explicitly persists it across upgrades.
       if (defaultsDraft.codex_transport) globalChanges.codex_transport = defaultsDraft.codex_transport;
       if(defaultsDraft.dsh_receipt && defaultsDraft.dsh_receipt!==g?.dsh_receipt){
@@ -4106,7 +4259,56 @@ async function sendQuestion(form: HTMLFormElement): Promise<void> {
   }
 }
 
-type RouteTarget = {session_owner?:string;owner_revision?:number;native_session_id?:string};
+if (typeof document !== 'undefined') document.addEventListener?.('click', async event => {
+  const open=(event.target as Element).closest<HTMLButtonElement>('[data-checkpoints]');
+  if(!open)return;
+  const owner=open.dataset.owner!, dispatch=open.dataset.checkpoints!;
+  const view=document.createElement('dialog'), en=language==='en';
+  view.className='goal-history';
+  const title=document.createElement('strong'), close=document.createElement('button');
+  close.textContent=en?'Close':'关闭';close.onclick=()=>{view.close();view.remove()};
+  title.textContent=en?'Goal checkpoints':'Goal 进度记录';
+  const list=document.createElement('div'), status=document.createElement('p'), next=document.createElement('button');
+  next.textContent=en?'Earlier checkpoints':'更早的记录';
+  view.append(close,title,status,list,next);
+  document.body.append(view);
+  view.onclose=()=>view.remove();
+  view.showModal();
+  let before=0;
+  const load=async()=>{
+    next.disabled=true;
+    try{
+      const args={conversation_id:owner,dispatch_id:dispatch,before};
+      const data=isWebMode ? await (await fetch('/api/goal?'+new URLSearchParams({...args,before:String(before)}))).json() :
+        (await app!.callServerTool({name:'monitor_goal_history',arguments:args})).structuredContent as any;
+      if(!view.open || (!isWebMode && owner!==state.conversation_id)){view.close();return}
+      if(!Array.isArray(data?.items))throw Error();
+      for(const item of data.items){
+        const line=document.createElement('p'), g=item.goal;
+        line.textContent=[new Date(g.report_ms).toLocaleString(language),(en?'Round ':'第 ')+g.rounds+(en?'':' 轮'),
+          goalPhaseLabel(g.phase),tr('{0} 个文件',g.changed_count||0)].join(' · ')+'\n'+g.changed_files.join('\n')+
+          (g.changed_count>g.changed_files.length?'\n…':'');
+        list.append(line);
+      }
+      before=data.before;
+      next.hidden=!before;
+      status.textContent=list.childElementCount?(en?'Silent checkpoints. Timer polling uses separate turns.':'进度静默保存。另设的定时轮询会消耗回合。'):(en?'No checkpoints yet.':'暂无进度记录。');
+    }catch{status.textContent=en?'Could not load. Retry.':'读取失败，请重试。';next.textContent=en?'Retry':'重试'}
+    finally{next.disabled=false}
+  };
+  next.onclick=load;
+  await load();
+});
+function chatLabel(id:string,title?:string) {
+  const titles=state.chat_titles || {};
+  const name=title || (Object.hasOwn(titles,id) ? titles[id] : '');
+  if(!name?.trim())return id;
+  const ids=new Set([...Object.keys(titles),...chatsForPanel(),senderChat()]);
+  let end=8;
+  while(end<id.length && [...ids].some(k=>k!==id && k.slice(0,end)===id.slice(0,end)))end++;
+  return name.replace(/\s+/g,' ').trim()+' · '+id.slice(0,end);
+}
+type RouteTarget = {initiated_by?:string;owner_title?:string;session_owner?:string;owner_revision?:number;native_session_id?:string};
 const ownerPicks = new Map<string,string>();
 const nativeDrafts = new Map<string,{text:string;id:string}>();
 let selectedInitiator = '';
@@ -4126,7 +4328,7 @@ function chatSelect() {
   const sender=senderChat();
   return '<label class="recipient-choice">'+(language==='en'?'Sending from':'发起对话')+
     '<select required data-initiator><option value="">'+(language==='en'?'Select a chat':'选择发起对话')+'</option>'+
-    chats.map(c=>'<option value="'+esc(c)+'"'+(sender===c?' selected':'')+'>'+esc(c)+'</option>').join('')+'</select></label>';
+    chats.map(c=>'<option value="'+esc(c)+'" title="'+esc(c)+'"'+(sender===c?' selected':'')+'>'+esc(chatLabel(c))+'</option>').join('')+'</select></label>';
 }
 function ownershipKey(t:RouteTarget) {
   return JSON.stringify([senderChat(),t.native_session_id,t.session_owner,t.owner_revision]);
@@ -4136,10 +4338,10 @@ function ownershipField(t:RouteTarget) {
   if(!from || !to || from===to)return '';
   const en=language==='en', key=ownershipKey(t);
   const options=[['',en?'Choose a chat':'请选择接收回执的对话'],
-    ['switch',(en?'Switch to this chat ':'切换到当前对话 ')+from],['keep',(en?'Keep sending to ':'继续发到原对话 ')+to]];
+    ['switch',(en?'Switch to this chat ':'切换到当前对话 ')+chatLabel(from)],['keep',(en?'Keep sending to ':'继续发到原对话 ')+chatLabel(to,t.owner_title)]];
   return '<label class="recipient-choice">'+(en?'Where should replies and future notices go?':'本次回执和后续通知发到哪里？')+
     '<select required data-ownership data-choice="'+esc(key)+'">'+options.map(([v,label])=>
-      '<option value="'+v+'"'+(v && ownerPicks.get(key)===v?' selected':'')+'>'+esc(label)+'</option>').join('')+
+      '<option title="'+esc(v==='keep'?to:from)+'" value="'+v+'"'+(v && ownerPicks.get(key)===v?' selected':'')+'>'+esc(label)+'</option>').join('')+
     '</select></label>';
 }
 function ownershipArgs(t:RouteTarget,form:HTMLFormElement) {
@@ -4153,7 +4355,9 @@ function ownershipArgs(t:RouteTarget,form:HTMLFormElement) {
 function ownerLabel(target?:RouteTarget) {
   if(target?.session_owner===undefined)return '';
   if(!target.session_owner)return language==='en'?'No linked chat':'尚未绑定对话';
-  return (language==='en'?'Linked chat: ':'所属对话：')+target.session_owner;
+  const owner=target.session_owner, from=target.initiated_by;
+  return (language==='en'?'Linked chat: ':'所属对话：')+chatLabel(owner,target.owner_title)+
+    (from && from!==owner ? (language==='en'?' · Sent by ':' · 发起于 ')+chatLabel(from) : '');
 }
 function wireOwnerFields(form:HTMLFormElement, refresh:()=>void) {
   const initiator=form.querySelector<HTMLSelectElement>('[data-initiator]');
@@ -4220,6 +4424,7 @@ function openNativeSessions() {
     const warning=row.warning && engine.value==='codex' ?
       (en?'This session was active recently. If it’s open in another terminal, exit Codex there first, even if it’s waiting for input.' :
         '这个会话最近有活动。如果你在其他终端也打开了它，请先退出那里的 Codex，即使它正在等待输入。') : row.warning;
+    status.title=row.session_owner || '';
     status.innerText=[owner,row.cwd && (en?'Working folder: ':'工作目录：')+row.cwd,warning].filter(Boolean).join('\n');
     recipient.innerHTML=ownershipField(row);
     wireOwnerFields(form,clear);
@@ -4346,10 +4551,16 @@ function syncReply(form: HTMLFormElement): void {
   const pendingOwner=form.querySelector<HTMLSelectElement>('[data-ownership]');
   if(pendingOwner)pendingOwner.disabled=input.readOnly;
   syncSelects(form);
-  button.disabled = (!canContinue(turn) && !steering) || input.readOnly ||
+  const busyGoal = goalResumeBusy(turn, text);
+  button.disabled = (!canContinue(turn) && !steering) || busyGoal || input.readOnly ||
     !!(pendingOwner && !pendingOwner.value) || (turn?.session_owner!==undefined && !senderChat());
   button.textContent = input.readOnly ? tr("发送中…") : steering ? tr("插队发送") : tr("回复并继续");
-  form.querySelector('small')!.textContent = canContinue(turn)
+  const hint = form.querySelector('.reply-actions small')!;
+  if (turn?.dsh_external_running) {
+    hint.textContent = busyGoal ? tr("请等当前回合结束后再恢复目标。")
+      : canContinue(turn) ? tr("定时任务执行中。发送后最多等 30 秒，空闲后继续。")
+      : tr("DSH 会话正在使用中，请等当前回合结束。");
+  } else hint.textContent = canContinue(turn)
     ? turn?.latest_parent ? (language==='en'?'Continues the latest turn in this session.':'将在这条会话的最新一轮之后继续。') : tr("发送后，将在原会话开始下一轮。")
     : steering
       ? (steerNotices.get(parent) || tr("本轮正在执行，发送后将在下一步插队介入。"))
@@ -4368,6 +4579,7 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
   const continuing = canContinue(turn);
   const steering = !continuing && canSteer(turn);
   if ((!continuing && !steering) || !turn?.conversation_id || !draft?.text.trim() || draft.sending) return;
+  if (goalResumeBusy(turn, draft.text)) return;
   draft.dispatchId ||= crypto.randomUUID();
   draft.sending = true;
   draft.error = '';

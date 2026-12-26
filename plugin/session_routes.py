@@ -113,12 +113,31 @@ def latest(db, executor, sid):
         ORDER BY started DESC,rowid DESC LIMIT 1""", (executor,sid,sid)).fetchone()
 
 
+def bound_sessions(ledger):
+    """A Goal can own a session without ever starting the ordinary scheduler."""
+    source = """SELECT sid,owner FROM sessions
+                WHERE profile=(SELECT value FROM metadata WHERE key='instance')"""
+    if ledger.execute("SELECT 1 FROM sqlite_master WHERE name='goal_bindings'").fetchone():
+        source += """ UNION ALL SELECT sid,owner FROM goal_bindings g
+                       WHERE NOT EXISTS(SELECT 1 FROM sessions s WHERE s.sid=g.sid)"""
+    return source
+
+
+def bindings(ledger, sid=None):
+    if ledger is None:
+        return
+    sql = """SELECT sid,owner,coalesce((SELECT value FROM metadata WHERE key='owner-version/'||sid),1)
+             FROM (""" + bound_sessions(ledger) + ")"
+    if sid is not None:
+        sql += " WHERE sid=?"
+    for session, owner, version in ledger.execute(sql, () if sid is None else (sid,)):
+        yield session, owner, int(version)
+
+
 def binding(ledger, sid):
-    if ledger is not None:
-        row = ledger.execute("""SELECT owner,coalesce((SELECT value FROM metadata WHERE key='owner-version/'||sid),1)
-            FROM sessions WHERE sid=? AND profile=(SELECT value FROM metadata WHERE key='instance')""",(sid,)).fetchone()
-        if row:
-            return row[0], int(row[1])
+    if sid:
+        for _, owner, version in bindings(ledger, sid):
+            return owner, version
     return "", 0
 
 
@@ -288,6 +307,10 @@ def annotated(executor, result):
     with routing.connection() as db, dsh_automation.ledger() as ledger:
         for row in result.get("sessions",[]):
             row["session_owner"], row["owner_revision"] = current(db,executor,row["session_id"],ledger)
+    titles = chat_titles(result)
+    for row in result.get("sessions", []):
+        if row.get("session_owner") in titles:
+            row["owner_title"] = titles[row["session_owner"]]
     return result
 
 
@@ -348,3 +371,43 @@ def web_owner(data):
                         if peer in members and members[peer][1].lower() == project.lower():
                             return owner
     raise ValueError("Refresh the browser panel and select the initiating chat")
+
+
+def title_stamp():
+    from workspace_names import summary_db
+    stamps = []
+    for path in (summary_db(), Path(str(summary_db()) + "-wal")):
+        try:
+            st = path.stat()
+            stamps.append((st.st_mtime_ns, st.st_size, st.st_ino))
+        except OSError:
+            stamps.append(None)
+    return stamps
+
+
+def chat_titles(state):
+    """Only fetch titles for visible routes. Never include a fallback prompt."""
+    from contextlib import closing
+    import sqlite3
+    from workspace_names import summary_db
+    ids = set(state.get("chat_tokens", {}))
+    ids.add(state.get("conversation_id"))
+    for session in state.get("sessions", []):
+        for row in [session, *session.get("turns", [])]:
+            ids.update(row.get(k) for k in ("conversation_id", "session_owner", "initiated_by"))
+    ids = sorted(x for x in ids if isinstance(x, str) and x)
+    if not ids:
+        return {}
+    try:
+        titles = {}
+        with closing(sqlite3.connect(summary_db().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+            db.text_factory = lambda b: b.decode("utf-8", "replace")
+            for start in range(0, len(ids), 300):
+                group = ids[start:start+300]
+                marks = ",".join("?" for _ in group)
+                for key, title in db.execute(f"SELECT conversation_id,title FROM conversation_summaries WHERE conversation_id IN ({marks})", group):
+                    if isinstance(title, str) and title.strip():
+                        titles[key] = " ".join(title.split())[:512]
+        return titles
+    except (sqlite3.Error, OSError, ValueError):
+        return {}

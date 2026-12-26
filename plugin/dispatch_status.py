@@ -41,6 +41,13 @@ def _job(conversation, dispatch_id, db=None, *, page=None):
             if row:
                 job = dict(row)
                 job.update(routing.interaction_snapshot(db, dispatch_id, job["attempt_id"], version))
+                # An event may sit in the outbox while the host is busy. Never
+                # present the grant expiry as a confirmed reply deadline.
+                for question in job["pending_questions"]:
+                    if question.get("answer_until"):
+                        import dsh_approvals
+                        if dsh_approvals.awaiting_delivery(db, question["question_id"]):
+                            question["answer_grant_expires"] = question.pop("answer_until")
                 if job["status"] == "failed" and job["journal"] and not job["error_detail"]:
                     note = db.execute("""SELECT substr(json_extract(event,'$.text'),1,600) FROM job_events
                         WHERE job_id=? AND json_extract(event,'$.kind')='commentary'
@@ -144,6 +151,9 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
                   handoff_from=job["handoff_from"] if native and native != job["handoff_from"] else None,
                   model=model, model_source=source, workdir=job["workdir"] or job["cwd"] or None,
                   updated_ms=job["updated"])
+    with (nullcontext(db) if db is not None else routing.connection()) as workspace_db:
+        if workspace := routing.workspace_details(workspace_db, dispatch_id):
+            result.update(workspace=workspace, workdir=workspace["directory"])
     if native and job["executor"] == "dsh":
         import dsh_context
         turns = dsh_context.live(conversation, native, requests={job["dsh_request"]}).get("turns", [])
@@ -160,7 +170,7 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
                     plan_count=latest.get("plan_count"),
                     truncated=bool(latest.get("truncated") or latest.get("has_earlier") or
                                    len(latest.get("prompt", "")) > 2000 or len(latest.get("reply", "")) > 4000))
-                if latest.get("status") == "running":
+                if latest.get("status") == "running" and not (terminal and dsh_context.schedule_only(latest)):
                     result.update(can_resume=False, resume_unavailable_reason="DSH session busy")
     if job["executor"] == "dsh":
         if job["dsh_read_only_hint"]:
@@ -190,3 +200,20 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
         if result["has_more"]:
             result["truncated"] = True
     return result
+
+
+def schedule_revision(status):
+    """Pin a panel reply to one scheduled turn, independent of its streaming output."""
+    latest = status.get("dsh_latest_turn")
+    if not latest or latest["source"] != "schedule" or not status["can_resume"]:
+        return None
+    lock = {k: v for k, v in status.items() if k != "revision"}
+    lock["dsh_latest_turn"] = {k: latest[k] for k in ("source", "seq", "time")}
+    return hashlib.sha256(json.dumps(lock, sort_keys=True).encode()).hexdigest()
+
+
+def panel_revision(conversation, dispatch_id, db):
+    status = summary(conversation, dispatch_id, db=db)
+    if status.get("dsh_latest_turn", {}).get("status") == "running":
+        return schedule_revision(status) or status["revision"]
+    return status["revision"]
