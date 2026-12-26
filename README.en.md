@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English** · [🎮 Live Interactive Demo (No Install)](https://lyl101010.github.io/antigravity-codex-monitor/?lang=en)
 
-[![Version](https://img.shields.io/badge/version-2.8.11-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.12-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![GitHub stars](https://img.shields.io/github/stars/Lyl101010/antigravity-codex-monitor?style=flat-square)](https://github.com/Lyl101010/antigravity-codex-monitor/stargazers)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#quick-install-new-users)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#quick-install-new-users)
@@ -30,13 +30,15 @@ During a task, the panel reads local state about every 0.8 seconds. When idle, i
 
 ---
 
-## What’s new in v2.8.11?
+## What’s new in v2.8.12?
 
-You can continue a Codex or DSH session from another chat in the same project. Say you started a task in chat A and want to add instructions from chat B. Choose **Keep sending to** to send the receipt to A, or **Switch to this chat** to send this receipt and future notifications to B. The panel header shows which chat receives them.
+**See where a subagent got stuck and send it a message.** Open **Subagents** under a task to inspect each child's progress. You can steer active DSH subagents and Codex app-server threads. Codex `exec` supports viewing their history.
 
-Silent DSH schedule results now appear in the original task. You review both regular and Goal tasks by default. You can delegate a limited number of text file operations in a folder you choose. You can also name a Codex or DSH model for one task without replacing your saved model.
+Codex and DSH can **edit different files in parallel** in the same checkout or use separate worktrees. Turn on **Project messages** so a review chat can send its findings directly to the chat implementing the change. Messages wait until the recipient is idle.
 
-Thanks to [@Henghada](https://github.com/Henghada) for testing and suggesting improvements to schedules and notifications [#98](https://github.com/Lyl101010/antigravity-codex-monitor/issues/98), delegated approvals [#99](https://github.com/Lyl101010/antigravity-codex-monitor/issues/99), silent results [#101](https://github.com/Lyl101010/antigravity-codex-monitor/issues/101), cross-chat sessions [#102](https://github.com/Lyl101010/antigravity-codex-monitor/issues/102) and model selection [#103](https://github.com/Lyl101010/antigravity-codex-monitor/issues/103). See the [full changelog and upgrade instructions](https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.8.11).
+Prefer to choose when to delegate? Select **New chat defaults → Dispatch policy → On demand**, save, reload Monitor and start a new chat. You can also authorize Antigravity to answer ordinary DSH questions. By default, you still answer them yourself.
+
+Thanks to [@Henghada](https://github.com/Henghada) for testing parallel tasks, subagents and DSH, and to [@luo1999-alter](https://github.com/luo1999-alter) for suggesting persistent personal rules and a dispatch policy switch. See the [full changelog and upgrade instructions](https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.8.12).
 
 ---
 
@@ -252,12 +254,18 @@ Paste this prompt into Antigravity:
 
 ### Option 2: Install Monitor Manually
 
-Clone the repo or download and extract the latest `.zip` from [Releases](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest), then run:
+For a manual install, download only **`antigravity-codex-monitor-v2.8.12.zip`** from [Releases](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest). Extract it and open the folder containing `install.py`. The panel reads `monitor-update.json` for version and ZIP information when GitHub temporarily limits update queries. You can skip that file.
+
+If you prefer to use Git, clone the repository. Skip this step if you extracted the ZIP.
 
 ```bash
 git clone https://github.com/Lyl101010/antigravity-codex-monitor.git
 cd antigravity-codex-monitor
+```
 
+Run the following commands in the installation folder.
+
+```bash
 python3 -m pip install -r requirements.txt
 python3 install.py doctor --lang en
 python3 install.py install --lang en
@@ -312,7 +320,7 @@ The dialog shows the Monitor and terminal versions separately. If an older Deskt
 ## Advanced Configuration & Troubleshooting
 
 ### Optional: Customizing Global Delegation Rules
-The bundled plugin rules automatically guide Antigravity to delegate implementation, refactoring, scripting, tests, visuals, and reviews to Codex or DSH. To tailor those boundaries further (for example, pairing local Codex coding with remote GPU SSH workflows), copy [`examples/codex-delegation-rule.md`](./examples/codex-delegation-rule.md) into `~/.gemini/config/rules/` and adjust as needed.
+To change when Monitor delegates tasks, see [Personal dispatch rules](#personal-dispatch-rules). For a workflow that spans projects, such as writing code locally and running training on a remote GPU server, copy [`examples/codex-delegation-rule.md`](./examples/codex-delegation-rule.md) to `~/.gemini/config/rules/` and customize it.
 
 <details>
 <summary><strong>🛠️ Environment variables, portable CLI paths & manual cancel/archive commands</strong></summary>

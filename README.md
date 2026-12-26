@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md) · [🎮 在线交互试玩（免安装）](https://lyl101010.github.io/antigravity-codex-monitor/)
 
-[![Version](https://img.shields.io/badge/version-2.8.11-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.12-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![GitHub stars](https://img.shields.io/github/stars/Lyl101010/antigravity-codex-monitor?style=flat-square)](https://github.com/Lyl101010/antigravity-codex-monitor/stargazers)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#快速安装新用户)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#快速安装新用户)
@@ -30,13 +30,15 @@
 
 ---
 
-## v2.8.11 有哪些变化？
+## v2.8.12 有哪些变化？
 
-在同一个项目里，你可以换个聊天继续原来的 Codex 或 DSH 会话。比如在聊天 A 里布置任务，再到聊天 B 里补充要求。选「继续发到原对话」，回执仍发给 A。选「切换到当前对话」，本次回执和后续通知就发给 B。面板标题会显示当前收件对话。
+**子代理卡住时，可以直接找它。** 在派单详情里点「子代理」，就能逐个查看进度，给正在工作的 DSH 子代理或 Codex app-server 子线程插话。Codex 的 `exec` 模式支持查看记录。
 
-DSH 定时检查即使没有发通知，结果也能在原派单里看到。普通任务和 Goal 任务默认都由你审批。需要代批时，可以只授权指定目录里的几次文本操作。派单时也可以直接指定 Codex 或 DSH 模型，常用型号保持不变。
+同一项目里，可以让 Codex 和 DSH **并行修改不同文件**，也可以让它们各用一份独立工作树。开启「项目内通信」后，负责评审的聊天能把结论直接发给负责实现的聊天。对方忙时，消息会排队。
 
-感谢 [@Henghada](https://github.com/Henghada) 提供实测记录和改进建议，涵盖定时与通知 [#98](https://github.com/Lyl101010/antigravity-codex-monitor/issues/98)、委托审批 [#99](https://github.com/Lyl101010/antigravity-codex-monitor/issues/99)、静默结果 [#101](https://github.com/Lyl101010/antigravity-codex-monitor/issues/101)、跨对话续接 [#102](https://github.com/Lyl101010/antigravity-codex-monitor/issues/102) 和指定模型 [#103](https://github.com/Lyl101010/antigravity-codex-monitor/issues/103)。查看[完整更新日志与升级说明](https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.8.11)。
+想自己决定什么时候派单？在「新对话默认配置 → 派单策略」选择 **仅点名派单**，保存后重载 Monitor 并新建对话。DSH 的普通提问也能单独委托反重力代答，默认仍由你回答。
+
+感谢 [@Henghada](https://github.com/Henghada) 提供并行派单、子代理和 DSH 的实测反馈，感谢 [@luo1999-alter](https://github.com/luo1999-alter) 提出保留个人规则和切换派单策略的建议。查看[完整更新日志与升级说明](https://github.com/Lyl101010/antigravity-codex-monitor/releases/tag/v2.8.12)。
 
 ---
 
@@ -252,12 +254,18 @@ Monitor 使用内置的 `monitor-dispatch` 技能。安装器会保留独立的 
 
 ### 方式二：手动命令行安装
 
-去 [Releases](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest) 下载最新版 `.zip` 解压，或 `git clone` 仓库后在目录内运行：
+手动安装只需下载 [Releases](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest) 中的 **`antigravity-codex-monitor-v2.8.12.zip`**，解压后进入包含 `install.py` 的目录。`monitor-update.json` 供面板在 GitHub 暂时限制更新查询时读取版本和安装包信息，无需手动下载。
+
+也可以用 Git 获取源码。已解压安装包的用户跳过这一步。
 
 ```bash
 git clone https://github.com/Lyl101010/antigravity-codex-monitor.git
 cd antigravity-codex-monitor
+```
 
+在安装目录中运行以下命令。
+
+```bash
 # 1. 安装 Python 依赖
 python -m pip install -r requirements.txt
 
@@ -319,7 +327,7 @@ python install.py verify
 ## 进阶玩法与常用配置
 
 ### 可选：深度自定义全局派单规则
-插件自带规则已默认引导 Antigravity 将实现、重构、脚本、单测、可视化与评审主动派给 Codex / DSH。想按个人习惯细化分工边界（例如结合远程 GPU 服务器 SSH 工作流），可将 [`examples/codex-delegation-rule.md`](./examples/codex-delegation-rule.md) 复制到 `~/.gemini/config/rules/` 自行调整。
+想改变 Monitor 何时派单，先看[个人派单规则](#个人派单规则)。如果还需要跨项目的工作流程，例如让本机 Codex 写代码、远程 GPU 服务器跑训练，可将 [`examples/codex-delegation-rule.md`](./examples/codex-delegation-rule.md) 复制到 `~/.gemini/config/rules/`，按自己的分工修改。
 
 <details>
 <summary><strong>🛠️ 环境变量、便携版 CLI 路径与手动中止/归档命令（点击展开）</strong></summary>
