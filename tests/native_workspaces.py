@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import sqlite3
 import tempfile
@@ -98,7 +99,7 @@ def run():
             DSH_HOME=str(root/"dsh"),ANTIGRAVITY_MONITOR_DSH_PATH=dsh_cli,
             ANTIGRAVITY_MONITOR_CODEX_PATH=codex_cli,ANTIGRAVITY_MONITOR_DSH_STORED_AUTH="0",
             ANTIGRAVITY_SCRATCH_DIR=str(root/"scratch"),ANTIGRAVITY_MONITOR_WRITE_SANDBOX="full-access",
-            DSH_TELEMETRY="0",DO_NOT_TRACK="1",DEEPSEEK_API_KEY="loopback",
+            DSH_TELEMETRY="0",DO_NOT_TRACK="1",DEEPSEEK_API_KEY=secrets.token_hex(16),
             DEEPSEEK_BASE_URL=f"http://127.0.0.1:{dsh.server_port}",NO_PROXY="127.0.0.1,localhost",
             HTTP_PROXY="http://127.0.0.1:1",HTTPS_PROXY="http://127.0.0.1:1"))
         routing.save_global_defaults(default_executor="codex",workspace_mode="worktree")

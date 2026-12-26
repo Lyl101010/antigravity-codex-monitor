@@ -261,11 +261,10 @@ class ChildRecords(unittest.TestCase):
 const assert=require('node:assert/strict'), fs=require('node:fs');
 const {initial,latest,older}=JSON.parse(fs.readFileSync(0,'utf8'));
 const contents=fs.readFileSync('children.ts','utf8')+'\nexport {mergeHistory,catchUpHistory};';
-const js=require('esbuild').buildSync({stdin:{contents,loader:'ts',resolveDir:process.cwd()},
-  bundle:true,format:'cjs',write:false}).outputFiles[0].text;
-const lib={exports:{}};
-new Function('module',js)(lib);
-const {mergeHistory,catchUpHistory}=lib.exports;
+const outfile=process.argv[1];
+require('esbuild').buildSync({stdin:{contents,loader:'ts',resolveDir:process.cwd()},
+  bundle:true,format:'cjs',outfile});
+const {mergeHistory,catchUpHistory}=require(outfile);
 (async()=>{
   const cached=mergeHistory([],initial,false);
   const reads=[];
@@ -280,7 +279,7 @@ const {mergeHistory,catchUpHistory}=lib.exports;
   await assert.rejects(catchUpHistory(cached,latest,async()=>latest));
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
-        subprocess.run(["node","-e",script], cwd=PLUGIN.parent/"ui-src", timeout=15, check=True,
+        subprocess.run(["node","-e",script,str(self.root/"history.cjs")], cwd=PLUGIN.parent/"ui-src", timeout=15, check=True,
                        input=json.dumps(dict(initial=initial, latest=latest, older=older)), encoding="utf8")
 
     def test_history_retention_and_cleanup(self):

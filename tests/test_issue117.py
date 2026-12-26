@@ -78,7 +78,7 @@ class DesktopModels(unittest.TestCase):
         for text in ('[]','[','- id: unrelated',self.data+self.data,
                      self.data.replace('true','false'),self.data.replace('true','"true"'),
                      self.data.replace('true','!!js process.env.ON'),
-                     self.data.replace('magpie','!!js eval(data)'),
+                     self.data.replace('magpie','!!js process.env.PROVIDER'),
                      self.data.replace('model: group/flash-2','model: ""'),
                      self.data.replace('enabled: true','enabled: true\n    enabled: false')):
             with self.subTest(text=text[:35]):
