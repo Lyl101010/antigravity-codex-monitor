@@ -1208,6 +1208,14 @@ ${dshLicense}
       <div class="choice-head"><h2 id="defaults-title" tabindex="-1" autofocus>新对话默认配置</h2>
         ${settingsClose}</div>
       <div id="defaults-body">
+        <section id="defaults-policy" class="model-section" aria-labelledby="defaults-policy-label" hidden>
+          <div class="model-field-heading"><span id="defaults-policy-label">派单策略</span></div>
+          <div class="defaults-seg" role="group" aria-labelledby="defaults-policy-label" aria-describedby="defaults-policy-note">
+            <button type="button" data-dispatch-policy="proactive" aria-pressed="false">主动派单</button>
+            <button type="button" data-dispatch-policy="on-demand" aria-pressed="false">仅点名派单</button>
+          </div>
+          <small class="model-note" id="defaults-policy-note" aria-live="polite"></small>
+        </section>
         <section class="model-section" aria-labelledby="defaults-exec-label">
           <div class="model-field-heading"><span id="defaults-exec-label">默认执行器</span></div>
           <div class="defaults-seg" role="group" aria-labelledby="defaults-exec-label">
@@ -1215,7 +1223,7 @@ ${dshLicense}
             <button type="button" data-default-exec="codex" aria-pressed="false">Codex</button>
             <button type="button" data-default-exec="dsh" aria-pressed="false">DSH</button>
           </div>
-          <small class="model-note">选定执行器后，新对话首单直接启动。只有一个可用时会自动使用它。</small>
+          <small class="model-note">需要派单时使用此选择。只有一个执行器可用时会自动使用它。</small>
         </section>
         <section class="model-section" aria-labelledby="defaults-ws-label">
           <div class="model-field-heading"><span id="defaults-ws-label">默认工作区（Git 仓库）</span></div>

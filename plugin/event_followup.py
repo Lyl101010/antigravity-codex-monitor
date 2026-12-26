@@ -375,7 +375,7 @@ def stage(db, conversation, artifacts):
                 # A single event offers one decision. If its question was
                 # answered, deliver the next pending delegation in this batch.
                 if not changed and old_questions.keys()-question_versions.keys() and any(
-                        q.get('answer_until') or q.get('native',{}).get('delegated_until')
+                        q.get('answer_grant_expires') or q.get('answer_until') or q.get('native',{}).get('delegated_until')
                         for q in receipt['pending_questions']):
                     changed = bool(db.execute("""SELECT 1 FROM dsh_decisions d JOIN questions q
                         ON q.dispatch_id=d.dispatch AND q.question_id=d.qid AND q.attempt_id=d.attempt
@@ -431,10 +431,40 @@ def accepted(events_dir, owner, prompt):
     return False
 
 
+def _refresh_answer_receipt(db, offer):
+    """Refresh both question views and the revision, without issuing another wake."""
+    import dispatch_status
+    owner, dispatch = offer['owner'], offer['dispatch']
+    brain = run_models.brain_roots()[0].resolve()
+    folder = brain / owner
+    path = folder / followup_hook.receipt_filename(dispatch)
+    if folder.parent != brain or not path.is_file() or path.resolve() != path:
+        return
+    previous = json.loads(path.read_bytes())
+    if (not isinstance(previous, dict) or previous.get('dispatch_id') != dispatch
+            or previous.get('conversation_id') != owner or previous.get('attempt_id') != offer['attempt']):
+        return
+    receipt = dispatch_status.summary(owner, dispatch, db=db, reconcile=False)
+    if receipt['attempt_id'] == offer['attempt'] and any(
+            q['question_id'] == offer['qid'] and q.get('answer_until') == offer['deadline']
+            for q in receipt['pending_questions']):
+        followup_hook.save_receipt(folder, dispatch, receipt, db=db)
+
+
 def acknowledge(event_id):
     with routing.connection(True) as db:
-        db.execute("""INSERT OR IGNORE INTO event_confirmations SELECT id,dispatch FROM event_outbox
-                      WHERE id=?""", (event_id,))
+        confirmed = db.execute("""INSERT OR IGNORE INTO event_confirmations SELECT id,dispatch FROM event_outbox
+                                  WHERE id=?""", (event_id,))
+        if confirmed.rowcount:
+            import dsh_answers
+            offer = dsh_answers.delivered(db, event_id)
+            if offer:
+                try:
+                    _refresh_answer_receipt(db, offer)
+                except (OSError, ValueError, sqlite3.Error):
+                    # A locked receipt must not roll back a confirmed host send.
+                    # The staged copy contains only the grant expiry.
+                    pass
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_goal_files'").fetchone():
             db.execute("""UPDATE event_goal_files SET confirmed=pending,event_id=NULL
                           WHERE event_id=? AND dispatch IN (SELECT dispatch FROM event_outbox WHERE id=?)""",

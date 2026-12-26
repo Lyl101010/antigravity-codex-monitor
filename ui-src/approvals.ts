@@ -50,7 +50,8 @@ export function mountApprovals(panel:HTMLElement){
     const ceiling=(v:string)=>v==='danger-full-access'?text('完全访问','Full access'):text('工作区可写','Workspace write');
     const choices=sessions.map((sid:string)=>option(sid,sid)).join('');
     const notices=pending.map((p:any,i:number)=>'<section>'+(p.ordinary?text('等待反重力代答普通提问','Waiting for Antigravity to answer'):text('正在等待反重力审批','Waiting for Antigravity to decide'))+
-      '<p>'+text('会话：','Session: ')+escapeText(p.sid)+'\n'+text('答复截止时间：','Reply due: ')+time(p.deadline)+'</p><p>'+escapeText(p.action)+'</p>'+
+      '<p>'+text('会话：','Session: ')+escapeText(p.sid)+'\n'+(p.queued?
+        text('等待送达，授权到期时间：','Queued. Grant expires: '):text('答复截止时间：','Reply due: '))+time(p.deadline)+'</p><p>'+escapeText(p.action)+'</p>'+
       control('take',text('本人接管','Take over'),String(i))+'</section>').join('');
     const states:Record<string,string>={active:text('已开启委托','Delegation active'),paused:text('已暂停委托','Delegation paused'),blocked:text('仅限本人审批','Only you can approve')};
     const operations:Record<string,string>={
@@ -96,7 +97,7 @@ export function mountApprovals(panel:HTMLElement){
       '<fieldset><legend>'+text('允许反重力处理','Allow Antigravity to handle')+'</legend>'+
       Object.entries(operations).map(([k,label])=>'<label><input type="checkbox" id="approval-'+
         (k==='create_text_report'?'operation':k)+'"> '+label+'</label>'+
-        (k==='answer_question'?'<p id="approval-answers" hidden>'+text('事件跟进时，反重力按你的指示回答。每份答复扣一次，与所选文件操作共用次数。60 秒内未答复，转回你处理。','In event mode, Antigravity follows your instructions. Each reply counts once toward the limit shared with file actions. Unanswered questions return to you after 60 seconds.')+'</p>':'')).join('')+
+        (k==='answer_question'?'<p id="approval-answers" hidden>'+text('事件跟进时，反重力按你的指示回答。每份答复扣一次，与所选文件操作共用次数。聊天忙时排队，送达后 60 秒未答复或授权到期，转回你处理。','In event mode, Antigravity follows your instructions. Each reply counts once toward the limit shared with file actions. Questions wait while the chat is busy and return to you 60 seconds after delivery or when the grant expires, whichever comes first.')+'</p>':'')).join('')+
       '<p id="approval-deletion" hidden>'+text('仅限 Monitor 登记、当前派单独占的外置工作区。原项目和宿主数据目录不可代删。','Only a registered external workspace used exclusively by this dispatch qualifies. Project sources and host data are protected.')+'</p>'+
       '<label id="approval-types" hidden>'+text('可操作的文件扩展名','Allowed file extensions')+
       '<input id="approval-extensions" type="text" value=".txt, .md" maxlength="240" required></label></fieldset>'+

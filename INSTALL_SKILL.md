@@ -74,7 +74,7 @@ python install.py verify --json
 
 - Antigravity 会自动发现 `~/.gemini/config/plugins/antigravity-codex-monitor/`（如果当前运行会话尚未加载新 MCP 工具，引导用户刷新 MCP Servers 或重开一个新对话）。
 - 若检测到本机已安装 `dsh`，在交付时顺带提示用户：若本机 `dsh headless` 已可直接运行则无需额外配置；若只在 DSH 桌面端保存过 API Key，可征得用户同意后在 `~/.gemini/config/plugins/antigravity-codex-monitor/mcp_config.json` 中启动 `server.py` 的 MCP 服务的 `env` 里添加 `"ANTIGRAVITY_MONITOR_DSH_STORED_AUTH": "1"`（保留其余字段）并重载 Monitor MCP，密钥仍由 DSH 自行读取。
-- 在回复中可附上插件管理链接 `[antigravity-codex-monitor](customization://antigravity-codex-monitor)`。启用插件后默认主动派单规则即生效。需要自定义分工时，可复制 `examples/codex-delegation-rule.md` 到 `~/.gemini/config/rules/` 后编辑。
+- 在回复中可附上插件管理链接 `[antigravity-codex-monitor](customization://antigravity-codex-monitor)`。首次安装默认主动派单。想让反重力平时自己处理，可在「新对话默认配置 → 派单策略」选「仅点名派单」，保存后重新加载 Monitor，再新建对话。升级和覆盖重装会保留面板选择及插件目录内的 `rules/AGENTS.local.md`，已启用的个人派单规则优先。
 
 ## 卸载
 

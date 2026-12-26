@@ -41,6 +41,13 @@ def _job(conversation, dispatch_id, db=None, *, page=None):
             if row:
                 job = dict(row)
                 job.update(routing.interaction_snapshot(db, dispatch_id, job["attempt_id"], version))
+                # An event may sit in the outbox while the host is busy. Never
+                # present the grant expiry as a confirmed reply deadline.
+                for question in job["pending_questions"]:
+                    if question.get("answer_until"):
+                        import dsh_approvals
+                        if dsh_approvals.awaiting_delivery(db, question["question_id"]):
+                            question["answer_grant_expires"] = question.pop("answer_until")
                 if job["status"] == "failed" and job["journal"] and not job["error_detail"]:
                     note = db.execute("""SELECT substr(json_extract(event,'$.text'),1,600) FROM job_events
                         WHERE job_id=? AND json_extract(event,'$.kind')='commentary'

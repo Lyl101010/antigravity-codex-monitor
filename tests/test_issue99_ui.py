@@ -182,7 +182,8 @@ async function run(){
     frame.style.width=width+'px';frame.style.height=width===320?'365px':'590px';
     state.language=language; push(); await wait(90);
     await until(()=>doc().documentElement.lang===language&&q('#inspection-entry span')?.textContent===(language==='en'?'DSH controls':'DSH 管理'),'language');
-    pending=[{qid:'q',attempt:'try',sid:'session-x',deadline:Date.now()+60000,action:'report'}];
+    pending=[{qid:'q',attempt:'try',sid:'session-x',deadline:Date.now()+60000,action:'report'},
+      {qid:'ordinary',attempt:'try',sid:'session-x',ordinary:true,queued:true,deadline:Date.now()+3600000,action:''}];
     await hit('#more-btn');
     check(!q('#approval-entry') && q('#more-menu button:first-child').id==='menu-check-update','menu structure');
     await hit('#inspection-entry');
@@ -191,6 +192,7 @@ async function run(){
     await hit('[data-operation=approvals]');
     await wait(80);check(q('#approval-form'),'opening '+language+' '+width+' '+writes.length+' '+q('#inspection-dialog').outerHTML.slice(0,350));
     check(q(button('grant')).disabled,'opt in required');
+    check(q('#inspection-dialog').textContent.includes(language==='en'?'Queued. Grant expires':'等待送达，授权到期时间'),'busy chat');
     await hit(button('take'));
     await until(()=>!q(button('take')),'take over');
     check(writes.at(-1).qid==='q'&&writes.at(-1).attempt==='try','identity');
@@ -204,6 +206,7 @@ async function run(){
     await hit('#approval-sid-picker-options [data-value=session-x]');
     check(!q('#approval-answer_question').checked,'ordinary answers off by default');
     await hit('#approval-answer_question');
+    check(q('#approval-answers').textContent.includes(language==='en'?'60 seconds after delivery':'送达后 60 秒'),'delivery window');
     check(!q('#approval-answers').hidden && q('#approval-types').hidden && q('#approval-size').disabled &&
       !q('#approval-ceiling-picker').getClientRects().length,'answer scope without file settings');
     check(q(button('grant')).textContent===(language==='en'?'Confirm answer delegation':'确认代答授权'),'no folder');

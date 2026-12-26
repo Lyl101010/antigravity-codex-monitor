@@ -1239,6 +1239,139 @@ def finish_preparation(db, job, plan, created):
                (registered["generation"] if registered else None, job["id"], job["attempt_id"]))
 
 
+def retired_candidates(db, group):
+    """Only independent worktrees belonging to the history being confirmed."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='workspace_registry'").fetchone():
+        return []
+    return sorted({tuple(row) for did in group for row in db.execute("""
+        SELECT w.root,w.generation FROM workspace_runs r JOIN workspace_registry w
+        ON w.root=r.root AND w.generation=r.generation
+        WHERE r.dispatch=? AND r.ready=1 AND w.kind='independent'""", (did,))})
+
+
+def _workspace_referenced(db, root):
+    if any(paths_overlap(root, row['path']) for row in routing.active_leases(db, 'workspace', '')):
+        return True
+    # Includes pending launches, reads and resumable sessions in subdirectories.
+    return any(workspace_path(path).is_relative_to(root) for row in db.execute("""
+        SELECT j.cwd,j.workspace_source,j.workspace_checkout,r.root,json_extract(j.trace,'$.workdir')
+        FROM jobs j LEFT JOIN workspace_runs r ON r.dispatch=j.id""") for path in row if path)
+
+
+def _codex_states(home):
+    # Unlike glob(), iterdir() propagates a failed directory read to the caller.
+    states = {}
+    history = False
+    for path in home.iterdir():
+        if path.name in ('sessions', 'archived_sessions'):
+            history = True
+        if path.match("state_*.sqlite"):
+            if not path.is_file() or physical_path(path) != path:
+                raise ValueError("Cannot verify the Codex session index.")
+            info = path.stat()
+            states[path] = (info.st_dev, info.st_ino)
+    # A DSH-only profile can have no Codex storage. Native history without
+    # an index, however, cannot establish that a worktree is unused.
+    if history and not states:
+        raise ValueError("Missing Codex session index.")
+    return states
+
+
+def _codex_removal_guard(root, stack):
+    """Return a final recheck only when no native Codex thread uses this tree."""
+    home = routing.database().parent
+    states = _codex_states(home)
+    versions = []
+    for path in states:
+        db = stack.enter_context(closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.2)))
+        versions.append((db, db.execute("PRAGMA data_version").fetchone()[0]))
+        # Archived threads can be resumed. Check both literal paths and aliases.
+        for (cwd,) in db.execute("SELECT DISTINCT cwd FROM threads"):
+            if not isinstance(cwd, str):
+                return None
+            directory = workspace_path(cwd)
+            if (not directory.is_absolute() or directory.is_relative_to(root)
+                    or physical_path(directory).is_relative_to(root)):
+                return None
+
+    def unchanged():
+        # Compare on the same read-only connections after Git inspection. Do
+        # not block Codex writers, or trust a newly created/replaced index.
+        return states == _codex_states(home) and all(
+            db.execute("PRAGMA data_version").fetchone()[0] == version for db, version in versions)
+    return unchanged
+
+
+def _checkout_matches_base(root, base):
+    # A clean status alone does not protect detached commits.
+    if (not base or git(root,'symbolic-ref','-q','HEAD',check=False).returncode != 1
+            or git(root,'rev-parse','--verify','HEAD').stdout.strip() != base
+            or any(oid != base for oid in git(root,'reflog','show','--format=%H','HEAD').stdout.splitlines())):
+        return False
+    # Also preserve submodules, sparse entries and assume-unchanged files.
+    entries = git(root,'ls-files','-v','--stage','-z').stdout.split(b'\0')
+    return all(not entry or entry.startswith(b'H 100') for entry in entries)
+
+
+def _checkout_has_files_to_keep(root):
+    # git worktree remove alone would silently discard ignored files.
+    return bool(git(root, '--no-optional-locks', '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1',
+                    '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none', '-z').stdout)
+
+
+def retire_independent(candidates, retiring):
+    """Best effort after the history commit. Never force, prune, or delete by prefix."""
+    import dsh_automation
+    import dsh_history
+    removed = 0
+    for name, generation in candidates:
+        try:
+            root = Path(name)
+            if (root.parent not in (scratch_root()/'worktrees',external_root()/'worktrees')
+                    or not re.fullmatch('[0-9a-f]{24}',root.name)):
+                continue
+            with routing.connection() as db:
+                row = db.execute("""SELECT * FROM workspace_registry WHERE root=? AND generation=?
+                    AND kind='independent'""",(name,generation)).fetchone()
+                if not row or _workspace_referenced(db,root):
+                    continue
+                source = Path(row['source'])
+                if _registered(db,root,row['owner'],source) != row:
+                    continue
+            path = root.parent/'worktrees.sqlite'
+            if not path.is_file() or physical_path(path)!=path:
+                continue
+            with ExitStack() as stack:
+                codex_unchanged = _codex_removal_guard(root, stack)
+                if codex_unchanged is None:
+                    continue
+                dsh_unchanged = dsh_history.native_removal_guard(root)
+                if dsh_unchanged is None:
+                    continue
+                lock = stack.enter_context(closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=.25)))
+                lock.execute('BEGIN IMMEDIATE')
+                bases = lock.execute("SELECT DISTINCT base FROM coverage WHERE target=?",(name,)).fetchall()
+                if len(bases) != 1 or not bases[0][0] or not _checkout_matches_base(root, bases[0][0].encode('ascii')):
+                    continue
+                # Use the same lock order as workspace migration. Verify the
+                # registration and remaining users again after the slow scans.
+                with routing.connection(True,timeout=.25) as db, dsh_automation.ledger(reserve=True) as plans:
+                    if (_workspace_referenced(db, root) or dsh_automation.workspace_in_use(plans, root, retiring)
+                            or _registered(db, root, row['owner'], source) != row
+                            or _checkout_has_files_to_keep(root) or not dsh_unchanged() or not codex_unchanged()):
+                        continue
+                    git(source,'worktree','remove',root)
+                    db.execute("DELETE FROM workspace_registry WHERE root=? AND generation=?",(name,generation))
+                    for table in ('coverage','submodule_scopes','submodule_layouts'):
+                        lock.execute(f"DELETE FROM {table} WHERE target=?",(name,))
+                    lock.commit()
+                    removed += 1
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
+            # A locked checkout, uncertain identity or missing proof is retained.
+            continue
+    return removed
+
+
 def deletion_workspace(db, job, path):
     """Return only a live, singly-owned, Monitor-created checkout for the given attempt."""
     if not db or not db.execute("SELECT 1 FROM sqlite_master WHERE name='workspace_runs'").fetchone():

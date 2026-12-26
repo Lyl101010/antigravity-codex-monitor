@@ -30,6 +30,7 @@ class QuestionBridge:
         self.dir = Path(directory)
         self.job = job
         self.forms = {}
+        self.timed_questions = {}
         self.pending = {}
         self.seen = set()
         self.question_texts = set()
@@ -37,6 +38,21 @@ class QuestionBridge:
         self.reports = {}
         self.prepared = {}
         self.file_changes = []
+
+    def keep_waiting(self, qid, attempt):
+        """Renew only the native form's idle timer, never the user's grant."""
+        if qid not in self.timed_questions or time.monotonic() < self.timed_questions[qid]:
+            return
+        import dsh_answers
+        with routing.connection() as db:
+            row = db.execute("""SELECT * FROM dsh_decisions WHERE qid=? AND dispatch=?
+                AND attempt=? AND native='ordinary' AND nonce IS NOT NULL""",
+                (qid,self.job['id'],attempt)).fetchone() if dsh_answers.available(db) else None
+            if not row or not dsh_answers.current(db,row):
+                self.timed_questions.pop(qid)
+                return
+        (self.dir / f'waiting-{qid}').touch()
+        self.timed_questions[qid] = time.monotonic() + 30
 
     def file_checks(self, attempt, session):
         """Use the private attempt directory shared with the native tool hook."""
@@ -124,6 +140,8 @@ class QuestionBridge:
                 routing.record_question(self.job["conversation"], self.job["id"], qid, attempt_id=attempt,
                     kind="approval" if req.get("approval") is True else "user_input", source="dsh_question", source_event_key="dsh:" + qid,
                     reply_route="dsh_bridge", native_session_id=session, is_blocking=True, payload=req)
+                if req.get("timed") and not req.get("approval"):
+                    self.timed_questions[qid] = 0
             self.forms[qid] = req["questions"]
             self.question_texts.update(str(q.get("question") or q.get("title") or "").strip() for q in req["questions"])
             self.seen.add(qid)
@@ -141,6 +159,7 @@ class QuestionBridge:
             if not req_exists:
                 routing.resolve_native_question(self.job["id"], attempt, qid, localize("DSH 已撤回提问"))
                 self.pending.pop(qid, None)
+                self.timed_questions.pop(qid, None)
                 del self.forms[qid]
                 continue
             if qid in self.pending or exiting:
@@ -149,7 +168,9 @@ class QuestionBridge:
                 dsh_approvals.consider(qid)
             reply = routing.claim_pending_reply(self.job["id"], attempt, qid)
             if not reply:
+                self.keep_waiting(qid, attempt)
                 continue
+            self.timed_questions.pop(qid, None)
             form = self.forms[qid]
             values = answer_values(form, reply["answers"])
             answers = []

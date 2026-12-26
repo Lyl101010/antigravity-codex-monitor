@@ -115,7 +115,7 @@ def _check_cutover(folder):
 
 
 @contextmanager
-def ledger(write=False):
+def ledger(write=False, *, reserve=False):
     folder = root()
     path = folder / 'automation.sqlite'
     if not write and not path.exists():
@@ -130,7 +130,7 @@ def ledger(write=False):
             os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         except FileExistsError:
             pass
-    db = sqlite3.connect(path, timeout=4)
+    db = sqlite3.connect(path, timeout=.25 if reserve else 4)
     db.row_factory = sqlite3.Row
     try:
         if write:
@@ -146,7 +146,8 @@ def ledger(write=False):
             yield None
             return
         else:
-            db.execute('BEGIN')
+            # Keep new schedules from binding a checkout during its final removal.
+            db.execute('BEGIN IMMEDIATE' if reserve else 'BEGIN')
         meta = dict(db.execute('SELECT * FROM metadata'))
         if meta.get('instance') != profile() or Path(meta.get('home','')) != folder.parent:
             if write:
@@ -159,6 +160,27 @@ def ledger(write=False):
         db.commit()
     finally:
         db.close()
+
+
+def workspace_in_use(db, directory, retiring):
+    """DSH plans can survive deletion of their originating dispatch history."""
+    if db is None:
+        return (root()/'automation.sqlite').exists()
+    if db.execute("SELECT 1 FROM metadata WHERE key='rollback'").fetchone():
+        return True
+    def inside(path):
+        return bool(path and Path(path).resolve().is_relative_to(directory))
+    for sid, cwd in db.execute("SELECT sid,json_extract(cwd,'$.dir') FROM sessions"):
+        if sid not in retiring and inside(cwd):
+            return True
+    for sid in retiring:
+        if (db.execute("SELECT 1 FROM plans WHERE sid=? AND status NOT IN ('deleted','ended')",(sid,)).fetchone()
+                or db.execute("SELECT 1 FROM creations WHERE sid=? AND task IS NULL",(sid,)).fetchone()
+                or db.execute("SELECT 1 FROM runs WHERE sid=? AND ended IS NULL",(sid,)).fetchone()):
+            return True
+    return any(inside(row[0]) for row in db.execute("""SELECT json_extract(m.value,'$.create.cwd')
+        FROM plans p JOIN metadata m ON m.key='schedule-target/'||p.id
+        WHERE p.status NOT IN ('deleted','ended')"""))
 
 
 def policy(db, owner, sid=''):

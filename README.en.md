@@ -79,7 +79,7 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
 - **Codex & DSH in One Panel**<br>
   If only one executor is available, the first task starts immediately. With both installed, choose once per chat or set a default. With a fixed default, you can ask the main chat to switch to Codex or DSH before the first task. New tasks in that chat keep using your choice until you switch again. Write tasks use full access by default, with optional workspace-only sandboxing. Reviews keep read-only access.
 - **New chat defaults**<br>
-  Select the sliders in the wide header or **⋯ → New chat defaults** in a narrow pane. Set the executor, Git workspace, Codex speed, models, reasoning effort and DSH subagent permission. Each chat keeps its own settings from the first dispatch or settings edit, even when you change the defaults later.
+  Select the sliders in the wide header or **⋯ → New chat defaults** in a narrow pane. Set the dispatch policy, default executor, Git workspace, Codex speed, models, reasoning effort and DSH subagent permission. Each chat keeps its own settings from the first dispatch or settings edit, even when you change the defaults later.
 - **Workspace for this chat**<br>
   Select the folder button on the main panel or **⋯ → Workspace** in a narrow pane. Choosing Auto, In-place or Worktree immediately saves the mode for new Git tasks in this chat. Running and resumed tasks keep their original directory.
 - **Mid-Turn Steer, In-Card Question Replies & Multi-Turn Recovery**<br>
@@ -94,8 +94,8 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
   Installing or upgrading in the standard Antigravity App plugin directory automatically enables Monitor's **Followup Sidecar**: completions, errors, stops, and pending questions arrive back in the originating chat once idle—even if you switch chats or close the panel—with **zero model polling and no 20-check cap** while waiting ([Sidecar docs](https://antigravity.google/docs/sidecars/#user-configuration-configjson)). Automatically falls back to host timer follow-up (up to 20 checks) when the sidecar is unavailable.
 
   Windows users with non-ASCII profile paths can keep their current code page. Notifications prefer the executable supplied by `ANTIGRAVITY_AGENTAPI_EXE` and can also resolve the native executable from a standard UTF-8 batch wrapper. For pending receipts, check the event ID, exit code and diagnostic excerpt in `sidecar.log`.
-- **Built-In Proactive Delegation Rules**<br>
-  Enabling the plugin automatically loads collaboration rules in new chats: Antigravity focuses on architecture, independent verification, and concise summaries while **proactively dispatching** coding, refactoring, scripts, tests, charts, and read-only reviews to Codex or DSH—handling 1–3 line micro-edits directly and strictly honoring requests to edit directly, plan only, or pause.
+- **Choose when to dispatch**<br>
+  With **Proactive** (the default), Antigravity delegates coding, tests, charts and reviews to Codex or DSH. To have Antigravity handle routine work itself, select **New chat defaults → Dispatch policy → On demand**. Save, reload Monitor and start a new chat. Both modes honor requests to edit directly, plan only or pause.
 
 ### 3. Safe Concurrency & Effortless Maintenance
 
@@ -103,6 +103,8 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
   - **Worktree** remains the default after installing or upgrading. A new worktree carries over uncommitted changes, deletions, new files and initialized submodules in the selected scope. Repositories without a first commit require Git 2.42 or later.
   - **In-place** writes directly in your project. New tasks in the same chat inherit this setting. Monitor warns you about active writers and lets the tasks run in parallel. You can resume a finished in-place writer in its original directory while other sessions are still working. Assign separate files to each task. Check the active writers and physical paths in workspace details. Monitor does not merge concurrent changes to one file.
   - **Auto** writes in place when idle and uses a separate worktree when busy. Both executors can override the chat setting for a new write. Switching a fixed worktree choice to in-place requires confirmation. During an in-place write, new worktrees start from committed files. Wait if you need local edits.
+  - When you permanently delete the last linked conversation, Monitor tries to remove the extra worktree created for a parallel dispatch. It keeps fixed worktrees, those still used by tasks or schedules, and those with edits, new files (including Git-ignored files) or local commits.
+  - Before cleanup, Monitor checks Codex threads (including archived threads) and native DSH sessions in the current profiles, including sessions started outside Monitor. It keeps the worktree if a session references it or a subdirectory, if the history cannot be verified, or if the check times out or detects a change.
   - Under **New worktrees**, select **Use external location** to change where new tasks run. Select **Copy and use for new tasks** to include edits from an existing checkout. Existing sessions, continuations and schedules keep their original paths.
   - If copying stops before registration, the unfinished copy stays in place and new tasks cannot use it. **Retry copy** copies the latest source checkout into a new folder. Review any edits you made in the unfinished copy separately.
 
@@ -136,7 +138,11 @@ The panel shows chat titles with short IDs. Hover for full IDs. If a scheduled t
 
 ### Personal dispatch rules
 
-Create `rules/AGENTS.local.md` in the installed plugin. Personal preferences take priority over default dispatch advice. Upgrades and reinstalls preserve the file. Reload the plugin and check a new chat.
+In **On demand** mode, Antigravity handles “Write a script” itself and sends “Ask DSH to write a script” to DSH. The default executor only determines who handles a dispatch. Changing the policy leaves running tasks alone.
+
+Monitor saves **On demand** as `rules/monitor-on-demand.md` in the installed plugin. Switching back to **Proactive** removes only the rule the panel created. If you edited that file, the panel asks you to check it and leaves it intact.
+
+For finer control, create `rules/AGENTS.local.md` in the installed plugin. Your current instructions take priority, followed by active personal rules and then the panel preference. The switch leaves personal rules untouched. Upgrades and reinstalls preserve both files. Reload Monitor and start a new chat after changes.
 
 ```markdown
 ---
@@ -353,11 +359,17 @@ Request `notify_mode="session"` and choose this turn, session, chat or all bound
 
 Goal checkpoints are silent. Set `report_minutes` to 0 to disable them. Open **Goal checkpoints** to inspect changes by interval. Questions, approvals and final results are handled separately. Specify reporting conditions and approve proactive notices if needed. A single Goal grant covers automatic rounds of that execution. Additional timer polling consumes model turns.
 
-Use `notify_commander({"message":"Training finished"})` to wake the owner. Use `delivery="record"` for local notes and `dedupe_key` to group repeats. Messages over 4,000 characters include a full attachment. To address one message to another chat, enable project messaging and pass the full chat ID as `target`. Recipients may mute delivery. On an explicit user request, App chats can call `notify_conversation(target, message)` directly. Messages leave ownership, schedules and approvals unchanged. Never reply automatically. Queued notices wait for idle and are checked again before delivery.
+Use `notify_commander({"message":"Training finished"})` to wake the owner. Use `delivery="record"` for local notes and `dedupe_key` to group repeats. Messages over 4,000 characters include a full attachment.
+
+Enable messaging under **DSH controls → Schedules → Project messages** and look up the full chat ID there. A DSH session with notification permission can set `target` for one message. App chats can use `notify_conversation(target, message)` directly. Recipients can mute delivery. Messages wait until the recipient is idle and permissions are checked again before delivery. Ownership, schedules and approvals stay with the original chat.
+
+In the reporting chat, you can specify the task, recipient and reporting conditions in advance. For example, “After each review, send Carbon the verdict on that proposal. Notify Carbon separately if you need my decision to proceed.” The chat can send those updates without asking you each time. An incoming message grants no permissions. Without new progress, results or blockers, the chat should stay silent.
+
+When replying to the sender, set `related` to the original item's `id` in `notices`. Two reviews in one batch can both receive “Approved” without losing either reply. Repeated replies to the same item are still grouped by text or `dedupe_key`. Omit `related` for a new message.
 
 Describe schedules in natural language with the timezone and stop conditions. Correct definite input errors using the returned reason. Check uncertain results under Sessions and schedules before retrying. Desktop and the resident SDK use separate stores. The surviving host can resume `this_session` after the owner exits. Independent targets stay on the creating host. Use `new_once` to reuse one new session and `new` for a fresh session each time. Silent scheduled turns remain visible in the original dispatch. Reload Monitor, the event sidecar and the desktop bridge after upgrading. Confirm conversion of legacy checks only after the old host stops them. The SDK requires DSH authentication, native schedules and Node SQLite.
 
-For unattended work, open **⋯ → DSH controls → Approvals**, select **Answer ordinary DSH questions**, choose the scope, limit and expiry, then confirm. This option is off by default. Agree on decision criteria with Antigravity in the original chat. In event mode it can answer forms and choices detected at the end of a turn. You can answer first or take over. Questions return to you after 60 seconds without a reply, when delegation expires or in timer mode. Each reply counts once toward the limit shared with any selected file actions. Delegating questions alone requires no folder and grants no file, command or network access.
+For unattended work, open **⋯ → DSH controls → Approvals**, select **Answer ordinary DSH questions**, choose the scope, limit and expiry, then confirm. This option is off by default. Agree on decision criteria with Antigravity in the original chat. In event mode it can answer forms and choices detected at the end of a turn. You can answer first or take over. Questions wait while the chat is busy. The 60-second reply window starts when Antigravity confirms delivery. Unanswered questions return to you when the window closes, delegation expires or you switch to timer mode. Each reply counts once toward the limit shared with any selected file actions. Delegating questions alone requires no folder and grants no file, command or network access.
 
 Ordinary and Goal write tasks default to human review. Resume a read-only task with explicit `mode="write"` after authorization. In **⋯ → DSH controls → Approvals**, choose scope and grant reports, creation, edits, replacement or single-file deletion individually. Edit or renew grants with a duration or local end time. The earlier limit applies. Uses and bytes may each be unlimited. Zero remaining uses means exhausted.
 

@@ -8,6 +8,8 @@ import dsh_approvals as grants
 import event_followup
 import routing
 
+ANSWER_WINDOW_MS = 60_000
+
 
 def ordinary(q):
     return q['executor']=='dsh' and (
@@ -71,8 +73,10 @@ def offer(db, job, q):
     grant = grants.match(db,row)
     if not grant:
         return
+    # An idle chat may be minutes away. Until the host confirms delivery,
+    # the grant itself is the only time limit on a pending delegation.
     row.update(grant_id=grant['id'],grant_revision=grant['revision'],expires=grant['expires'],
-               deadline=min(grant['expires'],now+60000))
+               deadline=grant['expires'])
     if not current(db,row):
         return
     if db.execute("""INSERT OR IGNORE INTO dsh_decisions(qid,dispatch,attempt,sid,owner,profile,cwd,action,
@@ -80,6 +84,21 @@ def offer(db, job, q):
              VALUES(:qid,:dispatch,:attempt,:sid,:owner,:profile,:cwd,:action,:native,:asked,:nonce,
                     :grant_id,:grant_revision,:expires,:deadline)""",row).rowcount:
         grants.audit(db,row,"question",job['id'])
+
+
+def delivered(db, event_id):
+    """Start the reply window in the same transaction as the first host receipt."""
+    if not available(db):
+        return
+    updated = db.execute("""UPDATE dsh_decisions SET deadline=min(deadline,expires,?)
+        WHERE native='ordinary' AND event_id=? AND nonce IS NOT NULL AND choice IS NULL
+        AND EXISTS (SELECT 1 FROM event_outbox o WHERE o.id=dsh_decisions.event_id
+                    AND o.dispatch=dsh_decisions.dispatch AND o.prompt=dsh_decisions.prompt)""",
+        (routing.now_ms() + ANSWER_WINDOW_MS, event_id))
+    if updated.rowcount:
+        return db.execute("""SELECT owner,dispatch,attempt,qid,deadline FROM dsh_decisions
+            WHERE native='ordinary' AND event_id=? AND nonce IS NOT NULL AND choice IS NULL""",
+            (event_id,)).fetchone()
 
 
 def expire(db):

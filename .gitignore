@@ -17,3 +17,4 @@ plugin/mcp_config.json
 .github/native-ci/node_modules/
 
 /plugin/rules/AGENTS.local.md
+/plugin/rules/monitor-on-demand.md

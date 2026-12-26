@@ -580,14 +580,6 @@ export async function runNative(ctx, r, send, signal) {
     await prepareDirectory();
     stops.push(watchChanges(ctx, agent, send));
     if (r.private && r.attempt) stops.push(watchSteer(ctx, r.private, r.attempt, agent, r.request));
-    const ask = async (req, questions, approval = false) => {
-      const stop = AbortSignal.any([
-        signal,
-        ...(req.signal ? [req.signal] : []),
-        AbortSignal.timeout(300000),
-      ]);
-      return bridgeQuestion(r.private, r.attempt, { agent, questions, signal: stop }, approval);
-    };
     if (r.private && r.attempt) stops.push(listenApprovals(ctx, agent, {
       dir:r.private, attempt:r.attempt, signal, cwd:expected.dir, readonly:permission === 'read-only',
       current:() => own && !ended,
@@ -597,7 +589,10 @@ export async function runNative(ctx, r, send, signal) {
         'user-questions/request',
         (req, next) =>
           req.agent === agent && own && !ended && r.attempt && !req.questions.some((q) => q.intent)
-            ? ask(req, req.questions)
+            ? bridgeQuestion(r.private, r.attempt, {
+                agent, questions:req.questions, signal:req.signal ? AbortSignal.any([signal,req.signal]) : signal,
+                manualTimeoutMs:300000,
+              })
             : next(),
         { prepend: true },
       ),

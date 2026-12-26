@@ -171,6 +171,43 @@ class DefaultsAndInPlaceTests(unittest.TestCase):
         routing.choose("manual", "codex", "wait")
         self.assertEqual(self.plan("wait").directory, checkout)
 
+    def test_panel_policy_is_independent_of_executor_and_respects_custom_files(self):
+        import server
+        plugin = self.root / 'installed'
+        (plugin / 'rules').mkdir(parents=True)
+        (plugin / 'rules/AGENTS.md').write_text('default')
+        policy = plugin / routing.install_recovery.ON_DEMAND
+        personal = plugin / routing.install_recovery.PERSONAL
+        with (patch.object(routing, 'ROOT', plugin), patch.object(server.model_catalog, 'configured_fast', return_value=False),
+              patch.dict(os.environ, HOME=str(self.root), USERPROFILE=str(self.root), DSH_HOME=str(self.root/'dsh'))):
+            saved = server.save_global_defaults(default_executor='codex', dispatch_policy='on-demand')
+            self.assertFalse(saved.isError)
+            config = saved.structuredContent['global_defaults']
+            self.assertEqual((config['dispatch_policy'], config['default_executor']), ('on-demand','codex'))
+            self.assertFalse(config['has_personal_rule'] or personal.exists())
+            personal.write_bytes(b'handwritten private text')
+            result = server.save_global_defaults(conversation_id='room',dispatch_policy='proactive')
+            self.assertFalse(result.isError)
+            self.assertTrue(result.structuredContent['global_defaults']['has_personal_rule'])
+            self.assertEqual(result.structuredContent['global_defaults']['dispatch_policy'], 'proactive')
+            self.assertNotIn('handwritten private text', str(result.structuredContent))
+            self.assertFalse(policy.exists())
+            self.assertEqual(personal.read_bytes(), b'handwritten private text')
+            with patch.object(routing.install_recovery, '_write', side_effect=PermissionError('locked')):
+                with self.assertRaises(PermissionError):
+                    routing.save_global_defaults(default_executor='dsh',dispatch_policy='on-demand')
+            self.assertEqual(routing.context_state('')['global_defaults']['default_executor'],'codex')
+            self.assertFalse(policy.exists())
+            with self.assertRaises(ValueError):
+                routing.save_global_defaults(dispatch_policy='invalid')
+            policy.write_bytes(b'user modified this file')
+            self.assertEqual(routing.dispatch_policy(),'unavailable')
+            for choice in routing.DISPATCH_POLICIES:
+                with self.assertRaises(ValueError):
+                    routing.save_global_defaults(dispatch_policy=choice)
+            self.assertEqual(policy.read_bytes(),b'user modified this file')
+            self.assertEqual(personal.read_bytes(),b'handwritten private text')
+
     def test_transport_upgrades_and_freezes_for_each_launch(self):
         os.environ.pop(routing.TRANSPORT_ENV, None)
         def current():

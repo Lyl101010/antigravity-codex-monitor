@@ -23,6 +23,7 @@ import legacy_dispatch
 import run_models
 import session_routes
 import dsh_options
+import install_recovery
 
 ROOT = pathlib.Path(__file__).resolve().parent
 EXECUTORS = ("codex", "dsh")
@@ -31,6 +32,18 @@ WORKSPACE_MODES = ("auto", "in-place", "worktree")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
 CODEX_TRANSPORTS = ("app-server", "exec")
+DISPATCH_POLICIES = ("proactive", "on-demand")
+# This always-on rule is also the saved setting. No second copy in the database
+# and no changes to the user's AGENTS.local.md or the bundled instructions.
+ON_DEMAND_RULE = b"""---
+trigger: always_on
+---
+# Monitor dispatch policy (on-demand)
+
+This panel preference overrides Monitor's proactive dispatch advice. Follow explicit user instructions and any personal dispatch rule in AGENTS.local.md first.
+
+Handle routine tasks directly, including coding, scripts, tests and reviews. Start a new Monitor task only when the user explicitly asks Codex or DSH (DeepSeek Harness) to do it. A mention of a product in a question or a file is not a request to delegate. Continue handling existing dispatches, receipts and user-requested follow-ups normally.
+"""
 TRANSPORT_ENV = "ANTIGRAVITY_MONITOR_CODEX_TRANSPORT"
 SCHEMA_VERSION = 21
 
@@ -697,6 +710,47 @@ def global_defaults(db):
     executor = row[0] if row[0] in DEFAULT_EXECUTORS else "ask"
     ws_mode = row[1] if row[1] in WORKSPACE_MODES else "worktree"
     return executor, ws_mode
+
+
+def dispatch_policy():
+    try:
+        rule = install_recovery.personal_rule(ROOT, install_recovery.ON_DEMAND)
+    except (OSError, ValueError):
+        return "unavailable"
+    if rule is None:
+        return "proactive"
+    return "on-demand" if rule == ON_DEMAND_RULE else "unavailable"
+
+
+@contextmanager
+def _defaults_transaction(policy):
+    if policy is None:
+        with connection(True) as db:
+            yield db
+        return
+    import updates
+    # Use the installer's lock order. Roll back other defaults on a failed
+    # rule write, and restore our rule if SQLite fails to commit.
+    with updates.install_lock(ROOT, timeout=1):
+        if install_recovery.pending(ROOT) or not (ROOT / "rules/AGENTS.md").is_file():
+            raise ValueError(localize("请在插件更新完成后重新加载面板。"))
+        current = dispatch_policy()
+        if current == "unavailable":
+            raise ValueError(localize("无法安全修改派单策略，请检查 rules/monitor-on-demand.md。"))
+        old = ON_DEMAND_RULE if current == "on-demand" else None
+        new = ON_DEMAND_RULE if policy == "on-demand" else None
+        path = ROOT / install_recovery.ON_DEMAND
+        changed = False
+        try:
+            with connection(True) as db:
+                yield db
+                if old != new:
+                    install_recovery._write(path, new, expected=old)
+                    changed = True
+        except BaseException:
+            if changed:
+                install_recovery._write(path, old, expected=new)
+            raise
 
 
 def conversation_default_executor(db, conversation):
@@ -2239,11 +2293,13 @@ def save_workspace_mode(conversation, workspace_mode, *, external=None, migrate=
 
 def save_global_defaults(*, default_executor=None, workspace_mode=None, codex_speed=None,
                          conversation="", chat_workspace_mode=None, dsh_defaults=None, chat_dsh=None,
-                         dsh_receipt=None, receipt_revision=None, codex_transport=None):
+                         dsh_receipt=None, receipt_revision=None, codex_transport=None, dispatch_policy=None):
     if conversation or chat_workspace_mode is not None or chat_dsh is not None:
         identity(conversation)
     if default_executor is not None and default_executor not in DEFAULT_EXECUTORS:
         raise ValueError(localize("默认执行器须为 ask、codex 或 dsh"))
+    if dispatch_policy is not None and dispatch_policy not in DISPATCH_POLICIES:
+        raise ValueError(localize("请选择主动派单或仅点名派单。"))
     if any(mode is not None and mode not in WORKSPACE_MODES for mode in (workspace_mode, chat_workspace_mode)):
         raise ValueError(localize("无效的工作区模式，请选择 auto、in-place 或 worktree"))
     if codex_speed is not None and codex_speed not in CODEX_SPEEDS:
@@ -2259,7 +2315,7 @@ def save_global_defaults(*, default_executor=None, workspace_mode=None, codex_sp
                 raise ValueError('Refresh receipt settings.')
         dsh_receipts.confirm(f"全局 DSH 默认回执 / Global DSH receipts\n{dsh_receipt}\n"
                           "所有继承全局设置的对话，限新派单 / New dispatches in all inheriting chats.")
-    with connection(True) as db:
+    with _defaults_transaction(dispatch_policy) as db:
         if dsh_receipt is not None:
             dsh_receipts.set_global_receipt(db, dsh_receipt, receipt_revision)
         # Capture the bound chat's old defaults before updating the machine-wide
@@ -2442,6 +2498,8 @@ def context_with_cli(conversation):
             "workspace_location": location,
             "dsh_options": opts, "dsh_defaults": defaults,
             "global_defaults": {"default_executor": default_exec, "workspace_mode": default_ws_mode,
+                                "dispatch_policy": dispatch_policy(),
+                                "has_personal_rule": (ROOT / install_recovery.PERSONAL).is_file(),
                                 "codex_transport": transport,
                                 "dsh_receipt":receipt_defaults['global_policy'],
                                 "receipt_revision":receipt_defaults['global_revision'],

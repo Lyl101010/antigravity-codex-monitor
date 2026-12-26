@@ -4,6 +4,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from threading import Event
 from concurrent.futures import ThreadPoolExecutor
@@ -11,9 +12,13 @@ import unittest
 from unittest.mock import patch
 
 import test_defaults_and_inplace as fixtures
+import conversation_delete
 import dispatch_worker
 import dispatch_workspace as ws
+import dsh_automation
+import dsh_history
 import routing
+import run_models
 
 
 class ParallelWrites(unittest.TestCase):
@@ -194,6 +199,235 @@ class ParallelWrites(unittest.TestCase):
         with routing.connection(True) as db:
             ws.finish_preparation(db, job, plan, created)
         return path
+
+    def completed_checkouts(self, *extra):
+        paths = {}
+        for did in ('fixed', *extra):
+            self.send(did, 'dsh', 'worktree')
+            paths[did] = self.activate(did)
+            self.assertTrue(paths[did].is_relative_to(self.root))
+            self.assertEqual(bool(self.plan(did).parallel_source), did != 'fixed')
+        for did, path in paths.items():
+            sid = 'session-' + did
+            trace = json.loads(self.job(did)['trace'])
+            trace.update(workdir=str(path), session_id=sid, workspace_kind='worktree', prompt_received=True)
+            dispatch_worker.save(self.job(did), trace, 'completed', native_session=sid)
+        return paths
+
+    def delete_checkout_history(self, did, change=None):
+        args = dict(dispatch_id=did, session_id='session-' + did, conversation_id='room')
+        plan = conversation_delete.deletion(**args)
+        self.assertEqual(plan['independent_worktrees'], int(did != 'fixed'))
+        self.assertTrue(self.plan(did).directory.is_dir())
+        with patch.object(conversation_delete, 'delete_dsh', side_effect=change):
+            return conversation_delete.deletion(**args, confirmation=plan['confirmation'])['removed_worktrees']
+
+    def test_confirmed_history_removes_only_clean_independent_checkout(self):
+        paths = self.completed_checkouts('parallel')
+        root = paths['parallel']
+        with self.assertRaisesRegex(RuntimeError, 'busy'):
+            self.delete_checkout_history('parallel', RuntimeError('busy'))
+        self.assertTrue(root.is_dir())
+        self.assertEqual(self.delete_checkout_history('parallel'), 1)
+        self.assertFalse(root.exists())
+        self.assertEqual(ws.git(self.repo, 'worktree', 'list', '--porcelain').stdout.count(b'worktree '), 2)
+        with routing.connection() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM workspace_registry WHERE root=?", (str(root),)).fetchone())
+        self.assertEqual(self.delete_checkout_history('fixed'), 0)
+        self.assertTrue(paths['fixed'].is_dir())
+
+    def test_codex_continuation_keeps_one_tree_until_confirmed_group_deletion(self):
+        self.send('first', 'dsh', 'worktree')
+        self.send('parallel', 'codex', 'worktree')
+        root = self.activate('parallel')
+        self.assertTrue(root.is_relative_to(self.root))
+        self.stop('first')
+        sid = 'native-parallel'
+        def finish(did):
+            trace = json.loads(self.job(did)['trace'])
+            trace.update(workdir=str(root), session_id=sid, workspace_kind='worktree')
+            dispatch_worker.save(self.job(did), trace, 'completed', native_session=sid)
+        finish('parallel')
+        args = dict(dispatch_id='parallel', session_id=sid, conversation_id='room')
+        old = conversation_delete.deletion(**args)
+        routing.continue_dispatch('room', 'parallel', 'next', 'continue')
+        self.assertEqual(self.activate('next'), root)
+        finish('next')
+        with patch.object(conversation_delete, 'delete_codex') as delete:
+            with self.assertRaises(ValueError):
+                conversation_delete.deletion(**args, confirmation=old['confirmation'])
+            delete.assert_not_called()
+            plan = conversation_delete.deletion(**args)
+            self.assertEqual((plan['count'], plan['independent_worktrees']), (2, 1))
+            self.assertTrue(root.is_dir())
+            result = conversation_delete.deletion(**args, confirmation=plan['confirmation'])
+            delete.assert_called_once_with(sid)
+        self.assertEqual(result['removed_worktrees'], 1)
+        self.assertFalse(root.exists())
+
+    def test_keep_edits_ignored_files_and_local_commits_after_history_delete(self):
+        paths = self.completed_checkouts('edit', 'new', 'ignored', 'committed')
+        (paths['edit'] / 'hello.txt').write_text('still working')
+        (paths['new'] / 'notes.txt').write_text('notes')
+        (self.repo / '.git/info/exclude').write_text('results.log\n')
+        def new_results(*_):
+            (paths['ignored'] / 'results.log').write_text('results')
+        (paths['committed'] / 'hello.txt').write_text('finished')
+        ws.git(paths['committed'], 'commit', '-qam', 'local work')
+        for did in ('edit', 'new', 'ignored', 'committed'):
+            with self.subTest(did=did):
+                self.assertEqual(self.delete_checkout_history(did, new_results if did == 'ignored' else None), 0)
+                self.assertTrue(paths[did].is_dir())
+        self.assertEqual((paths['ignored'] / 'results.log').read_text(), 'results')
+
+    def test_retain_referenced_checkouts_and_reclaim_unused_external_checkout(self):
+        with patch('dsh_receipts.confirm'):
+            routing.save_workspace_mode('room', 'auto', external=True)
+        paths = self.completed_checkouts('used', 'scheduled', 'free')
+        self.assertTrue(paths['free'].is_relative_to(ws.external_root()))
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET cwd=? WHERE id='fixed'", (str(paths['used']),))
+        with dsh_automation.ledger(True) as db:
+            db.execute("INSERT INTO plans(id,sid,host,status) VALUES('schedule','session-scheduled','desktop','paused')")
+        for did in ('used', 'scheduled', 'free'):
+            with self.subTest(did=did):
+                self.assertEqual(self.delete_checkout_history(did), int(did == 'free'))
+                self.assertEqual(paths[did].is_dir(), did != 'free')
+
+    def test_independent_codex_threads_keep_their_directories_after_dsh_deletion(self):
+        paths = self.completed_checkouts('cli', 'archived', 'free')
+        home = routing.database().parent
+        self.assertTrue(home.is_relative_to(self.root))
+        nested = paths['archived'] / 'src'
+        nested.mkdir()
+        cwd = str(nested)
+        if os.name == 'nt':
+            cwd = '\\\\?\\' + cwd.upper()
+        # Another index has only unrelated native threads. It must not mask
+        # references in this one, or block cleanup just for sharing a prefix.
+        with closing(sqlite3.connect(home / 'state_5.sqlite')) as db, db:
+            db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY, cwd TEXT, archived INTEGER)")
+            db.execute("INSERT INTO threads VALUES('saved',?,1)", (cwd,))
+        with closing(sqlite3.connect(home / 'state_6.sqlite')) as db, db:
+            db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY, cwd TEXT)")
+            db.execute("INSERT INTO threads VALUES('other',?)", (str(paths['free']) + '-other',))
+
+        def start_cli(*_):
+            # Opened after the confirmation preview, before cleanup.
+            with closing(sqlite3.connect(home / 'state_5.sqlite')) as db, db:
+                db.execute("INSERT INTO threads VALUES('cli',?,0)", (str(paths['cli']),))
+
+        self.assertEqual(self.delete_checkout_history('cli', start_cli), 0)
+        job = dict(id='new', conversation='room', executor='codex', resume='cli')
+        self.assertEqual(ws.previous_directory(job, ws.scratch_root()), paths['cli'])
+        self.assertEqual(self.delete_checkout_history('archived'), 0)
+        self.assertTrue(nested.is_dir())
+        self.assertEqual(self.delete_checkout_history('free'), 1)
+        self.assertFalse(paths['free'].exists())
+
+    def test_uncertain_codex_history_never_removes_checkout(self):
+        paths = self.completed_checkouts('unindexed', 'unknown', 'locked')
+        home = routing.database().parent
+        (home / 'sessions').mkdir(exist_ok=True)
+        self.assertEqual(self.delete_checkout_history('unindexed'), 0)
+        with closing(sqlite3.connect(home / 'state_5.sqlite')) as db:
+            db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY)")
+            self.assertEqual(self.delete_checkout_history('unknown'), 0)
+            db.execute("ALTER TABLE threads ADD COLUMN cwd TEXT")
+            db.execute("BEGIN EXCLUSIVE")
+            self.assertEqual(self.delete_checkout_history('locked'), 0)
+        self.assertTrue(all(path.is_dir() for path in paths.values()))
+
+    def test_new_native_thread_during_final_git_check_cancels_removal(self):
+        root = self.completed_checkouts('parallel')['parallel']
+        state = routing.database().with_name('state_5.sqlite')
+        with closing(sqlite3.connect(state)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY, cwd TEXT)")
+        git = ws.git
+        def concurrent_start(repo, *args, **kwargs):
+            result = git(repo, *args, **kwargs)
+            if repo == root and 'status' in args:
+                with closing(sqlite3.connect(state, timeout=.1)) as db, db:
+                    db.execute("INSERT INTO threads VALUES('new-thread',?)", (str(root),))
+            return result
+        with patch.object(ws, 'git', side_effect=concurrent_start):
+            self.assertEqual(self.delete_checkout_history('parallel'), 0)
+        self.assertEqual(ws.legacy_codex_directory('new-thread'), str(root))
+        self.assertTrue((root / 'hello.txt').is_file())
+
+    def native_dsh_log(self, sid, cwd, *, compressed=False, moved=None):
+        folder = self.root / 'dsh' / 'sessions' / 'native-project' / sid
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / ('session.v4.jsonl.zstd' if compressed else 'session.v4.jsonl')
+        rows = [dict(type='session', version=4, id=sid, cwd=str(cwd)), dict(type='turn/start')]
+        if moved:
+            rows.append(dict(type='workspace-root/change', data=dict(cwd=str(moved))))
+        raw = b''.join(json.dumps(row).encode() + b'\n' for row in rows)
+        path.write_bytes(run_models.zstd.compress(raw) if compressed else raw)
+        return path
+
+    def test_unregistered_dsh_sessions_keep_original_and_changed_worktrees(self):
+        paths = self.completed_checkouts('native', 'moved', 'unused')
+        nested = paths['moved'] / 'src'
+        nested.mkdir()
+        log = self.native_dsh_log('session-independent', paths['native'], moved=nested)
+        original = log.read_bytes()
+        for did in ('native', 'moved', 'unused'):
+            with self.subTest(did=did):
+                self.assertEqual(self.delete_checkout_history(did), int(did == 'unused'))
+                self.assertEqual(paths[did].exists(), did != 'unused')
+        self.assertTrue(nested.is_dir())
+        self.assertEqual(log.read_bytes(), original)
+
+    @unittest.skipUnless(run_models.zstd, 'Zstandard unavailable')
+    def test_compressed_native_dsh_session_outside_automation_ledger(self):
+        root = self.completed_checkouts('parallel')['parallel']
+        log = self.native_dsh_log('session-separate', root, compressed=True)
+        self.assertIsNotNone(dsh_history.native_removal_guard(self.repo))
+        with patch.object(run_models, 'zstd', None):
+            self.assertIsNone(dsh_history.native_removal_guard(self.repo))
+        self.assertEqual(self.delete_checkout_history('parallel'), 0)
+        self.assertTrue(root.is_dir() and log.is_file())
+
+    def test_unknown_native_dsh_history_keeps_clean_worktree(self):
+        root = self.completed_checkouts('parallel')['parallel']
+        log = self.native_dsh_log('session-separate', self.repo)
+        header = log.read_bytes()
+        for data in (b'', b'{}\n', header + b'{"type":"workspace-root/change"}\n', header + b'{"type":'):
+            with self.subTest(size=len(data)):
+                log.write_bytes(data)
+                self.assertIsNone(dsh_history.native_removal_guard(root))
+        log.write_bytes(header)
+        with patch.object(dsh_history, '_native_logs', side_effect=PermissionError('locked')):
+            self.assertIsNone(dsh_history.native_removal_guard(root))
+        cache = self.root / 'dsh' / 'storages' / 'session_projcache' / 'sessions'
+        cache.mkdir(parents=True)
+        (cache / 'session-unindexed.json').write_text('{}')
+        self.assertIsNone(dsh_history.native_removal_guard(root))
+        self.assertEqual(self.delete_checkout_history('parallel'), 0)
+        self.assertTrue(root.is_dir())
+
+    def test_dsh_session_changes_during_git_check_cancel_cleanup(self):
+        paths = self.completed_checkouts('started', 'switched')
+        existing = self.native_dsh_log('session-existing', self.repo)
+        git = ws.git
+        def concurrent_change(repo, *args, **kwargs):
+            result = git(repo, *args, **kwargs)
+            if 'status' in args:
+                if repo == paths['started']:
+                    self.native_dsh_log('session-new', repo)
+                if repo == paths['switched']:
+                    with existing.open('ab') as stream:
+                        event = dict(type='workspace-root/change', data=dict(cwd=str(repo)))
+                        stream.write(json.dumps(event).encode() + b'\n')
+            return result
+        with patch.object(ws, 'git', side_effect=concurrent_change):
+            for did in ('started', 'switched'):
+                self.assertIsNotNone(dsh_history.native_removal_guard(paths[did]))
+                self.assertEqual(self.delete_checkout_history(did), 0)
+                self.assertIsNone(dsh_history.native_removal_guard(paths[did]))
+                self.assertTrue((paths[did] / 'hello.txt').is_file())
 
     def test_registered_workspaces_attempt_and_directory_identity(self):
         with patch("dsh_receipts.confirm"):

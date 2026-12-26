@@ -176,6 +176,8 @@ type DashboardState = {
   dsh_defaults?: DshOptions;
   dsh_options?: DshOptions;
   global_defaults?: {
+    dispatch_policy?: DispatchPolicy | 'unavailable';
+    has_personal_rule?: boolean;
     codex_transport?: CodexTransport;
     dsh_receipt?: 'normal' | 'silent';
     receipt_revision?: number;
@@ -3442,7 +3444,8 @@ let toolbarModelExecutor: Executor = 'codex';
 let dialogModelExecutor: Executor = 'codex';
 let dialogGlobalDefaults = false;
 let openModelSettingsFn: ((executor: Executor, pending?: string, empty?: boolean, globalDefaults?: boolean) => void) | null = null;
-type DefaultsDraft = { codex_transport?: CodexTransport; default_executor?: 'ask' | Executor; workspace_mode?: WorkspaceMode; codex_speed?: CodexSpeed;
+type DispatchPolicy = 'proactive' | 'on-demand';
+type DefaultsDraft = { dispatch_policy?: DispatchPolicy; codex_transport?: CodexTransport; default_executor?: 'ask' | Executor; workspace_mode?: WorkspaceMode; codex_speed?: CodexSpeed;
   dsh_receipt?: 'normal'|'silent'; receipt_revision?: number };
 let defaultsDraft: DefaultsDraft = {};
 
@@ -4003,6 +4006,25 @@ function syncDefaultsDialog(): void {
   const curExec = defaultsDraft.default_executor ?? g?.default_executor ?? state.default_executor ?? 'ask';
   const curWs = defaultsDraft.workspace_mode ?? g?.workspace_mode ?? state.default_workspace_mode ?? 'worktree';
   const curSpeed = defaultsDraft.codex_speed ?? g?.codex?.speed ?? 'inherit';
+  const policySection = document.getElementById('defaults-policy')!;
+  policySection.hidden = !g?.dispatch_policy;
+  if (g?.dispatch_policy) {
+    const locked = g.dispatch_policy === 'unavailable';
+    const policy = locked ? 'unavailable' : defaultsDraft.dispatch_policy ?? g.dispatch_policy;
+    for (const btn of policySection.querySelectorAll<HTMLButtonElement>('[data-dispatch-policy]')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.dispatchPolicy === policy));
+      btn.disabled = choiceBusy || locked;
+    }
+    const notes = [policy === 'on-demand'
+      ? tr("反重力直接处理常规任务。只有你明确要求 Codex 或 DSH 执行时才派单。")
+      : tr("反重力会主动将编程、测试和评审等任务派给执行器。")];
+    if (g.has_personal_rule) notes.push(tr("已启用的 AGENTS.local.md 个人派单规则优先。"));
+    if (policy !== g.dispatch_policy) notes.push(tr("保存后请重新加载 Monitor，再新建对话。"));
+    const note = document.getElementById('defaults-policy-note')!;
+    const text = locked ? tr("派单策略文件已被修改或无法读取。请检查 rules/monitor-on-demand.md。")
+      : notes.join(language === 'en' ? ' ' : '');
+    if (note.textContent !== text) note.textContent = text;
+  }
   const transport = document.getElementById('defaults-transport');
   if (transport) transport.hidden = !g?.codex_transport;
   for (const btn of dialog.querySelectorAll<HTMLButtonElement>('[data-codex-transport]')) {
@@ -4063,9 +4085,16 @@ function wireDefaultsDialog(): void {
     dialog.dataset.conversation = state.conversation_id || '';
     dialog.showModal();
     syncDefaultsDialog();
+    document.getElementById('defaults-body')!.scrollTop = 0;
   };
   dialog.addEventListener('click', event => {
     const target = event.target as Element;
+    const policyBtn = target.closest<HTMLButtonElement>('[data-dispatch-policy]');
+    if (policyBtn && !policyBtn.disabled) {
+      defaultsDraft.dispatch_policy = policyBtn.dataset.dispatchPolicy as DispatchPolicy;
+      syncDefaultsDialog();
+      return;
+    }
     const transportBtn = target.closest<HTMLButtonElement>('[data-codex-transport]');
     if (transportBtn && !transportBtn.disabled) {
       defaultsDraft.codex_transport = transportBtn.dataset.codexTransport as CodexTransport;
@@ -4115,6 +4144,9 @@ function wireDefaultsDialog(): void {
       const savedWs = g?.workspace_mode ?? state.default_workspace_mode ?? 'worktree';
       const savedSpeed = g?.codex?.speed ?? 'inherit';
       const globalChanges: Record<string, unknown> = {};
+      if (defaultsDraft.dispatch_policy && defaultsDraft.dispatch_policy !== g?.dispatch_policy) {
+        globalChanges.dispatch_policy = defaultsDraft.dispatch_policy;
+      }
       // Re-selecting the current environment value explicitly persists it across upgrades.
       if (defaultsDraft.codex_transport) globalChanges.codex_transport = defaultsDraft.codex_transport;
       if(defaultsDraft.dsh_receipt && defaultsDraft.dsh_receipt!==g?.dsh_receipt){

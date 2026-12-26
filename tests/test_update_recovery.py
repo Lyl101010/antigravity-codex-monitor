@@ -361,6 +361,9 @@ class RecoveryTests(unittest.TestCase):
         self.check()
 
     def test_preserve_user_changes_while_interrupted(self):
+        dispatch_rule = self.target / recovery.ON_DEMAND
+        dispatch_rule.parent.mkdir(exist_ok=True)
+        dispatch_rule.write_bytes(b"keep my panel preference")
         self.interrupt('server.py')
         self.overlay.write_bytes(self.original)
         entry = json.loads(self.config.read_bytes())
@@ -372,6 +375,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.original, self.overlay.read_bytes())
         self.assertEqual(json.loads(self.config.read_bytes()), entry)
         self.assertEqual(self.policy.read_bytes(), b'{"new":true}')
+        self.assertEqual(dispatch_rule.read_bytes(), b"keep my panel preference")
         self.assertFalse(self.pending.exists())
 
     def test_truncated_record_resumes_from_private_copy(self):

@@ -104,9 +104,21 @@ with sqlite3.connect(routing.database()) as c:
     install(new,candidate,'--force')
     assert personal.read_bytes()==content
     assert 'rules/AGENTS.local.md' not in json.loads((target/'.monitor-package-files.json').read_bytes())
+    def panel_policy(mode=None):
+        program = "import json,routing\n"
+        if mode:
+            program += f"routing.save_global_defaults(dispatch_policy={mode!r})\n"
+        return invoke(target,'-B','-c',program+"print(json.dumps(routing.dispatch_policy()))")
+    assert panel_policy()=='proactive'
+    assert panel_policy('on-demand')=='on-demand'
+    panel_rule=target/'rules/monitor-on-demand.md'
+    assert panel_rule.is_file() and personal.read_bytes()==content
     install(new,candidate,'--force')
-    assert personal.read_bytes()==content
-    print('PASS v2.8.11 upgrade and reinstall preserve personal rules')
+    assert panel_policy()=='on-demand' and personal.read_bytes()==content
+    assert 'rules/monitor-on-demand.md' not in json.loads((target/'.monitor-package-files.json').read_bytes())
+    assert panel_policy('proactive')=='proactive'
+    assert not panel_rule.exists() and personal.read_bytes()==content
+    print('PASS v2.8.11 upgrade, reinstall and policy reset preserve personal rules')
     invoke(new,'install.py','uninstall','--target-dir',str(target),'--json')
     assert not (target/'plugin.json').exists()
     print('PASS uninstall')

@@ -217,7 +217,7 @@ def replace_locked_install(staged, target, finish=None, protected=()):
     # In that case its files can still be replaced atomically, one at a time.
     saved = staged.parent / 'rollback'
     changed = []
-    install_recovery.personal_rule(target)
+    install_recovery.local_rules(target)
     sources = [p for p in staged.rglob('*') if p.is_file() and not install_recovery.personal_path(p.relative_to(staged))]
     sources.sort(key=lambda p: (p.name == 'plugin.json', (target / p.relative_to(staged)).exists()))
     try:
@@ -468,8 +468,9 @@ def install_locked(args, target, config=None, *, protected=()):
     staging_parent = target.parent.parent if app_install and target.parent.name == 'plugins' else target.parent
     with tempfile.TemporaryDirectory(dir=staging_parent, prefix=f'.{target.name}-') as staging:
         staged = Path(staging)/'plugin'
+        excluded_rules = {Path(rule).name.casefold() for rule in install_recovery.LOCAL_RULES}
         shutil.copytree(ROOT/'plugin', staged, ignore=lambda folder, names: {
-            name for name in names if name == '__pycache__' or name.endswith('.pyc') or name.casefold() == 'agents.local.md'})
+            name for name in names if name == '__pycache__' or name.endswith('.pyc') or name.casefold() in excluded_rules})
         if target == DEFAULT_TARGET.resolve() and (desktop_home/'profiles/desktop').is_dir():
             revision = dsh_groups.stage_desktop_bridge(staged)
             change = dsh_groups.desktop_change(target, data_home=desktop_home, revision=revision)
@@ -530,7 +531,7 @@ def install_locked(args, target, config=None, *, protected=()):
         backup = None
         if target.exists():
             require_owned_plugin(target)
-            install_recovery.personal_rule(target)
+            install_recovery.local_rules(target)
             if app_install and not retained_install(target):
                 # Exercise the complete package before creating the recovery
                 # record. A killed verifier leaves the live installation intact.
@@ -559,10 +560,10 @@ def install_locked(args, target, config=None, *, protected=()):
                     backup = None
             if backup:
                 # Read after the rename so edits made during validation win.
-                personal = install_recovery.personal_rule(backup)
-                if personal is not None:
-                    (staged / install_recovery.PERSONAL).write_bytes(personal)
-                    shutil.copymode(backup / install_recovery.PERSONAL, staged / install_recovery.PERSONAL)
+                for name, content in install_recovery.local_rules(backup).items():
+                    if content is not None:
+                        (staged / name).write_bytes(content)
+                        shutil.copymode(backup / name, staged / name)
             if not target.exists():
                 staged.rename(target)
                 published = True

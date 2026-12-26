@@ -40,16 +40,20 @@ BOOT_LIBS = ('codex_paths.py', 'monitor_language.py', 'dispatch_log.py', 'codex_
 
 
 PERSONAL = 'rules/AGENTS.local.md'
+ON_DEMAND = 'rules/monitor-on-demand.md'
+LOCAL_RULES = (PERSONAL, ON_DEMAND)
 
 
 def personal_path(name):
-    return Path(name).as_posix().casefold() == PERSONAL.casefold()
+    return Path(name).as_posix().casefold() in {rule.casefold() for rule in LOCAL_RULES}
 
 
-def personal_rule(root):
+def personal_rule(root, name=PERSONAL):
     """Read only the installed file. Never serialize it into a recovery plan."""
+    if name not in LOCAL_RULES:
+        raise ValueError('Unknown local rule')
     directory = root / 'rules'
-    path = root / PERSONAL
+    path = root / name
     for entry in (root, directory, path):
         try:
             info = entry.lstat()
@@ -62,6 +66,10 @@ def personal_rule(root):
         if not os.path.samestat(info, os.fstat(stream.fileno())) or path.resolve() != path:
             raise ValueError(f'Personal rule changed during upgrade: {path}')
         return stream.read()
+
+
+def local_rules(root):
+    return {name: personal_rule(root, name) for name in LOCAL_RULES}
 
 
 def _digest(data):
@@ -116,7 +124,7 @@ def _write(path, data, mode=0o600, expected=_ANY):
 
 
 def _record(root, staged, stale, protected, change, sidecar):
-    personal_rule(root)
+    local_rules(root)
     files = {}
     for source in staged.rglob('*'):
         if not source.is_file() or '__pycache__' in source.relative_to(staged).parts:
@@ -459,7 +467,7 @@ def _complete(root):
 def _apply(root, plan, undo, *, repair=False):
     # Validate the entire plan before touching any files. Replaying a value
     # already installed is a no-op, including after a second interruption.
-    personal_rule(root)
+    local_rules(root)
     writes = {}
     conflicts = []
     for name, (before, encoded, mode) in plan['files'].items():
