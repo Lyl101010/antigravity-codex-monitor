@@ -126,8 +126,8 @@ class MonitorServer(_MCPServer):
                 if name not in MODEL_TOOLS:
                     raise ValueError("Unsupported tool")
                 schema = self._tool_manager.get_tool(name).parameters
-                fields = (validated_fields(arguments, schema) if packed else
-                          validate_named({} if arguments is None else arguments, schema))
+                fields = (validated_fields(arguments, schema, tool_name=name) if packed else
+                          validate_named({} if arguments is None else arguments, schema, tool_name=name))
             except (ValueError, RecursionError):
                 diagnostic("stdio", name, "Arguments" if packed else "fields",
                            arguments["Arguments"] if packed else arguments, "refused")
@@ -1103,7 +1103,7 @@ async def read_session(
     conversation_id: Annotated[str,Field(description="Target host chat and its dispatches.")]="",
     session_ids: Annotated[list[str],Field(description="Native session or dispatch IDs to include.")]=[],
     project: Annotated[str,Field(description="Registered project or worktree directory.")]="",
-    executor: Annotated[Literal["","antigravity","codex","dsh"],Field(description="Filter by log source.")]="",
+    executor: Annotated[Literal["antigravity","codex","dsh"] | None,Field(description="Filter by log source.")]=None,
     exclude_self: Annotated[bool,Field(description="Exclude the caller's entire session chain.")]=False,
     exclude_parent: Annotated[bool,Field(description="For workers, exclude the parent host transcript.")]=False,
     exclude_conversation_ids: Annotated[list[str],Field(description="Exclude whole chat groups.")]=[],
@@ -1120,6 +1120,8 @@ async def read_session(
     max_chars: Annotated[int,Field(description="Page content character budget.",ge=1,le=120000)]=32000,
     proof: Annotated[str,Field(description="Host hook only. Omit.")]="",
 ) -> CallToolResult:
+    if executor is None:
+        executor = ""
     fields = locals().copy()
     fields.pop("proof")
     import session_query

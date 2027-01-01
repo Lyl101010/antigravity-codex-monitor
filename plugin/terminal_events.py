@@ -320,10 +320,11 @@ def recover(db, owner):
 
 def select(db, owner, *, allow_wait):
     # Pending decisions and unexpired offers must not queue behind the
-    # coalescing window. Keep in-flight batch membership frozen on retry.
+    # coalescing window. Keep in-flight batch membership frozen on retry, and
+    # never let a non-terminal event inside its retry window block ready terminals.
     row = db.execute("""SELECT o.*,t.id AS terminal,t.batch FROM event_outbox o
         JOIN event_watches w USING(dispatch) LEFT JOIN event_terminals t ON t.id=o.id
-        WHERE w.owner=? AND (NOT ? OR t.id IS NULL OR o.attempted_ms=0 OR o.attempted_ms<=?)
+        WHERE w.owner=? AND (NOT ? OR o.prompt LIKE 'Monitor delegation %' OR o.attempted_ms=0 OR o.attempted_ms<=?)
         ORDER BY CASE WHEN o.prompt LIKE 'Monitor delegation %' THEN 0
         WHEN t.id IS NULL AND o.attempted_ms=0 THEN 1 WHEN o.attempted_ms<>0 THEN 2
         ELSE 3 END,o.rowid LIMIT 1""", (owner,allow_wait,routing.now_ms()-RETRY_MS)).fetchone()

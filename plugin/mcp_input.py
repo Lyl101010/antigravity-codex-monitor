@@ -53,6 +53,37 @@ def decode_object(value):
     raise ValueError("Expected a JSON object")
 
 
+def _strip_empty_enums(node, *, tool_name=None, field_name=None):
+    """Return a deep copy with empty-string enum values removed for host API compatibility."""
+    if isinstance(node, list):
+        return [_strip_empty_enums(item, tool_name=tool_name, field_name=field_name) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out = {}
+    for k, v in node.items():
+        if k == "properties" and isinstance(v, dict):
+            out[k] = {pk: _strip_empty_enums(pv, tool_name=tool_name, field_name=pk) for pk, pv in v.items()}
+        elif k in ("$defs", "definitions") and isinstance(v, dict):
+            out[k] = {dk: _strip_empty_enums(dv, tool_name=tool_name, field_name=dk) for dk, dv in v.items()}
+        elif k in ("items", "additionalProperties") and isinstance(v, dict):
+            out[k] = _strip_empty_enums(v, tool_name=tool_name, field_name=field_name)
+        elif k in ("anyOf", "oneOf", "allOf") and isinstance(v, list):
+            out[k] = [_strip_empty_enums(item, tool_name=tool_name, field_name=field_name) for item in v]
+        else:
+            out[k] = list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v
+    enum = out.get("enum")
+    if isinstance(enum, list) and "" in enum:
+        cleaned = [item for item in enum if item != ""]
+        if cleaned:
+            out["enum"] = cleaned
+        else:
+            out.pop("enum", None)
+            diagnostic("schema", tool_name, field_name or "enum", "", "stripped-empty-enum")
+        if out.get("default") == "":
+            out.pop("default", None)
+    return out
+
+
 def _native_property(field):
     # Eager declarations can express an optional enum by omission. Keep the
     # nullable version on the SDK tool for existing clients that send null.
@@ -121,7 +152,7 @@ def native_schema(schema, tool_name=None):
     })
     if required:
         result["anyOf"] = [{"required": required}, {"required": ["Arguments"]}]
-    return result
+    return _strip_empty_enums(result, tool_name=tool_name)
 
 
 def unpack_native(args):
@@ -134,20 +165,24 @@ def unpack_native(args):
     return fields
 
 
-def validated_fields(args, schema):
+def validated_fields(args, schema, *, tool_name=None):
     """Check the original named-field contract, including types inside text."""
     fields = unpack_native(args)
     # The compatibility envelope is for model calls only. The panel sends named
     # fields through its own UI path and never needs a packed panel credential.
     if fields.get("origin", "agent") != "agent" or fields.get("run_token") or fields.get("all_history"):
         raise ValueError("Panel credentials are unavailable in native Arguments")
-    return validate_named(fields, schema)
+    return validate_named(fields, schema, tool_name=tool_name)
 
 
-def validate_named(fields, schema):
+def validate_named(fields, schema, *, tool_name=None):
     """Apply the same input contract after the host unwraps a lazy call."""
     from jsonschema import Draft202012Validator
-    if (not isinstance(fields, dict) or fields.keys() - schema["properties"].keys()
+    if not isinstance(fields, dict):
+        raise ValueError("Invalid Monitor fields")
+    if tool_name == "read_session" and fields.get("executor") == "":
+        fields = {**fields, "executor": None}
+    if (fields.keys() - schema["properties"].keys()
             or not Draft202012Validator(schema).is_valid(fields)):
         raise ValueError("Invalid Monitor fields")
     return fields
