@@ -112,11 +112,35 @@ class SidecarSupervisorTests(unittest.TestCase):
                 proc.kill()
                 proc.wait()
 
-    def test_failure_summary_preserves_sanitized_agentapi_diagnostic(self):
-        exc = RuntimeError("agentapi exited 1: connection refused (event deadbeef)")
+    def test_failure_summary_excludes_stderr_and_secrets(self):
+        secret = "PRIVATE_CHAT_SENTINEL_998877"
+        exc = RuntimeError(f"agentapi exited 1: {secret} (event deadbeef)")
         summary = event_followup._failure_summary(exc)
-        self.assertEqual(summary, "RuntimeError: agentapi exited 1: connection refused")
+        self.assertEqual(summary, "RuntimeError(exit=1)")
+        self.assertNotIn(secret, summary)
         self.assertNotIn("deadbeef", summary)
+
+        # Verify DeliveryPool.collect() never leaks stderr sentinel into stderr logs or last_failure.
+        import io
+        from concurrent.futures import Future
+        pool = event_followup.DeliveryPool(workers=1)
+        try:
+            fut = Future()
+            fut.set_result(subprocess.CompletedProcess(["agentapi"], 1, b"", secret.encode()))
+            pool.active["owner-1"] = (
+                fut,
+                lambda resp: event_followup._confirm_send("ev-1", "owner-1", "msg", resp),
+                "0123456789abcdef",
+                time.monotonic(),
+            )
+            buf = io.StringIO()
+            with mock.patch.object(event_followup.sys, "stderr", buf):
+                pool.collect()
+            self.assertEqual(pool.last_failure, "RuntimeError(exit=1)")
+            self.assertNotIn(secret, pool.last_failure)
+            self.assertNotIn(secret, buf.getvalue())
+        finally:
+            pool.close()
 
 
 if __name__ == "__main__":

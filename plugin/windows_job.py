@@ -40,6 +40,7 @@ class ParentWatch:
     def __init__(self, ppid=None):
         import os
         self.ppid = os.getppid() if ppid is None else int(ppid)
+        self._is_parent = (ppid is None) or (self.ppid == os.getppid())
         self._handle = None
         self._dead = False
         self._kernel = None
@@ -84,7 +85,7 @@ class ParentWatch:
         # POSIX fallback: re-parented or ESRCH means original parent exited.
         deadline = time.monotonic() + max(0.0, seconds)
         while True:
-            if self.ppid > 1 and os.getppid() != self.ppid:
+            if self._is_parent and self.ppid > 1 and os.getppid() != self.ppid:
                 self._dead = True
                 return True
             try:

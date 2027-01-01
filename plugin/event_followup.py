@@ -502,11 +502,13 @@ def _accepted_batch(events_dir, owner, prompts):
             entry = json.loads(path.read_bytes())
             payload = entry.get("payload") if isinstance(entry, dict) else None
             sent = payload.get("sendMessage") if isinstance(payload, dict) and not entry.get("error") else None
-            if isinstance(sent, dict) and sent.get("recipientId") == owner and sent.get("content") in wanted:
-                matched.add(sent["content"])
-                if len(matched) == len(wanted):
-                    return matched, None
-        except (OSError, ValueError) as exc:
+            if isinstance(sent, dict) and sent.get("recipientId") == owner:
+                content = sent.get("content")
+                if isinstance(content, str) and content in wanted:
+                    matched.add(content)
+                    if len(matched) == len(wanted):
+                        return matched, None
+        except (OSError, ValueError, RecursionError) as exc:
             unreadable = exc
     return matched, unreadable
 
@@ -627,10 +629,10 @@ def _delivery_log(stage, **fields):
 
 def _failure_summary(exc):
     kind = type(exc).__name__
-    detail = " ".join(str(exc).split())
-    if isinstance(exc, RuntimeError) and detail.startswith("agentapi exited "):
-        detail = detail.split(" (event ", 1)[0]
-        return f"{kind}: {detail[:160]}"
+    if isinstance(exc, RuntimeError):
+        match = re.match(r"agentapi exited (-?\d+)", str(exc))
+        if match:
+            return f"{kind}(exit={match[1]})"
     return kind
 
 
@@ -762,25 +764,35 @@ def process_owner(owner, idle_since, agentapi, events_dir, *, pool=None):
     matched_prompts = set()
     journal_unreadable = None
     if pending:
-        # Read the host journal once for all attempted events (terminals and
-        # non-terminals alike) without monopolizing the job writer.
+        # Read the host journal once for all attempted events (terminals,
+        # reminders and legacy progress alike) without holding a write lock.
         with routing.connection() as db:
-            attempts = db.execute("""SELECT min(o.id),o.prompt FROM event_outbox o
+            attempts = db.execute("""SELECT min(o.id),o.prompt,
+                CASE WHEN o.prompt LIKE 'Monitor event %. DSH goal progress for dispatch %' THEN 1 ELSE 0 END
+                FROM event_outbox o
                 JOIN event_watches w USING(dispatch)
                 WHERE w.owner=? AND o.attempted_ms<>0 GROUP BY o.prompt""", (owner,)).fetchall()
         if attempts:
             matched_prompts, journal_unreadable = _accepted_batch(
-                events_dir, owner, [prompt for _, prompt in attempts])
-            for event_id, prompt in attempts:
-                if prompt in matched_prompts:
+                events_dir, owner, [prompt for _, prompt, _ in attempts])
+            for event_id, prompt, is_legacy in attempts:
+                if not is_legacy and prompt in matched_prompts:
                     acknowledge(event_id)
     with routing.connection(True) as db:
         if pending:
-            # Retire pre-upgrade progress events. Check attempted deliveries first.
+            # Retire pre-upgrade progress events using the batch scan above.
             legacy = db.execute("""SELECT o.* FROM event_outbox o JOIN event_watches w USING(dispatch)
                 WHERE w.owner=? AND o.prompt LIKE 'Monitor event %. DSH goal progress for dispatch %'""",(owner,)).fetchall()
             for event in legacy:
-                outcome = ('confirmed' if accepted(events_dir, owner, event['prompt']) else 'uncertain') if event['attempted_ms'] else 'archived'
+                if event['attempted_ms']:
+                    if event['prompt'] in matched_prompts:
+                        outcome = 'confirmed'
+                    elif journal_unreadable is not None:
+                        raise journal_unreadable
+                    else:
+                        outcome = 'uncertain'
+                else:
+                    outcome = 'archived'
                 db.execute("""CREATE TABLE IF NOT EXISTS archived_progress(id TEXT PRIMARY KEY,
                     dispatch TEXT REFERENCES jobs(id) ON DELETE CASCADE, outcome TEXT)""")
                 db.execute("INSERT OR IGNORE INTO archived_progress VALUES(?,?,?)",(event['id'],event['dispatch'],outcome))
@@ -791,7 +803,8 @@ def process_owner(owner, idle_since, agentapi, events_dir, *, pool=None):
                 db.execute("DELETE FROM event_outbox WHERE id=?", (event['id'],))
                 db.execute("UPDATE event_watches SET dirty=1,delivered='' WHERE dispatch=?", (event['dispatch'],))
             # Supersede stale ordinary question reminders (both unsent and
-            # unconfirmed attempted reminders when the host journal was readable).
+            # unconfirmed attempted reminders whose authoritative signature has
+            # changed), without fabricating event_confirmations.
             for dispatch, event, attempted, prompt, previous in db.execute("""SELECT w.dispatch,o.id,o.attempted_ms,o.prompt,w.delivered
                     FROM event_watches w JOIN event_outbox o USING(dispatch)
                     LEFT JOIN event_terminals t ON t.id=o.id
@@ -800,7 +813,7 @@ def process_owner(owner, idle_since, agentapi, events_dir, *, pool=None):
                     continue
                 if not previous or json.loads(previous)[1] != "awaiting_user":
                     continue
-                if attempted and (journal_unreadable is not None or prompt in matched_prompts):
+                if attempted and prompt in matched_prompts:
                     continue
                 import dispatch_status
                 latest = dispatch_status.summary(owner, dispatch, db=db, reconcile=False)

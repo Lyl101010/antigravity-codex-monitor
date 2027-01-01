@@ -575,7 +575,7 @@ console.log(JSON.stringify(groups.map(g=>g.sessionIds)));
         with (
             patch.object(event_followup, "host_state", return_value=("CASCADE_RUN_STATUS_IDLE", folder)),
             patch.object(event_followup, "send_agentapi") as sender,
-            patch.object(event_followup, "accepted", wraps=event_followup.accepted) as lookup,
+            patch.object(event_followup, "_accepted_batch", wraps=event_followup._accepted_batch) as lookup,
         ):
             for _ in range(2):
                 event_followup.process_owner("room", {"room": time.monotonic()-3}, None, journal)

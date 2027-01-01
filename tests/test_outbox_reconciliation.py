@@ -90,15 +90,41 @@ class OutboxReconciliationTests(unittest.TestCase):
             self.assertIsNotNone(term)
             self.assertEqual(term["status"], "completed")
 
-    def test_accepted_batch_tolerates_unrelated_corrupt_json_when_prompt_matched(self):
+    def test_accepted_batch_tolerates_unrelated_corrupt_json_and_unhashable_content(self):
         (self.events_dir / "01-bad.json").write_text("{corrupt", encoding="utf-8")
-        (self.events_dir / "02-good.json").write_text(json.dumps({
+        (self.events_dir / "02-unhashable.json").write_text(json.dumps({
+            "payload": {"sendMessage": {"recipientId": self.owner, "content": ["not", "a", "str"]}},
+        }), encoding="utf-8")
+        (self.events_dir / "03-good.json").write_text(json.dumps({
             "payload": {"sendMessage": {"recipientId": self.owner, "content": "hello-ok"}},
         }), encoding="utf-8")
         matched, unreadable = event_followup._accepted_batch(self.events_dir, self.owner, ("hello-ok", "missing"))
         self.assertIn("hello-ok", matched)
         self.assertNotIn("missing", matched)
         self.assertIsNotNone(unreadable)
+
+    def test_stale_attempted_awaiting_user_still_retires_when_unrelated_journal_file_is_corrupt(self):
+        (self.events_dir / "corrupt.json").write_text("{broken", encoding="utf-8")
+        with routing.connection(True) as db:
+            event_followup.install_schema(db)
+            self._insert_job(db, "job-corrupt-j", status="completed", attempt="att-1")
+            now = routing.now_ms()
+            db.execute("INSERT INTO event_watches(dispatch,owner,dirty,delivered) VALUES (?,?,1,?)",
+                       ("job-corrupt-j", self.owner, json.dumps(["att-1", "awaiting_user", {"q1": 1}])))
+            db.execute("INSERT INTO event_outbox(id,dispatch,prompt,attempted_ms) VALUES (?,?,?,?)",
+                       ("ev-old-corrupt", "job-corrupt-j", "Monitor event ev-old-corrupt. Dispatch job-corrupt-j is awaiting_user.", now - 5000))
+
+        idle_since = {self.owner: 0.0}
+        with mock.patch.object(event_followup, "host_state", return_value=("CASCADE_RUN_STATUS_IDLE", self.artifacts)):
+            with mock.patch.object(event_followup, "deliver_one", return_value=False):
+                event_followup.process_owner(self.owner, idle_since, ["agentapi"], self.events_dir)
+
+        with routing.connection(False) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM event_outbox WHERE id='ev-old-corrupt'").fetchone())
+            self.assertIsNone(db.execute("SELECT 1 FROM event_confirmations WHERE id='ev-old-corrupt'").fetchone())
+            term = db.execute("SELECT t.status FROM event_outbox o JOIN event_terminals t ON t.id=o.id WHERE o.dispatch='job-corrupt-j'").fetchone()
+            self.assertIsNotNone(term)
+            self.assertEqual(term["status"], "completed")
 
 
 if __name__ == "__main__":

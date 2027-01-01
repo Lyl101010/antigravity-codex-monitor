@@ -26,7 +26,7 @@ TOOL = dict(
                 if type(v) == bool
                 else dict(type="integer")
                 if type(v) == int or k == "seq"
-                else dict(type="string", enum=list(session_query.CHOICES[k]))
+                else dict(type="string", enum=[c for c in session_query.CHOICES[k] if c != ""])
                 if k in session_query.CHOICES
                 else dict(type="string")
             )

@@ -1,4 +1,5 @@
 """Monitor input handling for native Antigravity tools and legacy MCP clients."""
+import copy
 import hashlib
 import json
 import os
@@ -53,6 +54,10 @@ def decode_object(value):
     raise ValueError("Expected a JSON object")
 
 
+_LITERAL_SCHEMA_KEYS = frozenset({"default", "examples", "const", "enum"})
+_NAMED_SCHEMA_MAPS = frozenset({"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"})
+
+
 def _strip_empty_enums(node, *, tool_name=None, field_name=None):
     """Return a deep copy with empty-string enum values removed for host API compatibility."""
     if isinstance(node, list):
@@ -61,16 +66,14 @@ def _strip_empty_enums(node, *, tool_name=None, field_name=None):
         return node
     out = {}
     for k, v in node.items():
-        if k == "properties" and isinstance(v, dict):
+        if k in _LITERAL_SCHEMA_KEYS:
+            out[k] = copy.deepcopy(v)
+        elif k in _NAMED_SCHEMA_MAPS and isinstance(v, dict):
             out[k] = {pk: _strip_empty_enums(pv, tool_name=tool_name, field_name=pk) for pk, pv in v.items()}
-        elif k in ("$defs", "definitions") and isinstance(v, dict):
-            out[k] = {dk: _strip_empty_enums(dv, tool_name=tool_name, field_name=dk) for dk, dv in v.items()}
-        elif k in ("items", "additionalProperties") and isinstance(v, dict):
+        elif isinstance(v, (dict, list)):
             out[k] = _strip_empty_enums(v, tool_name=tool_name, field_name=field_name)
-        elif k in ("anyOf", "oneOf", "allOf") and isinstance(v, list):
-            out[k] = [_strip_empty_enums(item, tool_name=tool_name, field_name=field_name) for item in v]
         else:
-            out[k] = list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v
+            out[k] = v
     enum = out.get("enum")
     if isinstance(enum, list) and "" in enum:
         cleaned = [item for item in enum if item != ""]

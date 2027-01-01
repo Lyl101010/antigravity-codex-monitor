@@ -10,6 +10,7 @@ sys.path.insert(0, str(ROOT / "plugin"))
 import mcp_input
 import server
 import session_cursor
+import session_peers
 import session_query
 
 
@@ -64,6 +65,7 @@ class ReadSessionSchemaTests(unittest.TestCase):
                     "type": "object",
                     "properties": {
                         "arr": {"type": "array", "items": {"type": "string", "enum": ["", "x"]}},
+                        "tuple": {"type": "array", "prefixItems": [{"type": "string", "enum": ["", "y"]}]},
                     },
                 },
             },
@@ -78,7 +80,18 @@ class ReadSessionSchemaTests(unittest.TestCase):
         self.assertEqual(cleaned["properties"]["req_enum"]["enum"], ["a", "b"])
         self.assertNotIn("default", cleaned["properties"]["req_enum"])
         self.assertNotIn("enum", cleaned["properties"]["only_empty"])
+        self.assertEqual(cleaned["properties"]["nested"]["properties"]["tuple"]["prefixItems"][0]["enum"], ["y"])
         self.assertEqual(cleaned["$defs"]["Sub"]["enum"], ["ok"])
+        # Mutating exported schema must not alias original raw schema
+        cleaned["properties"]["nested"]["properties"]["tuple"]["prefixItems"][0]["enum"].append("mutated")
+        self.assertEqual(raw, snapshot)
+
+    def test_worker_session_peers_schema_has_no_empty_enums(self):
+        self.assertEqual([], _find_empty_enums(session_peers.TOOL["inputSchema"]))
+        self.assertEqual(
+            session_peers.TOOL["inputSchema"]["properties"]["executor"]["enum"],
+            ["antigravity", "codex", "dsh"],
+        )
 
     def test_session_query_options_and_digest_normalize_none_and_empty_executor(self):
         opts_omitted = session_query.options({})
