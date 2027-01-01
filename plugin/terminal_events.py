@@ -318,16 +318,20 @@ def recover(db, owner):
                        (key, attempt, status, ready))
 
 
-def select(db, owner, *, allow_wait):
+def select(db, owner, *, allow_wait, exclude_attempted=False):
     # Pending decisions and unexpired offers must not queue behind the
-    # coalescing window. Keep in-flight batch membership frozen on retry, and
-    # never let a non-terminal event inside its retry window block ready terminals.
+    # coalescing window. Keep in-flight batch membership frozen on retry, never
+    # select pre-upgrade legacy progress rows, and never let an unverified or
+    # retry-window event block fresh independent terminals.
     row = db.execute("""SELECT o.*,t.id AS terminal,t.batch FROM event_outbox o
         JOIN event_watches w USING(dispatch) LEFT JOIN event_terminals t ON t.id=o.id
-        WHERE w.owner=? AND (NOT ? OR o.prompt LIKE 'Monitor delegation %' OR o.attempted_ms=0 OR o.attempted_ms<=?)
+        WHERE w.owner=?
+        AND o.prompt NOT LIKE 'Monitor event %. DSH goal progress for dispatch %'
+        AND (NOT ? OR o.attempted_ms=0)
+        AND (NOT ? OR o.prompt LIKE 'Monitor delegation %' OR o.attempted_ms=0 OR o.attempted_ms<=?)
         ORDER BY CASE WHEN o.prompt LIKE 'Monitor delegation %' THEN 0
         WHEN t.id IS NULL AND o.attempted_ms=0 THEN 1 WHEN o.attempted_ms<>0 THEN 2
-        ELSE 3 END,o.rowid LIMIT 1""", (owner,allow_wait,routing.now_ms()-RETRY_MS)).fetchone()
+        ELSE 3 END,o.rowid LIMIT 1""", (owner,exclude_attempted,allow_wait,routing.now_ms()-RETRY_MS)).fetchone()
     if row and row['terminal'] and not row['attempted_ms'] and allow_wait:
         first, last = db.execute("""SELECT min(t.ready),max(t.ready) FROM event_terminals t
             JOIN event_outbox o ON o.id=t.id JOIN event_watches w USING(dispatch)

@@ -3,8 +3,14 @@ import json
 import re
 import threading
 from datetime import datetime
-from functools import _CacheInfo
 from typing import NamedTuple
+
+
+class CacheInfo(NamedTuple):
+    hits: int
+    misses: int
+    maxsize: int | None
+    currsize: int
 
 from run_models import brain_roots, signature, split_model, transcript_paths
 
@@ -135,7 +141,7 @@ class _PathCache:
 
     def cache_info(self):
         with self._lock:
-            return _CacheInfo(self._hits, self._misses, None, len(self._entries))
+            return CacheInfo(self._hits, self._misses, None, len(self._entries))
 
     def cache_clear(self):
         with self._lock:
@@ -151,16 +157,17 @@ _read_locks = [threading.Lock() for _ in range(32)]
 def conversation_launches(conversation, *, _seen_paths=None):
     launches = {}
     for path in transcript_paths(conversation):
-        stamp = signature(path)
-        if stamp:
+        # Coalesce concurrent misses and keep stamp capture aligned with cache update.
+        with _read_locks[hash(path) % len(_read_locks)]:
+            stamp = signature(path)
+            if not stamp:
+                continue
             if _seen_paths is not None:
                 _seen_paths.add(path)
-            # Coalesce concurrent misses without serializing unrelated chats.
-            with _read_locks[hash(path) % len(_read_locks)]:
-                items = _read(path, stamp)
-            for item in items:
-                if item.dispatch not in launches or (item.session and not launches[item.dispatch].session):
-                    launches[item.dispatch] = item
+            items = _read(path, stamp)
+        for item in items:
+            if item.dispatch not in launches or (item.session and not launches[item.dispatch].session):
+                launches[item.dispatch] = item
     return tuple(launches.values())
 
 
@@ -170,6 +177,8 @@ def history():
     for root in brain_roots():
         try:
             conversations.update(folder.name for folder in root.iterdir() if folder.is_dir())
+        except FileNotFoundError:
+            continue
         except OSError:
             roots_ok = False
             continue

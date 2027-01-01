@@ -678,9 +678,10 @@ class DeliveryPool:
         self.collect()
 
 
-def deliver_one(owner, agentapi, events_dir, *, allow_wait=False, pool=None):
+def deliver_one(owner, agentapi, events_dir, *, allow_wait=False, pool=None, journal_unreadable=None):
+    exclude_attempted = journal_unreadable is not None
     with routing.connection() as db:
-        row = terminal_events.select(db, owner, allow_wait=allow_wait)
+        row = terminal_events.select(db, owner, allow_wait=allow_wait, exclude_attempted=exclude_attempted)
     if row is None:
         return
     event_id, prompt, attempted = row["id"], row["prompt"], row["attempted_ms"]
@@ -697,7 +698,7 @@ def deliver_one(owner, agentapi, events_dir, *, allow_wait=False, pool=None):
     if status != "CASCADE_RUN_STATUS_IDLE" or not artifacts:
         return
     with routing.connection(True) as db:
-        if row != terminal_events.select(db, owner, allow_wait=allow_wait):
+        if row != terminal_events.select(db, owner, allow_wait=allow_wait, exclude_attempted=exclude_attempted):
             return
         if prompt.startswith("Monitor stop ") and not db.execute(
                 "SELECT 1 FROM jobs WHERE id=? AND status='running' AND cancel_requested=1",(row["dispatch"],)).fetchone():
@@ -788,7 +789,9 @@ def process_owner(owner, idle_since, agentapi, events_dir, *, pool=None):
                     if event['prompt'] in matched_prompts:
                         outcome = 'confirmed'
                     elif journal_unreadable is not None:
-                        raise journal_unreadable
+                        # Defer unresolved legacy progress without aborting
+                        # independent dispatches for this owner.
+                        continue
                     else:
                         outcome = 'uncertain'
                 else:
@@ -829,7 +832,8 @@ def process_owner(owner, idle_since, agentapi, events_dir, *, pool=None):
     if pool and not pool.available(owner):
         return
     if pending:
-        if deliver_one(owner, agentapi, events_dir, allow_wait=True, pool=pool):
+        if deliver_one(owner, agentapi, events_dir, allow_wait=True, pool=pool,
+                       journal_unreadable=journal_unreadable):
             idle_since.pop(owner, None)
     elif owner in dsh_automation.owners():
         dsh_automation.deliver(owner,artifacts,agentapi,events_dir, **({"pool":pool} if pool else {}))

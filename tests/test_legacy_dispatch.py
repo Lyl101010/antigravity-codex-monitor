@@ -122,15 +122,23 @@ class LegacyDispatchTests(unittest.TestCase):
         self.assertEqual(sessions[0]["conversation_id"], "chat-b")
 
     def test_chunk_boundary_marker_is_not_missed(self):
-        # Craft a file where "run-codex." straddles the _CHUNK_BYTES boundary.
+        import io
         with mock.patch.object(legacy_dispatch, "_CHUNK_BYTES", 64):
-            pad = json.dumps({"note": "x" * 50}) + "\n"
-            rec = _transcript_record("d-boundary", sid="sid-boundary")
-            path = self._write_transcript("chat-bound", "transcript.jsonl", pad + rec)
-            items = legacy_dispatch._read(path, run_models.signature(path))
-            self.assertEqual(len(items), 1)
-            self.assertEqual(items[0].dispatch, "d-boundary")
-            self.assertEqual(items[0].session, "sid-boundary")
+            for marker in legacy_dispatch._MARKERS:
+                stream = io.BytesIO(b"x" * 61 + marker + b" trailing")
+                self.assertTrue(legacy_dispatch._has_marker(stream), f"missed marker {marker!r}")
+
+    def test_missing_optional_brain_root_still_prunes_deleted_transcripts(self):
+        path = self._write_transcript("chat-del", "transcript.jsonl", _transcript_record("d-del", sid="sid-del"))
+        missing_root = Path(self.tmp.name) / "nonexistent-cli-brain"
+        with mock.patch.object(legacy_dispatch, "brain_roots", return_value=(self.brain, missing_root)), \
+             mock.patch.object(legacy_dispatch, "transcript_paths",
+                               side_effect=lambda c: [self.brain / c / ".system_generated" / "logs" / "transcript.jsonl"]):
+            self.assertEqual(len(legacy_dispatch.history()), 1)
+            self.assertEqual(legacy_dispatch._read.cache_info().currsize, 1)
+            path.unlink()
+            self.assertEqual(legacy_dispatch.history(), ())
+            self.assertEqual(legacy_dispatch._read.cache_info().currsize, 0)
 
 
 if __name__ == "__main__":

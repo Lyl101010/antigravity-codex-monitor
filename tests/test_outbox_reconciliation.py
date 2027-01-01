@@ -127,5 +127,85 @@ class OutboxReconciliationTests(unittest.TestCase):
             self.assertEqual(term["status"], "completed")
 
 
+    def test_unmatched_legacy_progress_with_corrupt_journal_does_not_starve_ready_terminal(self):
+        (self.events_dir / "corrupt.json").write_text("{broken", encoding="utf-8")
+        with routing.connection(True) as db:
+            event_followup.install_schema(db)
+            self._insert_job(db, "job-legacy", status="running", attempt="att-l")
+            self._insert_job(db, "job-ready", status="completed", attempt="att-r")
+            now = routing.now_ms()
+            db.execute("INSERT INTO event_watches(dispatch,owner,dirty,delivered) VALUES (?,?,0,'')",
+                       ("job-legacy", self.owner))
+            db.execute("INSERT INTO event_watches(dispatch,owner,dirty,delivered) VALUES (?,?,1,'')",
+                       ("job-ready", self.owner))
+            db.execute("INSERT INTO event_outbox(id,dispatch,prompt,attempted_ms) VALUES (?,?,?,?)",
+                       ("ev-legacy", "job-legacy", "Monitor event ev-legacy. DSH goal progress for dispatch job-legacy", now - 100000))
+
+        sent = []
+        def fake_send(agentapi, owner, message, *, timeout):
+            sent.append(message)
+            return mock.Mock(returncode=0, stdout=json.dumps({"response": {"sendMessage": {"recipientId": owner, "content": message}}}).encode(), stderr=b"")
+
+        idle_since = {self.owner: 0.0}
+        with mock.patch.object(event_followup, "host_state", return_value=("CASCADE_RUN_STATUS_IDLE", self.artifacts)), \
+             mock.patch.object(event_followup, "send_agentapi", side_effect=fake_send), \
+             mock.patch.object(terminal_events, "QUIET_MS", 0), \
+             mock.patch.object(terminal_events, "MAX_DELAY_MS", 0):
+            event_followup.process_owner(self.owner, idle_since, ["agentapi"], self.events_dir)
+
+        self.assertEqual(len(sent), 1)
+        self.assertIn("job-ready", sent[0])
+        self.assertNotIn("job-legacy", sent[0])
+        with routing.connection(False) as db:
+            # Legacy row kept unresolved (never resent, no fabricated confirmation)
+            self.assertIsNotNone(db.execute("SELECT 1 FROM event_outbox WHERE id='ev-legacy'").fetchone())
+            self.assertIsNone(db.execute("SELECT 1 FROM event_confirmations WHERE id='ev-legacy'").fetchone())
+            # Ready terminal confirmed
+            self.assertIsNotNone(db.execute("SELECT 1 FROM event_confirmations WHERE dispatch='job-ready'").fetchone())
+
+    def test_expired_current_reminder_with_corrupt_journal_does_not_starve_ready_terminal(self):
+        (self.events_dir / "corrupt.json").write_text("{broken", encoding="utf-8")
+        with routing.connection(True) as db:
+            event_followup.install_schema(db)
+            self._insert_job(db, "job-live-q", status="running", attempt="att-q")
+            self._insert_job(db, "job-term", status="completed", attempt="att-t")
+            now = routing.now_ms()
+            # Keep job-live-q genuinely awaiting_user with an open blocking question
+            q = routing._record_question(
+                db, self.owner, "job-live-q", "q1", attempt_id="att-q", kind="user_input",
+                source="codex_rpc", source_event_key="ev-q1", reply_route="live_rpc",
+                payload={"questions": [{"id": "q1", "header": "Confirm", "question": "Proceed?"}]},
+                is_blocking=True,
+            )
+            db.execute("INSERT INTO event_watches(dispatch,owner,dirty,delivered) VALUES (?,?,0,?)",
+                       ("job-live-q", self.owner, json.dumps(["att-q", "awaiting_user", {q["question_id"]: q["revision"]}])))
+            db.execute("INSERT INTO event_outbox(id,dispatch,prompt,attempted_ms) VALUES (?,?,?,?)",
+                       ("ev-live-q", "job-live-q", "Monitor event ev-live-q. Dispatch job-live-q is awaiting_user.", now - 91000))
+            db.execute("INSERT INTO event_watches(dispatch,owner,dirty,delivered) VALUES (?,?,1,'')",
+                       ("job-term", self.owner))
+
+        sent = []
+        def fake_send(agentapi, owner, message, *, timeout):
+            sent.append(message)
+            return mock.Mock(returncode=0, stdout=json.dumps({"response": {"sendMessage": {"recipientId": owner, "content": message}}}).encode(), stderr=b"")
+
+        idle_since = {self.owner: 0.0}
+        with mock.patch.object(event_followup, "host_state", return_value=("CASCADE_RUN_STATUS_IDLE", self.artifacts)), \
+             mock.patch.object(event_followup, "send_agentapi", side_effect=fake_send), \
+             mock.patch.object(terminal_events, "QUIET_MS", 0), \
+             mock.patch.object(terminal_events, "MAX_DELAY_MS", 0):
+            event_followup.process_owner(self.owner, idle_since, ["agentapi"], self.events_dir)
+
+        self.assertEqual(len(sent), 1)
+        self.assertIn("job-term", sent[0])
+        self.assertNotIn("job-live-q", sent[0])
+        with routing.connection(False) as db:
+            # Uncertain current reminder retained without resend
+            self.assertIsNotNone(db.execute("SELECT 1 FROM event_outbox WHERE id='ev-live-q'").fetchone())
+            self.assertIsNone(db.execute("SELECT 1 FROM event_confirmations WHERE id='ev-live-q'").fetchone())
+            # Independent terminal delivered and confirmed
+            self.assertIsNotNone(db.execute("SELECT 1 FROM event_confirmations WHERE dispatch='job-term'").fetchone())
+
+
 if __name__ == "__main__":
     unittest.main()
