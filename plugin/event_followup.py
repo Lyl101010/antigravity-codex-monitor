@@ -484,22 +484,40 @@ def stage(db, conversation, artifacts, *, terminals_only=False, only=None):
                    (token if actionable else previous, dispatch))
 
 
-def accepted(events_dir, owner, prompt):
-    """Reconcile a possibly interrupted send against this sidecar's host-owned journal."""
-    expected = {"recipientId": owner, "content": prompt}
-    # A missing or inaccessible host journal is not proof that a previous
-    # send failed. Leave the claim in place until it can be reconciled.
-    files = list(events_dir.iterdir())
+def _accepted_batch(events_dir, owner, prompts):
+    """Scan host journal once for multiple prompts. Returns (matched_set, unreadable_exc)."""
+    wanted = set(prompts)
+    matched = set()
+    if not wanted:
+        return matched, None
+    try:
+        files = list(events_dir.iterdir())
+    except OSError as exc:
+        return matched, exc
     unreadable = None
     for path in files:
-        if path.suffix == ".json":
-            try:
-                entry = json.loads(path.read_bytes())
-                payload = entry.get("payload") if isinstance(entry, dict) else None
-                if isinstance(payload, dict) and not entry.get("error") and payload.get("sendMessage") == expected:
-                    return True
-            except (OSError, ValueError) as exc:
-                unreadable = exc
+        if path.suffix != ".json":
+            continue
+        try:
+            entry = json.loads(path.read_bytes())
+            payload = entry.get("payload") if isinstance(entry, dict) else None
+            sent = payload.get("sendMessage") if isinstance(payload, dict) and not entry.get("error") else None
+            if isinstance(sent, dict) and sent.get("recipientId") == owner:
+                content = sent.get("content")
+                if isinstance(content, str) and content in wanted:
+                    matched.add(content)
+                    if len(matched) == len(wanted):
+                        return matched, None
+        except (OSError, ValueError, RecursionError) as exc:
+            unreadable = exc
+    return matched, unreadable
+
+
+def accepted(events_dir, owner, prompt):
+    """Reconcile a possibly interrupted send against this sidecar's host-owned journal."""
+    matched, unreadable = _accepted_batch(events_dir, owner, (prompt,))
+    if prompt in matched:
+        return True
     if unreadable:
         raise unreadable
     return False
@@ -609,6 +627,15 @@ def _delivery_log(stage, **fields):
         pass
 
 
+def _failure_summary(exc):
+    kind = type(exc).__name__
+    if isinstance(exc, RuntimeError):
+        match = re.match(r"agentapi exited (-?\d+)", str(exc))
+        if match:
+            return f"{kind}(exit={match[1]})"
+    return kind
+
+
 class DeliveryPool:
     """Only the listener thread touches SQLite, idle state and the module generation."""
     def __init__(self, workers=4):
@@ -643,7 +670,7 @@ class DeliveryPool:
                     confirmed = confirm(response)
                     _delivery_log("confirmed" if confirmed else "unconfirmed", **fields)
                 except Exception as exc:
-                    self.last_failure = type(exc).__name__
+                    self.last_failure = _failure_summary(exc)
                     _delivery_log("pending", error=self.last_failure, **fields)
 
     def close(self):
@@ -651,9 +678,10 @@ class DeliveryPool:
         self.collect()
 
 
-def deliver_one(owner, agentapi, events_dir, *, allow_wait=False, pool=None):
+def deliver_one(owner, agentapi, events_dir, *, allow_wait=False, pool=None, journal_unreadable=None):
+    exclude_attempted = journal_unreadable is not None
     with routing.connection() as db:
-        row = terminal_events.select(db, owner, allow_wait=allow_wait)
+        row = terminal_events.select(db, owner, allow_wait=allow_wait, exclude_attempted=exclude_attempted)
     if row is None:
         return
     event_id, prompt, attempted = row["id"], row["prompt"], row["attempted_ms"]
@@ -670,7 +698,7 @@ def deliver_one(owner, agentapi, events_dir, *, allow_wait=False, pool=None):
     if status != "CASCADE_RUN_STATUS_IDLE" or not artifacts:
         return
     with routing.connection(True) as db:
-        if row != terminal_events.select(db, owner, allow_wait=allow_wait):
+        if row != terminal_events.select(db, owner, allow_wait=allow_wait, exclude_attempted=exclude_attempted):
             return
         if prompt.startswith("Monitor stop ") and not db.execute(
                 "SELECT 1 FROM jobs WHERE id=? AND status='running' AND cancel_requested=1",(row["dispatch"],)).fetchone():
@@ -734,23 +762,40 @@ def process_owner(owner, idle_since, agentapi, events_dir, *, pool=None):
     now = time.monotonic()
     if now - idle_since.setdefault(owner, now) < .75:
         return
+    matched_prompts = set()
+    journal_unreadable = None
     if pending:
-        # Read the host journal without monopolizing the job writer. A batch
-        # shares its prompt, so only one reconciliation per attempt is needed.
+        # Read the host journal once for all attempted events (terminals,
+        # reminders and legacy progress alike) without holding a write lock.
         with routing.connection() as db:
-            attempts = db.execute("""SELECT min(o.id),o.prompt FROM event_outbox o
-                JOIN event_watches w USING(dispatch) JOIN event_terminals t ON t.id=o.id
+            attempts = db.execute("""SELECT min(o.id),o.prompt,
+                CASE WHEN o.prompt LIKE 'Monitor event %. DSH goal progress for dispatch %' THEN 1 ELSE 0 END
+                FROM event_outbox o
+                JOIN event_watches w USING(dispatch)
                 WHERE w.owner=? AND o.attempted_ms<>0 GROUP BY o.prompt""", (owner,)).fetchall()
-        for event_id, prompt in attempts:
-            if accepted(events_dir, owner, prompt):
-                acknowledge(event_id)
+        if attempts:
+            matched_prompts, journal_unreadable = _accepted_batch(
+                events_dir, owner, [prompt for _, prompt, _ in attempts])
+            for event_id, prompt, is_legacy in attempts:
+                if not is_legacy and prompt in matched_prompts:
+                    acknowledge(event_id)
     with routing.connection(True) as db:
         if pending:
-            # Retire pre-upgrade progress events. Check attempted deliveries first.
+            # Retire pre-upgrade progress events using the batch scan above.
             legacy = db.execute("""SELECT o.* FROM event_outbox o JOIN event_watches w USING(dispatch)
                 WHERE w.owner=? AND o.prompt LIKE 'Monitor event %. DSH goal progress for dispatch %'""",(owner,)).fetchall()
             for event in legacy:
-                outcome = ('confirmed' if accepted(events_dir, owner, event['prompt']) else 'uncertain') if event['attempted_ms'] else 'archived'
+                if event['attempted_ms']:
+                    if event['prompt'] in matched_prompts:
+                        outcome = 'confirmed'
+                    elif journal_unreadable is not None:
+                        # Defer unresolved legacy progress without aborting
+                        # independent dispatches for this owner.
+                        continue
+                    else:
+                        outcome = 'uncertain'
+                else:
+                    outcome = 'archived'
                 db.execute("""CREATE TABLE IF NOT EXISTS archived_progress(id TEXT PRIMARY KEY,
                     dispatch TEXT REFERENCES jobs(id) ON DELETE CASCADE, outcome TEXT)""")
                 db.execute("INSERT OR IGNORE INTO archived_progress VALUES(?,?,?)",(event['id'],event['dispatch'],outcome))
@@ -760,20 +805,26 @@ def process_owner(owner, idle_since, agentapi, events_dir, *, pool=None):
                                        json.loads(prior.read_bytes()))
                 db.execute("DELETE FROM event_outbox WHERE id=?", (event['id'],))
                 db.execute("UPDATE event_watches SET dirty=1,delivered='' WHERE dispatch=?", (event['dispatch'],))
-            # Supersede only unsent question reminders. Anything previously
-            # attempted must be reconciled against the host journal first.
-            for dispatch, event, previous in db.execute("""SELECT w.dispatch,o.id,w.delivered
+            # Supersede stale ordinary question reminders (both unsent and
+            # unconfirmed attempted reminders whose authoritative signature has
+            # changed), without fabricating event_confirmations.
+            for dispatch, event, attempted, prompt, previous in db.execute("""SELECT w.dispatch,o.id,o.attempted_ms,o.prompt,w.delivered
                     FROM event_watches w JOIN event_outbox o USING(dispatch)
-                    WHERE w.owner=? AND w.dirty AND o.attempted_ms=0""", (owner,)).fetchall():
+                    LEFT JOIN event_terminals t ON t.id=o.id
+                    WHERE w.owner=? AND t.id IS NULL AND (w.dirty OR o.attempted_ms<>0)""", (owner,)).fetchall():
+                if prompt.startswith(("Monitor delegation ", "Monitor stop ")):
+                    continue
                 if not previous or json.loads(previous)[1] != "awaiting_user":
+                    continue
+                if attempted and prompt in matched_prompts:
                     continue
                 import dispatch_status
                 latest = dispatch_status.summary(owner, dispatch, db=db, reconcile=False)
                 signature = [latest["attempt_id"], latest["interaction_state"],
                              {q["question_id"]: q["revision"] for q in latest["pending_questions"]}]
                 if signature != json.loads(previous):
-                    db.execute("DELETE FROM event_outbox WHERE id=? AND attempted_ms=0", (event,))
-                    db.execute("UPDATE event_watches SET delivered='' WHERE dispatch=?", (dispatch,))
+                    db.execute("DELETE FROM event_outbox WHERE id=? AND attempted_ms=?", (event, attempted))
+                    db.execute("UPDATE event_watches SET dirty=1,delivered='' WHERE dispatch=?", (dispatch,))
             terminal_events.recover(db, owner)
         stage(db, owner, artifacts)
         pending = db.execute("""SELECT 1 FROM event_outbox JOIN event_watches USING(dispatch)
@@ -781,7 +832,8 @@ def process_owner(owner, idle_since, agentapi, events_dir, *, pool=None):
     if pool and not pool.available(owner):
         return
     if pending:
-        if deliver_one(owner, agentapi, events_dir, allow_wait=True, pool=pool):
+        if deliver_one(owner, agentapi, events_dir, allow_wait=True, pool=pool,
+                       journal_unreadable=journal_unreadable):
             idle_since.pop(owner, None)
     elif owner in dsh_automation.owners():
         dsh_automation.deliver(owner,artifacts,agentapi,events_dir, **({"pool":pool} if pool else {}))
@@ -996,45 +1048,56 @@ def _serve_locked(agentapi, events_dir):
                 db.execute("DELETE FROM event_listeners WHERE owner='*' AND pid=?", (os.getpid(),))
 
 
-def supervise(*, stall_seconds=45, poll_seconds=2):
+def supervise(*, stall_seconds=45, poll_seconds=2, parent_watch=None):
     """The App owns this process. Only replace an owned, exited or stalled listener."""
+    from windows_job import ParentWatch
     directory = routing.database().parent
     directory.mkdir(parents=True, exist_ok=True)
     pause = 1
-    while True:
-        try:
-            with locked(directory / ".monitor-supervisor.lock", wait=False):
-                while True:
-                    start = time.monotonic()
-                    child = subprocess.Popen([sys.executable,"-B",str(Path(__file__).resolve()),"--managed"],
-                                             stdin=subprocess.PIPE)
-                    _delivery_log("started", child=child.pid)
-                    last_progress, seen = start, None
-                    try:
-                        while child.poll() is None:
-                            time.sleep(poll_seconds)
-                            try:
-                                row = read_listener_record()
-                            except (OSError, ValueError):
-                                row = {}
-                            beat = row.get("heartbeat") if row.get("pid") == child.pid else None
-                            if isinstance(beat, int) and beat != seen:
-                                last_progress, seen = time.monotonic(), beat
-                            elif time.monotonic() - last_progress > stall_seconds:
-                                print("Monitor listener stalled, restarting", file=sys.stderr, flush=True)
-                                break
-                    finally:
-                        child.stdin.close()
+    with ExitStack() as watch_stack:
+        watch = parent_watch if parent_watch is not None else watch_stack.enter_context(ParentWatch())
+        while watch.alive():
+            try:
+                with locked(directory / ".monitor-supervisor.lock", wait=False):
+                    while watch.alive():
+                        start = time.monotonic()
+                        child = subprocess.Popen([sys.executable,"-B",str(Path(__file__).resolve()),"--managed"],
+                                                 stdin=subprocess.PIPE)
+                        _delivery_log("started", child=child.pid)
+                        last_progress, seen = start, None
+                        parent_exited = False
                         try:
-                            child.wait(timeout=3)
-                        except subprocess.TimeoutExpired:
-                            child.kill()
-                            child.wait()
-                    _delivery_log("exited", child=child.pid, code=child.returncode, elapsed_ms=round((time.monotonic()-start)*1000))
-                    pause = 1 if time.monotonic()-start > 30 else min(15,pause*2)
-                    time.sleep(pause)
-        except dispatch_log.LockBusy:
-            time.sleep(5)
+                            while child.poll() is None:
+                                if watch.wait(poll_seconds):
+                                    parent_exited = True
+                                    break
+                                try:
+                                    row = read_listener_record()
+                                except (OSError, ValueError):
+                                    row = {}
+                                beat = row.get("heartbeat") if row.get("pid") == child.pid else None
+                                if isinstance(beat, int) and beat != seen:
+                                    last_progress, seen = time.monotonic(), beat
+                                elif time.monotonic() - last_progress > stall_seconds:
+                                    print("Monitor listener stalled, restarting", file=sys.stderr, flush=True)
+                                    break
+                        finally:
+                            child.stdin.close()
+                            try:
+                                child.wait(timeout=3)
+                            except subprocess.TimeoutExpired:
+                                child.kill()
+                                child.wait()
+                        _delivery_log("exited", child=child.pid, code=child.returncode, elapsed_ms=round((time.monotonic()-start)*1000))
+                        if parent_exited or not watch.alive():
+                            return 0
+                        pause = 1 if time.monotonic()-start > 30 else min(15,pause*2)
+                        if watch.wait(pause):
+                            return 0
+            except dispatch_log.LockBusy:
+                if watch.wait(5):
+                    return 0
+    return 0
 
 
 def _watch_parent(pipe):
@@ -1062,7 +1125,7 @@ if __name__ == "__main__":
     if not data_dir.is_absolute() or not agentapi:
         sys.exit("Monitor event follow-up must run as an Antigravity App sidecar.")
     if "--supervise" in sys.argv:
-        supervise()
+        sys.exit(supervise())
     if "--managed" in sys.argv:
         if os.name == "nt":
             # No sender spawned by a crashed managed listener should outlive it.

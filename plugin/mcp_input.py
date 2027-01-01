@@ -1,4 +1,5 @@
 """Monitor input handling for native Antigravity tools and legacy MCP clients."""
+import copy
 import hashlib
 import json
 import os
@@ -51,6 +52,39 @@ def decode_object(value):
             json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
             return value
     raise ValueError("Expected a JSON object")
+
+
+_LITERAL_SCHEMA_KEYS = frozenset({"default", "examples", "const", "enum"})
+_NAMED_SCHEMA_MAPS = frozenset({"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"})
+
+
+def _strip_empty_enums(node, *, tool_name=None, field_name=None):
+    """Return a deep copy with empty-string enum values removed for host API compatibility."""
+    if isinstance(node, list):
+        return [_strip_empty_enums(item, tool_name=tool_name, field_name=field_name) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out = {}
+    for k, v in node.items():
+        if k in _LITERAL_SCHEMA_KEYS:
+            out[k] = copy.deepcopy(v)
+        elif k in _NAMED_SCHEMA_MAPS and isinstance(v, dict):
+            out[k] = {pk: _strip_empty_enums(pv, tool_name=tool_name, field_name=pk) for pk, pv in v.items()}
+        elif isinstance(v, (dict, list)):
+            out[k] = _strip_empty_enums(v, tool_name=tool_name, field_name=field_name)
+        else:
+            out[k] = v
+    enum = out.get("enum")
+    if isinstance(enum, list) and "" in enum:
+        cleaned = [item for item in enum if item != ""]
+        if cleaned:
+            out["enum"] = cleaned
+        else:
+            out.pop("enum", None)
+            diagnostic("schema", tool_name, field_name or "enum", "", "stripped-empty-enum")
+        if out.get("default") == "":
+            out.pop("default", None)
+    return out
 
 
 def _native_property(field):
@@ -121,7 +155,7 @@ def native_schema(schema, tool_name=None):
     })
     if required:
         result["anyOf"] = [{"required": required}, {"required": ["Arguments"]}]
-    return result
+    return _strip_empty_enums(result, tool_name=tool_name)
 
 
 def unpack_native(args):
@@ -134,20 +168,24 @@ def unpack_native(args):
     return fields
 
 
-def validated_fields(args, schema):
+def validated_fields(args, schema, *, tool_name=None):
     """Check the original named-field contract, including types inside text."""
     fields = unpack_native(args)
     # The compatibility envelope is for model calls only. The panel sends named
     # fields through its own UI path and never needs a packed panel credential.
     if fields.get("origin", "agent") != "agent" or fields.get("run_token") or fields.get("all_history"):
         raise ValueError("Panel credentials are unavailable in native Arguments")
-    return validate_named(fields, schema)
+    return validate_named(fields, schema, tool_name=tool_name)
 
 
-def validate_named(fields, schema):
+def validate_named(fields, schema, *, tool_name=None):
     """Apply the same input contract after the host unwraps a lazy call."""
     from jsonschema import Draft202012Validator
-    if (not isinstance(fields, dict) or fields.keys() - schema["properties"].keys()
+    if not isinstance(fields, dict):
+        raise ValueError("Invalid Monitor fields")
+    if tool_name == "read_session" and fields.get("executor") == "":
+        fields = {**fields, "executor": None}
+    if (fields.keys() - schema["properties"].keys()
             or not Draft202012Validator(schema).is_valid(fields)):
         raise ValueError("Invalid Monitor fields")
     return fields

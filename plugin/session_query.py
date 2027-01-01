@@ -51,6 +51,8 @@ def options(fields):
     if not isinstance(fields, dict) or fields.keys() - DEFAULTS.keys() or len(encode(fields).encode()) > 64000:
         raise Refused("invalid_arguments")
     args = {**DEFAULTS, **fields}
+    if args.get("executor") is None:
+        args["executor"] = ""
     for k, v in args.items():
         if k == "seq":
             if v is not None and (type(v) != int or v < 0 or args["cursor"] or args["range"] != "incremental"):
